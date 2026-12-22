@@ -2042,6 +2042,220 @@ fn execute_sync_scope<E: PlatformEffects>(
     reply
 }
 
+fn record_rate_limit_pause_for_account<E: PlatformEffects>(core: &LiveCore<E>, account_id: &str) {
+    let paused_until = now_epoch_ms().saturating_add(morrow_mail_engine::idle::RATE_LIMIT_PAUSE_MS);
+    core.with_state(|state| {
+        let entry = state.bg_accounts.entry(account_id.to_owned()).or_default();
+        if paused_until > entry.paused_until_ms {
+            entry.paused_until_ms = paused_until;
+        }
+    });
+}
+
+struct AsyncForegroundOpenTask {
+    window_key: WindowKey,
+    payload: Value,
+    allow_thread: bool,
+    surface: super::OpenSurface,
+    gen: u64,
+    target_acct: String,
+    email_id: String,
+    initial_has_body: bool,
+}
+
+fn run_async_foreground_open_upgrade<E: PlatformEffects>(
+    core: LiveCore<E>,
+    task: AsyncForegroundOpenTask,
+) {
+    let AsyncForegroundOpenTask {
+        window_key,
+        payload,
+        allow_thread,
+        surface,
+        gen,
+        target_acct,
+        email_id,
+        initial_has_body,
+    } = task;
+    const ON_DEMAND_MAX_BODY_BYTES: usize = 3 * 1024 * 1024;
+    let _fg_guard = core.enter_foreground_mail_activity();
+    let _slot_guard = core.foreground_opens.slot_guard(surface, gen);
+
+    if core.foreground_opens.is_stale(surface, gen) {
+        return;
+    }
+
+    let _fg_permit = match core.sync_coordinator.acquire_foreground_open(
+        &target_acct,
+        super::FG_OPEN_BG_YIELD_GRACE,
+        super::FG_OPEN_MAX_WAIT,
+        || core.foreground_opens.is_stale(surface, gen),
+    ) {
+        Ok(permit) => permit,
+        Err(super::OpenAcquireFailure::Superseded) => return,
+        Err(super::OpenAcquireFailure::TimedOut) => {
+            if !core.foreground_opens.is_stale(surface, gen) {
+                let now_i64 = i64::try_from(now_epoch_ms()).unwrap_or(i64::MAX);
+                core.with_session(|session| {
+                    let _ = session.broadcast(
+                        "mail:bodyUpdated",
+                        json!({
+                            "emailId": email_id,
+                            "accountId": target_acct,
+                            "bodyComplete": false,
+                            "hasBody": initial_has_body,
+                            "bodyLoading": false,
+                            "bodyWarning": "Message download timed out. Use Retry download to try again.",
+                            "bodyVersion": now_i64,
+                        }),
+                    );
+                });
+                core.notify_event_wake();
+            }
+            return;
+        }
+    };
+
+    if core.foreground_opens.is_stale(surface, gen) {
+        return;
+    }
+
+    let _active_guard = ActiveSpokeGuard::enter(&core.active_spokes);
+    core.release_cached_db_for_write();
+    if let Ok(fresh_resp) = core.with_slow_mail_db(|cached| {
+        db::handle_open_email_with_db(&cached.conn, &payload, allow_thread)
+    }) {
+        let fresh_body_complete = fresh_resp["email"]["bodyComplete"].as_bool() != Some(false);
+        if fresh_body_complete {
+            let now_i64 = i64::try_from(now_epoch_ms()).unwrap_or(i64::MAX);
+            let updated_email = &fresh_resp["email"];
+            core.with_session(|session| {
+                let _ = session.broadcast(
+                    "mail:bodyUpdated",
+                    json!({
+                        "emailId": email_id,
+                        "accountId": target_acct,
+                        "bodyComplete": updated_email["bodyComplete"],
+                        "hasBody": updated_email["hasBody"],
+                        "bodyLoading": false,
+                        "bodyWarning": updated_email["bodyWarning"].as_str().unwrap_or(""),
+                        "bodyVersion": now_i64,
+                    }),
+                );
+            });
+            core.notify_event_wake();
+            return;
+        }
+    }
+
+    if core.foreground_opens.is_stale(surface, gen) {
+        return;
+    }
+
+    let token = core.with_state(|state| state.body_progress.queue(target_acct.clone(), "open", 0));
+    core.with_state(|state| state.body_progress.start(token));
+    let start_snap = build_body_progress_snapshot(&core);
+    core.with_session(|session| {
+        let _ = session.broadcast("mail:bodySyncStatus", start_snap);
+    });
+
+    core.release_cached_db_for_write();
+    let mut host = CoreSpokeHost::new(&core, window_key);
+    let fetch_res = morrow_mail_engine::transport::fetch_full_email_body(
+        &mut host,
+        &target_acct,
+        &email_id,
+        ON_DEMAND_MAX_BODY_BYTES,
+    );
+
+    let finish_tag = match &fetch_res {
+        Ok(()) => "done",
+        Err(err) => {
+            let code = err["value"]["error"]["code"].as_str().unwrap_or("");
+            let err_msg = err["value"]["error"]["message"].as_str().unwrap_or("");
+            if is_rate_limit_sync_error(code, err_msg) {
+                record_rate_limit_pause_for_account(&core, &target_acct);
+                "rate-limit"
+            } else {
+                match code {
+                    "source-limit" => "source-limit",
+                    "message_changed" | "email-gone" => "message-changed",
+                    _ => "download-failed",
+                }
+            }
+        }
+    };
+    let now_i64 = i64::try_from(now_epoch_ms()).unwrap_or(i64::MAX);
+    core.with_state(|state| {
+        state
+            .body_progress
+            .finish(token, finish_tag, None, now_i64, |_, _, _| false);
+    });
+    let done_snap = build_body_progress_snapshot(&core);
+    core.with_session(|session| {
+        let _ = session.broadcast("mail:bodySyncStatus", done_snap);
+    });
+
+    match fetch_res {
+        Ok(()) => {
+            core.release_cached_db_for_write();
+            let ids = vec![email_id.clone()];
+            index_completed_bodies_fts(&core, &ids);
+            if let Ok(resp) = core.with_slow_mail_db(|cached| {
+                db::handle_open_email_with_db(&cached.conn, &payload, allow_thread)
+            }) {
+                let updated_email = &resp["email"];
+                core.with_session(|session| {
+                    let _ = session.broadcast(
+                        "mail:bodyUpdated",
+                        json!({
+                            "emailId": email_id,
+                            "accountId": target_acct,
+                            "bodyComplete": updated_email["bodyComplete"],
+                            "hasBody": updated_email["hasBody"],
+                            "bodyLoading": false,
+                            "bodyWarning": updated_email["bodyWarning"].as_str().unwrap_or(""),
+                            "bodyVersion": now_i64,
+                        }),
+                    );
+                });
+            }
+            core.notify_event_wake();
+        }
+        Err(err) => {
+            if !core.foreground_opens.is_stale(surface, gen) {
+                let err_msg = err["value"]["error"]["message"]
+                    .as_str()
+                    .unwrap_or("Full message download failed.")
+                    .to_owned();
+                core.release_cached_db_for_write();
+                let has_body = core
+                    .with_slow_mail_db(|cached| {
+                        db::handle_open_email_with_db(&cached.conn, &payload, allow_thread)
+                    })
+                    .ok()
+                    .and_then(|resp| resp["email"]["hasBody"].as_bool())
+                    .unwrap_or(initial_has_body);
+                core.with_session(|session| {
+                    let _ = session.broadcast(
+                        "mail:bodyUpdated",
+                        json!({
+                            "emailId": email_id,
+                            "accountId": target_acct,
+                            "bodyComplete": false,
+                            "hasBody": has_body,
+                            "bodyLoading": false,
+                            "bodyWarning": err_msg,
+                            "bodyVersion": now_i64,
+                        }),
+                    );
+                });
+            }
+            core.notify_event_wake();
+        }
+    }
+}
+
 fn handle_open_email_live<E: PlatformEffects>(
     core: &LiveCore<E>,
     window_key: WindowKey,
@@ -2068,9 +2282,13 @@ fn handle_open_email_live<E: PlatformEffects>(
     }
 
     let cache_only = payload["cacheOnly"].as_bool() == Some(true);
+    let retry = payload["retry"].as_bool() == Some(true);
+    let full = payload["full"].as_bool() == Some(true);
+    let prefer_cache = payload["preferCache"].as_bool() == Some(true);
+    let surface = super::OpenSurface::from_request(window, payload);
     let _fg_guard = (!cache_only).then(|| core.enter_foreground_mail_activity());
 
-    let initial_res = if cache_only && window != Window::Compose {
+    let initial_res = if window != Window::Compose {
         core.with_mail_db(|cached| db::handle_open_email_with_db(&cached.conn, payload, allow_thread))
     } else {
         core.with_slow_mail_db(|cached| {
@@ -2081,55 +2299,75 @@ fn handle_open_email_live<E: PlatformEffects>(
         return core.wrap_result(initial_res);
     };
 
-    let retry = payload["retry"].as_bool() == Some(true);
     let body_complete = cached_resp["email"]["bodyComplete"].as_bool() != Some(false);
     let draft_pending = cached_resp["email"]["draftPending"].as_bool() == Some(true);
+    let is_draft = cached_resp["email"]["isDraft"].as_bool() == Some(true);
     let email_id = cached_resp["email"]["id"].as_str().unwrap_or("").to_owned();
     let acct_id = cached_resp["email"]["accountId"]
         .as_str()
         .unwrap_or("")
         .to_owned();
-    let needs_reply_headers = if !cache_only && body_complete && !retry && !draft_pending {
-        core.with_slow_mail_db(|cached| {
-            Ok(!db::email_has_reply_headers(
-                &cached.conn,
-                &acct_id,
-                &email_id,
-            ))
-        })
-        .unwrap_or(false)
-    } else {
-        false
-    };
+    let want_reply_headers = full;
+    let needs_reply_headers =
+        if want_reply_headers && !cache_only && body_complete && !retry && !draft_pending {
+            let check = |cached: &mut db::CachedDb| {
+                Ok(!db::email_has_reply_headers(
+                    &cached.conn,
+                    &acct_id,
+                    &email_id,
+                ))
+            };
+            if window != Window::Compose {
+                core.with_mail_db(check)
+            } else {
+                core.with_slow_mail_db(check)
+            }
+            .unwrap_or(false)
+        } else {
+            false
+        };
     if cache_only || (body_complete && !retry && !needs_reply_headers) {
+        if core
+            .foreground_opens
+            .supersede_if_different(surface, &acct_id, &email_id)
+        {
+            core.sync_coordinator.notify_account(&acct_id);
+        }
         return core.wrap_result(Ok(cached_resp));
     }
-    let fetch_target = core
-        .with_slow_mail_db(|cached| {
+    let fetch_target = {
+        let probe = |cached: &mut db::CachedDb| {
             Ok(db::email_remote_fetch_target(
                 &cached.conn,
                 &acct_id,
                 &email_id,
             ))
-        })
-        .ok()
-        .flatten();
+        };
+        if window != Window::Compose {
+            core.with_mail_db(probe)
+        } else {
+            core.with_slow_mail_db(probe)
+        }
+    }
+    .ok()
+    .flatten();
     let Some((target_acct, _is_gmail)) = fetch_target else {
         return core.wrap_result(Ok(cached_resp));
     };
 
-    if !morrow_mail_engine::transport::is_online() {
-        let has_preview = !cached_resp["email"]["textBody"]
+    let has_text_or_html = !cached_resp["email"]["textBody"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .is_empty()
+        || !cached_resp["email"]["htmlBody"]
             .as_str()
             .unwrap_or("")
             .trim()
-            .is_empty()
-            || !cached_resp["email"]["htmlBody"]
-                .as_str()
-                .unwrap_or("")
-                .trim()
-                .is_empty();
-        if has_preview {
+            .is_empty();
+
+    if !morrow_mail_engine::transport::is_online() {
+        if has_text_or_html {
             if cached_resp["email"]["bodyWarning"]
                 .as_str()
                 .unwrap_or("")
@@ -2146,8 +2384,107 @@ fn handle_open_email_live<E: PlatformEffects>(
         )));
     }
 
+    let has_snippet = !cached_resp["email"]["snippet"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .is_empty();
+    let has_preview = has_text_or_html || (!is_draft && has_snippet);
+    let can_stage_two = prefer_cache
+        && !cache_only
+        && !retry
+        && !full
+        && !body_complete
+        && !is_draft
+        && !draft_pending
+        && has_preview;
+    if can_stage_two {
+        let (gen, coalesced) = core
+            .foreground_opens
+            .begin_open(surface, &target_acct, &email_id);
+        core.sync_coordinator.notify_account(&target_acct);
+        cached_resp["email"]["bodyLoading"] = json!(true);
+        if !coalesced {
+            let initial_has_body = cached_resp["email"]["hasBody"].as_bool().unwrap_or(false);
+            let bg_core = core.clone_without_scheduler();
+            let payload_owned = payload.clone();
+            let target_acct_owned = target_acct.clone();
+            let email_id_owned = email_id.clone();
+            let _ = std::thread::Builder::new()
+                .name("morrow-fg-open".to_owned())
+                .spawn(move || {
+                    run_async_foreground_open_upgrade(
+                        bg_core,
+                        AsyncForegroundOpenTask {
+                            window_key,
+                            payload: payload_owned,
+                            allow_thread,
+                            surface,
+                            gen,
+                            target_acct: target_acct_owned,
+                            email_id: email_id_owned,
+                            initial_has_body,
+                        },
+                    );
+                });
+        }
+        return core.wrap_result(Ok(cached_resp));
+    }
+
     const ON_DEMAND_MAX_BODY_BYTES: usize = 3 * 1024 * 1024;
-    let _user_permit = core.sync_coordinator.acquire_user(&target_acct);
+    let (gen, _coalesced) = core
+        .foreground_opens
+        .begin_open(surface, &target_acct, &email_id);
+    let _slot_guard = core.foreground_opens.slot_guard(surface, gen);
+    core.sync_coordinator.notify_account(&target_acct);
+
+    if core.foreground_opens.is_stale(surface, gen) {
+        return core.wrap_result(Err(super::error_envelope(
+            "superseded",
+            "Message open was superseded.",
+        )));
+    }
+
+    let _fg_permit = match core.sync_coordinator.acquire_foreground_open(
+        &target_acct,
+        super::FG_OPEN_BG_YIELD_GRACE,
+        super::FG_OPEN_MAX_WAIT,
+        || core.foreground_opens.is_stale(surface, gen),
+    ) {
+        Ok(permit) => permit,
+        Err(super::OpenAcquireFailure::Superseded) => {
+            return core.wrap_result(Err(super::error_envelope(
+                "superseded",
+                "Message open was superseded.",
+            )));
+        }
+        Err(super::OpenAcquireFailure::TimedOut) => {
+            if has_text_or_html && !retry {
+                if cached_resp["email"]["bodyWarning"]
+                    .as_str()
+                    .unwrap_or("")
+                    .trim()
+                    .is_empty()
+                {
+                    cached_resp["email"]["bodyWarning"] =
+                        json!("Message download timed out. Use Retry download to try again.");
+                }
+                return core.wrap_result(Ok(cached_resp));
+            }
+            return core.wrap_result(Err(super::error_envelope(
+                "timeout",
+                "Message download timed out. Please try again.",
+            )));
+        }
+    };
+
+    if core.foreground_opens.is_stale(surface, gen) {
+        return core.wrap_result(Err(super::error_envelope(
+            "superseded",
+            "Message open was superseded.",
+        )));
+    }
+
     let _active_guard = ActiveSpokeGuard::enter(&core.active_spokes);
     core.release_cached_db_for_write();
     let recheck_res = core.with_slow_mail_db(|cached| {
@@ -2163,7 +2500,8 @@ fn handle_open_email_live<E: PlatformEffects>(
         .as_str()
         .unwrap_or(&acct_id);
     let fresh_needs_reply_headers =
-        if !cache_only && fresh_body_complete && !retry && !fresh_draft_pending {
+        if want_reply_headers && !cache_only && fresh_body_complete && !retry && !fresh_draft_pending
+        {
             core.with_slow_mail_db(|cached| {
                 Ok(!db::email_has_reply_headers(
                     &cached.conn,
@@ -2177,6 +2515,13 @@ fn handle_open_email_live<E: PlatformEffects>(
         };
     if fresh_body_complete && !retry && !fresh_needs_reply_headers {
         return core.wrap_result(Ok(cached_resp));
+    }
+
+    if core.foreground_opens.is_stale(surface, gen) {
+        return core.wrap_result(Err(super::error_envelope(
+            "superseded",
+            "Message open was superseded.",
+        )));
     }
 
     let token = core.with_state(|state| state.body_progress.queue(target_acct.clone(), "open", 0));
@@ -2201,6 +2546,7 @@ fn handle_open_email_live<E: PlatformEffects>(
             let code = err["value"]["error"]["code"].as_str().unwrap_or("");
             let err_msg = err["value"]["error"]["message"].as_str().unwrap_or("");
             if is_rate_limit_sync_error(code, err_msg) {
+                record_rate_limit_pause_for_account(core, &target_acct);
                 "rate-limit"
             } else {
                 match code {
@@ -2231,7 +2577,7 @@ fn handle_open_email_live<E: PlatformEffects>(
                 db::handle_open_email_with_db(&cached.conn, payload, allow_thread)
             });
             if let Ok(ref resp) = updated_res {
-                let updated_email = resp["email"].clone();
+                let updated_email = &resp["email"];
                 core.with_session(|session| {
                     let _ = session.broadcast(
                         "mail:bodyUpdated",
@@ -2240,7 +2586,9 @@ fn handle_open_email_live<E: PlatformEffects>(
                             "accountId": target_acct,
                             "bodyComplete": updated_email["bodyComplete"],
                             "hasBody": updated_email["hasBody"],
-                            "email": updated_email,
+                            "bodyLoading": false,
+                            "bodyWarning": updated_email["bodyWarning"].as_str().unwrap_or(""),
+                            "bodyVersion": now_i64,
                         }),
                     );
                 });
@@ -4387,6 +4735,7 @@ fn handle_reader_open_with_mode<E: PlatformEffects>(
     }
     if replaced_existing {
         ai_summary_translate::cancel_reader_tasks(core);
+        core.invalidate_reader_opens();
     }
     core.with_effects(|effects| effects.on_reader_open(&seed));
     json!({
@@ -11955,9 +12304,20 @@ mod transfer_to_local_tests {
         assert_eq!(cache_only["value"]["success"], true);
         assert_eq!(fetch_10_hits.load(Ordering::SeqCst), 0);
 
-        let backfilled = core.reply(
+        let normal_open = core.reply(
             Window::Main,
             &json!({ "channel": "mail:openEmail", "payload": { "accountId": "im-rf", "emailId": "m-no-hdr" } }),
+        );
+        assert_eq!(normal_open["value"]["success"], true, "{normal_open}");
+        assert_eq!(fetch_10_hits.load(Ordering::SeqCst), 0);
+        assert!(normal_open["value"]["data"]["email"]["htmlBody"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Old"));
+
+        let backfilled = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:openEmail", "payload": { "accountId": "im-rf", "emailId": "m-no-hdr", "full": true } }),
         );
         assert_eq!(backfilled["value"]["success"], true, "{backfilled}");
         assert_eq!(fetch_10_hits.load(Ordering::SeqCst), 1);

@@ -15628,3 +15628,698 @@ fn desktop_shell_dialog_channels_block_unauthorized_prefilled_paths() {
     assert_eq!(mbox_out_res["value"]["success"], false, "{mbox_out_res}");
     assert!(!blocked_mbox_out.exists());
 }
+
+fn seed_instant_open_imap_db(
+    dir: &Path,
+    effects: &mut TestEffects,
+    account_id: &str,
+    port: u16,
+    messages_sql: &str,
+) {
+    effects.write_secret(account_id, "pw").unwrap();
+    super::mail_schema::ensure_live_mail_db(effects, dir).unwrap();
+    let db = Connection::open(dir.join(MAIL_DB)).unwrap();
+    let setup = format!(
+        "INSERT INTO accounts (id, email, label, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, delimiter, auth_kind, mail_transport, created_at)
+         VALUES ('{account_id}', '{account_id}@example.test', 'IMAP', '{account_id}@example.test', 'custom', '127.0.0.1', {port}, 0, '127.0.0.1', 587, 0, '/', 'password', 'imap', 1000);
+         INSERT INTO folders (account_id, path, name, well_known, uid_validity) VALUES
+           ('{account_id}', 'INBOX', 'Inbox', 'inbox', 77);
+         {messages_sql}"
+    );
+    db.execute_batch(&setup).unwrap();
+}
+
+#[test]
+fn instant_open_s1_reply_headers_only_fetched_when_full_true() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{Ipv4Addr, TcpListener};
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    };
+    use std::time::Duration;
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let _loopback_guard = acquire_action_loopback_guard(port);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let fetch_hits = Arc::new(AtomicUsize::new(0));
+    let fetch_hits_srv = Arc::clone(&fetch_hits);
+    let srv = std::thread::spawn(move || {
+        let _ = listener.set_nonblocking(true);
+        while !stop_srv.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut rd = BufReader::new(stream.try_clone().unwrap());
+                    let mut wr = stream;
+                    let _ = wr.write_all(b"* OK [CAPABILITY IMAP4rev1] ready\r\n");
+                    let mut line = String::new();
+                    while rd.read_line(&mut line).unwrap_or(0) > 0 {
+                        let t = line.trim();
+                        let tag = t.split_whitespace().next().unwrap_or("A001");
+                        let upper = t.to_ascii_uppercase();
+                        if upper.contains("CAPABILITY") {
+                            let _ = wr.write_all(
+                                format!("* CAPABILITY IMAP4rev1\r\n{tag} OK cap\r\n").as_bytes(),
+                            );
+                        } else if upper.contains("LOGIN") {
+                            let _ = wr.write_all(format!("{tag} OK login\r\n").as_bytes());
+                        } else if upper.contains("SELECT") {
+                            let _ = wr.write_all(
+                                format!("* 1 EXISTS\r\n* OK [UIDVALIDITY 77] ok\r\n{tag} OK select\r\n")
+                                    .as_bytes(),
+                            );
+                        } else if upper.contains("UID FETCH") {
+                            fetch_hits_srv.fetch_add(1, Ordering::SeqCst);
+                            let raw = concat!(
+                                "From: Alice <alice@example.test>\r\n",
+                                "Reply-To: reply-alice@example.test\r\n",
+                                "To: user@example.test\r\n",
+                                "Subject: Complete Cached\r\n",
+                                "Message-ID: <msg-hdr-10@example.test>\r\n",
+                                "Content-Type: text/plain; charset=utf-8\r\n",
+                                "\r\n",
+                                "Backfilled full body with reply headers\r\n"
+                            );
+                            let _ = wr.write_all(
+                                format!(
+                                    "* 1 FETCH (UID 10 BODY[] {{{}}}\r\n{raw})\r\n{tag} OK fetch\r\n",
+                                    raw.len()
+                                )
+                                .as_bytes(),
+                            );
+                        } else if upper.contains("LOGOUT") {
+                            let _ = wr.write_all(format!("* BYE\r\n{tag} OK logout\r\n").as_bytes());
+                            break;
+                        } else {
+                            let _ = wr.write_all(format!("{tag} OK\r\n").as_bytes());
+                        }
+                        line.clear();
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let dir = temp_profile();
+    let mut effects = TestEffects::default();
+    seed_instant_open_imap_db(
+        dir.path(),
+        &mut effects,
+        "acct-hdr",
+        port,
+        "INSERT INTO messages (
+           id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet,
+           from_addr, from_address, date_iso, list_sort_ts, is_draft, draft_pending,
+           text_body, html_body, body_complete, has_body, recipient_headers_json
+         ) VALUES (
+           'm-hdr-10', 'acct-hdr', 'INBOX', 10, 77, 't-10', 'Complete Cached', 'Cached snippet',
+           'alice@example.test', 'alice@example.test', '2026-12-22T01:00:00Z', 1000, 0, 0,
+           'Cached body text', '<p>Cached body text</p>', 1, 1, NULL
+         );",
+    );
+
+    let core = LiveCore::new(dir.path().to_owned(), effects).unwrap();
+
+    // 1. Normal open (no full: true) returns complete cached body with 0 network hits.
+    let normal = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:openEmail",
+            "payload": { "accountId": "acct-hdr", "emailId": "m-hdr-10" }
+        }),
+    );
+    assert_eq!(normal["value"]["success"], true, "{normal}");
+    assert_eq!(fetch_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(normal["value"]["data"]["email"]["textBody"], "Cached body text");
+
+    // 2. Compose full: true open fetches missing reply headers once.
+    let full = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:openEmail",
+            "payload": { "accountId": "acct-hdr", "emailId": "m-hdr-10", "full": true }
+        }),
+    );
+    assert_eq!(full["value"]["success"], true, "{full}");
+    assert_eq!(fetch_hits.load(Ordering::SeqCst), 1);
+    assert!(
+        full["value"]["data"]["email"]["textBody"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Backfilled full body"),
+        "{full}"
+    );
+
+    stop.store(true, Ordering::SeqCst);
+    srv.join().unwrap();
+}
+
+#[test]
+fn instant_open_s1_foreground_preempts_bg_after_grace_and_caps_concurrency_at_one() {
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    };
+    use std::time::{Duration, Instant};
+
+    let coord = Arc::new(super::SyncCoordinator::default());
+    let bg_permit = coord
+        .try_acquire_background("acct-preempt")
+        .expect("background permit should acquire when idle");
+
+    // 1. While bg_permit is held, foreground open preempts after ~120ms grace (not waiting 3s).
+    let started = Instant::now();
+    let fg1 = coord
+        .acquire_foreground_open(
+            "acct-preempt",
+            super::FG_OPEN_BG_YIELD_GRACE,
+            Duration::from_secs(2),
+            || false,
+        )
+        .expect("foreground open must preempt bg_active after 120ms grace");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(90) && elapsed < Duration::from_millis(1200),
+        "expected ~120ms grace preemption, got {elapsed:?}"
+    );
+    assert!(coord.has_user_waiting("acct-preempt"));
+
+    // 2. Concurrent foreground open is strictly capped at 1 slot until fg1 drops.
+    let active_fg = Arc::new(AtomicUsize::new(1));
+    let max_fg = Arc::new(AtomicUsize::new(1));
+    let fg2_acquired = Arc::new(AtomicBool::new(false));
+    let coord2 = Arc::clone(&coord);
+    let active2 = Arc::clone(&active_fg);
+    let max2 = Arc::clone(&max_fg);
+    let acquired2 = Arc::clone(&fg2_acquired);
+    let h2 = std::thread::spawn(move || {
+        let _p = coord2
+            .acquire_foreground_open(
+                "acct-preempt",
+                super::FG_OPEN_BG_YIELD_GRACE,
+                Duration::from_secs(2),
+                || false,
+            )
+            .expect("second foreground open must succeed after first drops");
+        let cur = active2.fetch_add(1, Ordering::SeqCst) + 1;
+        max2.fetch_max(cur, Ordering::SeqCst);
+        acquired2.store(true, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(20));
+        active2.fetch_sub(1, Ordering::SeqCst);
+    });
+
+    std::thread::sleep(Duration::from_millis(180));
+    assert!(
+        !fg2_acquired.load(Ordering::SeqCst),
+        "second foreground open must NOT run concurrently with active fg1"
+    );
+    active_fg.fetch_sub(1, Ordering::SeqCst);
+    drop(fg1);
+    h2.join().unwrap();
+    assert!(fg2_acquired.load(Ordering::SeqCst));
+    assert_eq!(max_fg.load(Ordering::SeqCst), 1);
+    drop(bg_permit);
+    assert!(!coord.has_user_waiting("acct-preempt"));
+
+    // 3. Bounded timeout when user_exclusive is held past max_wait.
+    let _user = coord.acquire_user("acct-preempt");
+    let timed_out = coord.acquire_foreground_open(
+        "acct-preempt",
+        Duration::from_millis(20),
+        Duration::from_millis(120),
+        || false,
+    );
+    assert_eq!(timed_out.err(), Some(super::OpenAcquireFailure::TimedOut));
+
+    // 4. Superseded cancellation returns immediately.
+    let cancelled = coord.acquire_foreground_open(
+        "acct-preempt",
+        Duration::from_millis(20),
+        Duration::from_secs(2),
+        || true,
+    );
+    assert_eq!(cancelled.err(), Some(super::OpenAcquireFailure::Superseded));
+}
+
+#[test]
+fn instant_open_s1_rapid_clicks_supersede_stale_generations_with_zero_network_bytes() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{Ipv4Addr, TcpListener};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    };
+    use std::time::Duration;
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let _loopback_guard = acquire_action_loopback_guard(port);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let fetched_uids = Arc::new(Mutex::new(Vec::<u32>::new()));
+    let fetched_srv = Arc::clone(&fetched_uids);
+    let srv = std::thread::spawn(move || {
+        let _ = listener.set_nonblocking(true);
+        while !stop_srv.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut rd = BufReader::new(stream.try_clone().unwrap());
+                    let mut wr = stream;
+                    let _ = wr.write_all(b"* OK [CAPABILITY IMAP4rev1] ready\r\n");
+                    let mut line = String::new();
+                    while rd.read_line(&mut line).unwrap_or(0) > 0 {
+                        let t = line.trim();
+                        let tag = t.split_whitespace().next().unwrap_or("A001");
+                        let upper = t.to_ascii_uppercase();
+                        if upper.contains("CAPABILITY") {
+                            let _ = wr.write_all(
+                                format!("* CAPABILITY IMAP4rev1\r\n{tag} OK cap\r\n").as_bytes(),
+                            );
+                        } else if upper.contains("LOGIN") {
+                            let _ = wr.write_all(format!("{tag} OK login\r\n").as_bytes());
+                        } else if upper.contains("SELECT") {
+                            let _ = wr.write_all(
+                                format!("* 5 EXISTS\r\n* OK [UIDVALIDITY 77] ok\r\n{tag} OK select\r\n")
+                                    .as_bytes(),
+                            );
+                        } else if upper.contains("UID FETCH") {
+                            let uid = t
+                                .split_whitespace()
+                                .nth(3)
+                                .and_then(|s| s.parse::<u32>().ok())
+                                .unwrap_or(0);
+                            fetched_srv.lock().unwrap().push(uid);
+                            let raw = format!(
+                                "From: a@example.test\r\nTo: b@example.test\r\nSubject: Msg {uid}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nBody for uid {uid}\r\n"
+                            );
+                            let _ = wr.write_all(
+                                format!(
+                                    "* {uid} FETCH (UID {uid} BODY[] {{{}}}\r\n{raw})\r\n{tag} OK fetch\r\n",
+                                    raw.len()
+                                )
+                                .as_bytes(),
+                            );
+                        } else if upper.contains("LOGOUT") {
+                            let _ = wr.write_all(format!("* BYE\r\n{tag} OK logout\r\n").as_bytes());
+                            break;
+                        } else {
+                            let _ = wr.write_all(format!("{tag} OK\r\n").as_bytes());
+                        }
+                        line.clear();
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let dir = temp_profile();
+    let mut effects = TestEffects::default();
+    let mut rows = String::new();
+    for uid in 1..=5 {
+        rows.push_str(&format!(
+            "INSERT INTO messages (
+               id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet,
+               from_addr, from_address, date_iso, list_sort_ts, is_draft, draft_pending,
+               text_body, html_body, body_complete, has_body
+             ) VALUES (
+               'm-click-{uid}', 'acct-rapid', 'INBOX', {uid}, 77, 't-{uid}', 'Msg {uid}', '',
+               'a@example.test', 'a@example.test', '2026-12-22T01:0{uid}:00Z', {}, 0, 0,
+               NULL, NULL, 0, 0
+             );",
+            1000 + uid
+        ));
+    }
+    seed_instant_open_imap_db(dir.path(), &mut effects, "acct-rapid", port, &rows);
+    let core = LiveCore::new(dir.path().to_owned(), effects).unwrap();
+
+    // Hold exclusive user permit while queueing rapid clicks 1..5 in order.
+    let gate_permit = core.sync_coordinator.acquire_user("acct-rapid");
+    let mut handles = Vec::new();
+    for uid in 1..=5 {
+        let c = core.clone_without_scheduler();
+        let email_id = format!("m-click-{uid}");
+        handles.push(std::thread::spawn(move || {
+            c.reply(
+                Window::Main,
+                &json!({
+                    "channel": "mail:openEmail",
+                    "payload": { "accountId": "acct-rapid", "emailId": email_id }
+                }),
+            )
+        }));
+        // Give each click a moment to register its generation in order before the next click.
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    drop(gate_permit);
+
+    let results: Vec<Value> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    for (idx, res) in results.iter().enumerate().take(4) {
+        assert_eq!(
+            res["value"]["success"], false,
+            "click {} should be superseded: {res}",
+            idx + 1
+        );
+        assert_eq!(
+            res["value"]["error"]["code"], "superseded",
+            "click {} error code: {res}",
+            idx + 1
+        );
+    }
+    assert_eq!(results[4]["value"]["success"], true, "{}", results[4]);
+    assert_eq!(results[4]["value"]["data"]["email"]["bodyComplete"], true);
+    assert_eq!(
+        *fetched_uids.lock().unwrap(),
+        vec![5],
+        "only the final click (#5) may hit the IMAP server"
+    );
+
+    // ReaderWindow invalidation on close_reader cancels prior generation.
+    let (r_gen, _) =
+        core.foreground_opens
+            .begin_open(super::OpenSurface::ReaderWindow, "acct-rapid", "m-click-5");
+    assert!(!core
+        .foreground_opens
+        .is_stale(super::OpenSurface::ReaderWindow, r_gen));
+    core.close_reader();
+    assert!(core
+        .foreground_opens
+        .is_stale(super::OpenSurface::ReaderWindow, r_gen));
+
+    stop.store(true, Ordering::SeqCst);
+    srv.join().unwrap();
+}
+
+#[test]
+fn instant_open_s1_prefer_cache_two_stage_preview_and_body_updated() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{Ipv4Addr, TcpListener};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    use std::time::{Duration, Instant};
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let _loopback_guard = acquire_action_loopback_guard(port);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let srv = std::thread::spawn(move || {
+        let _ = listener.set_nonblocking(true);
+        while !stop_srv.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut rd = BufReader::new(stream.try_clone().unwrap());
+                    let mut wr = stream;
+                    let _ = wr.write_all(b"* OK [CAPABILITY IMAP4rev1] ready\r\n");
+                    let mut line = String::new();
+                    while rd.read_line(&mut line).unwrap_or(0) > 0 {
+                        let t = line.trim();
+                        let tag = t.split_whitespace().next().unwrap_or("A001");
+                        let upper = t.to_ascii_uppercase();
+                        if upper.contains("CAPABILITY") {
+                            let _ = wr.write_all(
+                                format!("* CAPABILITY IMAP4rev1\r\n{tag} OK cap\r\n").as_bytes(),
+                            );
+                        } else if upper.contains("LOGIN") {
+                            let _ = wr.write_all(format!("{tag} OK login\r\n").as_bytes());
+                        } else if upper.contains("SELECT") {
+                            let _ = wr.write_all(
+                                format!("* 2 EXISTS\r\n* OK [UIDVALIDITY 77] ok\r\n{tag} OK select\r\n")
+                                    .as_bytes(),
+                            );
+                        } else if upper.contains("UID FETCH 20") {
+                            std::thread::sleep(Duration::from_millis(60));
+                            let raw = "From: ok@example.test\r\nTo: me@example.test\r\nSubject: OK\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nFull upgraded body 20\r\n";
+                            let _ = wr.write_all(
+                                format!(
+                                    "* 1 FETCH (UID 20 BODY[] {{{}}}\r\n{raw})\r\n{tag} OK fetch\r\n",
+                                    raw.len()
+                                )
+                                .as_bytes(),
+                            );
+                        } else if upper.contains("UID FETCH 21") {
+                            std::thread::sleep(Duration::from_millis(40));
+                            let _ = wr.write_all(
+                                format!("{tag} NO temporary server error\r\n").as_bytes(),
+                            );
+                        } else if upper.contains("LOGOUT") {
+                            let _ = wr.write_all(format!("* BYE\r\n{tag} OK logout\r\n").as_bytes());
+                            break;
+                        } else {
+                            let _ = wr.write_all(format!("{tag} OK\r\n").as_bytes());
+                        }
+                        line.clear();
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let dir = temp_profile();
+    let mut effects = TestEffects::default();
+    seed_instant_open_imap_db(
+        dir.path(),
+        &mut effects,
+        "acct-two",
+        port,
+        "INSERT INTO messages (
+           id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet,
+           from_addr, from_address, date_iso, list_sort_ts, is_draft, draft_pending,
+           text_body, html_body, body_complete, has_body
+         ) VALUES
+         ('m-two-ok', 'acct-two', 'INBOX', 20, 77, 't-20', 'OK', 'Preview snippet ok',
+          'ok@example.test', 'ok@example.test', '2026-12-22T02:00:00Z', 2000, 0, 0,
+          NULL, NULL, 0, 0),
+         ('m-two-fail', 'acct-two', 'INBOX', 21, 77, 't-21', 'Fail', 'Preview snippet fail',
+          'fail@example.test', 'fail@example.test', '2026-12-22T02:05:00Z', 2005, 0, 0,
+          NULL, NULL, 0, 0),
+         ('m-two-warn', 'acct-two', 'INBOX', 22, 77, 't-22', 'Warn', 'Preview snippet warn',
+          'warn@example.test', 'warn@example.test', '2026-12-22T02:10:00Z', 2010, 0, 0,
+          NULL, NULL, 0, 0);",
+    );
+    let core = LiveCore::new(dir.path().to_owned(), effects).unwrap();
+    let sub = core.reply(
+        Window::Main,
+        &json!({ "operation": "subscribe", "channel": "mail:bodyUpdated" }),
+    );
+    assert!(sub["value"]["subscriptionId"].is_u64(), "{sub}");
+
+    // 1. preferCache: true on m-two-ok returns preview + bodyLoading=true immediately, then emits mail:bodyUpdated.
+    let stage1_ok = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:openEmail",
+            "payload": {
+                "accountId": "acct-two",
+                "emailId": "m-two-ok",
+                "preferCache": true,
+                "surface": "reader"
+            }
+        }),
+    );
+    assert_eq!(stage1_ok["value"]["success"], true, "{stage1_ok}");
+    assert_eq!(stage1_ok["value"]["data"]["email"]["bodyComplete"], false);
+    assert_eq!(stage1_ok["value"]["data"]["email"]["bodyLoading"], true);
+    assert_eq!(
+        stage1_ok["value"]["data"]["email"]["snippet"],
+        "Preview snippet ok"
+    );
+
+    let mut ok_event: Option<Value> = None;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && ok_event.is_none() {
+        for (_, evs) in core.drain_all_events() {
+            for ev in evs {
+                if ev["channel"] == "mail:bodyUpdated" && ev["payload"]["emailId"] == "m-two-ok" {
+                    ok_event = Some(ev);
+                }
+            }
+        }
+        if ok_event.is_none() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    let ok_ev = ok_event.expect("expected mail:bodyUpdated for m-two-ok");
+    assert!(
+        ok_ev["payload"].get("email").is_none(),
+        "mail:bodyUpdated must be availability-only without email body: {ok_ev}"
+    );
+    assert_eq!(ok_ev["payload"]["bodyComplete"], true, "{ok_ev}");
+    assert_eq!(ok_ev["payload"]["hasBody"], true, "{ok_ev}");
+    assert_eq!(ok_ev["payload"]["bodyLoading"], false, "{ok_ev}");
+    assert_eq!(ok_ev["payload"]["bodyWarning"], "", "{ok_ev}");
+    assert!(ok_ev["payload"]["bodyVersion"].as_i64().unwrap_or(0) > 0);
+
+    // 2. preferCache: true on m-two-fail returns preview + bodyLoading=true immediately, then emits failure mail:bodyUpdated.
+    let stage1_fail = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:openEmail",
+            "payload": {
+                "accountId": "acct-two",
+                "emailId": "m-two-fail",
+                "preferCache": true,
+                "surface": "reader"
+            }
+        }),
+    );
+    assert_eq!(stage1_fail["value"]["success"], true, "{stage1_fail}");
+    assert_eq!(stage1_fail["value"]["data"]["email"]["bodyLoading"], true);
+
+    let mut fail_event: Option<Value> = None;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && fail_event.is_none() {
+        for (_, evs) in core.drain_all_events() {
+            for ev in evs {
+                if ev["channel"] == "mail:bodyUpdated" && ev["payload"]["emailId"] == "m-two-fail" {
+                    fail_event = Some(ev);
+                }
+            }
+        }
+        if fail_event.is_none() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    let fail_ev = fail_event.expect("expected failure mail:bodyUpdated for m-two-fail");
+    assert!(
+        fail_ev["payload"].get("email").is_none(),
+        "failure mail:bodyUpdated must be availability-only: {fail_ev}"
+    );
+    assert_eq!(fail_ev["payload"]["bodyComplete"], false, "{fail_ev}");
+    assert_eq!(fail_ev["payload"]["hasBody"], false, "{fail_ev}");
+    assert_eq!(fail_ev["payload"]["bodyLoading"], false, "{fail_ev}");
+    assert!(
+        !fail_ev["payload"]["bodyWarning"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .is_empty(),
+        "{fail_ev}"
+    );
+
+    // 3. Preserved bodyWarning is forwarded on mail:bodyUpdated without leaking email payload.
+    let warn_gate = core.sync_coordinator.acquire_user("acct-two");
+    let stage1_warn = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:openEmail",
+            "payload": {
+                "accountId": "acct-two",
+                "emailId": "m-two-warn",
+                "preferCache": true,
+                "surface": "reader"
+            }
+        }),
+    );
+    assert_eq!(stage1_warn["value"]["success"], true, "{stage1_warn}");
+    assert_eq!(stage1_warn["value"]["data"]["email"]["bodyLoading"], true);
+    {
+        let db_path = dir.path().join(MAIL_DB);
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE messages
+             SET body_complete = 1, has_body = 1, text_body = 'Secret body text',
+                 body_warning = 'Partial MIME warning preserved'
+             WHERE id = 'm-two-warn'",
+            [],
+        )
+        .unwrap();
+    }
+    drop(warn_gate);
+
+    let mut warn_event: Option<Value> = None;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && warn_event.is_none() {
+        for (_, evs) in core.drain_all_events() {
+            for ev in evs {
+                if ev["channel"] == "mail:bodyUpdated" && ev["payload"]["emailId"] == "m-two-warn" {
+                    warn_event = Some(ev);
+                }
+            }
+        }
+        if warn_event.is_none() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    let warn_ev = warn_event.expect("expected mail:bodyUpdated for m-two-warn");
+    assert!(
+        warn_ev["payload"].get("email").is_none(),
+        "mail:bodyUpdated must omit email payload: {warn_ev}"
+    );
+    assert_eq!(warn_ev["payload"]["bodyComplete"], true, "{warn_ev}");
+    assert_eq!(warn_ev["payload"]["hasBody"], true, "{warn_ev}");
+    assert_eq!(warn_ev["payload"]["bodyLoading"], false, "{warn_ev}");
+    assert_eq!(
+        warn_ev["payload"]["bodyWarning"],
+        "Partial MIME warning preserved",
+        "{warn_ev}"
+    );
+
+    stop.store(true, Ordering::SeqCst);
+    srv.join().unwrap();
+}
+
+#[test]
+fn instant_open_s1_open_surface_respects_explicit_surface_over_include_thread() {
+    assert_eq!(
+        super::OpenSurface::from_request(
+            Window::Main,
+            &json!({ "surface": "reader", "includeThread": false })
+        ),
+        super::OpenSurface::MainReader
+    );
+    assert_eq!(
+        super::OpenSurface::from_request(
+            Window::Main,
+            &json!({ "surface": "peek", "includeThread": true })
+        ),
+        super::OpenSurface::MainPeek
+    );
+    assert_eq!(
+        super::OpenSurface::from_request(Window::Main, &json!({ "includeThread": false })),
+        super::OpenSurface::MainPeek
+    );
+    assert_eq!(
+        super::OpenSurface::from_request(Window::Main, &json!({})),
+        super::OpenSurface::MainReader
+    );
+    assert_eq!(
+        super::OpenSurface::from_request(
+            Window::Reader,
+            &json!({ "surface": "peek", "includeThread": false })
+        ),
+        super::OpenSurface::ReaderWindow
+    );
+    assert_eq!(
+        super::OpenSurface::from_request(
+            Window::Main,
+            &json!({ "full": true, "surface": "reader" })
+        ),
+        super::OpenSurface::ComposeFull
+    );
+    assert_eq!(
+        super::OpenSurface::from_request(Window::Compose, &json!({ "surface": "reader" })),
+        super::OpenSurface::ComposeFull
+    );
+}
