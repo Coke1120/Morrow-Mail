@@ -354,3 +354,97 @@ test("Blocked Senders refresh clears stale errors and manual add reloads rules o
   assert.equal(f.calls.filter(c => c.channel === "mail:listInboxRules").length, 2, "single manual add across 2 accounts must call listInboxRules once per account");
   assert.match(statusEl.textContent, /^Blocked once@evil\.example/);
 });
+
+test("spam-block dialog shows Grant rules access on scope_missing in block mode and preserves it across spam->block fallback retries", async t => {
+  const f = setupFixture(t);
+  const api = f.window.morrowSpamBlock;
+  const dialog = f.document.getElementById("spam-block-dialog");
+  const form = f.document.getElementById("spam-block-form");
+  const checkbox = f.document.getElementById("spam-block-also");
+  const grantBtn = f.document.getElementById("spam-block-grant");
+  const statusEl = f.document.getElementById("spam-block-status");
+  const titleEl = f.document.getElementById("spam-block-title");
+  const gmAccount = f.ui.run("state.accounts[0]");
+
+  f.ui.run(`
+    globalThis.__saveMode = 'scope_missing';
+    globalThis.__grantCalls = 0;
+    const origCall = call;
+    call = async (channel, payload) => {
+      if (channel === 'mail:saveInboxRule') {
+        if (globalThis.__saveMode === 'scope_missing') {
+          const err = new Error('Rules permission required.');
+          err.code = 'scope_missing';
+          throw err;
+        }
+        if (globalThis.__saveMode === 'other_error') {
+          throw new Error('Temporary server error');
+        }
+      }
+      if (channel === 'mail:grantRules') {
+        globalThis.__grantCalls += 1;
+        globalThis.__saveMode = 'ok';
+        return { ok: true };
+      }
+      return origCall(channel, payload);
+    };
+  `);
+
+  // 1. Direct openBlockSenderDialog hitting scope_missing must reveal #spam-block-grant, then hide it on grant and succeed on confirm
+  api.openBlockSenderDialog(gmAccount, "direct@cold.example");
+  assert.equal(grantBtn.hidden, true);
+  form.dispatchEvent(new f.window.Event("submit", { bubbles: true, cancelable: true }));
+  await tick();
+  assert.equal(dialog.hasAttribute("open"), true);
+  assert.match(statusEl.textContent, /Rules permission required/);
+  assert.equal(grantBtn.hidden, false, "block mode scope_missing must show Grant rules access button");
+
+  // Non-scope_missing error on retry must hide #spam-block-grant
+  f.ui.run("globalThis.__saveMode = 'other_error';");
+  form.dispatchEvent(new f.window.Event("submit", { bubbles: true, cancelable: true }));
+  await tick();
+  assert.equal(dialog.hasAttribute("open"), true);
+  assert.match(statusEl.textContent, /Temporary server error/);
+  assert.equal(grantBtn.hidden, true, "non-scope_missing error must hide Grant rules access button");
+
+  // Subsequent scope_missing reveals it again; clicking Grant hides it and allows Confirm to succeed
+  f.ui.run("globalThis.__saveMode = 'scope_missing';");
+  form.dispatchEvent(new f.window.Event("submit", { bubbles: true, cancelable: true }));
+  await tick();
+  assert.equal(grantBtn.hidden, false);
+  grantBtn.click();
+  await tick();
+  assert.equal(f.ui.run("globalThis.__grantCalls"), 1);
+  assert.equal(grantBtn.hidden, true, "successful grant must hide Grant rules access button");
+  assert.match(statusEl.textContent, /Permission granted/);
+  form.dispatchEvent(new f.window.Event("submit", { bubbles: true, cancelable: true }));
+  await tick();
+  assert.equal(dialog.hasAttribute("open"), false);
+
+  // 2. spam -> block fallback: retrying Confirm before granting must keep #spam-block-grant visible
+  f.ui.run("globalThis.__saveMode = 'scope_missing';");
+  const gmMsg = { id: "gm-fallback-1", accountId: "gm", folderId: "INBOX", fromAddress: "fallback@cold.example" };
+  api.openMarkAsSpamDialog(gmMsg);
+  checkbox.checked = true;
+  checkbox.dispatchEvent(new f.window.Event("change", { bubbles: true }));
+  form.dispatchEvent(new f.window.Event("submit", { bubbles: true, cancelable: true }));
+  await tick();
+  assert.equal(dialog.hasAttribute("open"), true);
+  assert.equal(titleEl.textContent, "Block sender", "should fall back to block mode after spam move succeeds");
+  assert.equal(grantBtn.hidden, false, "initial spam->block scope_missing must show Grant rules access button");
+
+  // Retry Confirm while scope is still missing
+  form.dispatchEvent(new f.window.Event("submit", { bubbles: true, cancelable: true }));
+  await tick();
+  assert.equal(dialog.hasAttribute("open"), true);
+  assert.match(statusEl.textContent, /Rules permission required/);
+  assert.equal(grantBtn.hidden, false, "retrying Confirm in spam->block fallback must not permanently hide Grant rules access button");
+
+  // Grant and Confirm completes the block
+  grantBtn.click();
+  await tick();
+  assert.equal(grantBtn.hidden, true);
+  form.dispatchEvent(new f.window.Event("submit", { bubbles: true, cancelable: true }));
+  await tick();
+  assert.equal(dialog.hasAttribute("open"), false);
+});
