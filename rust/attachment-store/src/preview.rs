@@ -173,8 +173,11 @@ pub fn parse(raw: &[u8], kind: Kind) -> Result<Preview, Error> {
         Kind::Zip => zip_directory::read(raw)
             .map(Preview::Zip)
             .map_err(|message| Error::new("invalid-data-preview", message)),
-        Kind::Ics => parse_ics(raw)
-            .and_then(|ics| serde_json::to_value(ics).map(Preview::Zip).map_err(|_| INVALID_ICS)),
+        Kind::Ics => parse_ics(raw).and_then(|ics| {
+            serde_json::to_value(ics)
+                .map(Preview::Zip)
+                .map_err(|_| INVALID_ICS)
+        }),
         _ => table(raw, kind).map(Preview::Table),
     }
 }
@@ -673,7 +676,9 @@ pub fn parse_ics(raw: &[u8]) -> Result<IcsPreview, Error> {
                         sanitize_single_line(&unescaped, ICS_MAX_FIELD_CHARS, &mut shortened);
                 }
                 let trimmed = value.trim();
-                let email_raw = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("mailto:")
+                let email_raw = if trimmed
+                    .get(..7)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("mailto:"))
                 {
                     &trimmed[7..]
                 } else {
@@ -839,7 +844,10 @@ mod tests {
         assert_eq!(parsed.total, 55);
         assert_eq!(parsed.events.len(), ICS_MAX_EVENTS);
         assert!(parsed.shortened);
-        assert_eq!(parsed.events[0].summary.chars().count(), ICS_MAX_FIELD_CHARS);
+        assert_eq!(
+            parsed.events[0].summary.chars().count(),
+            ICS_MAX_FIELD_CHARS
+        );
         assert!(!parsed.events[0].summary.contains('\u{0007}'));
         assert!(!parsed.events[0].summary.contains('\u{202e}'));
 
@@ -848,7 +856,9 @@ mod tests {
             "invalid-data-preview"
         );
         assert_eq!(
-            parse_ics(b"BEGIN:VCALENDAR\0END:VCALENDAR").unwrap_err().code,
+            parse_ics(b"BEGIN:VCALENDAR\0END:VCALENDAR")
+                .unwrap_err()
+                .code,
             "invalid-data-preview"
         );
     }
@@ -861,5 +871,13 @@ mod tests {
         assert_eq!(json["type"], "ics");
         assert_eq!(json["events"][0]["summary"], "Flight");
         assert_eq!(json["events"][0]["start"]["iso"], "2026-08-01T12:00:00Z");
+    }
+
+    #[test]
+    fn ics_non_ascii_organizer_does_not_panic_on_mailto_check() {
+        let raw = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nSUMMARY:Lunch\r\nDTSTART:20260801T120000Z\r\nORGANIZER:張三李四@example.com\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let parsed = parse_ics(raw.as_bytes()).expect("non-ASCII organizer should parse safely");
+        assert_eq!(parsed.events.len(), 1);
+        assert_eq!(parsed.events[0].organizer_email, "張三李四@example.com");
     }
 }
