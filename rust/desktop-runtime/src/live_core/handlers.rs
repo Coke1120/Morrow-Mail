@@ -2128,7 +2128,7 @@ fn run_async_foreground_open_upgrade<E: PlatformEffects>(
         let fresh_body_complete = fresh_resp["email"]["bodyComplete"].as_bool() != Some(false);
         if fresh_body_complete {
             let now_i64 = i64::try_from(now_epoch_ms()).unwrap_or(i64::MAX);
-            let updated_email = fresh_resp["email"].clone();
+            let updated_email = &fresh_resp["email"];
             core.with_session(|session| {
                 let _ = session.broadcast(
                     "mail:bodyUpdated",
@@ -2138,9 +2138,8 @@ fn run_async_foreground_open_upgrade<E: PlatformEffects>(
                         "bodyComplete": updated_email["bodyComplete"],
                         "hasBody": updated_email["hasBody"],
                         "bodyLoading": false,
-                        "bodyWarning": "",
+                        "bodyWarning": updated_email["bodyWarning"].as_str().unwrap_or(""),
                         "bodyVersion": now_i64,
-                        "email": updated_email,
                     }),
                 );
             });
@@ -2205,7 +2204,7 @@ fn run_async_foreground_open_upgrade<E: PlatformEffects>(
             if let Ok(resp) = core.with_slow_mail_db(|cached| {
                 db::handle_open_email_with_db(&cached.conn, &payload, allow_thread)
             }) {
-                let updated_email = resp["email"].clone();
+                let updated_email = &resp["email"];
                 core.with_session(|session| {
                     let _ = session.broadcast(
                         "mail:bodyUpdated",
@@ -2215,9 +2214,8 @@ fn run_async_foreground_open_upgrade<E: PlatformEffects>(
                             "bodyComplete": updated_email["bodyComplete"],
                             "hasBody": updated_email["hasBody"],
                             "bodyLoading": false,
-                            "bodyWarning": "",
+                            "bodyWarning": updated_email["bodyWarning"].as_str().unwrap_or(""),
                             "bodyVersion": now_i64,
-                            "email": updated_email,
                         }),
                     );
                 });
@@ -2579,7 +2577,7 @@ fn handle_open_email_live<E: PlatformEffects>(
                 db::handle_open_email_with_db(&cached.conn, payload, allow_thread)
             });
             if let Ok(ref resp) = updated_res {
-                let updated_email = resp["email"].clone();
+                let updated_email = &resp["email"];
                 core.with_session(|session| {
                     let _ = session.broadcast(
                         "mail:bodyUpdated",
@@ -2589,9 +2587,8 @@ fn handle_open_email_live<E: PlatformEffects>(
                             "bodyComplete": updated_email["bodyComplete"],
                             "hasBody": updated_email["hasBody"],
                             "bodyLoading": false,
-                            "bodyWarning": "",
+                            "bodyWarning": updated_email["bodyWarning"].as_str().unwrap_or(""),
                             "bodyVersion": now_i64,
-                            "email": updated_email,
                         }),
                     );
                 });

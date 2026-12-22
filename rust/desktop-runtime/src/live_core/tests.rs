@@ -16113,6 +16113,9 @@ fn instant_open_s1_prefer_cache_two_stage_preview_and_body_updated() {
           NULL, NULL, 0, 0),
          ('m-two-fail', 'acct-two', 'INBOX', 21, 77, 't-21', 'Fail', 'Preview snippet fail',
           'fail@example.test', 'fail@example.test', '2026-12-22T02:05:00Z', 2005, 0, 0,
+          NULL, NULL, 0, 0),
+         ('m-two-warn', 'acct-two', 'INBOX', 22, 77, 't-22', 'Warn', 'Preview snippet warn',
+          'warn@example.test', 'warn@example.test', '2026-12-22T02:10:00Z', 2010, 0, 0,
           NULL, NULL, 0, 0);",
     );
     let core = LiveCore::new(dir.path().to_owned(), effects).unwrap();
@@ -16158,6 +16161,10 @@ fn instant_open_s1_prefer_cache_two_stage_preview_and_body_updated() {
         }
     }
     let ok_ev = ok_event.expect("expected mail:bodyUpdated for m-two-ok");
+    assert!(
+        ok_ev["payload"].get("email").is_none(),
+        "mail:bodyUpdated must be availability-only without email body: {ok_ev}"
+    );
     assert_eq!(ok_ev["payload"]["bodyComplete"], true, "{ok_ev}");
     assert_eq!(ok_ev["payload"]["hasBody"], true, "{ok_ev}");
     assert_eq!(ok_ev["payload"]["bodyLoading"], false, "{ok_ev}");
@@ -16195,6 +16202,10 @@ fn instant_open_s1_prefer_cache_two_stage_preview_and_body_updated() {
         }
     }
     let fail_ev = fail_event.expect("expected failure mail:bodyUpdated for m-two-fail");
+    assert!(
+        fail_ev["payload"].get("email").is_none(),
+        "failure mail:bodyUpdated must be availability-only: {fail_ev}"
+    );
     assert_eq!(fail_ev["payload"]["bodyComplete"], false, "{fail_ev}");
     assert_eq!(fail_ev["payload"]["hasBody"], false, "{fail_ev}");
     assert_eq!(fail_ev["payload"]["bodyLoading"], false, "{fail_ev}");
@@ -16207,6 +16218,108 @@ fn instant_open_s1_prefer_cache_two_stage_preview_and_body_updated() {
         "{fail_ev}"
     );
 
+    // 3. Preserved bodyWarning is forwarded on mail:bodyUpdated without leaking email payload.
+    let warn_gate = core.sync_coordinator.acquire_user("acct-two");
+    let stage1_warn = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:openEmail",
+            "payload": {
+                "accountId": "acct-two",
+                "emailId": "m-two-warn",
+                "preferCache": true,
+                "surface": "reader"
+            }
+        }),
+    );
+    assert_eq!(stage1_warn["value"]["success"], true, "{stage1_warn}");
+    assert_eq!(stage1_warn["value"]["data"]["email"]["bodyLoading"], true);
+    {
+        let db_path = dir.path().join(MAIL_DB);
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE messages
+             SET body_complete = 1, has_body = 1, text_body = 'Secret body text',
+                 body_warning = 'Partial MIME warning preserved'
+             WHERE id = 'm-two-warn'",
+            [],
+        )
+        .unwrap();
+    }
+    drop(warn_gate);
+
+    let mut warn_event: Option<Value> = None;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && warn_event.is_none() {
+        for (_, evs) in core.drain_all_events() {
+            for ev in evs {
+                if ev["channel"] == "mail:bodyUpdated" && ev["payload"]["emailId"] == "m-two-warn" {
+                    warn_event = Some(ev);
+                }
+            }
+        }
+        if warn_event.is_none() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    let warn_ev = warn_event.expect("expected mail:bodyUpdated for m-two-warn");
+    assert!(
+        warn_ev["payload"].get("email").is_none(),
+        "mail:bodyUpdated must omit email payload: {warn_ev}"
+    );
+    assert_eq!(warn_ev["payload"]["bodyComplete"], true, "{warn_ev}");
+    assert_eq!(warn_ev["payload"]["hasBody"], true, "{warn_ev}");
+    assert_eq!(warn_ev["payload"]["bodyLoading"], false, "{warn_ev}");
+    assert_eq!(
+        warn_ev["payload"]["bodyWarning"],
+        "Partial MIME warning preserved",
+        "{warn_ev}"
+    );
+
     stop.store(true, Ordering::SeqCst);
     srv.join().unwrap();
+}
+
+#[test]
+fn instant_open_s1_open_surface_respects_explicit_surface_over_include_thread() {
+    assert_eq!(
+        super::OpenSurface::from_request(
+            Window::Main,
+            &json!({ "surface": "reader", "includeThread": false })
+        ),
+        super::OpenSurface::MainReader
+    );
+    assert_eq!(
+        super::OpenSurface::from_request(
+            Window::Main,
+            &json!({ "surface": "peek", "includeThread": true })
+        ),
+        super::OpenSurface::MainPeek
+    );
+    assert_eq!(
+        super::OpenSurface::from_request(Window::Main, &json!({ "includeThread": false })),
+        super::OpenSurface::MainPeek
+    );
+    assert_eq!(
+        super::OpenSurface::from_request(Window::Main, &json!({})),
+        super::OpenSurface::MainReader
+    );
+    assert_eq!(
+        super::OpenSurface::from_request(
+            Window::Reader,
+            &json!({ "surface": "peek", "includeThread": false })
+        ),
+        super::OpenSurface::ReaderWindow
+    );
+    assert_eq!(
+        super::OpenSurface::from_request(
+            Window::Main,
+            &json!({ "full": true, "surface": "reader" })
+        ),
+        super::OpenSurface::ComposeFull
+    );
+    assert_eq!(
+        super::OpenSurface::from_request(Window::Compose, &json!({ "surface": "reader" })),
+        super::OpenSurface::ComposeFull
+    );
 }

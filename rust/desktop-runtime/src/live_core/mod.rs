@@ -723,12 +723,12 @@ impl OpenSurface {
         if window == Window::Reader {
             return Self::ReaderWindow;
         }
-        if payload["surface"].as_str() == Some("peek")
-            || payload["includeThread"].as_bool() == Some(false)
-        {
-            return Self::MainPeek;
+        match payload["surface"].as_str() {
+            Some("reader") => Self::MainReader,
+            Some("peek") => Self::MainPeek,
+            _ if payload["includeThread"].as_bool() == Some(false) => Self::MainPeek,
+            _ => Self::MainReader,
         }
-        Self::MainReader
     }
 
     fn idx(self) -> usize {
