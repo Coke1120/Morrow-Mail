@@ -8087,10 +8087,34 @@ html[data-window="translate"] #reader .translate-column h2 {
 #mail-view-open { height: 28px; padding: 0 7px; font-size: 12px; gap: 4px; }
 .workspace[data-view]:not([data-view="mail"]) #mail-view-control { display: none; }
 .mail-view-menu {
-  position: absolute; z-index: 16; top: calc(100% + 6px); right: 0; width: 208px;
+  position: absolute; z-index: 16; top: calc(100% + 6px); right: 0; width: 224px;
   padding: 6px; border: 1px solid var(--line); border-radius: 12px;
   background: var(--paper); color: var(--ink); box-shadow: var(--shadow-card);
   transform-origin: top right;
+}
+.folder-sort-indicator {
+  flex: 0 0 auto;
+  height: 26px;
+  padding: 0 9px;
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+  color: var(--ink);
+  background: var(--paper-soft);
+  border: 1px solid var(--line);
+}
+.folder-sort-indicator:hover,
+.folder-sort-indicator:focus-visible {
+  background: var(--hover);
+}
+.workspace[data-view]:not([data-view="mail"]) .folder-sort-indicator { display: none; }
+@media (forced-colors: active) {
+  .folder-sort-indicator {
+    background: ButtonFace;
+    color: ButtonText;
+    border: 1px solid ButtonText;
+    forced-color-adjust: auto;
+  }
 }
 .mail-view-menu.mail-view-menu--align-left { left: 0; right: auto; transform-origin: top left; }
 :root:not([data-motion-js]) .mail-view-menu:not([hidden]) { animation: morrow-dropdown-in 160ms var(--ease-out); }
