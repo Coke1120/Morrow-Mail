@@ -195,6 +195,7 @@ const state = {
   allInboxFolder: "inbox",
   toMeOnly: false,
   hasFilesOnly: false,
+  attachmentKind: "",
   searchFolderId: "",
   recipientFilter: null,
   senderFilter: "",
@@ -2798,6 +2799,11 @@ function mailListRequest(view, includeSearchPreview = false) {
     if (source.searchAccountId) params.accountId = source.searchAccountId;
     if (source.searchFolderId) params.folderId = source.searchFolderId;
     if (source.toMeOnly) params.filterToMe = true;
+    if (source.hasFilesOnly) {
+      params.filterAttachments = true;
+      const kind = normalizeAttachmentKind(source.attachmentKind);
+      if (kind) params.attachmentKind = kind;
+    }
     if (includeSearchPreview) params.includeSearchPreview = true;
     return { channel: "mail:searchLocal", params };
   }
@@ -2808,7 +2814,11 @@ function mailListRequest(view, includeSearchPreview = false) {
     filterParams.exactSender = source.senderFilter;
     filterParams.cacheOnly = true;
   }
-  if (source.hasFilesOnly) filterParams.filterAttachments = true;
+  if (source.hasFilesOnly) {
+    filterParams.filterAttachments = true;
+    const kind = normalizeAttachmentKind(source.attachmentKind);
+    if (kind) filterParams.attachmentKind = kind;
+  }
   if (source.cacheOnly || (source.hasFilesOnly && !source.fromNetwork)) filterParams.cacheOnly = true;
   const retainSource = Array.isArray(source.retainIds) ? source.retainIds[0] : "";
   const retainId = typeof retainSource === "string" && retainSource && retainSource.length <= 200 ? retainSource : "";
@@ -9512,25 +9522,95 @@ function paintSenderFilterBar(shown) {
   if (keepUnread) keepUnread.disabled = eligible.length === 0;
 }
 
+const ATTACHMENT_KIND_FILTERS = [
+  { value: "", label: "All files" },
+  { value: "pdf", label: "PDF" },
+  { value: "spreadsheets", label: "Spreadsheets" },
+  { value: "images", label: "Images" },
+  { value: "zip", label: "ZIP" },
+  { value: "documents", label: "Documents" },
+];
+
+function normalizeAttachmentKind(kind) {
+  const value = String(kind || "").trim().toLowerCase();
+  return ATTACHMENT_KIND_FILTERS.some((item) => item.value && item.value === value) ? value : "";
+}
+
 function hasFilesAvailable() {
-  return !state.query && !state.outbox && (state.allInbox || !!selectedFolderNode());
+  if (state.query) return true;
+  return !state.outbox && (state.allInbox || !!selectedFolderNode());
+}
+
+function ensureAttachmentKindChips() {
+  let group = $("list-attachment-kinds");
+  if (group) return group;
+  const files = $("list-has-files");
+  const filterBar = files?.parentElement;
+  if (!filterBar) return null;
+  group = document.createElement("div");
+  group.id = "list-attachment-kinds";
+  group.className = "attachment-kind-chips";
+  group.setAttribute("role", "group");
+  group.setAttribute("aria-label", "File type filter");
+  group.hidden = true;
+  for (const item of ATTACHMENT_KIND_FILTERS) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "chip attachment-kind-chip";
+    button.dataset.attachmentKind = item.value;
+    button.setAttribute("aria-pressed", "false");
+    button.setAttribute("aria-controls", "message-list");
+    button.textContent = item.label;
+    button.addEventListener("click", () => guard(() => setAttachmentKindFilter(item.value)));
+    group.appendChild(button);
+  }
+  if (filterBar.parentElement) {
+    filterBar.parentElement.insertBefore(group, filterBar.nextSibling);
+  } else {
+    filterBar.appendChild(group);
+  }
+  return group;
 }
 
 async function toggleHasFilesFilter() {
   if (!hasFilesAvailable()) return;
   state.hasFilesOnly = !state.hasFilesOnly;
+  if (!state.hasFilesOnly) state.attachmentKind = "";
   state.selectedIds = [];
   state.selectionAnchor = "";
-  await loadList(false, 0, { cacheOnly: true });
+  await loadList(false, 0, state.query ? undefined : { cacheOnly: true });
+}
+
+async function setAttachmentKindFilter(kind) {
+  if (!hasFilesAvailable()) return;
+  const normalized = normalizeAttachmentKind(kind);
+  const nextKind = normalized && state.attachmentKind === normalized ? "" : normalized;
+  if (state.hasFilesOnly && state.attachmentKind === nextKind) return;
+  state.hasFilesOnly = true;
+  state.attachmentKind = nextKind;
+  state.selectedIds = [];
+  state.selectionAnchor = "";
+  await loadList(false, 0, state.query ? undefined : { cacheOnly: true });
 }
 
 function paintToMeFilter() {
+  const available = hasFilesAvailable();
   const files = $("list-has-files");
   if (files) {
-    files.hidden = !hasFilesAvailable();
+    files.hidden = !available;
     files.setAttribute("aria-pressed", String(state.hasFilesOnly));
     files.textContent = state.hasFilesOnly ? "Has files ×" : "Has files";
     files.setAttribute("aria-label", state.hasFilesOnly ? "Has files, clear filter" : "Has files");
+  }
+  const kindGroup = ensureAttachmentKindChips();
+  if (kindGroup) {
+    const showKinds = state.hasFilesOnly && available;
+    kindGroup.hidden = !showKinds;
+    const activeKind = showKinds ? normalizeAttachmentKind(state.attachmentKind) : "";
+    for (const chip of kindGroup.querySelectorAll("button.attachment-kind-chip")) {
+      const chipKind = normalizeAttachmentKind(chip.dataset.attachmentKind);
+      chip.setAttribute("aria-pressed", String(showKinds && chipKind === activeKind));
+    }
   }
   const button = $("list-to-me");
   if (!button) return;
@@ -10920,9 +11000,27 @@ function watchMailListDates() {
   tick();
 }
 
+function matchedAttachmentSummary(email) {
+  const names = Array.isArray(email?.matchedAttachments)
+    ? email.matchedAttachments.map((name) => String(name || "").trim()).filter(Boolean)
+    : [];
+  if (names.length) {
+    const shown = names.slice(0, 2).join(", ");
+    return names.length > 2 ? `${shown} (+${names.length - 2})` : shown;
+  }
+  const preview = state.query && email?.searchPreview;
+  if (preview?.field === "attachment" && preview?.text) {
+    return String(preview.text).trim();
+  }
+  return "";
+}
+
 function searchPreviewLine(email) {
   const preview = state.query && email.searchPreview;
   if (!preview?.text) return "";
+  if (preview.field === "attachment") {
+    return "Attachment: " + preview.text;
+  }
   const fullBodyAvailable = email.bodyComplete === true && !email.bodyWarning;
   if (preview.field === "body") {
     const label = fullBodyAvailable ? "Body match (cached excerpt)" : "Body match (partial cache)";
@@ -11027,13 +11125,21 @@ function messageRow(email, mailbox = null, columns = visibleMailColumns(), locat
   const mailboxLabel = (state.allInbox || state.outbox) && mailbox
     ? accountLabel(mailbox)
     : (state.query && mailbox ? (mailbox.email || accountLabel(mailbox)) : "");
-  const preview = searchPreviewLine(email);
+  const preview = email?.searchPreview?.field === "attachment" ? "" : searchPreviewLine(email);
   if (preview) {
     snippet.classList.add("search-match-preview");
     snippet.textContent = preview + (mailboxLabel ? " · " + mailboxLabel : "");
     snippet.title = snippet.textContent;
   } else {
     snippet.textContent = (mailboxLabel ? mailboxLabel + " · " : "") + (email.snippet || "");
+  }
+  const matchedAttachment = matchedAttachmentSummary(email);
+  let attachmentMatchBadge = null;
+  if (matchedAttachment) {
+    attachmentMatchBadge = document.createElement("span");
+    attachmentMatchBadge.className = "mail-attachment-match";
+    attachmentMatchBadge.textContent = "Attachment: " + matchedAttachment;
+    attachmentMatchBadge.title = attachmentMatchBadge.textContent;
   }
   const starSlot = document.createElement("span");
   starSlot.setAttribute("aria-hidden", "true");
@@ -11050,6 +11156,7 @@ function messageRow(email, mailbox = null, columns = visibleMailColumns(), locat
     cell.dataset.mailColumn = key; main.append(cell);
   }
   main.append(snippet);
+  if (attachmentMatchBadge) main.append(attachmentMatchBadge);
   button.append(gutter, avatar, main);
   const actions = document.createElement("div");
   actions.className = "row-actions";
@@ -11705,9 +11812,11 @@ function clearMailListSearch() {
 
 async function clearMailListFilters() {
   const wasToMe = Boolean(state.toMeOnly);
+  const wasHasFiles = Boolean(state.hasFilesOnly || state.attachmentKind);
   clearListFilterInput();
   state.listFilterError = false;
   state.hasFilesOnly = false;
+  state.attachmentKind = "";
   state.toMeOnly = false;
   state.recipientFilter = null;
   const recipientInput = $("recipient-filter-address");
@@ -11719,7 +11828,7 @@ async function clearMailListFilters() {
   state.selectionAnchor = "";
   state.listOffset = 0;
   state.listCursors = [];
-  if ((state.query && !wasToMe) || (state.outbox && !state.query)) {
+  if ((state.query && !wasToMe && !wasHasFiles) || (state.outbox && !state.query)) {
     renderList();
     return;
   }
@@ -11743,7 +11852,11 @@ function buildMailListEmptyState({ listQuery, folder, account }) {
       { label: "Clear search", onClick: () => guard(clearMailListSearch) },
     );
   } else if (!state.query && !state.outbox && state.hasFilesOnly && !listQuery) {
-    text = state.listFilterError ? "Could not filter downloaded mail. Clear Has files to retry." : "No downloaded messages with files in this view.";
+    const kindLabels = { pdf: "PDF", spreadsheets: "Spreadsheets", images: "Images", zip: "ZIP", documents: "Documents" };
+    const kindLabel = kindLabels[state.attachmentKind] || "";
+    text = state.listFilterError
+      ? "Could not filter downloaded mail. Clear Has files to retry."
+      : kindLabel ? `No downloaded messages with ${kindLabel} files in this view.` : "No downloaded messages with files in this view.";
     actions.push({ label: "Clear filter", onClick: () => guard(clearMailListFilters) });
   } else if (listQuery) {
     text = state.listFilterError ? "Could not filter downloaded mail. Change the filter or refresh to retry."
@@ -11757,6 +11870,9 @@ function buildMailListEmptyState({ listQuery, folder, account }) {
     }
   } else if (state.query && !state.emails.length) {
     text = `No downloaded messages match “${state.query}”. Older mail or complete bodies may not be downloaded.`;
+    if (state.hasFilesOnly || state.toMeOnly) {
+      actions.push({ label: "Clear filter", onClick: () => guard(clearMailListFilters) });
+    }
     actions.push({ label: "Clear search", onClick: () => guard(clearMailListSearch) });
   } else if (state.outbox && !listQuery && !state.emails.length) {
     text = state.outboxError ? "Waiting sends are unknown. Retry to load Outbox." : outboxEmptyCopy();
@@ -11886,7 +12002,7 @@ function renderList() {
         ? (mailbox ? accountLabel(mailbox) : "Mailbox unavailable") + " · "
           + (locations.get(email.accountId)?.get(email.folderId) || "Folder unavailable")
         : "";
-      const stamp = JSON.stringify([email.folderId, email.from, email.to, email.subject, email.snippet, searchPreviewLine(email), email.date,
+      const stamp = JSON.stringify([email.folderId, email.from, email.to, email.subject, email.snippet, searchPreviewLine(email), matchedAttachmentSummary(email), email.date,
         email.unread, !!state.query, state.allInbox, state.outbox, columnKey, location,
         state.allInbox && mailbox ? accountLabel(mailbox) : "",
         state.query && mailbox ? mailbox.email : "",
@@ -17211,7 +17327,8 @@ function noteMailListLoaded(gen) {
 
 function currentMailListScope() {
   return JSON.stringify([state.allInbox, aggregateMailView(), state.outbox, state.accountId, state.folderId, state.query, state.searchAccountId, state.toMeOnly,
-    state.query ? [state.searchDateRange, state.searchFolderId] : [activeRecipientFilter(), activeSenderFilter(), state.hasFilesOnly]]);
+    state.hasFilesOnly, state.hasFilesOnly ? normalizeAttachmentKind(state.attachmentKind) : "",
+    state.query ? [state.searchDateRange, state.searchFolderId] : [activeRecipientFilter(), activeSenderFilter()]]);
 }
 
 function downloadedListRequest(listFilter, offset, pageCursor, fromNetwork, cacheOnly, useKnownTotal = false) {
@@ -17227,6 +17344,7 @@ function downloadedListRequest(listFilter, offset, pageCursor, fromNetwork, cach
     listSort: state.listSort,
     toMeOnly: state.toMeOnly,
     hasFilesOnly: state.hasFilesOnly,
+    attachmentKind: state.hasFilesOnly ? state.attachmentKind : "",
     cacheOnly,
     recipientFilter: activeRecipientFilter(),
     senderFilter: activeSenderFilter(),
@@ -20135,6 +20253,7 @@ async function selectFolder(accountId, folderId, reveal = null) {
   state.senderFilter = "";
   if (reveal || previous !== accountId) {
     state.hasFilesOnly = false;
+    state.attachmentKind = "";
     state.toMeOnly = false;
     state.recipientFilter = null;
   }
@@ -20214,6 +20333,7 @@ function recordReaderHistory(email) {
     searchDateRange: state.searchDateRange,
     toMeOnly: state.toMeOnly,
     hasFilesOnly: state.hasFilesOnly,
+    attachmentKind: state.hasFilesOnly ? state.attachmentKind : "",
     recipientFilter: state.recipientFilter,
     listFilter,
     listSort: { ...state.listSort },
@@ -20224,7 +20344,8 @@ function recordReaderHistory(email) {
 
 function restoreReaderHistoryFilters(entry) {
   state.toMeOnly = entry.toMeOnly;
-  state.hasFilesOnly = entry.hasFilesOnly;
+  state.hasFilesOnly = Boolean(entry.hasFilesOnly);
+  state.attachmentKind = state.hasFilesOnly ? normalizeAttachmentKind(entry.attachmentKind) : "";
   state.recipientFilter = entry.recipientFilter;
   state.senderFilter = "";
   state.listSort = { ...entry.listSort };
