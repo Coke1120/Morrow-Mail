@@ -78,14 +78,86 @@ async function check(decide) {
 
   const methodArgs = { nonce: "test", ok: true, choice: "stay" };
   const windows = ["main", "reader", "compose", "translate"];
-  const peers = windows.map(window => bind(window));
+  const peers = windows.map(window => ({ window, ...bind(window) }));
+  const translateAllowedInvokes = new Set([
+    "translate:pullSeed",
+    "translate:report",
+    "config:getTheme",
+    "morrow:configGetAccent",
+    "morrow:configGetTranslateTargetLanguage",
+    "mail:translateStart",
+    "mail:translateCancel",
+  ]);
+  const mainBlockedInvokes = new Set([
+    "compose:pullSeed",
+    "compose:setTitle",
+    "reader:pullSeed",
+    "translate:pullSeed",
+    "translate:report",
+  ]);
+  const stringPayloadInvokes = new Set([
+    "compose:setTitle",
+    "host:chatgptCallback",
+    "host:chatgptSelect",
+  ]);
+  const objectPayloadInvokes = new Set([
+    "host:aiSaveConfig",
+    "host:aiConsentGrant",
+    "host:chatgptPreferences",
+  ]);
+  function isWindowAllowed(window, operation, channel) {
+    if (operation === "send") {
+      if (channel === "compose:allowClose") return window === "compose";
+      return window === "main";
+    }
+    const chOwner = owner.get(channel) || "bus";
+    if (window === "translate") return translateAllowedInvokes.has(channel);
+    if (window === "main") return !mainBlockedInvokes.has(channel);
+    if (window === "reader") {
+      return chOwner === "reader" || chOwner === "bus" || channel === "compose:open" || channel === "translate:open";
+    }
+    if (window === "compose") {
+      return chOwner === "compose" || chOwner === "bus" || channel === "reader:open";
+    }
+    return false;
+  }
+  function sampleInvokeArg(channel) {
+    if (stringPayloadInvokes.has(channel)) return "fixture";
+    if (objectPayloadInvokes.has(channel)) return {};
+    return undefined;
+  }
+
+  const admittedInvokes = new Set();
+  const admittedDedicated = new Set();
   for (const peer of peers) {
     for (const channel of invokes) {
-      await roundTrip(peer, renderer.call("invoke", channel, channel === "compose:setTitle" ? "Title" : undefined));
+      const call = renderer.call("invoke", channel, sampleInvokeArg(channel));
+      if (isWindowAllowed(peer.window, "invoke", channel)) {
+        await roundTrip(peer, call);
+        admittedInvokes.add(channel);
+      } else {
+        await assert.rejects(
+          peer.ipc.invoke(peer.event, channel, ...call[2]),
+          { message: "Unsupported channel" },
+          `${peer.window} must reject invoke ${channel}`,
+        );
+      }
     }
     const dedicated = Object.keys(renderer.api).filter(name => name !== "invoke" && name !== "on");
     assert.equal(dedicated.length, 15);
-    for (const method of dedicated) await roundTrip(peer, renderer.call(method, methodArgs));
+    for (const method of dedicated) {
+      const call = renderer.call(method, methodArgs);
+      if (isWindowAllowed(peer.window, call[0], call[1])) {
+        await roundTrip(peer, call);
+        admittedDedicated.add(method);
+      } else {
+        await assert.rejects(
+          peer.ipc[call[0]](peer.event, call[1], ...call[2]),
+          { message: "Unsupported channel" },
+          `${peer.window} must reject dedicated ${method} (${call[1]})`,
+        );
+      }
+    }
     for (const channel of events) {
       const deliveries = [];
       const first = peer.ipc.subscribe(peer.event, channel, data => deliveries.push(data));
@@ -100,6 +172,8 @@ async function check(decide) {
       assert.deepEqual(deliveries, [data], channel);
     }
   }
+  assert.equal(admittedInvokes.size, invokes.length);
+  assert.equal(admittedDedicated.size, 15);
 
   const setup = bind("aiSetup");
   const receipt = bind("receiptPdf");
@@ -123,7 +197,15 @@ async function check(decide) {
   ipc.subscribe(event, "mail:unknown", () => assert.fail("unknown event was delivered"));
   await ipc.publish("mail:unknown", {});
   await assert.rejects(ipc.invoke({ ...event, senderFrame: {} }, "mail:send"), { message: "Unsupported channel" });
-  await assert.rejects(ipc.invoke(event, "compose:setTitle", {}), { message: "Invalid payload" });
+  await assert.rejects(ipc.invoke(event, "compose:setTitle", {}), { message: "Unsupported channel" });
+  await assert.rejects(peers[2].ipc.invoke(peers[2].event, "compose:setTitle", {}), { message: "Invalid payload" });
+  for (const ch of ["host:aiSaveConfig", "host:aiConsentGrant", "host:chatgptPreferences"]) {
+    await assert.rejects(ipc.invoke(event, ch), { message: "Invalid payload" }, `main ${ch} rejects empty`);
+    await assert.rejects(ipc.invoke(event, ch, "bad"), { message: "Invalid payload" }, `main ${ch} rejects string`);
+  }
+  for (const ch of ["host:chatgptCallback", "host:chatgptSelect"]) {
+    await assert.rejects(ipc.invoke(event, ch, {}), { message: "Invalid payload" }, `main ${ch} rejects object`);
+  }
   await assert.rejects(ipc.invoke(event, "mail:send", {}, {}), { message: "Invalid payload" });
   await assert.rejects(ipc.send(event, "app:quitScheduledChoice", { nonce: "n", choice: "bad" }), { message: "Invalid payload" });
   await assert.rejects(receipt.ipc.invoke(receipt.event, "receipt-pdf:bytes", {}), { message: "Invalid payload" });

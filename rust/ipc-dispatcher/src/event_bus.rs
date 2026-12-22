@@ -34,7 +34,6 @@ pub struct PublishOutcome {
 struct DocumentState {
     surface: Surface,
     generation: u64,
-    disposed: bool,
     subscriptions: Vec<(SubscriptionId, EventChannel)>,
     queue: VecDeque<QueuedEvent>,
 }
@@ -69,7 +68,6 @@ impl EventBus {
             DocumentState {
                 surface,
                 generation: 0,
-                disposed: false,
                 subscriptions: Vec::new(),
                 queue: VecDeque::new(),
             },
@@ -78,22 +76,16 @@ impl EventBus {
     }
 
     pub fn is_active(&self, doc: DocumentId) -> bool {
-        self.documents
-            .get(&doc)
-            .is_some_and(|state| !state.disposed)
+        self.documents.contains_key(&doc)
     }
 
     pub fn navigation_generation(&self, doc: DocumentId) -> Option<u64> {
-        self.documents
-            .get(&doc)
-            .filter(|state| !state.disposed)
-            .map(|state| state.generation)
+        self.documents.get(&doc).map(|state| state.generation)
     }
 
     pub fn subscription_count(&self, doc: DocumentId) -> usize {
         self.documents
             .get(&doc)
-            .filter(|state| !state.disposed)
             .map_or(0, |state| state.subscriptions.len())
     }
 
@@ -102,9 +94,6 @@ impl EventBus {
         let Some(state) = self.documents.get_mut(&doc) else {
             return false;
         };
-        if state.disposed {
-            return false;
-        }
         state.generation = state.generation.saturating_add(1);
         state.subscriptions.clear();
         state.queue.clear();
@@ -112,16 +101,7 @@ impl EventBus {
     }
 
     pub fn dispose_document(&mut self, doc: DocumentId) -> bool {
-        let Some(state) = self.documents.get_mut(&doc) else {
-            return false;
-        };
-        if state.disposed {
-            return false;
-        }
-        state.disposed = true;
-        state.subscriptions.clear();
-        state.queue.clear();
-        true
+        self.documents.remove(&doc).is_some()
     }
 
     pub fn subscribe(
@@ -132,9 +112,6 @@ impl EventBus {
         let Some(state) = self.documents.get_mut(&doc) else {
             return Err(Rejection::UnsupportedChannel);
         };
-        if state.disposed {
-            return Err(Rejection::UnsupportedChannel);
-        }
         let event = state
             .surface
             .subscribe(channel)
@@ -183,9 +160,6 @@ impl EventBus {
         let Some(state) = self.documents.get_mut(&doc) else {
             return Vec::new();
         };
-        if state.disposed {
-            return Vec::new();
-        }
         state.queue.drain(..).collect()
     }
 }
@@ -195,7 +169,7 @@ fn enqueue_for_state(
     event: EventChannel,
     data: &Value,
 ) -> PublishOutcome {
-    if state.disposed || state.surface != Surface::Renderer {
+    if state.surface != Surface::Renderer {
         return PublishOutcome::default();
     }
     let targets: Vec<SubscriptionId> = state
@@ -272,5 +246,33 @@ mod tests {
         let bounded = bus.drain(main);
         assert_eq!(bounded.len(), MAX_EVENT_QUEUE);
         assert_eq!(bounded[0].data, json!(1));
+    }
+
+    #[test]
+    fn dispose_document_removes_entry_without_leaking_tombstones() {
+        let mut bus = EventBus::default();
+        let mut docs = Vec::new();
+        for _ in 0..32 {
+            let doc = bus.bind_document(Window::Reader);
+            bus.subscribe(doc, "mail:bodyUpdated").unwrap();
+            docs.push(doc);
+        }
+        assert_eq!(bus.documents.len(), 32);
+        for doc in docs {
+            assert!(bus.dispose_document(doc));
+            assert!(!bus.dispose_document(doc));
+            assert!(!bus.is_active(doc));
+            assert_eq!(bus.navigation_generation(doc), None);
+            assert_eq!(bus.subscription_count(doc), 0);
+            assert_eq!(
+                bus.subscribe(doc, "mail:bodyUpdated"),
+                Err(Rejection::UnsupportedChannel)
+            );
+        }
+        assert_eq!(
+            bus.documents.len(),
+            0,
+            "disposed documents must be removed from EventBus map"
+        );
     }
 }

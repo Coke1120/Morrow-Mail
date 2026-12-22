@@ -182,7 +182,7 @@ pub fn route(
     };
     if operation == Operation::Send {
         let channel = SendChannel::try_from(channel).map_err(|_| UnsupportedChannel)?;
-        if !dedicated(Request::Send(channel)) {
+        if !dedicated(Request::Send(channel)) || !send_allowed(window, channel) {
             return Err(UnsupportedChannel);
         }
         let expected = match channel {
@@ -203,6 +203,9 @@ pub fn route(
     if surface.invoke(channel).is_err() && !dedicated(Request::Invoke(invoke)) {
         return Err(UnsupportedChannel);
     }
+    if !invoke_allowed(window, invoke) {
+        return Err(UnsupportedChannel);
+    }
 
     // The generic renderer can pass one structured-clone argument (including
     // undefined). Feature handlers still validate its domain-specific fields.
@@ -220,12 +223,8 @@ pub fn route(
         | HostChatgptCancel
         | HostChatgptResumeUsage => empty,
         ComposeSetTitle => payload == Payload::String,
-        HostChatgptCallback | HostChatgptSelect if matches!(window, Window::AiSetup) => {
-            payload == Payload::String
-        }
-        HostAiSaveConfig | HostAiConsentGrant | HostChatgptPreferences
-            if matches!(window, Window::AiSetup) =>
-        {
+        HostChatgptCallback | HostChatgptSelect => payload == Payload::String,
+        HostAiSaveConfig | HostAiConsentGrant | HostChatgptPreferences => {
             payload == Payload::Object
         }
         _ => true,
@@ -235,6 +234,58 @@ pub fn route(
     }
 
     Ok(invoke_owner(invoke))
+}
+
+fn send_allowed(window: Window, channel: SendChannel) -> bool {
+    matches!(
+        (window, channel),
+        (Window::Compose, SendChannel::ComposeAllowClose)
+            | (
+                Window::Main,
+                SendChannel::HostUpdateStartupReady
+                    | SendChannel::HostUpdatePrepared
+                    | SendChannel::AppQuitScheduledShown
+                    | SendChannel::AppQuitScheduledChoice
+            )
+    )
+}
+
+fn invoke_allowed(window: Window, invoke: InvokeChannel) -> bool {
+    use InvokeChannel::*;
+    match window {
+        Window::AiSetup | Window::ReceiptPdf => true,
+        Window::Translate => matches!(
+            invoke,
+            TranslatePullSeed
+                | TranslateReport
+                | ConfigGetTheme
+                | MorrowConfigGetAccent
+                | MorrowConfigGetTranslateTargetLanguage
+                | MailTranslateStart
+                | MailTranslateCancel
+        ),
+        Window::Main => !matches!(
+            invoke,
+            ComposePullSeed
+                | ComposeSetTitle
+                | ReaderPullSeed
+                | TranslatePullSeed
+                | TranslateReport
+        ),
+        Window::Reader => match invoke_owner(invoke) {
+            Owner::Reader | Owner::Bus => true,
+            Owner::Compose => matches!(invoke, ComposeOpen),
+            Owner::Translate => matches!(invoke, TranslateOpen),
+            Owner::Main | Owner::AiSetup | Owner::ReceiptPdf | Owner::Event => false,
+        },
+        Window::Compose => match invoke_owner(invoke) {
+            Owner::Compose | Owner::Bus => true,
+            Owner::Reader => matches!(invoke, ReaderOpen),
+            Owner::Main | Owner::Translate | Owner::AiSetup | Owner::ReceiptPdf | Owner::Event => {
+                false
+            }
+        },
+    }
 }
 
 pub(crate) fn send_owner(channel: SendChannel) -> Owner {
@@ -323,6 +374,111 @@ mod tests {
             ),
             Err(Rejection::InvalidPayload)
         );
+    }
+
+    #[test]
+    fn enforces_window_role_perimeter_and_ai_payload_shapes_across_windows() {
+        let call = |window, operation, channel, payload| route(window, operation, channel, payload);
+
+        // Window::Translate is locked to Translate channels, theme/accent/target-lang reads, and mail:translate*.
+        assert_eq!(
+            call(Window::Translate, Operation::Invoke, "translate:pullSeed", Payload::None),
+            Ok(Owner::Translate)
+        );
+        assert_eq!(
+            call(Window::Translate, Operation::Invoke, "translate:report", Payload::Object),
+            Ok(Owner::Translate)
+        );
+        for allowed in [
+            "config:getTheme",
+            "morrow:configGetAccent",
+            "morrow:configGetTranslateTargetLanguage",
+            "mail:translateStart",
+            "mail:translateCancel",
+        ] {
+            assert_eq!(
+                call(Window::Translate, Operation::Invoke, allowed, Payload::Object),
+                Ok(Owner::Bus),
+                "expected Translate to allow {allowed}"
+            );
+        }
+        for blocked in [
+            "host:updateInstall",
+            "mail-list:copyAsTable",
+            "compose:pullSeed",
+            "compose:setTitle",
+            "reader:pullSeed",
+            "reader:privateChecklist",
+            "mail:send",
+            "host:aiSaveConfig",
+            "translate:open",
+        ] {
+            assert_eq!(
+                call(Window::Translate, Operation::Invoke, blocked, Payload::Object),
+                Err(Rejection::UnsupportedChannel),
+                "expected Translate to reject {blocked}"
+            );
+        }
+
+        // Cross-role Invoke isolation for Main / Reader / Compose.
+        for (win, blocked) in [
+            (Window::Main, "compose:pullSeed"),
+            (Window::Main, "compose:setTitle"),
+            (Window::Main, "reader:pullSeed"),
+            (Window::Main, "translate:pullSeed"),
+            (Window::Main, "translate:report"),
+            (Window::Reader, "host:updateInstall"),
+            (Window::Reader, "mail-list:copyAsTable"),
+            (Window::Reader, "compose:pullSeed"),
+            (Window::Reader, "host:aiSaveConfig"),
+            (Window::Compose, "host:updateInstall"),
+            (Window::Compose, "reader:pullSeed"),
+            (Window::Compose, "reader:privateChecklist"),
+            (Window::Compose, "translate:pullSeed"),
+            (Window::Compose, "host:aiSaveConfig"),
+        ] {
+            assert_eq!(
+                call(win, Operation::Invoke, blocked, Payload::String),
+                Err(Rejection::UnsupportedChannel),
+                "expected {win:?} to reject {blocked}"
+            );
+        }
+
+        // Send channels are strictly scoped to their owning window.
+        assert_eq!(
+            call(Window::Main, Operation::Send, "compose:allowClose", Payload::None),
+            Err(Rejection::UnsupportedChannel)
+        );
+        assert_eq!(
+            call(Window::Compose, Operation::Send, "host:updateStartupReady", Payload::None),
+            Err(Rejection::UnsupportedChannel)
+        );
+
+        // AI config/consent/ChatGPT payload shapes are enforced on Window::Main as well as Window::AiSetup.
+        for ch in ["host:aiSaveConfig", "host:aiConsentGrant", "host:chatgptPreferences"] {
+            assert_eq!(
+                call(Window::Main, Operation::Invoke, ch, Payload::Empty),
+                Err(Rejection::InvalidPayload),
+                "expected Main to reject non-object for {ch}"
+            );
+            assert_eq!(
+                call(Window::Main, Operation::Invoke, ch, Payload::Object),
+                Ok(Owner::AiSetup),
+                "expected Main to allow object for {ch}"
+            );
+        }
+        for ch in ["host:chatgptCallback", "host:chatgptSelect"] {
+            assert_eq!(
+                call(Window::Main, Operation::Invoke, ch, Payload::Object),
+                Err(Rejection::InvalidPayload),
+                "expected Main to reject non-string for {ch}"
+            );
+            assert_eq!(
+                call(Window::Main, Operation::Invoke, ch, Payload::String),
+                Ok(Owner::AiSetup),
+                "expected Main to allow string for {ch}"
+            );
+        }
     }
 
     #[test]
