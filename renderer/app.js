@@ -4644,6 +4644,66 @@ function dismissNonDestructiveDialogsForNotification() {
   }
 }
 
+const dialogCloseGen = new WeakMap();
+const dialogClosePromise = new WeakMap();
+const dialogReturnFocus = new WeakMap();
+
+function canRestoreDialogFocus(target, dialog) {
+  if (!target || typeof target.focus !== "function") return false;
+  if (target === document.body || target === document.documentElement) return false;
+  if (!target.isConnected || target.disabled || target.hidden) return false;
+  if (typeof target.closest === "function" && target.closest("[hidden],[inert]")) return false;
+  if (dialog && typeof dialog.contains === "function" && dialog.contains(target)) return false;
+  return true;
+}
+
+function rememberDialogReturnFocus(dialog) {
+  if (!dialog || dialog.open || dialogReturnFocus.has(dialog)) return;
+  const active = typeof document !== "undefined" ? document.activeElement : null;
+  if (canRestoreDialogFocus(active, dialog)) {
+    dialogReturnFocus.set(dialog, active);
+  }
+}
+
+function restoreDialogReturnFocus(dialog) {
+  if (!dialog || dialog.open) return;
+  const opener = dialogReturnFocus.get(dialog);
+  dialogReturnFocus.delete(dialog);
+  if (!opener) return;
+  const active = typeof document !== "undefined" ? document.activeElement : null;
+  const shouldRestore = !active || active === document.body || active === document.documentElement
+    || (typeof dialog.contains === "function" && dialog.contains(active));
+  if (shouldRestore && canRestoreDialogFocus(opener, dialog)) {
+    try { opener.focus({ preventScroll: true }); } catch {}
+  }
+}
+
+function installDialogFocusRestore(win = typeof window !== "undefined" ? window : null) {
+  const doc = win?.document;
+  if (!doc || doc.__morrowDialogFocusRestore) return false;
+  doc.__morrowDialogFocusRestore = true;
+  if (typeof doc.addEventListener === "function") {
+    doc.addEventListener("close", (event) => {
+      const dialog = event?.target;
+      if (!dialog || dialog.tagName !== "DIALOG") return;
+      restoreDialogReturnFocus(dialog);
+    }, true);
+  }
+  const Dialog = win?.HTMLDialogElement;
+  const proto = Dialog && Dialog.prototype;
+  if (proto && typeof proto.showModal === "function" && !proto.__morrowFocusRestoreShim) {
+    const origShowModal = proto.showModal;
+    proto.showModal = function showModal() {
+      rememberDialogReturnFocus(this);
+      return origShowModal.call(this);
+    };
+    proto.__morrowFocusRestoreShim = true;
+  }
+  return true;
+}
+
+if (typeof window !== "undefined") installDialogFocusRestore(window);
+
 function openDialog(id) {
   const dialog = $(id);
   if (!dialog) return;
@@ -4664,13 +4724,11 @@ function openDialog(id) {
     clearDialogMotion(dialog);
   }
   if (typeof window !== "undefined") window.morrowCompactMail?.closePanels?.();
+  rememberDialogReturnFocus(dialog);
   if (motion) motion.prepare(dialog);
   dialog.showModal();
   if (motion) motion.dialogIn(dialog);
 }
-
-const dialogCloseGen = new WeakMap();
-const dialogClosePromise = new WeakMap();
 
 function clearDialogMotion(dialog) {
   if (dialog.getAnimations) {
@@ -11310,6 +11368,125 @@ async function reviewedRemoval(messages, kind) {
   return { rows, detail, calls: bulkRemovalCalls(rows, kind, false) };
 }
 
+function createMailListEmptyState(text, actions = [], isStatus = false) {
+  if (!actions.length) {
+    const empty = document.createElement("p");
+    empty.className = "empty";
+    if (isStatus) empty.setAttribute("role", "status");
+    empty.textContent = text;
+    return empty;
+  }
+  const container = document.createElement("div");
+  container.className = "empty";
+  const copy = document.createElement("p");
+  if (isStatus) copy.setAttribute("role", "status");
+  copy.textContent = text;
+  container.appendChild(copy);
+  const row = document.createElement("div");
+  for (let i = 0; i < actions.length; i += 1) {
+    if (i > 0) row.appendChild(document.createTextNode(" "));
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "ghost";
+    button.textContent = actions[i].label;
+    button.addEventListener("click", actions[i].onClick);
+    row.appendChild(button);
+  }
+  container.appendChild(row);
+  return container;
+}
+
+function clearMailListSearch() {
+  const searchInput = $("search-query");
+  if (searchInput) searchInput.value = "";
+  clearSearchDateRange();
+  return applySearch();
+}
+
+async function clearMailListFilters() {
+  clearListFilterInput();
+  state.listFilterError = false;
+  state.hasFilesOnly = false;
+  state.toMeOnly = false;
+  state.recipientFilter = null;
+  const recipientInput = $("recipient-filter-input");
+  if (recipientInput) recipientInput.value = "";
+  state.senderFilter = "";
+  state.selectedIds = [];
+  state.selectionAnchor = "";
+  state.listOffset = 0;
+  state.listCursors = [];
+  if (state.query || state.outbox) {
+    renderList();
+    return;
+  }
+  await loadList(false, 0);
+}
+
+function buildMailListEmptyState({ listQuery, folder, account }) {
+  let text = "";
+  let isStatus = false;
+  const actions = [];
+  if (!state.accounts.length && !selectedAccount()?.isLocal && !state.query) {
+    text = "Connect a mailbox to download messages here.";
+    actions.push({ label: "Connect mailbox", onClick: () => openConnectFor(null) });
+  } else if (state.query && state.listLoading) {
+    text = "Searching downloaded mail…";
+  } else if (state.query && state.listSearchError) {
+    isStatus = true;
+    text = `Could not search downloaded mail. ${redactDebugText(state.listSearchError)}`;
+    actions.push(
+      { label: "Retry", onClick: () => guard(applySearch) },
+      { label: "Clear search", onClick: () => guard(clearMailListSearch) },
+    );
+  } else if (!state.query && !state.outbox && state.hasFilesOnly && !listQuery) {
+    text = state.listFilterError ? "Could not filter downloaded mail. Clear Has files to retry." : "No downloaded messages with files in this view.";
+    actions.push({ label: "Clear filter", onClick: () => guard(clearMailListFilters) });
+  } else if (listQuery) {
+    text = state.listFilterError ? "Could not filter downloaded mail. Change the filter or refresh to retry."
+      : state.listLoading ? "Filtering downloaded mail…" : state.query || state.outbox
+      ? "No loaded messages match that filter." : "No downloaded messages in this view match that filter.";
+    if (!state.listLoading) {
+      if (state.listFilterError) {
+        actions.push({ label: "Retry", onClick: () => guard(() => loadList(false, 0)) });
+      }
+      actions.push({ label: "Clear filter", onClick: () => guard(clearMailListFilters) });
+    }
+  } else if (state.query && !state.emails.length) {
+    text = `No downloaded messages match “${state.query}”. Older mail or complete bodies may not be downloaded.`;
+    actions.push({ label: "Clear search", onClick: () => guard(clearMailListSearch) });
+  } else if (state.outbox && !listQuery && !state.emails.length) {
+    text = state.outboxError ? "Waiting sends are unknown. Retry to load Outbox." : outboxEmptyCopy();
+    if (state.outboxError) {
+      actions.push({ label: "Retry", onClick: () => guard(loadScheduled) });
+    }
+  } else if (state.allInbox && !listQuery && (state.allInboxUnreadOnly || state.allInboxStarredOnly || !state.emails.length)) {
+    text = allAccountMailEmptyCopy(state.allInboxUnreadOnly, state.allInboxStarredOnly, state.allInboxFolder);
+    if (state.allInboxUnreadOnly || state.allInboxStarredOnly) {
+      actions.push({ label: "Show all mail", onClick: () => guard(() => selectAggregateMail(state.allInboxFolder || "inbox")) });
+    } else if (state.accounts.length) {
+      actions.push({ label: "Sync", onClick: () => guard(refresh) });
+    }
+  } else if (!listQuery && folder && folder.emptyCopy) {
+    text = folder.emptyCopy;
+  } else if (!state.emails.length && account?.isLocal) {
+    text = "No messages in this local folder. Copy or move server messages here using their message menu.";
+  } else if (!state.emails.length) {
+    text = currentFolderSync()?.lastSuccessAt
+      ? "No downloaded messages in this folder. Sync checks recent mail; older mail may be outside the download window."
+      : "Mail has not been downloaded for this folder yet. Use Sync to download recent mail.";
+    if (account && !account.isLocal && folder?.syncs !== false) {
+      actions.push({ label: "Sync", onClick: () => guard(refresh) });
+    }
+  } else {
+    text = "No loaded messages match that filter.";
+    if (state.hasFilesOnly || state.toMeOnly || activeRecipientFilter() || activeSenderFilter()) {
+      actions.push({ label: "Clear filter", onClick: () => guard(clearMailListFilters) });
+    }
+  }
+  return createMailListEmptyState(text, actions, isStatus);
+}
+
 function renderList() {
   cancelMailColumnResize();
   applyMailView();
@@ -11382,39 +11559,7 @@ function renderList() {
     existingPending?.remove();
   }
   if (!shown.length && !pendingCopy) {
-    const empty = document.createElement("p");
-    empty.className = "empty";
-    if (!state.accounts.length && !selectedAccount()?.isLocal && !state.query) {
-      empty.textContent = "Connect a mailbox to download messages here.";
-    } else if (state.query && state.listLoading) {
-      empty.textContent = "Searching downloaded mail…";
-    } else if (state.query && state.listSearchError) {
-      empty.setAttribute("role", "status");
-      empty.textContent = `Could not search downloaded mail. ${redactDebugText(state.listSearchError)}`;
-    } else if (!state.query && !state.outbox && state.hasFilesOnly && !listQuery) {
-      empty.textContent = state.listFilterError ? "Could not filter downloaded mail. Clear Has files to retry." : "No downloaded messages with files in this view.";
-    } else if (listQuery) {
-      empty.textContent = state.listFilterError ? "Could not filter downloaded mail. Change the filter or refresh to retry."
-        : state.listLoading ? "Filtering downloaded mail…" : state.query || state.outbox
-        ? "No loaded messages match that filter." : "No downloaded messages in this view match that filter.";
-    } else if (state.query && !state.emails.length) {
-      empty.textContent = `No downloaded messages match “${state.query}”. Older mail or complete bodies may not be downloaded.`;
-    } else if (state.outbox && !listQuery && !state.emails.length) {
-      empty.textContent = state.outboxError ? "Waiting sends are unknown. Retry to load Outbox." : outboxEmptyCopy();
-    } else if (state.allInbox && !listQuery && (state.allInboxUnreadOnly || state.allInboxStarredOnly || !state.emails.length)) {
-      empty.textContent = allAccountMailEmptyCopy(state.allInboxUnreadOnly, state.allInboxStarredOnly, state.allInboxFolder);
-    } else if (!listQuery && folder && folder.emptyCopy) {
-      empty.textContent = folder.emptyCopy;
-    } else if (!state.emails.length && account?.isLocal) {
-      empty.textContent = "No messages in this local folder. Copy or move server messages here using their message menu.";
-    } else if (!state.emails.length) {
-      empty.textContent = currentFolderSync()?.lastSuccessAt
-        ? "No downloaded messages in this folder. Sync checks recent mail; older mail may be outside the download window."
-        : "Mail has not been downloaded for this folder yet. Use Sync to download recent mail.";
-    } else {
-      empty.textContent = "No loaded messages match that filter.";
-    }
-    list.appendChild(empty);
+    list.appendChild(buildMailListEmptyState({ listQuery, folder, account }));
   } else if (shown.length) {
     let previous = columnHeader;
     const selected = new Set(state.selectedIds);
