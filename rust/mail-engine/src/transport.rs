@@ -1981,6 +1981,7 @@ fn perform_oauth_signin(
     purpose: Purpose,
     login_hint: Option<&str>,
     auth_code_override: Option<&str>,
+    expected_generation: u64,
 ) -> Result<SignedOAuthResult, Value> {
     let overrides = TestLoopbackEndpoints::from_env();
     let (client_id, client_secret) = match provider {
@@ -2053,8 +2054,16 @@ fn perform_oauth_signin(
         Duration::from_secs(120)
     };
     let cb = server
-        .wait_for_code(timeout)
-        .map_err(|e| fail_redacted(&e, "OAuth sign-in did not complete."))?;
+        .wait_for_code_with_cancel(timeout, || {
+            current_oauth_generation() != expected_generation
+        })
+        .map_err(|e| {
+            if e.code == SafeErrorCode::OauthCancelled {
+                fail("oauth_cancelled", "Sign-in canceled.")
+            } else {
+                fail_redacted(&e, "OAuth sign-in did not complete.")
+            }
+        })?;
 
     let token_port = match provider {
         Provider::Google => overrides.token_port,
@@ -2269,6 +2278,7 @@ fn connect_oauth_account(
         primary_purpose,
         expected.as_ref().map(|r| r.email.as_str()),
         None,
+        gen,
     ) {
         Ok(s) => s,
         Err(e) => return e,
@@ -2631,6 +2641,7 @@ fn connect_oauth_account(
             Purpose::Bundle,
             false,
             overrides.second_auth_code.as_deref(),
+            gen,
         );
         if bundle_res["value"]["success"].as_bool() != Some(true) {
             grant_warning = bundle_res["value"]["error"]["message"]
@@ -2711,6 +2722,7 @@ fn restore_secrets(
 
 pub fn cancel_oauth(host: &mut dyn SpokeHost) -> Value {
     let _ = bump_oauth_generation();
+    let _ = GOOGLE_CLIENT_LEASE.wait_until_released(Duration::from_millis(200));
     if let Ok(db) = open_mail_db(host.profile_dir()) {
         let mut changed = false;
         for row in crate::storage::list_accounts(&db) {
@@ -2758,7 +2770,8 @@ pub fn grant_purpose(host: &mut dyn SpokeHost, payload: &Value, purpose: Purpose
     } else {
         None
     };
-    grant_purpose_inner(host, &db, account_id, purpose, force_reauthorize, None)
+    let gen = bump_oauth_generation();
+    grant_purpose_inner(host, &db, account_id, purpose, force_reauthorize, None, gen)
 }
 
 fn grant_result(host: &dyn SpokeHost, account: &AccountRecord, purpose: Purpose) -> Value {
@@ -2799,6 +2812,7 @@ fn grant_purpose_inner(
     purpose: Purpose,
     force_reauthorize: bool,
     auth_code_override: Option<&str>,
+    expected_generation: u64,
 ) -> Value {
     let Some(account) = account_by_id(db, account_id) else {
         return fail("no_account", "Connect the mailbox first.");
@@ -2843,10 +2857,14 @@ fn grant_purpose_inner(
         sign_purpose,
         Some(&account.email),
         auth_code_override,
+        expected_generation,
     ) {
         Ok(s) => s,
         Err(e) => return e,
     };
+    if current_oauth_generation() != expected_generation {
+        return fail("oauth_cancelled", "Sign-in canceled.");
+    }
 
     if verify_profile_email(&account.email, &signed.email).is_err() {
         return fail(
@@ -34244,5 +34262,108 @@ mod tests {
             Ok(_) => panic!("expected unreadable scheduled_sends row to fail closed"),
         };
         assert_eq!(err["value"]["error"]["code"], "mail_db");
+    }
+
+    #[test]
+    fn cancel_oauth_aborts_wait_and_releases_google_client_lease() {
+        let _env_guard = crate::test_support::GlobalTestGuard::acquire();
+        let dir = std::env::temp_dir().join(format!("morrow-oauth-cancel-lease-{}", random_hex(6)));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let _db = init_test_mail_db(&dir);
+
+        let import_res = crate::oauth_google::import_google_desktop_json(
+            Some(&dir),
+            r#"{"installed":{"client_id":"test-cancel.apps.googleusercontent.com","client_secret":"test-secret"}}"#,
+        );
+        assert!(import_res.is_ok(), "import google desktop json failed: {import_res:?}");
+
+        struct BlockingOAuthHost {
+            dir: std::path::PathBuf,
+            opened: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl morrow_ipc_dispatcher::spoke::SpokeHost for BlockingOAuthHost {
+            fn profile_dir(&self) -> Option<&std::path::Path> {
+                Some(&self.dir)
+            }
+            fn window(&self) -> morrow_ipc_dispatcher::Window {
+                morrow_ipc_dispatcher::Window::Main
+            }
+            fn reader_seed(&self) -> Option<&Value> {
+                None
+            }
+            fn emit_event(&mut self, _ch: &str, _payload: Value) {}
+            fn read_secret(&self, _account: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn write_secret(&mut self, _account: &str, _secret_json: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn delete_secret(&mut self, _account: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn open_external_url(&mut self, _url: &str) -> Result<(), String> {
+                self.opened.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+            fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
+        }
+
+        let opened = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_opened = std::sync::Arc::clone(&opened);
+        let worker_dir = dir.clone();
+        let handle = std::thread::spawn(move || {
+            let mut host = BlockingOAuthHost {
+                dir: worker_dir,
+                opened: worker_opened,
+            };
+            add_account(&mut host, &json!({ "provider": "google" }))
+        });
+
+        let wait_open = std::time::Instant::now();
+        while !opened.load(Ordering::SeqCst) {
+            assert!(
+                wait_open.elapsed() < Duration::from_secs(3),
+                "timed out waiting for OAuth open_external_url"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Give add_account a moment to enter LoopbackCallbackServer::wait_for_code.
+        std::thread::sleep(Duration::from_millis(20));
+
+        // While OAuth is active, GOOGLE_CLIENT_LEASE must be held.
+        assert!(
+            GOOGLE_CLIENT_LEASE.acquire().is_err(),
+            "GOOGLE_CLIENT_LEASE should be held while waiting for OAuth callback"
+        );
+
+        let cancel_started = std::time::Instant::now();
+        let mut cancel_host = BlockingOAuthHost {
+            dir: dir.clone(),
+            opened: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        let cancel_res = cancel_oauth(&mut cancel_host);
+        assert_eq!(cancel_res["value"]["success"], true);
+        assert_eq!(cancel_res["value"]["data"]["canceled"], true);
+
+        // Immediately after cancel_oauth returns, GOOGLE_CLIENT_LEASE must be released
+        // so retrying Google OAuth or modifying the Google Desktop client succeeds.
+        let lease_after = GOOGLE_CLIENT_LEASE.acquire();
+        assert!(
+            lease_after.is_ok(),
+            "GOOGLE_CLIENT_LEASE remained held after cancel_oauth"
+        );
+        drop(lease_after);
+
+        let add_res = handle.join().unwrap();
+        assert!(
+            cancel_started.elapsed() < Duration::from_secs(2),
+            "add_account did not abort promptly after cancel_oauth: {:?}",
+            cancel_started.elapsed()
+        );
+        assert_eq!(add_res["value"]["success"], false);
+        assert_eq!(add_res["value"]["error"]["code"], "oauth_cancelled");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
