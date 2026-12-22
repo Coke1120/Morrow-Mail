@@ -7952,6 +7952,61 @@ pub(crate) fn background_sync_loop<E: PlatformEffects>(core: LiveCore<E>) {
     }
 }
 
+fn mark_imap_idle_needs_auth_and_broadcast<E: PlatformEffects>(
+    core: &LiveCore<E>,
+    account_id: &str,
+    idle_gen: u64,
+    persist_auth_error: Option<&str>,
+) {
+    let is_removed = || is_bg_account_cancelled(core, account_id, idle_gen);
+    if is_removed() {
+        return;
+    }
+    core.with_state(|state| {
+        if !is_removed() {
+            let bg = state.bg_accounts.entry(account_id.to_owned()).or_default();
+            bg.needs_auth = true;
+            bg.healthy = false;
+        }
+    });
+    if is_removed() {
+        return;
+    }
+    if let Some(msg) = persist_auth_error {
+        if let Ok(rw_db) = morrow_mail_engine::storage::open_mail_db(Some(&core.directory)) {
+            if !is_removed() {
+                if let Some(acct) = morrow_mail_engine::storage::account_by_id(&rw_db, account_id) {
+                    let has_existing_err = acct
+                        .auth_error
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty());
+                    if !has_existing_err {
+                        morrow_mail_engine::storage::set_auth_error(&rw_db, account_id, Some(msg));
+                    }
+                }
+            }
+        }
+    }
+    if is_removed() {
+        return;
+    }
+    if let Ok(accounts) =
+        core.with_slow_mail_db(|cached| db::handle_list_accounts_with_db(&cached.conn))
+    {
+        if is_removed() {
+            return;
+        }
+        core.with_session(|session| {
+            if !is_removed() {
+                let _ = session.broadcast(
+                    "mail:accountsUpdated",
+                    json!({ "source": "server", "accounts": accounts }),
+                );
+            }
+        });
+    }
+}
+
 async fn run_account_idle_task<E: PlatformEffects>(
     core: LiveCore<E>,
     account_id: String,
@@ -8015,8 +8070,22 @@ async fn run_account_idle_task_with_retry_delay_ms<E: PlatformEffects>(
                 let mut host = CoreSpokeHost::new(&core, WindowKey::Main);
                 let target = match prepare_imap_idle_target(&mut host, &account_id, None) {
                     Ok(target) => target,
-                    Err((code, _)) => {
-                        if matches!(code.as_str(), "needs_auth" | "not_found" | "ineligible") {
+                    Err((code, msg)) => {
+                        if is_auth_sync_error(&code) {
+                            let err_msg = if msg.trim().is_empty() {
+                                "Sign in again to reconnect this mailbox."
+                            } else {
+                                msg.trim()
+                            };
+                            mark_imap_idle_needs_auth_and_broadcast(
+                                &core,
+                                &account_id,
+                                idle_gen,
+                                Some(err_msg),
+                            );
+                            break;
+                        }
+                        if matches!(code.as_str(), "not_found" | "ineligible") {
                             break;
                         }
                         failures = failures.saturating_add(1);
@@ -8061,7 +8130,7 @@ async fn run_account_idle_task_with_retry_delay_ms<E: PlatformEffects>(
                         failures = 0;
                         session.unsupported(now_epoch_ms());
                     }
-                    ImapIdleStopReason::AuthFailed(_) => {
+                    ImapIdleStopReason::AuthFailed(auth_msg) => {
                         let retry_target = if target.is_oauth2 && !oauth_auth_retried {
                             let mut retry_host = CoreSpokeHost::new(&core, WindowKey::Main);
                             prepare_imap_idle_target(
@@ -8078,13 +8147,22 @@ async fn run_account_idle_task_with_retry_delay_ms<E: PlatformEffects>(
                             failures = failures.saturating_add(1);
                             pause_until_ms = now_epoch_ms().saturating_add(auth_retry_delay_ms);
                         } else {
-                            core.with_state(|state| {
-                                if !is_bg_account_cancelled(&core, &account_id, idle_gen) {
-                                    let bg = state.bg_accounts.entry(account_id.clone()).or_default();
-                                    bg.needs_auth = true;
-                                    bg.healthy = false;
+                            let err_msg = if target.is_oauth2 {
+                                "Sign in again to reconnect this mailbox."
+                            } else {
+                                let trimmed = auth_msg.trim();
+                                if trimmed.is_empty() {
+                                    "IMAP authentication rejected."
+                                } else {
+                                    trimmed
                                 }
-                            });
+                            };
+                            mark_imap_idle_needs_auth_and_broadcast(
+                                &core,
+                                &account_id,
+                                idle_gen,
+                                Some(err_msg),
+                            );
                             break;
                         }
                     }
@@ -16831,6 +16909,309 @@ mod bg_body_2_tests {
         drop(_lp);
         stop_gm.store(true, Ordering::SeqCst);
         gm_thread.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn setup_password_imap_idle_db(dir: &std::path::Path, account_id: &str) {
+        let db = Connection::open(dir.join(super::super::MAIL_DB)).unwrap();
+        db.execute(
+            "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, delimiter, created_at, display_name, auth_kind, mail_transport)
+             VALUES (?1, 'pw@example.com', 'pw@example.com', 'custom', '127.0.0.1', 993, 0, '127.0.0.1', 587, 0, '/', 1000, 'PW User', 'password', 'imap')",
+            rusqlite::params![account_id],
+        )
+        .unwrap();
+    }
+
+    fn read_account_auth_error(dir: &std::path::Path, account_id: &str) -> Option<String> {
+        let db = Connection::open(dir.join(super::super::MAIL_DB)).unwrap();
+        db.query_row(
+            "SELECT auth_error FROM accounts WHERE id = ?1",
+            rusqlite::params![account_id],
+            |row| row.get(0),
+        )
+        .ok()
+        .flatten()
+    }
+
+    fn has_reauth_broadcast(events: &[Value], account_id: &str) -> bool {
+        events.iter().any(|ev| {
+            ev["channel"] == "mail:accountsUpdated"
+                && ev["payload"]["accounts"].as_array().is_some_and(|accts| {
+                    accts
+                        .iter()
+                        .any(|a| a["id"] == account_id && a["needsReauth"] == true)
+                })
+        })
+    }
+
+    #[test]
+    fn w8_imap_idle_password_auth_failed_persists_auth_error_and_broadcasts_accounts_updated() {
+        let dir = fresh_temp_dir("morrow-w8-idle-pw-auth");
+        let mut effects = BgTestEffects::new();
+        effects
+            .write_secret("acct-pw-idle", "wrong-password")
+            .unwrap();
+        super::super::mail_schema::ensure_live_mail_db(&effects, &dir).unwrap();
+        setup_password_imap_idle_db(&dir, "acct-pw-idle");
+
+        let core = LiveCore::new_with_settlement(dir.clone(), effects, true).unwrap();
+        let _ = core.reply(
+            Window::Main,
+            &json!({ "operation": "subscribe", "channel": "mail:accountsUpdated" }),
+        );
+        let _ = core.drain_all_events();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let srv = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let _ = s.set_nonblocking(false);
+                let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut reader = StdBufReader::new(s.try_clone().unwrap());
+                let _ = s.write_all(b"* OK [CAPABILITY IMAP4rev1 IDLE] ready\r\n");
+                let _ = s.flush();
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    let t = line.trim();
+                    let tag = t.split_whitespace().next().unwrap_or("A001");
+                    if t.to_ascii_uppercase().contains(" LOGIN ") {
+                        let _ = s.write_all(
+                            format!("{tag} NO [AUTHENTICATIONFAILED] Invalid credentials\r\n")
+                                .as_bytes(),
+                        );
+                        let _ = s.flush();
+                        break;
+                    }
+                    line.clear();
+                }
+            }
+        });
+
+        morrow_mail_engine::transport::set_online(true);
+        let _lp = LoopbackGuard::set(&json!({ "imapPort": port }));
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let cancel = morrow_mail_engine::transport::ImapIdleCancelHandle::default();
+        rt.block_on(run_account_idle_task_with_retry_delay_ms(
+            core.clone_without_scheduler(),
+            "acct-pw-idle".to_owned(),
+            cancel,
+            15,
+        ));
+
+        drop(_lp);
+        stop.store(true, Ordering::SeqCst);
+        srv.join().unwrap();
+
+        core.with_state(|s| {
+            let bg = s
+                .bg_accounts
+                .get("acct-pw-idle")
+                .expect("bg state must exist");
+            assert!(bg.needs_auth, "AuthFailed must set bg.needs_auth = true");
+            assert!(!bg.healthy, "AuthFailed must clear bg.healthy");
+        });
+        let persisted = read_account_auth_error(&dir, "acct-pw-idle");
+        assert!(
+            persisted.as_deref().is_some_and(|s| !s.trim().is_empty()),
+            "AuthFailed must persist non-empty auth_error in SQLite, got: {persisted:?}"
+        );
+        let events: Vec<Value> = core
+            .drain_all_events()
+            .into_iter()
+            .flat_map(|(_, evs)| evs)
+            .collect();
+        assert!(
+            has_reauth_broadcast(&events, "acct-pw-idle"),
+            "AuthFailed must broadcast mail:accountsUpdated with needsReauth=true; events={events:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w8_imap_idle_prepare_needs_auth_persists_and_broadcasts_accounts_updated() {
+        let dir = fresh_temp_dir("morrow-w8-idle-prep-auth");
+        // OAuth2 account with no stored secret -> prepare_imap_idle_target writes auth_error
+        // and returns Err(("needs_auth", ...)).
+        let effects = BgTestEffects::new();
+        super::super::mail_schema::ensure_live_mail_db(&effects, &dir).unwrap();
+        {
+            let db = Connection::open(dir.join(super::super::MAIL_DB)).unwrap();
+            db.execute(
+                "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, delimiter, created_at, display_name, auth_kind, mail_transport)
+                 VALUES ('acct-missing-cred', 'oa@outlook.com', 'oa@outlook.com', 'outlook', '127.0.0.1', 993, 0, '127.0.0.1', 587, 0, '/', 1000, 'OA User', 'oauth2', 'imap')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let core = LiveCore::new_with_settlement(dir.clone(), effects, true).unwrap();
+        let _ = core.reply(
+            Window::Main,
+            &json!({ "operation": "subscribe", "channel": "mail:accountsUpdated" }),
+        );
+        let _ = core.drain_all_events();
+
+        morrow_mail_engine::transport::set_online(true);
+        let _lp = LoopbackGuard::set(&json!({ "imapPort": 1993 }));
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let cancel = morrow_mail_engine::transport::ImapIdleCancelHandle::default();
+        rt.block_on(run_account_idle_task_with_retry_delay_ms(
+            core.clone_without_scheduler(),
+            "acct-missing-cred".to_owned(),
+            cancel,
+            15,
+        ));
+
+        drop(_lp);
+
+        core.with_state(|s| {
+            let bg = s
+                .bg_accounts
+                .get("acct-missing-cred")
+                .expect("bg state must exist");
+            assert!(
+                bg.needs_auth,
+                "prepare needs_auth must set bg.needs_auth = true"
+            );
+            assert!(!bg.healthy, "prepare needs_auth must clear bg.healthy");
+        });
+        let persisted = read_account_auth_error(&dir, "acct-missing-cred");
+        assert!(
+            persisted.as_deref().is_some_and(|s| !s.trim().is_empty()),
+            "prepare needs_auth must ensure non-empty auth_error in SQLite, got: {persisted:?}"
+        );
+        let events: Vec<Value> = core
+            .drain_all_events()
+            .into_iter()
+            .flat_map(|(_, evs)| evs)
+            .collect();
+        assert!(
+            has_reauth_broadcast(&events, "acct-missing-cred"),
+            "prepare needs_auth must broadcast mail:accountsUpdated with needsReauth=true; events={events:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w8_imap_idle_auth_failed_respects_removed_account_guard() {
+        let dir = fresh_temp_dir("morrow-w8-idle-removed");
+        let mut effects = BgTestEffects::new();
+        effects
+            .write_secret("acct-removed-idle", "wrong-password")
+            .unwrap();
+        super::super::mail_schema::ensure_live_mail_db(&effects, &dir).unwrap();
+        setup_password_imap_idle_db(&dir, "acct-removed-idle");
+
+        let core = LiveCore::new_with_settlement(dir.clone(), effects, true).unwrap();
+        let _ = core.reply(
+            Window::Main,
+            &json!({ "operation": "subscribe", "channel": "mail:accountsUpdated" }),
+        );
+        let _ = core.drain_all_events();
+
+        let (login_seen_tx, login_seen_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let srv = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let _ = s.set_nonblocking(false);
+                let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut reader = StdBufReader::new(s.try_clone().unwrap());
+                let _ = s.write_all(b"* OK [CAPABILITY IMAP4rev1 IDLE] ready\r\n");
+                let _ = s.flush();
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    let t = line.trim();
+                    let tag = t.split_whitespace().next().unwrap_or("A001");
+                    if t.to_ascii_uppercase().contains(" LOGIN ") {
+                        let _ = login_seen_tx.send(());
+                        let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                        let _ = s.write_all(
+                            format!("{tag} NO [AUTHENTICATIONFAILED] Invalid credentials\r\n")
+                                .as_bytes(),
+                        );
+                        let _ = s.flush();
+                        break;
+                    }
+                    line.clear();
+                }
+            }
+        });
+
+        morrow_mail_engine::transport::set_online(true);
+        let _lp = LoopbackGuard::set(&json!({ "imapPort": port }));
+
+        let remover_core = core.clone_without_scheduler();
+        let remover = std::thread::spawn(move || {
+            login_seen_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("IMAP server must see LOGIN");
+            bump_bg_account_cancellation(&remover_core, "acct-removed-idle");
+            let _ = release_tx.send(());
+        });
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let cancel = morrow_mail_engine::transport::ImapIdleCancelHandle::default();
+        rt.block_on(run_account_idle_task_with_retry_delay_ms(
+            core.clone_without_scheduler(),
+            "acct-removed-idle".to_owned(),
+            cancel,
+            15,
+        ));
+
+        remover.join().unwrap();
+        drop(_lp);
+        stop.store(true, Ordering::SeqCst);
+        srv.join().unwrap();
+
+        let persisted = read_account_auth_error(&dir, "acct-removed-idle");
+        assert!(
+            persisted.is_none(),
+            "removed account must not have auth_error written back, got: {persisted:?}"
+        );
+        let has_bg = core.with_state(|s| s.bg_accounts.contains_key("acct-removed-idle"));
+        assert!(
+            !has_bg,
+            "removed account must not re-create bg_accounts entry"
+        );
+        let events: Vec<Value> = core
+            .drain_all_events()
+            .into_iter()
+            .flat_map(|(_, evs)| evs)
+            .collect();
+        assert!(
+            !events.iter().any(|ev| ev["channel"] == "mail:accountsUpdated"),
+            "removed account must not broadcast mail:accountsUpdated; events={events:?}"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
