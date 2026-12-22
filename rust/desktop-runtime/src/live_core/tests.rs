@@ -16924,3 +16924,506 @@ fn instant_open_s3_foreground_open_preempts_and_yields_micro_warmup() {
     stop.store(true, Ordering::SeqCst);
     srv.join().unwrap();
 }
+
+#[test]
+fn w2_rust_b_sqlite_attachment_filename_search_and_kind_filter() {
+    let dir = temp_profile();
+    {
+        let conn = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, label TEXT, profile TEXT, display_name TEXT);
+             INSERT INTO accounts VALUES ('acct-att', 'me@example.invalid', 'Me', 'custom', 'Me');
+             CREATE TABLE folders (account_id TEXT, path TEXT, name TEXT, well_known TEXT);
+             INSERT INTO folders VALUES ('acct-att', 'INBOX', 'Inbox', 'inbox');
+             CREATE TABLE messages (
+               id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+               subject TEXT NOT NULL DEFAULT '', snippet TEXT NOT NULL DEFAULT '',
+               from_addr TEXT NOT NULL DEFAULT '', from_address TEXT, from_display_name TEXT,
+               date_iso TEXT NOT NULL, date_source TEXT DEFAULT 'header',
+               list_sort_ts INTEGER NOT NULL, unread INTEGER NOT NULL DEFAULT 1,
+               starred INTEGER NOT NULL DEFAULT 0, is_draft INTEGER NOT NULL DEFAULT 0,
+               has_attachments INTEGER NOT NULL DEFAULT 0,
+               text_body TEXT, html_body TEXT, body_complete INTEGER NOT NULL DEFAULT 1,
+               body_warning TEXT DEFAULT '', thread_id TEXT DEFAULT '',
+               to_json TEXT NOT NULL DEFAULT '[]', cc_json TEXT NOT NULL DEFAULT '[]',
+               bcc_json TEXT NOT NULL DEFAULT '[]', attachments_json TEXT NOT NULL DEFAULT '[]',
+               has_body INTEGER DEFAULT 1
+             );
+             CREATE TABLE message_fts_doc (message_id TEXT PRIMARY KEY, subject TEXT NOT NULL, sender TEXT NOT NULL, body TEXT NOT NULL);
+             CREATE TABLE message_fts (term TEXT NOT NULL, message_id TEXT NOT NULL, field TEXT NOT NULL, PRIMARY KEY (term, message_id, field));",
+        )
+        .unwrap();
+
+        let rows: &[(&str, &str, &str, i64, i64, &str)] = &[
+            (
+                "m-pdf",
+                "Fwd: Saturday",
+                "Attached!",
+                1780000000700,
+                1,
+                r#"[{"id":"1","filename":"booking-88412.pdf","mimeType":"application/pdf","disposition":"attachment"},{"id":"2","filename":"sig-logo.png","mimeType":"image/png","contentId":"sig@ex.test"}]"#,
+            ),
+            (
+                "m-csv",
+                "Re: Updates",
+                "See attached",
+                1780000000600,
+                1,
+                r#"[{"id":"1","filename":"Schedule-V3.CSV","mimeType":"text/csv"}]"#,
+            ),
+            (
+                "m-zip",
+                "Bundle",
+                "Here is the archive",
+                1780000000500,
+                1,
+                r#"[{"id":"1","filename":"assets-2026.zip","mimeType":"application/zip"}]"#,
+            ),
+            (
+                "m-doc",
+                "Contract",
+                "Draft inside",
+                1780000000400,
+                1,
+                r#"[{"id":"1","filename":"agreement.docx","mimeType":"application/vnd.openxmlformats-officedocument.wordprocessingml.document"}]"#,
+            ),
+            (
+                "m-img",
+                "Photo",
+                "Look at this",
+                1780000000300,
+                1,
+                r#"[{"id":"1","filename":"trip-photo.JPG","mimeType":"image/jpeg","disposition":"attachment"}]"#,
+            ),
+            (
+                "m-inline-only",
+                "Newsletter",
+                "Hi there",
+                1780000000200,
+                1,
+                r#"[{"id":"1","filename":"banner-cid.png","mimeType":"image/png","contentId":"banner@cid","disposition":"inline"},{"id":"2","filename":"pixel.gif","mimeType":"image/gif","disposition":"inline"}]"#,
+            ),
+            (
+                "m-none",
+                "Plain",
+                "Nothing attached",
+                1780000000100,
+                0,
+                "[]",
+            ),
+        ];
+
+        for &(id, subj, body, ts, has_att, att_json) in rows {
+            conn.execute(
+                "INSERT INTO messages (id, account_id, folder_path, subject, snippet, from_addr, date_iso, list_sort_ts, has_attachments, text_body, attachments_json)
+                 VALUES (?1, 'acct-att', 'INBOX', ?2, ?3, 'sender@example.invalid', '2026-07-10T10:00:00Z', ?4, ?5, ?3, ?6)",
+                rusqlite::params![id, subj, body, ts, has_att, att_json],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO message_fts_doc (message_id, subject, sender, body) VALUES (?1, ?2, 'sender@example.invalid', ?3)",
+                rusqlite::params![id, subj, body],
+            )
+            .unwrap();
+            for term in morrow_sqlite_fts::index_terms_with_cjk_substrings(subj) {
+                conn.execute(
+                    "INSERT OR IGNORE INTO message_fts (term, message_id, field) VALUES (?1, ?2, 'subject')",
+                    rusqlite::params![term, id],
+                )
+                .unwrap();
+            }
+            for term in morrow_sqlite_fts::index_terms_with_cjk_substrings(body) {
+                conn.execute(
+                    "INSERT OR IGNORE INTO message_fts (term, message_id, field) VALUES (?1, ?2, 'body')",
+                    rusqlite::params![term, id],
+                )
+                .unwrap();
+            }
+        }
+    }
+
+    let core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+
+    // 1. mail:searchLocal matches case-insensitive attachment filename substring even when FTS is complete.
+    let pdf_hit = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:searchLocal",
+            "payload": {
+                "accountId": "acct-att",
+                "query": "BOOKING-88412",
+                "includeSearchPreview": true
+            }
+        }),
+    );
+    assert_eq!(pdf_hit["value"]["success"], true, "{pdf_hit}");
+    let pdf_rows = pdf_hit["value"]["data"].as_array().unwrap();
+    assert_eq!(pdf_rows.len(), 1, "expected m-pdf hit: {pdf_hit}");
+    assert_eq!(pdf_rows[0]["id"], "m-pdf");
+    assert_eq!(
+        pdf_rows[0]["matchedAttachments"],
+        json!(["booking-88412.pdf"])
+    );
+    assert_eq!(pdf_rows[0]["searchPreview"]["field"], "attachment");
+    assert_eq!(pdf_rows[0]["searchPreview"]["text"], "booking-88412.pdf");
+
+    // Mid-token substring match on extension + digits.
+    let mid_hit = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:searchLocal",
+            "payload": { "accountId": "acct-att", "query": "88412.pdf" }
+        }),
+    );
+    assert_eq!(mid_hit["value"]["data"].as_array().unwrap().len(), 1);
+    assert_eq!(mid_hit["value"]["data"][0]["id"], "m-pdf");
+
+    // Inline CID / inline signature images must NOT match attachment filename search.
+    let cid_miss = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:searchLocal",
+            "payload": { "accountId": "acct-att", "query": "sig-logo" }
+        }),
+    );
+    assert_eq!(cid_miss["value"]["data"].as_array().unwrap().len(), 0);
+    let banner_miss = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:searchLocal",
+            "payload": { "accountId": "acct-att", "query": "banner-cid" }
+        }),
+    );
+    assert_eq!(banner_miss["value"]["data"].as_array().unwrap().len(), 0);
+
+    // 2. mail:listFromCache attachmentKind filtering + filter_key cache isolation + inline CID exclusion.
+    for (kind, expected_id) in [
+        ("pdf", "m-pdf"),
+        ("spreadsheets", "m-csv"),
+        ("zip", "m-zip"),
+        ("documents", "m-doc"),
+        ("images", "m-img"),
+    ] {
+        let resp = core.reply(
+            Window::Main,
+            &json!({
+                "channel": "mail:listFromCache",
+                "payload": {
+                    "accountId": "acct-att",
+                    "folderId": "INBOX",
+                    "filterAttachments": true,
+                    "attachmentKind": kind,
+                    "limit": 50,
+                    "offset": 0
+                }
+            }),
+        );
+        assert_eq!(resp["value"]["success"], true, "kind={kind}: {resp}");
+        assert_eq!(
+            resp["value"]["data"]["total"], 1,
+            "kind={kind} should return 1 row (no cache leak / no inline CID): {resp}"
+        );
+        assert_eq!(
+            resp["value"]["data"]["emails"][0]["id"], expected_id,
+            "kind={kind}: {resp}"
+        );
+    }
+
+    // filterAttachments without kind excludes inline-only CID message.
+    let all_att = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:listFromCache",
+            "payload": {
+                "accountId": "acct-att",
+                "folderId": "INBOX",
+                "filterAttachments": true,
+                "limit": 50,
+                "offset": 0
+            }
+        }),
+    );
+    assert_eq!(all_att["value"]["data"]["total"], 5, "{all_att}");
+
+    // 3. mail:listFromCache listFilter matches attachment filename and returns matchedAttachments.
+    let lf_hit = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:listFromCache",
+            "payload": {
+                "accountId": "acct-att",
+                "folderId": "INBOX",
+                "listFilter": "schedule-v3",
+                "limit": 50,
+                "offset": 0
+            }
+        }),
+    );
+    assert_eq!(lf_hit["value"]["data"]["total"], 1, "{lf_hit}");
+    assert_eq!(lf_hit["value"]["data"]["emails"][0]["id"], "m-csv");
+    assert_eq!(
+        lf_hit["value"]["data"]["emails"][0]["matchedAttachments"],
+        json!(["Schedule-V3.CSV"])
+    );
+
+    // 4. mail:searchLocal respects attachmentKind filter.
+    let search_kind = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:searchLocal",
+            "payload": {
+                "accountId": "acct-att",
+                "query": "attached",
+                "attachmentKind": "spreadsheets"
+            }
+        }),
+    );
+    let sk_rows = search_kind["value"]["data"].as_array().unwrap();
+    assert_eq!(sk_rows.len(), 1, "{search_kind}");
+    assert_eq!(sk_rows[0]["id"], "m-csv");
+}
+
+#[test]
+fn w2_rust_b_local_folders_attachment_filename_search_and_kind_filter() {
+    let dir = temp_profile();
+    seed_synthetic_db(dir.path());
+    {
+        let ldb = Connection::open(dir.path().join(super::LOCAL_FOLDERS_DB)).unwrap();
+        ldb.execute_batch(
+            "PRAGMA user_version = 1;
+             CREATE TABLE folders (id TEXT PRIMARY KEY, name TEXT NOT NULL, parent_id TEXT, system INTEGER NOT NULL DEFAULT 0);
+             INSERT INTO folders VALUES ('local-folder:archive', 'Archive', NULL, 1);
+             CREATE TABLE messages (
+               id TEXT PRIMARY KEY, folder_id TEXT NOT NULL, info TEXT NOT NULL, info_sha TEXT NOT NULL,
+               body TEXT NOT NULL, body_sha TEXT NOT NULL, raw BLOB NOT NULL, raw_sha TEXT NOT NULL,
+               raw_size INTEGER NOT NULL, unread INTEGER NOT NULL, starred INTEGER NOT NULL,
+               sort_ts INTEGER NOT NULL, created_at INTEGER NOT NULL
+             );",
+        )
+        .unwrap();
+
+        let entries: &[(&str, Value, &str, i64)] = &[
+            (
+                "loc-pdf",
+                json!({
+                    "subject": "Fwd: Hotel",
+                    "from": "stay@example.invalid",
+                    "date": "2026-07-10T10:00:00Z",
+                    "snippet": "Attached",
+                    "hasAttachments": true,
+                    "attachments": [
+                        { "id": "a1", "filename": "booking-88412.pdf", "mimeType": "application/pdf" },
+                        { "id": "a2", "filename": "sig-logo.png", "mimeType": "image/png", "contentId": "sig@cid" }
+                    ]
+                }),
+                "Attached!",
+                1783677600500,
+            ),
+            (
+                "loc-csv",
+                json!({
+                    "subject": "Re: Updates",
+                    "from": "team@example.invalid",
+                    "date": "2026-07-10T09:00:00Z",
+                    "snippet": "See attached",
+                    "hasAttachments": true,
+                    "attachments": [
+                        { "id": "a1", "filename": "schedule-v3.csv", "mimeType": "text/csv" }
+                    ]
+                }),
+                "See attached",
+                1783677600400,
+            ),
+            (
+                "loc-img",
+                json!({
+                    "subject": "Vacation",
+                    "from": "friend@example.invalid",
+                    "date": "2026-07-10T08:00:00Z",
+                    "snippet": "Photos",
+                    "hasAttachments": true,
+                    "attachments": [
+                        { "id": "a1", "filename": "sunset.png", "mimeType": "image/png", "disposition": "attachment" }
+                    ]
+                }),
+                "Nice view",
+                1783677600300,
+            ),
+            (
+                "loc-inline",
+                json!({
+                    "subject": "Digest",
+                    "from": "news@example.invalid",
+                    "date": "2026-07-10T07:00:00Z",
+                    "snippet": "Hello",
+                    "hasAttachments": true,
+                    "attachments": [
+                        { "id": "a1", "filename": "banner-cid.png", "mimeType": "image/png", "contentId": "b@cid", "disposition": "inline" }
+                    ]
+                }),
+                "Hello world",
+                1783677600200,
+            ),
+        ];
+
+        for (id, info, body_text, ts) in entries {
+            let body = json!({ "textBody": body_text }).to_string();
+            let raw = b"Subject: Raw\r\n\r\nRaw";
+            ldb.execute(
+                "INSERT INTO messages VALUES (?1, 'local-folder:archive', ?2, 's', ?3, 's', ?4, 's', ?5, 0, 0, ?6, ?6)",
+                rusqlite::params![id, info.to_string(), body, raw.as_slice(), raw.len() as i64, ts],
+            )
+            .unwrap();
+        }
+    }
+
+    let core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+
+    // Local Folders search matches attachment filename case-insensitively with Attachment preview.
+    let hit = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:searchLocal",
+            "payload": {
+                "accountId": "__morrow_local__",
+                "query": "SCHEDULE-V3.CSV",
+                "includeSearchPreview": true
+            }
+        }),
+    );
+    let rows = hit["value"]["data"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{hit}");
+    assert_eq!(rows[0]["id"], "loc-csv");
+    assert_eq!(rows[0]["matchedAttachments"], json!(["schedule-v3.csv"]));
+    assert_eq!(rows[0]["searchPreview"]["field"], "attachment");
+    assert_eq!(rows[0]["searchPreview"]["text"], "schedule-v3.csv");
+
+    // Inline CID image is NOT matched by Local Folders filename search.
+    let miss = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:searchLocal",
+            "payload": {
+                "accountId": "__morrow_local__",
+                "query": "banner-cid"
+            }
+        }),
+    );
+    assert_eq!(miss["value"]["data"].as_array().unwrap().len(), 0);
+
+    // Local Folders listFromCache supports attachmentKind & excludes inline CID images.
+    let img_list = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:listFromCache",
+            "payload": {
+                "accountId": "__morrow_local__",
+                "folderId": "local-folder:archive",
+                "filterAttachments": true,
+                "attachmentKind": "images",
+                "limit": 50
+            }
+        }),
+    );
+    assert_eq!(img_list["value"]["data"]["total"], 1, "{img_list}");
+    assert_eq!(img_list["value"]["data"]["emails"][0]["id"], "loc-img");
+
+    let pdf_list = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:listFromCache",
+            "payload": {
+                "accountId": "__morrow_local__",
+                "folderId": "local-folder:archive",
+                "attachmentKind": "pdf",
+                "limit": 50
+            }
+        }),
+    );
+    assert_eq!(pdf_list["value"]["data"]["total"], 1, "{pdf_list}");
+    assert_eq!(pdf_list["value"]["data"]["emails"][0]["id"], "loc-pdf");
+
+    // Local Folders listFilter matches attachment filename.
+    let lf_hit = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:listFromCache",
+            "payload": {
+                "accountId": "__morrow_local__",
+                "folderId": "local-folder:archive",
+                "listFilter": "88412",
+                "limit": 50
+            }
+        }),
+    );
+    assert_eq!(lf_hit["value"]["data"]["total"], 1, "{lf_hit}");
+    assert_eq!(lf_hit["value"]["data"]["emails"][0]["id"], "loc-pdf");
+    assert_eq!(
+        lf_hit["value"]["data"]["emails"][0]["matchedAttachments"],
+        json!(["booking-88412.pdf"])
+    );
+}
+
+#[test]
+fn w2_rust_b_attachment_kind_validation_and_inline_pdf_preserved() {
+    let dir = temp_profile();
+    {
+        let conn = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, label TEXT, profile TEXT, display_name TEXT);
+             INSERT INTO accounts VALUES ('acct-v', 'me@example.invalid', 'Me', 'custom', 'Me');
+             CREATE TABLE folders (account_id TEXT, path TEXT, name TEXT, well_known TEXT);
+             INSERT INTO folders VALUES ('acct-v', 'INBOX', 'Inbox', 'inbox');
+             CREATE TABLE messages (
+               id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+               subject TEXT NOT NULL DEFAULT '', snippet TEXT NOT NULL DEFAULT '',
+               from_addr TEXT NOT NULL DEFAULT '', date_iso TEXT NOT NULL,
+               list_sort_ts INTEGER NOT NULL, unread INTEGER NOT NULL DEFAULT 1,
+               starred INTEGER NOT NULL DEFAULT 0, is_draft INTEGER NOT NULL DEFAULT 0,
+               has_attachments INTEGER NOT NULL DEFAULT 1,
+               text_body TEXT, html_body TEXT, body_complete INTEGER NOT NULL DEFAULT 1,
+               body_warning TEXT DEFAULT '', thread_id TEXT DEFAULT '',
+               to_json TEXT NOT NULL DEFAULT '[]', cc_json TEXT NOT NULL DEFAULT '[]',
+               bcc_json TEXT NOT NULL DEFAULT '[]', attachments_json TEXT NOT NULL DEFAULT '[]'
+             );
+             INSERT INTO messages (id, account_id, folder_path, subject, snippet, from_addr, date_iso, list_sort_ts, has_attachments, text_body, attachments_json)
+             VALUES ('m-apple-pdf', 'acct-v', 'INBOX', 'Ticket', 'See below', 'air@example.invalid', '2026-07-10T10:00:00Z', 1780000000100, 1, 'See below',
+                     '[{\"id\":\"1\",\"filename\":\"boarding-pass.pdf\",\"mimeType\":\"application/pdf\",\"disposition\":\"inline\"}]');",
+        )
+        .unwrap();
+    }
+
+    let core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+
+    // Apple Mail inline PDF (without contentId) must remain matched as pdf.
+    let ok = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:listFromCache",
+            "payload": {
+                "accountId": "acct-v",
+                "folderId": "INBOX",
+                "attachmentKind": "pdf",
+                "limit": 50
+            }
+        }),
+    );
+    assert_eq!(ok["value"]["success"], true, "{ok}");
+    assert_eq!(ok["value"]["data"]["total"], 1, "{ok}");
+    assert_eq!(ok["value"]["data"]["emails"][0]["id"], "m-apple-pdf");
+
+    // Invalid attachmentKind returns structured error envelope.
+    let bad = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:listFromCache",
+            "payload": {
+                "accountId": "acct-v",
+                "folderId": "INBOX",
+                "attachmentKind": "not-a-valid-kind",
+                "limit": 50
+            }
+        }),
+    );
+    assert_eq!(bad["value"]["success"], false, "{bad}");
+}

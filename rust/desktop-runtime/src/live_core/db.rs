@@ -76,6 +76,7 @@ pub(crate) struct SummaryColumns {
     pub(crate) has_starred: bool,
     pub(crate) has_is_draft: bool,
     pub(crate) has_has_attachments: bool,
+    pub(crate) has_attachments_json: bool,
     pub(crate) has_disposition_json: bool,
     pub(crate) has_gmail_id: bool,
     has_rfc_message_id: bool,
@@ -114,6 +115,7 @@ impl SummaryColumns {
                 "starred" => cols.has_starred = true,
                 "is_draft" => cols.has_is_draft = true,
                 "has_attachments" => cols.has_has_attachments = true,
+                "attachments_json" => cols.has_attachments_json = true,
                 "disposition_json" => cols.has_disposition_json = true,
                 "gmail_id" => cols.has_gmail_id = true,
                 "rfc_message_id" => cols.has_rfc_message_id = true,
@@ -1274,7 +1276,13 @@ pub(crate) fn open_mail_db_rw_with_mode(
     synchronous_full: bool,
 ) -> Result<Option<Connection>, Value> {
     let open_file = |dir: &Path, name: &str| effects.open_regular_profile_file(dir, name);
-    open_mail_db_rw_with_mode_and_opener(&open_file, directory, mode, active_writer, synchronous_full)
+    open_mail_db_rw_with_mode_and_opener(
+        &open_file,
+        directory,
+        mode,
+        active_writer,
+        synchronous_full,
+    )
 }
 
 pub(crate) fn open_mail_db_rw_with_mode_and_opener(
@@ -1554,7 +1562,418 @@ pub fn register_sqlite_functions(db: &Connection) -> rusqlite::Result<()> {
             Ok(i64::from(matched))
         },
     )?;
+    db.create_scalar_function(
+        "morrow_not_only_inline_attachments",
+        1,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            let Some(raw) = ctx.get_raw(0).as_str_or_null()? else {
+                return Ok(1_i64);
+            };
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed == "[]" {
+                return Ok(1_i64);
+            }
+            let Ok(Value::Array(items)) = serde_json::from_str::<Value>(trimmed) else {
+                return Ok(1_i64);
+            };
+            Ok(i64::from(!attachments_slice_is_only_inline(&items)))
+        },
+    )?;
+    db.create_scalar_function(
+        "morrow_has_attachment_kind",
+        2,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            let Some(raw) = ctx.get_raw(0).as_str_or_null()? else {
+                return Ok(0_i64);
+            };
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed == "[]" {
+                return Ok(0_i64);
+            }
+            let Some(kind_str) = ctx.get_raw(1).as_str_or_null()? else {
+                return Ok(0_i64);
+            };
+            let Ok(Some(kind)) = parse_attachment_kind(Some(kind_str)) else {
+                return Ok(0_i64);
+            };
+            let Ok(Value::Array(items)) = serde_json::from_str::<Value>(trimmed) else {
+                return Ok(0_i64);
+            };
+            Ok(i64::from(attachments_slice_matches_kind(&items, kind)))
+        },
+    )?;
+    db.create_scalar_function(
+        "morrow_attachment_name_matches",
+        2,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            let Some(needle) = ctx.get_raw(1).as_str_or_null()?.filter(|s| !s.is_empty()) else {
+                return Ok(0_i64);
+            };
+            let Some(raw) = ctx.get_raw(0).as_str_or_null()? else {
+                return Ok(0_i64);
+            };
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed == "[]" || !literal_contains_folded(trimmed, needle) {
+                return Ok(0_i64);
+            }
+            let Ok(Value::Array(items)) = serde_json::from_str::<Value>(trimmed) else {
+                return Ok(0_i64);
+            };
+            let matched = !matched_attachment_filenames(&items, &[needle], needle).is_empty();
+            Ok(i64::from(matched))
+        },
+    )?;
+    db.create_scalar_function(
+        "morrow_attachment_name_matches_terms",
+        3,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            let Some(raw) = ctx.get_raw(0).as_str_or_null()? else {
+                return Ok(0_i64);
+            };
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed == "[]" {
+                return Ok(0_i64);
+            }
+            let Some(terms_json) = ctx.get_raw(1).as_str_or_null()? else {
+                return Ok(0_i64);
+            };
+            let full_query = ctx.get_raw(2).as_str_or_null()?.unwrap_or_default();
+            let Ok(terms) = serde_json::from_str::<Vec<String>>(terms_json) else {
+                return Ok(0_i64);
+            };
+            if terms.is_empty() && full_query.is_empty() {
+                return Ok(0_i64);
+            }
+            let raw_hit = (!full_query.is_empty() && literal_contains_folded(trimmed, full_query))
+                || (!terms.is_empty() && terms.iter().all(|t| literal_contains_folded(trimmed, t)));
+            if !raw_hit {
+                return Ok(0_i64);
+            }
+            let Ok(Value::Array(items)) = serde_json::from_str::<Value>(trimmed) else {
+                return Ok(0_i64);
+            };
+            let term_refs: Vec<&str> = terms.iter().map(String::as_str).collect();
+            let matched =
+                !matched_attachment_filenames_strict(&items, &term_refs, full_query).is_empty();
+            Ok(i64::from(matched))
+        },
+    )?;
     Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AttachmentKindFilter {
+    All,
+    Pdf,
+    Spreadsheets,
+    Images,
+    Zip,
+    Documents,
+}
+
+impl AttachmentKindFilter {
+    pub(crate) fn as_key(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Pdf => "pdf",
+            Self::Spreadsheets => "spreadsheets",
+            Self::Images => "images",
+            Self::Zip => "zip",
+            Self::Documents => "documents",
+        }
+    }
+}
+
+pub(crate) fn parse_attachment_kind(
+    raw: Option<&str>,
+) -> Result<Option<AttachmentKindFilter>, &'static str> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    match s.to_ascii_lowercase().as_str() {
+        "all" | "any" => Ok(Some(AttachmentKindFilter::All)),
+        "pdf" => Ok(Some(AttachmentKindFilter::Pdf)),
+        "spreadsheets" | "spreadsheet" => Ok(Some(AttachmentKindFilter::Spreadsheets)),
+        "images" | "image" => Ok(Some(AttachmentKindFilter::Images)),
+        "zip" | "archive" | "archives" => Ok(Some(AttachmentKindFilter::Zip)),
+        "documents" | "document" | "docs" => Ok(Some(AttachmentKindFilter::Documents)),
+        _ => Err("Invalid attachment kind filter."),
+    }
+}
+
+fn attachment_filename(obj: &serde_json::Map<String, Value>) -> Option<&str> {
+    obj.get("filename")
+        .or_else(|| obj.get("name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn attachment_mime(obj: &serde_json::Map<String, Value>) -> String {
+    obj.get("mimeType")
+        .or_else(|| obj.get("contentType"))
+        .or_else(|| obj.get("mime_type"))
+        .or_else(|| obj.get("content_type"))
+        .and_then(Value::as_str)
+        .map(|s| s.split(';').next().unwrap_or(s).trim().to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+fn attachment_extension(filename: &str) -> Option<String> {
+    let base = filename
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(filename)
+        .trim_end_matches([' ', '.']);
+    let dot = base.rfind('.')?;
+    let ext = &base[dot + 1..];
+    if ext.is_empty() || ext.len() > 16 || !ext.is_ascii() {
+        return None;
+    }
+    Some(ext.to_ascii_lowercase())
+}
+
+fn is_image_attachment(filename: Option<&str>, mime: &str) -> bool {
+    if mime.starts_with("image/") {
+        return true;
+    }
+    filename.and_then(attachment_extension).is_some_and(|ext| {
+        matches!(
+            ext.as_str(),
+            "png"
+                | "jpg"
+                | "jpeg"
+                | "gif"
+                | "webp"
+                | "bmp"
+                | "svg"
+                | "tif"
+                | "tiff"
+                | "ico"
+                | "heic"
+                | "heif"
+                | "avif"
+        )
+    })
+}
+
+pub(crate) fn is_inline_cid_or_signature_image(obj: &serde_json::Map<String, Value>) -> bool {
+    let has_content_id = obj
+        .get("contentId")
+        .or_else(|| obj.get("content_id"))
+        .or_else(|| obj.get("cid"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    let disp_raw = obj
+        .get("disposition")
+        .or_else(|| obj.get("contentDisposition"))
+        .or_else(|| obj.get("content_disposition"))
+        .and_then(Value::as_str)
+        .map(|s| s.split(';').next().unwrap_or(s).trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let is_explicit_inline = disp_raw == "inline"
+        || obj.get("inline").and_then(Value::as_bool) == Some(true)
+        || obj.get("isInline").and_then(Value::as_bool) == Some(true)
+        || obj.get("is_inline").and_then(Value::as_bool) == Some(true);
+    let is_explicit_attachment = disp_raw == "attachment";
+    let is_image = is_image_attachment(attachment_filename(obj), &attachment_mime(obj));
+    if has_content_id && (is_image || !is_explicit_attachment) {
+        return true;
+    }
+    is_explicit_inline && is_image
+}
+
+pub(crate) fn attachment_matches_kind(
+    obj: &serde_json::Map<String, Value>,
+    kind: AttachmentKindFilter,
+) -> bool {
+    if is_inline_cid_or_signature_image(obj) {
+        return false;
+    }
+    let filename = attachment_filename(obj);
+    let mime = attachment_mime(obj);
+    let ext = filename.and_then(attachment_extension);
+    let ext_ref = ext.as_deref();
+    match kind {
+        AttachmentKindFilter::All => true,
+        AttachmentKindFilter::Pdf => {
+            ext_ref == Some("pdf") || mime == "application/pdf" || mime == "application/x-pdf"
+        }
+        AttachmentKindFilter::Spreadsheets => {
+            matches!(
+                ext_ref,
+                Some("xls" | "xlsx" | "xlsm" | "xlsb" | "csv" | "tsv" | "ods" | "numbers")
+            ) || matches!(
+                mime.as_str(),
+                "text/csv"
+                    | "text/tab-separated-values"
+                    | "application/vnd.ms-excel"
+                    | "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                    | "application/vnd.ms-excel.sheet.macroenabled.12"
+                    | "application/vnd.ms-excel.sheet.binary.macroenabled.12"
+                    | "application/vnd.oasis.opendocument.spreadsheet"
+                    | "application/vnd.apple.numbers"
+            ) || mime.contains("spreadsheet")
+                || mime.contains("excel")
+        }
+        AttachmentKindFilter::Images => is_image_attachment(filename, &mime),
+        AttachmentKindFilter::Zip => {
+            matches!(
+                ext_ref,
+                Some("zip" | "7z" | "rar" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "zst")
+            ) || matches!(
+                mime.as_str(),
+                "application/zip"
+                    | "application/x-zip-compressed"
+                    | "application/x-7z-compressed"
+                    | "application/vnd.rar"
+                    | "application/x-rar-compressed"
+                    | "application/x-tar"
+                    | "application/gzip"
+                    | "application/x-gzip"
+                    | "application/x-bzip2"
+                    | "application/x-xz"
+                    | "application/zstd"
+            )
+        }
+        AttachmentKindFilter::Documents => {
+            matches!(
+                ext_ref,
+                Some(
+                    "doc"
+                        | "docx"
+                        | "docm"
+                        | "odt"
+                        | "rtf"
+                        | "txt"
+                        | "md"
+                        | "pages"
+                        | "ppt"
+                        | "pptx"
+                        | "odp"
+                        | "key"
+                        | "epub"
+                )
+            ) || matches!(
+                mime.as_str(),
+                "application/msword"
+                    | "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                    | "application/vnd.oasis.opendocument.text"
+                    | "application/rtf"
+                    | "text/rtf"
+                    | "text/plain"
+                    | "text/markdown"
+                    | "application/vnd.ms-powerpoint"
+                    | "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+                    | "application/vnd.oasis.opendocument.presentation"
+                    | "application/vnd.apple.pages"
+                    | "application/vnd.apple.keynote"
+                    | "application/epub+zip"
+            ) || mime.contains("wordprocessingml")
+                || mime.contains("presentationml")
+                || mime.contains("opendocument.text")
+                || mime.contains("opendocument.presentation")
+        }
+    }
+}
+
+pub(crate) fn attachments_slice_is_only_inline(items: &[Value]) -> bool {
+    !items.is_empty()
+        && items
+            .iter()
+            .all(|v| v.as_object().is_some_and(is_inline_cid_or_signature_image))
+}
+
+pub(crate) fn attachments_slice_matches_kind(items: &[Value], kind: AttachmentKindFilter) -> bool {
+    items.iter().any(|v| {
+        v.as_object()
+            .is_some_and(|o| attachment_matches_kind(o, kind))
+    })
+}
+
+fn non_inline_attachment_names(items: &[Value]) -> Vec<&str> {
+    let mut names = Vec::new();
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        if is_inline_cid_or_signature_image(obj) {
+            continue;
+        }
+        if let Some(name) = attachment_filename(obj) {
+            names.push(name);
+        }
+    }
+    names
+}
+
+pub(crate) fn matched_attachment_filenames_strict(
+    items: &[Value],
+    needles: &[&str],
+    full_query_folded: &str,
+) -> Vec<String> {
+    let names = non_inline_attachment_names(items);
+    if names.is_empty() || (needles.is_empty() && full_query_folded.is_empty()) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for name in &names {
+        let matches = (!full_query_folded.is_empty()
+            && literal_contains_folded(name, full_query_folded))
+            || (!needles.is_empty()
+                && needles
+                    .iter()
+                    .all(|n| !n.is_empty() && literal_contains_folded(name, n)));
+        if matches && !out.iter().any(|existing| existing == name) {
+            out.push((*name).to_owned());
+            if out.len() >= 5 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn matched_attachment_filenames(
+    items: &[Value],
+    needles: &[&str],
+    full_query_folded: &str,
+) -> Vec<String> {
+    let strict = matched_attachment_filenames_strict(items, needles, full_query_folded);
+    if !strict.is_empty() || needles.len() <= 1 {
+        return strict;
+    }
+    let mut out = Vec::new();
+    for name in non_inline_attachment_names(items) {
+        if needles
+            .iter()
+            .any(|n| !n.is_empty() && literal_contains_folded(name, n))
+            && !out.iter().any(|existing| existing == name)
+        {
+            out.push(name.to_owned());
+            if out.len() >= 5 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn truncate_attachment_preview(names: &[String], max_chars: usize) -> String {
+    let joined = names.join(", ");
+    if joined.chars().count() <= max_chars {
+        return joined;
+    }
+    let mut out = String::new();
+    for ch in joined.chars().take(max_chars.saturating_sub(1)) {
+        out.push(ch);
+    }
+    out.push('…');
+    out
 }
 
 pub fn bare_address(raw: &str) -> String {
@@ -1928,7 +2347,8 @@ pub fn read_thread(
         } else {
             ("NULL", "")
         };
-    let thread_sql = format!(
+    let thread_sql =
+        format!(
         "SELECT {select_cols}, {date_source}, {gmail_id}, {rfc_id}, {draft_pending}, {folder_role}
          FROM main.messages m {folder_join}
          WHERE m.account_id COLLATE BINARY = ?1 AND m.thread_id COLLATE BINARY = ?2
@@ -2769,7 +3189,9 @@ fn count_virtual_folder_totals(
             .prepare_cached(&snooze_sql)
             .map_err(|err| map_db_err(err, "mail_db", "Messages query failed."))?;
         snooze_stmt
-            .query_row(params![account_id, now], |row| Ok((row.get(0)?, row.get(1)?)))
+            .query_row(params![account_id, now], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
             .map_err(|err| map_db_err(err, "mail_db", "Messages query failed."))?
     } else {
         (0, 0)
@@ -3917,6 +4339,8 @@ pub(crate) fn handle_list_from_cache_with_db(
         filter_unread: Option<bool>,
         filter_to_me: Option<bool>,
         filter_attachments: Option<bool>,
+        #[serde(default, alias = "attachment_kind")]
+        attachment_kind: Option<String>,
         list_filter: Option<String>,
         exact_recipient: Option<ExactRecipientQuery>,
         exact_sender: Option<String>,
@@ -3963,6 +4387,8 @@ pub(crate) fn handle_list_from_cache_with_db(
     let filter_unread = query.filter_unread == Some(true);
     let filter_to_me = query.filter_to_me == Some(true);
     let filter_attachments = query.filter_attachments == Some(true);
+    let attachment_kind = parse_attachment_kind(query.attachment_kind.as_deref())
+        .map_err(|msg| error_envelope("invalid_list", msg))?;
     let list_filter_raw = query
         .list_filter
         .as_deref()
@@ -3999,10 +4425,13 @@ pub(crate) fn handle_list_from_cache_with_db(
     let mut is_snooze_sensitive_scope = false;
 
     let filter_key = format!(
-        "u={};tm={};att={};lf={};er={}:{};es={};ret={}",
+        "u={};tm={};att={};ak={};lf={};er={}:{};es={};ret={}",
         u8::from(filter_unread),
         u8::from(filter_to_me),
         u8::from(filter_attachments),
+        attachment_kind
+            .map(AttachmentKindFilter::as_key)
+            .unwrap_or(""),
         list_filter_raw.as_deref().unwrap_or(""),
         query
             .exact_recipient
@@ -4359,9 +4788,31 @@ pub(crate) fn handle_list_from_cache_with_db(
         };
     }
 
-    if filter_attachments {
+    if let Some(kind) = attachment_kind {
+        if cols.has_attachments_json {
+            let pk = push_param(&mut bindings, kind.as_key().to_owned().into());
+            if kind == AttachmentKindFilter::All && cols.has_has_attachments {
+                where_parts.push(format!(
+                    "((has_attachments = 1 AND morrow_not_only_inline_attachments(attachments_json) = 1) OR morrow_has_attachment_kind(attachments_json, {pk}) = 1)"
+                ));
+            } else {
+                where_parts.push(format!(
+                    "morrow_has_attachment_kind(attachments_json, {pk}) = 1"
+                ));
+            }
+        } else {
+            where_parts.push("0 = 1".to_owned());
+        }
+    } else if filter_attachments {
         if cols.has_has_attachments {
-            where_parts.push("has_attachments = 1".to_owned());
+            if cols.has_attachments_json {
+                where_parts.push(
+                    "has_attachments = 1 AND morrow_not_only_inline_attachments(attachments_json) = 1"
+                        .to_owned(),
+                );
+            } else {
+                where_parts.push("has_attachments = 1".to_owned());
+            }
         } else {
             where_parts.push("0 = 1".to_owned());
         }
@@ -4478,6 +4929,11 @@ pub(crate) fn handle_list_from_cache_with_db(
         let mut or_terms = vec![format!(
             "morrow_list_matches(subject, from_addr, snippet, {pn}) = 1"
         )];
+        if cols.has_attachments_json {
+            or_terms.push(format!(
+                "morrow_attachment_name_matches(attachments_json, {pn}) = 1"
+            ));
+        }
         if cols.has_to_json {
             if is_drafts_scope {
                 or_terms.push(format!("morrow_list_recipient_contains(to_json, {pn}) = 1"));
@@ -4524,8 +4980,10 @@ pub(crate) fn handle_list_from_cache_with_db(
         .as_ref()
         .and_then(|exact| exact.address.as_deref())
         .is_some_and(|addr| !addr.trim().is_empty());
-    let has_expensive_filter =
-        list_filter_raw.is_some() || has_exact_recipient || exact_sender_raw.is_some();
+    let has_expensive_filter = list_filter_raw.is_some()
+        || has_exact_recipient
+        || exact_sender_raw.is_some()
+        || attachment_kind.is_some();
     let (snooze_now_iso, next_snooze_until, has_any_snooze_row, snooze_probe_ok) =
         if caps.has_snooze && is_snooze_sensitive_scope {
             cached
@@ -4666,6 +5124,12 @@ pub(crate) fn handle_list_from_cache_with_db(
     } else {
         ("NULL AS labels_json", "")
     };
+    let list_filter_folded = list_filter_raw.as_deref().map(fold_nfc_lower);
+    let attach_col_select = if list_filter_folded.is_some() && cols.has_attachments_json {
+        "m.attachments_json"
+    } else {
+        "NULL AS attachments_json"
+    };
     let emails = if page_ids.is_empty() {
         Vec::new()
     } else {
@@ -4676,7 +5140,7 @@ pub(crate) fn handle_list_from_cache_with_db(
                 .collect::<Vec<_>>()
                 .join(", ");
             let batch_sql = format!(
-                "SELECT {select_cols}, {labels_select}
+                "SELECT {select_cols}, {labels_select}, {attach_col_select}
                  FROM main.messages m
                  {gmail_join}
                  WHERE m.id COLLATE BINARY IN ({placeholders})"
@@ -4700,6 +5164,19 @@ pub(crate) fn handle_list_from_cache_with_db(
                                     serde_json::from_str::<Value>(&raw_str)
                                 {
                                     item["labelIds"] = Value::Array(arr);
+                                }
+                            }
+                        }
+                        if let Some(folded) = list_filter_folded.as_deref() {
+                            if let Ok(Some(raw_att)) = row.get::<_, Option<String>>(20) {
+                                if let Ok(Value::Array(arr)) =
+                                    serde_json::from_str::<Value>(&raw_att)
+                                {
+                                    let matched =
+                                        matched_attachment_filenames(&arr, &[folded], folded);
+                                    if !matched.is_empty() {
+                                        item["matchedAttachments"] = json!(matched);
+                                    }
                                 }
                             }
                         }
@@ -4834,6 +5311,9 @@ fn handle_search_inner(
         date_from: Option<String>,
         date_through: Option<String>,
         filter_to_me: bool,
+        filter_attachments: bool,
+        #[serde(alias = "attachment_kind")]
+        attachment_kind: Option<String>,
         sort_by: Option<String>,
         sort_direction: Option<String>,
         include_draft_to: bool,
@@ -4844,6 +5324,8 @@ fn handle_search_inner(
 
     let req = SearchPayload::deserialize(payload)
         .map_err(|_| error_envelope("search_invalid", "Invalid search request."))?;
+    let attachment_kind = parse_attachment_kind(req.attachment_kind.as_deref())
+        .map_err(|msg| error_envelope("search_invalid", msg))?;
     if let Some(account_id) = req.account_id.as_deref().filter(|s| !s.is_empty()) {
         let exists: bool = db
             .prepare_cached(
@@ -4919,6 +5401,11 @@ fn handle_search_inner(
         "body_warning"
     } else {
         "'' AS body_warning"
+    };
+    let attachments_json_col = if cols.has_attachments_json {
+        "attachments_json"
+    } else {
+        "'[]' AS attachments_json"
     };
     let tx = db
         .unchecked_transaction()
@@ -5015,17 +5502,13 @@ fn handle_search_inner(
             limit,
         )?;
     }
-    if query_has_cjk(options.query, &search_terms)
-        && ids.len() < limit
-        && !ran_full_like_fallback
-    {
+    if query_has_cjk(options.query, &search_terms) && ids.len() < limit && !ran_full_like_fallback {
         let query_covered = cjk_query_fully_fts_covered(&options, &search_terms);
         let fts_cjk_ready = if query_covered {
             match *fts_cjk_substrings_ready {
                 Some(ready) => ready,
                 None => {
-                    let ready =
-                        has_fts && !has_fts_meta && has_cjk_substring_fts_coverage(&tx)?;
+                    let ready = has_fts && !has_fts_meta && has_cjk_substring_fts_coverage(&tx)?;
                     *fts_cjk_substrings_ready = Some(ready);
                     ready
                 }
@@ -5058,30 +5541,57 @@ fn handle_search_inner(
             )?;
         }
     }
+    if cols.has_attachments_json {
+        let att_ids = attachment_filename_search_ids(
+            &tx,
+            cols,
+            &options,
+            &search_terms,
+            req.filter_attachments,
+            attachment_kind,
+            limit as i64,
+        )?;
+        merge_fallback_search_ids(
+            &tx,
+            cols,
+            has_fts,
+            &dirty_set,
+            &mut ids,
+            att_ids,
+            &options,
+            &search_terms,
+            limit,
+        )?;
+    }
+    if req.filter_attachments || attachment_kind.is_some() {
+        filter_search_ids_by_attachments(
+            &tx,
+            cols,
+            &mut ids,
+            req.filter_attachments,
+            attachment_kind,
+        )?;
+    }
     if ids.is_empty() {
         return Ok(json!([]));
     }
 
-    let preview_needles: Vec<String> = if req.include_search_preview {
+    let folded_query = fold_nfc_lower(req.query.trim());
+    let match_needles: Vec<String> = {
         let mut list: Vec<String> = req
             .tokens
             .as_deref()
             .map(|toks| toks.iter().map(|t| fold_nfc_lower(t)).collect())
             .unwrap_or_else(|| inspect_terms(&req.query).tokens);
-        if list.is_empty() {
-            let trimmed = fold_nfc_lower(req.query.trim());
-            if !trimmed.is_empty() {
-                list.push(trimmed);
-            }
+        if list.is_empty() && !folded_query.is_empty() {
+            list.push(folded_query.clone());
         }
         list
-    } else {
-        Vec::new()
     };
-    let needle_refs: Vec<&str> = preview_needles.iter().map(String::as_str).collect();
+    let needle_refs: Vec<&str> = match_needles.iter().map(String::as_str).collect();
 
     let search_row_sql = format!(
-        "SELECT {select_cols}, {body_complete_col}, {body_warning_col}
+        "SELECT {select_cols}, {body_complete_col}, {body_warning_col}, {attachments_json_col}
          FROM main.messages WHERE id COLLATE BINARY = ?1"
     );
     let rows = {
@@ -5136,12 +5646,30 @@ fn handle_search_inner(
                 let mut item = map_summary_row(row)?;
                 let body_complete = row.get::<_, Option<i64>>(19)?.unwrap_or(1) != 0;
                 let body_warning = row.get::<_, Option<String>>(20)?.unwrap_or_default();
+                let raw_attachments = row.get::<_, Option<String>>(21)?.unwrap_or_default();
                 item["bodyComplete"] = json!(body_complete);
                 item["bodyWarning"] = json!(body_warning);
-                Ok(item)
+                Ok((item, raw_attachments))
             });
             match item_res {
-                Ok(mut item) => {
+                Ok((mut item, raw_attachments)) => {
+                    let matched_atts = if cols.has_attachments_json
+                        && !raw_attachments.is_empty()
+                        && raw_attachments.trim() != "[]"
+                    {
+                        serde_json::from_str::<Value>(&raw_attachments)
+                            .ok()
+                            .and_then(|v| v.as_array().cloned())
+                            .map(|arr| {
+                                matched_attachment_filenames(&arr, &needle_refs, &folded_query)
+                            })
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    if !matched_atts.is_empty() {
+                        item["matchedAttachments"] = json!(matched_atts);
+                    }
                     if idx < 100 && req.include_search_preview {
                         let fts_doc = if dirty_set.contains(id.as_str()) {
                             None
@@ -5210,6 +5738,12 @@ fn handle_search_inner(
                             {
                                 item["searchPreview"] = preview;
                             }
+                        }
+                        if item.get("searchPreview").is_none() && !matched_atts.is_empty() {
+                            item["searchPreview"] = json!({
+                                "field": "attachment",
+                                "text": truncate_attachment_preview(&matched_atts, 240),
+                            });
                         }
                     }
                     out.push(item);
@@ -5668,9 +6202,11 @@ fn merge_fallback_search_ids(
                     fts_weight_stmt
                         .as_mut()
                         .and_then(|stmt| {
-                            stmt.query_row(params![&id, term, upper], |r| r.get::<_, Option<i64>>(0))
-                                .ok()
-                                .flatten()
+                            stmt.query_row(params![&id, term, upper], |r| {
+                                r.get::<_, Option<i64>>(0)
+                            })
+                            .ok()
+                            .flatten()
                         })
                         .unwrap_or(0)
                 } else {
@@ -5851,7 +6387,7 @@ fn like_fallback_ids(
     };
 
     let mut relevance_parts = Vec::with_capacity(term_pats.len());
-    for (pat, alt_pat) in term_pats {
+    for (term_idx, (pat, alt_pat)) in term_pats.into_iter().enumerate() {
         let p_pat = push_param(&mut bindings, pat.into());
         let p_alt = alt_pat.map(|a| push_param(&mut bindings, a.into()));
         let p_alt_ref = p_alt.as_deref();
@@ -5897,6 +6433,12 @@ fn like_fallback_ids(
                 p_alt_ref,
             ));
         }
+        if cols.has_attachments_json {
+            let p_att = push_param(&mut bindings, fold_nfc_lower(terms[term_idx]).into());
+            all_branches.push(format!(
+                "morrow_attachment_name_matches(COALESCE(m.attachments_json, '[]'), {p_att}) = 1"
+            ));
+        }
         filters.push(format!("({})", all_branches.join(" OR ")));
         if options.sort.is_none() {
             relevance_parts.push(format!(
@@ -5938,6 +6480,197 @@ fn like_fallback_ids(
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(|err| map_db_err(err, "search_index", "Search fallback query failed."))?;
     Ok(rows)
+}
+
+fn push_attachment_filter_clause(
+    filters: &mut Vec<String>,
+    bindings: &mut Vec<morrow_sqlite_fts::Value>,
+    cols: SummaryColumns,
+    filter_attachments: bool,
+    attachment_kind: Option<AttachmentKindFilter>,
+    table_prefix: &str,
+) {
+    let push_param =
+        |bindings: &mut Vec<morrow_sqlite_fts::Value>, val: morrow_sqlite_fts::Value| -> String {
+            bindings.push(val);
+            format!("?{}", bindings.len())
+        };
+    if let Some(kind) = attachment_kind {
+        if cols.has_attachments_json {
+            let pk = push_param(bindings, kind.as_key().to_owned().into());
+            if kind == AttachmentKindFilter::All && cols.has_has_attachments {
+                filters.push(format!(
+                    "(({table_prefix}has_attachments = 1 AND morrow_not_only_inline_attachments({table_prefix}attachments_json) = 1) OR morrow_has_attachment_kind({table_prefix}attachments_json, {pk}) = 1)"
+                ));
+            } else {
+                filters.push(format!(
+                    "morrow_has_attachment_kind({table_prefix}attachments_json, {pk}) = 1"
+                ));
+            }
+        } else {
+            filters.push("0 = 1".to_owned());
+        }
+    } else if filter_attachments {
+        if cols.has_has_attachments {
+            if cols.has_attachments_json {
+                filters.push(format!(
+                    "{table_prefix}has_attachments = 1 AND morrow_not_only_inline_attachments({table_prefix}attachments_json) = 1"
+                ));
+            } else {
+                filters.push(format!("{table_prefix}has_attachments = 1"));
+            }
+        } else {
+            filters.push("0 = 1".to_owned());
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attachment_filename_search_ids(
+    tx: &rusqlite::Transaction<'_>,
+    cols: SummaryColumns,
+    options: &Search<'_>,
+    terms: &[&str],
+    filter_attachments: bool,
+    attachment_kind: Option<AttachmentKindFilter>,
+    limit: i64,
+) -> Result<Vec<String>, Value> {
+    if !cols.has_attachments_json {
+        return Ok(Vec::new());
+    }
+    let folded_query = fold_nfc_lower(options.query.trim());
+    let folded_terms: Vec<String> = terms.iter().map(|t| fold_nfc_lower(t)).collect();
+    if folded_terms.is_empty() && folded_query.is_empty() {
+        return Ok(Vec::new());
+    }
+    let terms_json = serde_json::to_string(&folded_terms).unwrap_or_else(|_| "[]".to_owned());
+
+    let mut bindings: Vec<morrow_sqlite_fts::Value> = Vec::new();
+    let push_param =
+        |bindings: &mut Vec<morrow_sqlite_fts::Value>, val: morrow_sqlite_fts::Value| -> String {
+            bindings.push(val);
+            format!("?{}", bindings.len())
+        };
+    let mut filters: Vec<String> = vec![
+        "m.attachments_json IS NOT NULL".to_owned(),
+        "m.attachments_json != ''".to_owned(),
+        "m.attachments_json != '[]'".to_owned(),
+    ];
+
+    if let Some(account) = options.account.filter(|v| !v.is_empty()) {
+        let p = push_param(&mut bindings, account.to_owned().into());
+        filters.push(format!("m.account_id = {p}"));
+    }
+    if let Some(folder) = options.folder.filter(|v| !v.is_empty()) {
+        let p = push_param(&mut bindings, folder.to_owned().into());
+        filters.push(format!("m.folder_path = {p}"));
+    }
+    if options.date_from.is_some() || options.date_before.is_some() {
+        filters.push("m.date_source IS NOT 'unknown'".to_owned());
+        if let Some(date_from) = options.date_from {
+            let p = push_param(&mut bindings, date_from.to_owned().into());
+            filters.push(format!("julianday(m.date_iso) >= julianday({p})"));
+        }
+        if let Some(date_before) = options.date_before {
+            let p = push_param(&mut bindings, date_before.to_owned().into());
+            filters.push(format!("julianday(m.date_iso) < julianday({p})"));
+        }
+    }
+    if options.filter_to_me {
+        filters.push(
+            "EXISTS (SELECT 1 FROM main.accounts own WHERE own.id = m.account_id AND morrow_to_me(m.to_json, own.email) = 1)"
+                .to_owned(),
+        );
+    }
+    if filter_attachments || attachment_kind.is_some() {
+        push_attachment_filter_clause(
+            &mut filters,
+            &mut bindings,
+            cols,
+            filter_attachments,
+            attachment_kind,
+            "m.",
+        );
+    }
+    let p_terms = push_param(&mut bindings, terms_json.into());
+    let p_query = push_param(&mut bindings, folded_query.into());
+    filters.push(format!(
+        "morrow_attachment_name_matches_terms(m.attachments_json, {p_terms}, {p_query}) = 1"
+    ));
+
+    let (sort_key, collation) = sort_key_sql(cols, options);
+    let direction = if options.sort.is_some() && options.ascending {
+        "ASC"
+    } else {
+        "DESC"
+    };
+    let p_limit = push_param(&mut bindings, limit.into());
+    let where_clause = filters.join(" AND ");
+    let sql = format!(
+        "SELECT m.id
+         FROM main.messages m
+         CROSS JOIN main.accounts connected ON connected.id = m.account_id
+         WHERE {where_clause}
+         ORDER BY {sort_key}{collation} {direction}, m.id COLLATE BINARY {direction}
+         LIMIT {p_limit}"
+    );
+    let mut stmt = tx
+        .prepare_cached(&sql)
+        .map_err(|err| map_db_err(err, "search_index", "Attachment filename search failed."))?;
+    let rows = stmt
+        .query_map(params_from_iter(&bindings), |row| row.get::<_, String>(0))
+        .map_err(|err| map_db_err(err, "search_index", "Attachment filename search failed."))?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|err| map_db_err(err, "search_index", "Attachment filename search failed."))?;
+    Ok(rows)
+}
+
+fn filter_search_ids_by_attachments(
+    tx: &rusqlite::Transaction<'_>,
+    cols: SummaryColumns,
+    ids: &mut Vec<String>,
+    filter_attachments: bool,
+    attachment_kind: Option<AttachmentKindFilter>,
+) -> Result<(), Value> {
+    if ids.is_empty() || (!filter_attachments && attachment_kind.is_none()) {
+        return Ok(());
+    }
+    let mut allowed: HashSet<String> = HashSet::new();
+    for chunk in ids.chunks(400) {
+        let mut bindings: Vec<morrow_sqlite_fts::Value> = Vec::with_capacity(chunk.len() + 2);
+        let mut phs = Vec::with_capacity(chunk.len());
+        for id in chunk {
+            bindings.push(id.clone().into());
+            phs.push(format!("?{}", bindings.len()));
+        }
+        let mut filters = vec![format!("id COLLATE BINARY IN ({})", phs.join(", "))];
+        push_attachment_filter_clause(
+            &mut filters,
+            &mut bindings,
+            cols,
+            filter_attachments,
+            attachment_kind,
+            "",
+        );
+        let sql = format!(
+            "SELECT id FROM main.messages WHERE {}",
+            filters.join(" AND ")
+        );
+        let mut stmt = tx
+            .prepare(&sql)
+            .map_err(|err| map_db_err(err, "search_index", "Attachment filter query failed."))?;
+        let rows = stmt
+            .query_map(params_from_iter(&bindings), |row| row.get::<_, String>(0))
+            .map_err(|err| map_db_err(err, "search_index", "Attachment filter query failed."))?;
+        for row in rows {
+            let id = row.map_err(|err| {
+                map_db_err(err, "search_index", "Attachment filter query failed.")
+            })?;
+            allowed.insert(id);
+        }
+    }
+    ids.retain(|id| allowed.contains(id));
+    Ok(())
 }
 
 fn has_missing_fts_doc(db: &Connection) -> bool {
@@ -8540,7 +9273,11 @@ mod exact_sender_tests {
                 .prepare("INSERT INTO message_fts_doc (message_id) VALUES (?1)")
                 .unwrap();
             let rows = [
-                ("m1", "Shop <Orders@Shop.Example> orders@shop.example", "Order 1"),
+                (
+                    "m1",
+                    "Shop <Orders@Shop.Example> orders@shop.example",
+                    "Order 1",
+                ),
                 ("m2", "orders@shop.example", "Order 2"),
                 ("m3", "Shop Support ORDERS@shop.example", "Legacy"),
                 ("m4", "Bob <bob@other.example>", "orders@shop.example"),
@@ -8551,10 +9288,14 @@ mod exact_sender_tests {
             for (id, sender, subj) in rows {
                 doc_ins.execute([id]).unwrap();
                 for tok in inspect_terms(sender).tokens {
-                    fts_ins.execute(rusqlite::params![tok, id, "sender"]).unwrap();
+                    fts_ins
+                        .execute(rusqlite::params![tok, id, "sender"])
+                        .unwrap();
                 }
                 for tok in inspect_terms(subj).tokens {
-                    fts_ins.execute(rusqlite::params![tok, id, "subject"]).unwrap();
+                    fts_ins
+                        .execute(rusqlite::params![tok, id, "subject"])
+                        .unwrap();
                 }
             }
         }
@@ -8614,7 +9355,11 @@ mod exact_sender_tests {
                 }),
             )
             .unwrap();
-            assert_eq!(ids_from(&inbox), vec!["m3", "m2", "m1"], "with_fts={with_fts}");
+            assert_eq!(
+                ids_from(&inbox),
+                vec!["m3", "m2", "m1"],
+                "with_fts={with_fts}"
+            );
             assert_eq!(inbox["total"], 3, "with_fts={with_fts}");
 
             // Archive folder scope isolates m6.
@@ -8644,7 +9389,11 @@ mod exact_sender_tests {
                 }),
             )
             .unwrap();
-            assert_eq!(ids_from(&all_inbox), vec!["m7", "m3", "m2", "m1"], "with_fts={with_fts}");
+            assert_eq!(
+                ids_from(&all_inbox),
+                vec!["m7", "m3", "m2", "m1"],
+                "with_fts={with_fts}"
+            );
 
             // Non-email string returns 0 rows.
             let empty = handle_list_from_cache_with_db(
@@ -8663,7 +9412,10 @@ mod exact_sender_tests {
                 .conn
                 .query_row("PRAGMA data_version", [], |r| r.get(0))
                 .unwrap();
-            assert_eq!(before_dv, after_dv, "exactSender must perform zero DB writes");
+            assert_eq!(
+                before_dv, after_dv,
+                "exactSender must perform zero DB writes"
+            );
         }
     }
 }
