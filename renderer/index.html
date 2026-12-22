@@ -216,6 +216,7 @@
               <button type="button" id="list-has-files" class="chip" aria-pressed="false" aria-controls="message-list" hidden>Has files</button>
               <p class="sr" id="list-filter-help">Matches a case-insensitive literal phrase in sender, subject, and preview text across all downloaded messages in the selected folder or view, including Local Folders, before paging. In a local folder with zero matches, choose Search all Local Folders for this text to include saved plain-text bodies. Choose Back to filtered folder or clear the toolbar search to restore the folder filter. In an account’s Drafts folder, it also matches any saved To name or address, even when Recipient is hidden. Search and Outbox filter only their returned or loaded rows. Does not search the server or download older mail; Settings → Mail &amp; Sync controls sync history.</p>
             </div>
+            <button type="button" id="folder-sort-indicator" class="chip folder-sort-indicator" hidden></button>
             <div id="mail-view-control" class="mail-view-control">
               <button type="button" class="ghost icon-label" id="mail-view-open" aria-label="View" aria-haspopup="menu" aria-expanded="false" aria-controls="mail-view-menu" title="Reading layout: Right preview">
                 <svg class="ico ico-layout" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"></rect><path class="ico-p ico-divider" d="M12 3v18"></path></svg>
@@ -227,6 +228,9 @@
                 <button type="button" role="menuitemradio" aria-checked="false" tabindex="-1" data-mail-view="window">Separate window</button>
                 <div class="mail-view-separator" role="separator"></div>
                 <button type="button" role="menuitemcheckbox" aria-checked="false" tabindex="-1" id="mail-view-date-separators" data-mail-date-separators="toggle">Show date separators</button>
+                <div class="mail-view-separator" role="separator" id="mail-view-folder-sort-separator" hidden></div>
+                <button type="button" role="menuitem" tabindex="-1" id="mail-view-remember-folder-sort" data-mail-folder-sort="remember" hidden>Remember sort for this folder</button>
+                <button type="button" role="menuitem" tabindex="-1" id="mail-view-clear-folder-sort" data-mail-folder-sort="clear" hidden>Use general sort</button>
               </div>
               <p id="mail-view-help" class="sr">Separate window: single-click to select, double-click or press Enter to open. Delete and Backspace review the selected messages for Trash. The main reader Delete button uses the same selection. Outbox keeps a bottom preview. Small windows stack previews below the list.</p>
             </div>
