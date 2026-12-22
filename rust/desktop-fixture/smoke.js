@@ -176,6 +176,7 @@ const otherProvider = document.querySelector("#connect-imap");
 otherProvider.querySelector("summary").click();
 const profile = document.querySelector("#profile");
 assert(connect.open && otherProvider.open && visible(profile), "Other email provider controls did not open");
+await wait(() => profile.options.length > 0, "IMAP/SMTP preset choices did not render");
 assert(JSON.stringify(Array.from(profile.options, option => [option.value, option.textContent])) ===
   JSON.stringify([...expectedPresets, ["custom", "Custom IMAP / SMTP"]]), "Rendered preset choices differ from Electron");
 
