@@ -451,6 +451,87 @@ async function run() {
     assert.equal(bcRefresh.classList.contains("is-fetching"), false, "Failed From refresh must reset spinner");
     assert.equal(bcRefresh.getAttribute("aria-busy"), "false");
 
+    // 5b. Brain Compose refresh() finally/syncAccounts guard:
+    //     (a) failed refresh + account change + invalid unsaved form must not throw unhandled or overwrite primary error;
+    //     (b) succeeded refresh + finally syncAccounts() failure must surface the error without unhandled rejection;
+    //     (c) missing target account + invalid unsaved form must not throw unhandled and must disable account fields.
+    {
+      const bcStatus = doc.getElementById("brain-compose-status");
+      const bcFrom = doc.getElementById("brain-compose-from");
+      const bcAliases = doc.getElementById("brain-compose-aliases");
+      const unhandled = [];
+      const onUnhandled = (reason) => unhandled.push(reason);
+      process.on("unhandledRejection", onUnhandled);
+      try {
+        // (a) Refresh fails while accounts changed and unsaved preferredFromAddress is invalid
+        let bcAccounts = [{ id: "a", email: "a@fixture.invalid", senderName: "A" }];
+        let rejectRefresh2;
+        f.window.__bcApi.accounts = () => bcAccounts;
+        f.window.__bcApi.call = (ch) => {
+          if (ch === "mail:getComposeContext") return new Promise((_, rej) => { rejectRefresh2 = rej; });
+          return Promise.resolve({});
+        };
+        bcFrom.value = "not-an-email";
+        bcRefresh.click();
+        await tick();
+        bcAccounts = [
+          { id: "a", email: "a@fixture.invalid", senderName: "A" },
+          { id: "b", email: "b@fixture.invalid", senderName: "B" },
+        ];
+        rejectRefresh2(new Error("Provider unavailable"));
+        await tick();
+        assert.equal(unhandled.length, 0, "refresh() finally syncAccounts() must not throw unhandled rejection on failed refresh");
+        assert.equal(bcStatus.textContent, "Provider unavailable", "finally syncAccounts() error must not overwrite original refresh error");
+        assert.equal(bcStatus.classList.contains("error"), true);
+        assert.equal(bcRefresh.classList.contains("is-fetching"), false);
+        assert.equal(bcRefresh.getAttribute("aria-busy"), "false");
+        assert.equal(bcRefresh.disabled, false);
+
+        // (b) Refresh succeeds, but accounts changed and aliases became invalid before finally syncAccounts()
+        bcFrom.value = "";
+        bcAliases.value = "";
+        let resolveRefresh3;
+        f.window.__bcApi.call = (ch) => {
+          if (ch === "mail:getComposeContext") return new Promise((res) => { resolveRefresh3 = res; });
+          return Promise.resolve({});
+        };
+        bcRefresh.click();
+        await tick();
+        bcAliases.value = "alias@fixture.invalid = one = two";
+        bcAccounts = [
+          { id: "a", email: "a@fixture.invalid", senderName: "A-updated" },
+          { id: "b", email: "b@fixture.invalid", senderName: "B" },
+        ];
+        resolveRefresh3({ sendAs: [] });
+        await tick();
+        assert.equal(unhandled.length, 0, "refresh() finally syncAccounts() must not throw unhandled rejection on succeeded refresh");
+        assert.match(bcStatus.textContent, /Use one alias = CC domain per line\./, "finally syncAccounts() error must be surfaced when try succeeded");
+        assert.equal(bcStatus.classList.contains("error"), true);
+        assert.equal(bcRefresh.classList.contains("is-fetching"), false);
+        assert.equal(bcRefresh.getAttribute("aria-busy"), "false");
+        assert.equal(bcRefresh.disabled, false);
+
+        // (c) Missing target account (!target early return) when unsaved settings fail normalization
+        bcAliases.value = "";
+        bcFrom.value = "not-an-email";
+        f.window.__bcApi.call = (ch) => {
+          if (ch === "mail:getComposeContext") return Promise.reject(new Error("Seed invalid preferredFrom"));
+          return Promise.resolve({});
+        };
+        bcRefresh.click();
+        await tick();
+        bcAccounts = [];
+        bcRefresh.click();
+        await tick();
+        assert.equal(unhandled.length, 0, "refresh() !target syncAccounts() must not throw unhandled rejection");
+        assert.equal(bcStatus.classList.contains("error"), true);
+        assert.equal(bcRefresh.disabled, true, "refresh button must be disabled after last account disappears");
+        assert.equal(bcFrom.disabled, true, "account fields must be disabled after last account disappears");
+      } finally {
+        process.off("unhandledRejection", onUnhandled);
+      }
+    }
+
     // 6. Slice 2+3 offline checks: scrolled page-busy pinning, fold-panel loading, stage-busy, sameMessage 0-replay,
     //    Agent fadePane, Calendar detail menuIn + grid swapContent, and folder-twist DOM reuse.
     f.setReducedMotion(false);
