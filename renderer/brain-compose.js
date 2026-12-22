@@ -18,7 +18,7 @@
   function lock(value) {
     busy = value;
     for (const node of get("brain-compose-form").querySelectorAll("input, textarea, select, button")) {
-      node.disabled = value || (!!node.dataset.senderReset && !Object.hasOwn(settings?.accounts[accountId]?.senderNames || {}, node.dataset.senderReset));
+      node.disabled = value || (!!node.dataset.senderReset && !Object.hasOwn(settings?.accounts?.[accountId]?.senderNames || {}, node.dataset.senderReset));
     }
     const noAccount = !accountId;
     for (const id of ["brain-compose-aliases", "brain-compose-from", "brain-compose-default-domain", "brain-compose-refresh", "brain-compose-skip-reply-signatures"]) get(id).disabled = value || noAccount;
@@ -209,8 +209,12 @@
   async function refresh() {
     if (!ready || busy || !accountId) return;
     const target = api.accounts().find(row => row.id === accountId);
-    if (!target) { syncAccounts(); return; }
+    if (!target) {
+      try { syncAccounts(); } catch (error) { status(error.message, true); lock(false); }
+      return;
+    }
     lock(true); setRefreshBusy(true); status("Checking From addresses…");
+    let failed = false;
     try {
       keepAccount();
       const result = await api.call("mail:getComposeContext", { accountId, refresh: true });
@@ -219,8 +223,14 @@
       refreshed.set(accountId, { key: providerKey(current), rows: result.sendAs });
       paintIdentities();
       status(result.warning || "From addresses refreshed. Morrow name overrides and manually configured aliases were kept.");
-    } catch (error) { status(error.message, true); }
-    finally { setRefreshBusy(false); lock(false); syncAccounts(); }
+    } catch (error) {
+      failed = true;
+      status(error.message, true);
+    } finally {
+      setRefreshBusy(false);
+      try { syncAccounts(); } catch (error) { if (!failed) status(error.message, true); }
+      lock(false);
+    }
   }
   function wire() {
     get("brain-compose-form").addEventListener("submit", save);
