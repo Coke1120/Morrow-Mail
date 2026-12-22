@@ -7,6 +7,12 @@
   else root.morrowChangelog = api;
 })(typeof window === "object" ? window : globalThis, function () {
   const NOTES = {
+    "2.3.17": [
+      "Open emails faster with cache-first foreground loading, deferred reply-header backfill, and post-INBOX first-screen micro-warmup.",
+      "Upgrade mail browsing and search with Unread folders sidebar mode, optional chronological date separators, per-folder remembered sort overrides, attachment filename search with match badges and Has files type filter chips, and mail list empty-state recovery actions.",
+      "Preview .ics calendar attachments in a bounded card with Add event prefill and overlap checks, navigate and double-click zoom images in Fit mode, and enjoy improved dark/light contrast, unread/read hierarchy, keyboard focus restoration, AI setup dark theme, and PDF preview feedback.",
+      "Harden security and reliability across macOS and Windows native IPC and window lifecycle guards, target-bound secret tombstones and Windows AV/SQLite journal retries, OAuth/IMAP/SMTP error classification and reconnect cleanup, compose blob ownership, mbox archive symlink checks, and Calendar, Agent, and Rules edge cases.",
+    ],
     "2.3.16": [
       "Redesign the Agent workspace with a streamlined shell, Inbox Triage view, unified Review & Activity cards, Ask & Skills guidance, and a 3-step Bot Access Quick Connect flow with structured receipt cards.",
       "Preserve CJK and non-ASCII attachment filenames cleanly by restricting locked extensions to ASCII tokens, and prevent deleted drafts from resurrecting across concurrent windows by returning an explicit draft conflict.",
