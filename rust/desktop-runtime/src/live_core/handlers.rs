@@ -8968,6 +8968,55 @@ fn mark_imap_idle_needs_auth_and_broadcast<E: PlatformEffects>(
     }
 }
 
+enum IdleBlockingOutcome<T> {
+    Completed(T),
+    Cancelled,
+    Panicked,
+}
+
+async fn run_idle_blocking_cancellable<T, F>(
+    task_cancel: &morrow_mail_engine::transport::ImapIdleCancelHandle,
+    idle_cancel: &morrow_mail_engine::transport::ImapIdleCancelHandle,
+    work: F,
+) -> IdleBlockingOutcome<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    if task_cancel.is_cancelled() || idle_cancel.is_cancelled() {
+        return IdleBlockingOutcome::Cancelled;
+    }
+    let join = tokio::task::spawn_blocking(work);
+    tokio::select! {
+        biased;
+        _ = task_cancel.cancelled() => IdleBlockingOutcome::Cancelled,
+        _ = idle_cancel.cancelled() => IdleBlockingOutcome::Cancelled,
+        res = join => match res {
+            Ok(val) => IdleBlockingOutcome::Completed(val),
+            Err(_) => IdleBlockingOutcome::Panicked,
+        },
+    }
+}
+
+async fn mark_imap_idle_needs_auth_and_broadcast_async<E: PlatformEffects>(
+    core: &LiveCore<E>,
+    account_id: &str,
+    idle_gen: u64,
+    persist_auth_error: Option<String>,
+) {
+    let bg_core = core.clone_without_scheduler();
+    let bg_account_id = account_id.to_owned();
+    let _ = tokio::task::spawn_blocking(move || {
+        mark_imap_idle_needs_auth_and_broadcast(
+            &bg_core,
+            &bg_account_id,
+            idle_gen,
+            persist_auth_error.as_deref(),
+        );
+    })
+    .await;
+}
+
 async fn run_account_idle_task<E: PlatformEffects>(
     core: LiveCore<E>,
     account_id: String,
@@ -9028,22 +9077,40 @@ async fn run_account_idle_task_with_retry_delay_ms<E: PlatformEffects>(
                 }
             }
             Next::Connect => {
-                let mut host = CoreSpokeHost::new(&core, WindowKey::Main);
-                let target = match prepare_imap_idle_target(&mut host, &account_id, None) {
-                    Ok(target) => target,
-                    Err((code, msg)) => {
+                let prep_core = core.clone_without_scheduler();
+                let prep_account_id = account_id.clone();
+                let target = match run_idle_blocking_cancellable(
+                    &task_cancel,
+                    &core.idle_cancel,
+                    move || {
+                        let mut host = CoreSpokeHost::new(&prep_core, WindowKey::Main);
+                        prepare_imap_idle_target(&mut host, &prep_account_id, None)
+                    },
+                )
+                .await
+                {
+                    IdleBlockingOutcome::Cancelled => break,
+                    IdleBlockingOutcome::Panicked => {
+                        failures = failures.saturating_add(1);
+                        let backoff = morrow_mail_engine::idle::transient_backoff_ms(failures);
+                        pause_until_ms = now_epoch_ms().saturating_add(backoff);
+                        continue;
+                    }
+                    IdleBlockingOutcome::Completed(Ok(target)) => target,
+                    IdleBlockingOutcome::Completed(Err((code, msg))) => {
                         if is_auth_sync_error(&code) {
                             let err_msg = if msg.trim().is_empty() {
-                                "Sign in again to reconnect this mailbox."
+                                "Sign in again to reconnect this mailbox.".to_owned()
                             } else {
-                                msg.trim()
+                                msg.trim().to_owned()
                             };
-                            mark_imap_idle_needs_auth_and_broadcast(
+                            mark_imap_idle_needs_auth_and_broadcast_async(
                                 &core,
                                 &account_id,
                                 idle_gen,
                                 Some(err_msg),
-                            );
+                            )
+                            .await;
                             break;
                         }
                         if matches!(code.as_str(), "not_found" | "ineligible") {
@@ -9093,13 +9160,29 @@ async fn run_account_idle_task_with_retry_delay_ms<E: PlatformEffects>(
                     }
                     ImapIdleStopReason::AuthFailed(auth_msg) => {
                         let retry_target = if target.is_oauth2 && !oauth_auth_retried {
-                            let mut retry_host = CoreSpokeHost::new(&core, WindowKey::Main);
-                            prepare_imap_idle_target(
-                                &mut retry_host,
-                                &account_id,
-                                target.used_oauth_token.as_deref(),
+                            let retry_core = core.clone_without_scheduler();
+                            let retry_account_id = account_id.clone();
+                            let failed_token = target.used_oauth_token.clone();
+                            match run_idle_blocking_cancellable(
+                                &task_cancel,
+                                &core.idle_cancel,
+                                move || {
+                                    let mut retry_host =
+                                        CoreSpokeHost::new(&retry_core, WindowKey::Main);
+                                    prepare_imap_idle_target(
+                                        &mut retry_host,
+                                        &retry_account_id,
+                                        failed_token.as_deref(),
+                                    )
+                                    .ok()
+                                },
                             )
-                            .ok()
+                            .await
+                            {
+                                IdleBlockingOutcome::Cancelled => break,
+                                IdleBlockingOutcome::Panicked => None,
+                                IdleBlockingOutcome::Completed(opt) => opt,
+                            }
                         } else {
                             None
                         };
@@ -9109,21 +9192,22 @@ async fn run_account_idle_task_with_retry_delay_ms<E: PlatformEffects>(
                             pause_until_ms = now_epoch_ms().saturating_add(auth_retry_delay_ms);
                         } else {
                             let err_msg = if target.is_oauth2 {
-                                "Sign in again to reconnect this mailbox."
+                                "Sign in again to reconnect this mailbox.".to_owned()
                             } else {
                                 let trimmed = auth_msg.trim();
                                 if trimmed.is_empty() {
-                                    "IMAP authentication rejected."
+                                    "IMAP authentication rejected.".to_owned()
                                 } else {
-                                    trimmed
+                                    trimmed.to_owned()
                                 }
                             };
-                            mark_imap_idle_needs_auth_and_broadcast(
+                            mark_imap_idle_needs_auth_and_broadcast_async(
                                 &core,
                                 &account_id,
                                 idle_gen,
                                 Some(err_msg),
-                            );
+                            )
+                            .await;
                             break;
                         }
                     }
@@ -9209,7 +9293,20 @@ pub(crate) fn imap_idle_loop<E: PlatformEffects>(core: LiveCore<E>) {
                 HashSet::new()
             } else {
                 let now = now_epoch_ms();
-                let accounts = read_syncable_accounts_and_folders(&core);
+                let poll_core = core.clone_without_scheduler();
+                let poll_task_cancel =
+                    morrow_mail_engine::transport::ImapIdleCancelHandle::default();
+                let accounts = match run_idle_blocking_cancellable(
+                    &poll_task_cancel,
+                    &core.idle_cancel,
+                    move || read_syncable_accounts_and_folders(&poll_core),
+                )
+                .await
+                {
+                    IdleBlockingOutcome::Completed(accounts) => accounts,
+                    IdleBlockingOutcome::Cancelled => continue,
+                    IdleBlockingOutcome::Panicked => Vec::new(),
+                };
                 core.with_state(|state| {
                     accounts
                         .into_iter()
@@ -19270,5 +19367,92 @@ mod bg_body_2_tests {
         stop_imap.store(true, Ordering::SeqCst);
         srv_thread.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w11_idle_blocking_helper_allows_nested_runtime_block_on_and_catches_panic() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let task_cancel = morrow_mail_engine::transport::ImapIdleCancelHandle::default();
+        let idle_cancel = morrow_mail_engine::transport::ImapIdleCancelHandle::default();
+
+        let nested_res = rt.block_on(run_idle_blocking_cancellable(
+            &task_cancel,
+            &idle_cancel,
+            || {
+                let inner = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("nested current_thread runtime must build on blocking thread");
+                inner.block_on(async { 42u32 })
+            },
+        ));
+        assert!(
+            matches!(nested_res, IdleBlockingOutcome::Completed(42)),
+            "offloaded work must run nested Runtime::block_on without panicking"
+        );
+
+        let panic_res: IdleBlockingOutcome<()> = rt.block_on(run_idle_blocking_cancellable(
+            &task_cancel,
+            &idle_cancel,
+            || panic!("simulated blocking failure"),
+        ));
+        assert!(
+            matches!(panic_res, IdleBlockingOutcome::Panicked),
+            "panic inside blocking thread must map to IdleBlockingOutcome::Panicked"
+        );
+    }
+
+    #[test]
+    fn w11_idle_blocking_helper_cancels_promptly_on_task_cancel_and_idle_cancel() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        for use_idle_cancel in [false, true] {
+            let task_cancel = morrow_mail_engine::transport::ImapIdleCancelHandle::default();
+            let idle_cancel = morrow_mail_engine::transport::ImapIdleCancelHandle::default();
+            let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+
+            let trigger_handle = if use_idle_cancel {
+                idle_cancel.clone()
+            } else {
+                task_cancel.clone()
+            };
+            let cancel_thread = std::thread::spawn(move || {
+                started_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("blocking task must start");
+                trigger_handle.cancel();
+            });
+
+            let started = std::time::Instant::now();
+            let outcome = rt.block_on(run_idle_blocking_cancellable(
+                &task_cancel,
+                &idle_cancel,
+                move || {
+                    let _ = started_tx.send(());
+                    let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                    99u32
+                },
+            ));
+            let elapsed = started.elapsed();
+
+            let _ = release_tx.send(());
+            cancel_thread.join().unwrap();
+
+            assert!(
+                matches!(outcome, IdleBlockingOutcome::Cancelled),
+                "expected Cancelled when use_idle_cancel={use_idle_cancel}"
+            );
+            assert!(
+                elapsed < Duration::from_secs(2),
+                "cancellation must interrupt waiting promptly (elapsed={elapsed:?}, use_idle_cancel={use_idle_cancel})"
+            );
+        }
     }
 }
