@@ -197,7 +197,7 @@ for (const response of ['accepted', 'completed']) {
     test('delayed bulk ' + response + ' keeps reader ownership after ' + restore + ' Undo', {timeout:5000}, async () => {
       const ui = fixture();
       ui.run(`clearUndo(); state.view = 'mail';
-        globalThis.messages = Array.from({length:5}, (_unused,index) => ({id:'m'+index,accountId:'alpha',subject:'Mail '+index}));
+        globalThis.messages = Array.from({length:101}, (_unused,index) => ({id:'m'+index,accountId:'alpha',subject:'Mail '+index}));
         state.emails = messages.slice(); state.email = messages[0]; state.thread = [messages[0]];
         state.selectedIds = messages.map(row => row.id);
         globalThis.settlements = messages.map(row => ({id:row.id,kind:'remove',actionId:'action-'+row.id,generation:1,status:'completed',opId:'op-'+row.id}));
@@ -211,7 +211,7 @@ for (const response of ['accepted', 'completed']) {
           calls.push({channel,payload});
           if (channel === 'mail:archiveBatch') {
             const outcomes = settlements.filter(row => payload.items.some(item => item.emailId === row.id));
-            if (payload.items.some(item => item.emailId === 'm4')) {
+            if (payload.items.some(item => item.emailId === 'm100')) {
               notifyLastBatch();
               await new Promise(resolve => { globalThis.releaseBulk = resolve; });
             }
@@ -221,10 +221,10 @@ for (const response of ['accepted', 'completed']) {
         };
         queueBulkRemoval('Archive', [{channel:'mail:archiveBatch',params:{items:messages.map(row => ({emailId:row.id}))}}], messages, 'archive');`);
       await ui.run('lastBatchStarted');
-      assert.deepEqual(ui.json("calls.filter(row => row.channel === 'mail:archiveBatch').map(row => row.payload.items.length)"), [4,1]);
+      assert.deepEqual(ui.json("calls.filter(row => row.channel === 'mail:archiveBatch').map(row => row.payload.items.length)"), [100,1]);
       const epoch = ui.run('undoEpoch');
       ui.run('applyActionSettlement({outcomes:settlements,opIds:settlements.map(row => row.opId)})');
-      assert.equal(ui.run('undoOpIds.length'), 5);
+      assert.equal(ui.run('undoOpIds.length'), 101);
       if (restore !== 'none') await ui.run(restore === 'subset' ? "undoRemoval(['op-m0'])" : 'undoRemoval()');
       if (restore === 'all' || restore === 'replacement') {
         assert.notEqual(ui.run('undoEpoch'), epoch);
@@ -246,7 +246,7 @@ for (const response of ['accepted', 'completed']) {
         assert.equal(ui.run("$('status').textContent"), ui.run('receipt'));
       }
       assert.equal(ui.run('refreshes'), 1, 'completed changes still reconcile the current list');
-      assert.equal(ui.run('undoOpIds && undoOpIds.length'), restore === 'none' ? 5 : restore === 'subset' ? 4 : restore === 'replacement' ? 1 : null);
+      assert.equal(ui.run('undoOpIds && undoOpIds.length'), restore === 'none' ? 101 : restore === 'subset' ? 100 : restore === 'replacement' ? 1 : null);
       if (restore === 'replacement') assert.deepEqual(ui.json('undoOpIds'), ['op-new']);
       assert.equal(ui.run('optimisticRemovals.size'), 0);
     });

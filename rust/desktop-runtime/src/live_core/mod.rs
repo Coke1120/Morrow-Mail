@@ -994,9 +994,11 @@ impl QueryInterrupts {
 }
 
 const SLOW_READONLY_SLOTS: usize = 2;
+pub(crate) const SLOW_DB_POOL_IDLE_TTL_MS: u64 = 60_000;
 
 pub(crate) struct SlowDbPool {
     slots: [Mutex<db::DbCache>; SLOW_READONLY_SLOTS],
+    last_used_ms: [AtomicU64; SLOW_READONLY_SLOTS],
     rr: AtomicUsize,
 }
 
@@ -1009,42 +1011,96 @@ impl SlowDbPool {
                     db::SLOW_READONLY_CACHE_SIZE_KIB,
                 ))
             }),
+            last_used_ms: std::array::from_fn(|_| AtomicU64::new(0)),
             rr: AtomicUsize::new(0),
         }
     }
 
-    fn lock_slot(&self) -> MutexGuard<'_, db::DbCache> {
-        for slot in &self.slots {
+    fn lock_slot(&self) -> (MutexGuard<'_, db::DbCache>, &AtomicU64) {
+        let now_ms = now_epoch_ms();
+        for (idx, slot) in self.slots.iter().enumerate() {
             match slot.try_lock() {
-                Ok(guard) => return guard,
-                Err(TryLockError::Poisoned(poisoned)) => return poisoned.into_inner(),
+                Ok(guard) => {
+                    self.last_used_ms[idx].store(now_ms, Ordering::Release);
+                    return (guard, &self.last_used_ms[idx]);
+                }
+                Err(TryLockError::Poisoned(poisoned)) => {
+                    self.last_used_ms[idx].store(now_ms, Ordering::Release);
+                    return (poisoned.into_inner(), &self.last_used_ms[idx]);
+                }
                 Err(TryLockError::WouldBlock) => {}
             }
         }
         let idx = self.rr.fetch_add(1, Ordering::Relaxed) % SLOW_READONLY_SLOTS;
-        match self.slots[idx].lock() {
+        let guard = match self.slots[idx].lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
-        }
+        };
+        self.last_used_ms[idx].store(now_epoch_ms(), Ordering::Release);
+        (guard, &self.last_used_ms[idx])
     }
 
-    fn try_close_idle(&self) {
-        for slot in &self.slots {
+    pub(crate) fn try_close_idle(&self) {
+        for (idx, slot) in self.slots.iter().enumerate() {
             match slot.try_lock() {
-                Ok(mut guard) => guard.close_all(),
-                Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner().close_all(),
+                Ok(mut guard) => {
+                    guard.close_all();
+                    self.last_used_ms[idx].store(0, Ordering::Release);
+                }
+                Err(TryLockError::Poisoned(poisoned)) => {
+                    poisoned.into_inner().close_all();
+                    self.last_used_ms[idx].store(0, Ordering::Release);
+                }
                 Err(TryLockError::WouldBlock) => {}
             }
         }
     }
 
+    pub(crate) fn try_close_idle_older_than_at(&self, now_ms: u64, max_idle_ms: u64) -> usize {
+        let mut closed = 0usize;
+        for (idx, slot) in self.slots.iter().enumerate() {
+            let last_used = self.last_used_ms[idx].load(Ordering::Acquire);
+            if last_used == 0 || now_ms.saturating_sub(last_used) < max_idle_ms {
+                continue;
+            }
+            match slot.try_lock() {
+                Ok(mut guard) => {
+                    let recheck = self.last_used_ms[idx].load(Ordering::Acquire);
+                    if recheck != 0 && now_ms.saturating_sub(recheck) >= max_idle_ms {
+                        guard.close_all();
+                        self.last_used_ms[idx].store(0, Ordering::Release);
+                        closed += 1;
+                    }
+                }
+                Err(TryLockError::Poisoned(poisoned)) => {
+                    poisoned.into_inner().close_all();
+                    self.last_used_ms[idx].store(0, Ordering::Release);
+                    closed += 1;
+                }
+                Err(TryLockError::WouldBlock) => {}
+            }
+        }
+        closed
+    }
+
+    pub(crate) fn next_idle_reclaim_at(&self, max_idle_ms: u64) -> Option<u64> {
+        self.last_used_ms
+            .iter()
+            .filter_map(|stamp| {
+                let last_used = stamp.load(Ordering::Acquire);
+                (last_used > 0).then(|| last_used.saturating_add(max_idle_ms))
+            })
+            .min()
+    }
+
     fn close_all_blocking(&self) {
-        for slot in &self.slots {
+        for (idx, slot) in self.slots.iter().enumerate() {
             let mut guard = match slot.lock() {
                 Ok(guard) => guard,
                 Err(poisoned) => poisoned.into_inner(),
             };
             guard.close_all();
+            self.last_used_ms[idx].store(0, Ordering::Release);
         }
     }
 
@@ -1064,12 +1120,23 @@ struct SlotEpochGuard<'a> {
     cache: MutexGuard<'a, db::DbCache>,
     epoch_counter: &'a AtomicU64,
     entry_epoch: u64,
+    last_used_ms: Option<&'a AtomicU64>,
+    mail_cached: Option<bool>,
 }
 
 impl Drop for SlotEpochGuard<'_> {
     fn drop(&mut self) {
         if self.epoch_counter.load(Ordering::SeqCst) != self.entry_epoch {
             self.cache.close_all();
+            if let Some(stamp) = self.last_used_ms {
+                stamp.store(0, Ordering::Release);
+            }
+        } else if let Some(stamp) = self.last_used_ms {
+            match self.mail_cached {
+                Some(true) => stamp.store(now_epoch_ms(), Ordering::Release),
+                Some(false) => stamp.store(0, Ordering::Release),
+                None => {}
+            }
         }
     }
 }
@@ -1580,6 +1647,10 @@ impl<E: PlatformEffects> LiveCore<E> {
         }
     }
 
+    pub(crate) fn has_foreground_mail_activity(&self) -> bool {
+        self.foreground_mail_activity.load(Ordering::SeqCst) > 0
+    }
+
     pub(crate) fn reconcile_update_gate(&self) -> bool {
         let (closed, reopened, snap) = self.with_state(|state| {
             let reopened = state.updater.reconcile_cancelled_quit();
@@ -1799,16 +1870,20 @@ impl<E: PlatformEffects> LiveCore<E> {
             cache,
             epoch_counter: &self.db_cache_epoch,
             entry_epoch,
+            last_used_ms: None,
+            mail_cached: None,
         }
     }
 
     fn lock_slow_cache(&self) -> SlotEpochGuard<'_> {
         let entry_epoch = self.db_cache_epoch.load(Ordering::SeqCst);
-        let cache = self.slow_db_pool.lock_slot();
+        let (cache, last_used_ms) = self.slow_db_pool.lock_slot();
         SlotEpochGuard {
             cache,
             epoch_counter: &self.db_cache_epoch,
             entry_epoch,
+            last_used_ms: Some(last_used_ms),
+            mail_cached: None,
         }
     }
 
@@ -1839,13 +1914,21 @@ impl<E: PlatformEffects> LiveCore<E> {
         let open_file = |dir: &Path, name: &str| {
             self.with_effects(|effects| effects.open_regular_profile_file(dir, name))
         };
-        guard.cache.with_mail_db_shared_at_epoch(
+        let mut opened_mail = false;
+        let res = guard.cache.with_mail_db_shared_at_epoch(
             &open_file,
             &self.active_spokes,
             &self.directory,
             current_epoch,
-            f,
-        )
+            |cached| {
+                opened_mail = true;
+                f(cached)
+            },
+        );
+        if opened_mail {
+            guard.mail_cached = Some(true);
+        }
+        res
     }
 
     pub(crate) fn begin_cancellable_query(&self, lane: QueryLane) -> u64 {
@@ -1875,12 +1958,14 @@ impl<E: PlatformEffects> LiveCore<E> {
         let open_file = |dir: &Path, name: &str| {
             self.with_effects(|effects| effects.open_regular_profile_file(dir, name))
         };
-        guard.cache.with_mail_db_shared_at_epoch(
+        let mut opened_mail = false;
+        let res = guard.cache.with_mail_db_shared_at_epoch(
             &open_file,
             &self.active_spokes,
             &self.directory,
             current_epoch,
             |cached| {
+                opened_mail = true;
                 if self.query_interrupts.is_stale(lane, gen) {
                     return Ok(on_interrupt());
                 }
@@ -1910,7 +1995,11 @@ impl<E: PlatformEffects> LiveCore<E> {
                     other => other,
                 }
             },
-        )
+        );
+        if opened_mail {
+            guard.mail_cached = Some(true);
+        }
+        res
     }
 
     pub(crate) fn with_recipient_index<R>(
@@ -1951,13 +2040,19 @@ impl<E: PlatformEffects> LiveCore<E> {
         let open_file = |dir: &Path, name: &str| {
             self.with_effects(|effects| effects.open_regular_profile_file(dir, name))
         };
-        guard.cache.with_optional_mail_db_shared_at_epoch(
+        let mut opened_mail = false;
+        let res = guard.cache.with_optional_mail_db_shared_at_epoch(
             &open_file,
             &self.active_spokes,
             &self.directory,
             current_epoch,
-            f,
-        )
+            |cached_opt| {
+                opened_mail = cached_opt.is_some();
+                f(cached_opt)
+            },
+        );
+        guard.mail_cached = Some(opened_mail);
+        res
     }
 
     pub(crate) fn with_templates_db<T>(
@@ -1985,6 +2080,15 @@ impl<E: PlatformEffects> LiveCore<E> {
             Err(poisoned) => poisoned.into_inner(),
         };
         guard.has_cached_mail()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fast_cached_mail_data_version(&self) -> Option<i64> {
+        let guard = match self.fast_db_cache.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.cached_mail_data_version()
     }
 
     #[cfg(test)]
@@ -2050,6 +2154,19 @@ impl<E: PlatformEffects> LiveCore<E> {
             guard.close_all();
         }
         self.slow_db_pool.try_close_idle();
+    }
+
+    pub(crate) fn release_cached_db_for_in_place_write(&self) {
+        if self.live_sqlite {
+            // In live_sqlite (DELETE journal) mode, an idle read-only connection
+            // holds no SQLite SHARED lock and refreshes count_cache /
+            // attachment_meta_cache via PRAGMA data_version on the next read.
+            // Preserve fast_db_cache (page cache + prepared statements) and only
+            // release idle slow-pool connections.
+            self.slow_db_pool.try_close_idle();
+        } else {
+            self.release_cached_db_for_write();
+        }
     }
 
     pub fn close_cached_db(&self) {
@@ -2119,6 +2236,15 @@ impl<E: PlatformEffects> LiveCore<E> {
         if self.admit_unless_quiescent().is_err() {
             return Ok(fts_sync::CatchUpReport::default());
         }
+        if self.has_foreground_mail_activity() {
+            self.fts_resync_needed.store(true, Ordering::SeqCst);
+            self.fts_catch_up_clean.store(false, Ordering::SeqCst);
+            return Ok(fts_sync::CatchUpReport {
+                indexed: 0,
+                pruned: 0,
+                remaining: true,
+            });
+        }
         let Ok(_gate) = self.fts_sync_gate.try_lock() else {
             self.fts_resync_needed.store(true, Ordering::SeqCst);
             self.fts_catch_up_clean.store(false, Ordering::SeqCst);
@@ -2159,6 +2285,12 @@ impl<E: PlatformEffects> LiveCore<E> {
             while self.fts_resync_needed.swap(false, Ordering::SeqCst)
                 || !self.fts_dirty_ids_empty()
             {
+                if self.has_foreground_mail_activity() {
+                    self.fts_resync_needed.store(true, Ordering::SeqCst);
+                    self.fts_catch_up_clean.store(false, Ordering::SeqCst);
+                    report.remaining = true;
+                    break;
+                }
                 let extra_dirty = self.take_fts_dirty_ids();
                 let (extra, extra_opened) = match self.with_effects(|effects| {
                     fts_sync::catch_up_slice_for_core(
@@ -3038,5 +3170,139 @@ mod settings_cache_tests {
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
             assert_eq!(opens.load(Ordering::SeqCst), 7);
         }
+    }
+
+    #[test]
+    fn rt1_foreground_activity_gate_yields_fts_catch_up_slice() {
+        let dir = tempfile::tempdir().unwrap();
+        let effects = CountingEffects::new(Arc::new(AtomicUsize::new(0)));
+        mail_schema::ensure_live_mail_db(&effects, dir.path()).unwrap();
+        {
+            let conn = rusqlite::Connection::open(dir.path().join(MAIL_DB)).unwrap();
+            conn.execute(
+                "INSERT INTO accounts (id, email, label, profile) VALUES ('acct-fg', 'fg@example.invalid', 'FG', 'custom')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages (id, account_id, folder_path, subject, from_addr, date_iso, list_sort_ts, text_body)
+                 VALUES ('m-fg-yield', 'acct-fg', 'INBOX', 'Yield Check', 's@example.invalid', '2026-12-23T00:00:00Z', 1798000000000, 'foreground yield token')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let raw_core =
+            LiveCore::new_with_options(dir.path().to_owned(), effects, false, true).unwrap();
+        let core = raw_core.clone_without_scheduler();
+        drop(raw_core);
+        let fg_guard = core.enter_foreground_mail_activity();
+        let yielded = core.run_fts_catch_up_slice().unwrap();
+        assert_eq!(yielded.indexed, 0);
+        assert_eq!(yielded.pruned, 0);
+        assert!(yielded.remaining);
+        assert!(core.has_pending_fts_resync());
+
+        drop(fg_guard);
+        let mut resumed_indexed = 0usize;
+        let mut resumed_remaining = true;
+        for _ in 0..32 {
+            let report = core.run_fts_catch_up_slice().unwrap();
+            resumed_indexed += report.indexed;
+            resumed_remaining = report.remaining;
+            if !resumed_remaining {
+                break;
+            }
+        }
+        assert_eq!(resumed_indexed, 1);
+        assert!(!resumed_remaining);
+        assert!(!core.has_pending_fts_resync());
+    }
+
+    #[test]
+    fn w3_slow_db_pool_reclaims_idle_slots_after_ttl() {
+        let dir = tempfile::tempdir().unwrap();
+        let effects = CountingEffects::new(Arc::new(AtomicUsize::new(0)));
+        mail_schema::ensure_live_mail_db(&effects, dir.path()).unwrap();
+        let raw_core =
+            LiveCore::new_with_options(dir.path().to_owned(), effects, false, true).unwrap();
+        let core = raw_core.clone_without_scheduler();
+        drop(raw_core);
+        core.slow_db_pool.try_close_idle();
+
+        core.with_mail_db(|cached| {
+            let _: i64 = cached
+                .conn
+                .query_row("SELECT 1", [], |r| r.get(0))
+                .unwrap();
+            Ok(())
+        })
+        .unwrap();
+        core.with_slow_mail_db(|cached| {
+            let _: i64 = cached
+                .conn
+                .query_row("SELECT 1", [], |r| r.get(0))
+                .unwrap();
+            Ok(())
+        })
+        .unwrap();
+
+        assert!(core.has_cached_mail(), "fast_db_cache should be warm");
+        assert!(
+            core.slow_db_pool.has_cached_mail(),
+            "slow_db_pool should be warm after slow read"
+        );
+        let reclaim_at = core
+            .slow_db_pool
+            .next_idle_reclaim_at(SLOW_DB_POOL_IDLE_TTL_MS)
+            .expect("warm slow slot should schedule idle reclaim");
+
+        // Before 60s TTL expires, idle slots must remain open.
+        assert_eq!(
+            core.slow_db_pool
+                .try_close_idle_older_than_at(reclaim_at.saturating_sub(1), SLOW_DB_POOL_IDLE_TTL_MS),
+            0
+        );
+        assert!(core.slow_db_pool.has_cached_mail());
+
+        // At/after 60s TTL, idle slow slots are reclaimed while fast_db_cache stays warm.
+        assert_eq!(
+            core.slow_db_pool
+                .try_close_idle_older_than_at(reclaim_at, SLOW_DB_POOL_IDLE_TTL_MS),
+            1
+        );
+        assert!(
+            !core.slow_db_pool.has_cached_mail(),
+            "idle slow_db_pool slots should be closed after TTL"
+        );
+        assert_eq!(
+            core.slow_db_pool
+                .next_idle_reclaim_at(SLOW_DB_POOL_IDLE_TTL_MS),
+            None
+        );
+        assert!(
+            core.has_cached_mail(),
+            "reclaiming idle slow_db_pool slots must keep fast_db_cache warm"
+        );
+    }
+
+    #[test]
+    fn w3_slow_db_pool_empty_slot_drop_does_not_schedule_reclaim() {
+        let dir = tempfile::tempdir().unwrap();
+        let effects = CountingEffects::new(Arc::new(AtomicUsize::new(0)));
+        let raw_core =
+            LiveCore::new_with_options(dir.path().to_owned(), effects, false, false).unwrap();
+        let core = raw_core.clone_without_scheduler();
+        drop(raw_core);
+
+        let had_db = core.with_slow_optional_mail_db(|cached_opt| cached_opt.is_some());
+        assert!(!had_db);
+        assert!(!core.slow_db_pool.has_cached_mail());
+        assert_eq!(
+            core.slow_db_pool
+                .next_idle_reclaim_at(SLOW_DB_POOL_IDLE_TTL_MS),
+            None,
+            "dropping an empty slow slot must not stamp last_used_ms or schedule reclaim"
+        );
     }
 }

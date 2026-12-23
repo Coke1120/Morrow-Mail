@@ -7,6 +7,12 @@
   else root.morrowChangelog = api;
 })(typeof window === "object" ? window : globalThis, function () {
   const NOTES = {
+    "2.3.18": [
+      "Speed up mail list browsing, filtering, and All Inbox views with zero-DDL Rust cache queries, SQLite UNION ALL merge-sorting, cached virtual folder totals, and guarded handling of interrupted list requests.",
+      "Keep foreground reading and switching snappy during background sync with micro-batched sync writes, prepared statement caching, single-init mailbox action schemas with batch-end folder recomputes, warmed read-only cache pools with idle cleanup, asynchronous delete FTS updates, and INBOX-first multi-account sync.",
+      "Accelerate email opening, bulk actions, and startup with single-parse HTML rendering and sanitizer optimizations, eliminated high-frequency FTS scans, in-memory attachment search indexing, coalesced account updates, batched bulk deletes with optimistic single-message deletion, flicker-free batched folder switching, and parallel cold startup.",
+      "Open and read large messages (>3 MiB) reliably on IMAP and Gmail by selectively fetching text bodies and referenced inline CID images via IMAP BODYSTRUCTURE and lifting unnecessary full-message download failures for oversized attachments.",
+    ],
     "2.3.17": [
       "Open emails faster with cache-first foreground loading, deferred reply-header backfill, and post-INBOX first-screen micro-warmup.",
       "Upgrade mail browsing and search with Unread folders sidebar mode, optional chronological date separators, per-folder remembered sort overrides, attachment filename search with match badges and Has files type filter chips, and mail list empty-state recovery actions.",
