@@ -33,6 +33,9 @@ const MAX_COPY_COUNT: usize = 50;
 const MAX_COPY_SINGLE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_COPY_BATCH_BYTES: usize = 256 * 1024 * 1024;
 const MAX_PROVIDER_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_GMAIL_RAW_RESPONSE_BYTES: usize = MAX_COPY_SINGLE_BYTES * 4 / 3 + 256 * 1024;
+const HTTP_DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
+const HTTP_RAW_TRANSFER_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_GRAPH_FOLDER_PAGES: usize = 50;
 const MAX_PROVIDER_FOLDERS: usize = 5_000;
 const REVIEW_TTL_SECS: u64 = 120;
@@ -831,20 +834,14 @@ fn refresh_google_secret_raw_with_client(
         ("client_id", client_id),
         ("client_secret", client_secret),
     ];
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|_| OpError::new("PROVIDER_ERROR", "HTTP runtime setup failed."))?;
-    let client = reqwest::Client::builder()
-        .redirect(Policy::none())
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(15))
-        .no_proxy()
-        .build()
-        .map_err(|_| OpError::new("PROVIDER_ERROR", "HTTP client setup failed."))?;
+    let rt = shared_http_runtime()
+        .ok_or_else(|| OpError::new("PROVIDER_ERROR", "HTTP runtime setup failed."))?;
+    let client = shared_http_client()
+        .ok_or_else(|| OpError::new("PROVIDER_ERROR", "HTTP client setup failed."))?;
     let (st, bytes) = rt.block_on(async {
         let mut resp = client
             .post(&token_url)
+            .timeout(HTTP_DEFAULT_TIMEOUT)
             .form(&form)
             .send()
             .await
@@ -999,11 +996,30 @@ impl<'a> GmailTransferAuth<'a> {
     }
 
     fn request(&mut self, method: &str, path_and_query: &str, body: Option<&Value>) -> HttpOutcome {
-        let mut res = http_json(
+        self.request_with_limit(
+            method,
+            path_and_query,
+            body,
+            MAX_PROVIDER_RESPONSE_BYTES,
+            HTTP_DEFAULT_TIMEOUT,
+        )
+    }
+
+    fn request_with_limit(
+        &mut self,
+        method: &str,
+        path_and_query: &str,
+        body: Option<&Value>,
+        max_response_bytes: usize,
+        timeout: Duration,
+    ) -> HttpOutcome {
+        let mut res = http_json_with_limit(
             method,
             &format!("{}{}", self.base, path_and_query),
             &self.token,
             body,
+            max_response_bytes,
+            timeout,
         );
         if res.status == Some(401) {
             if let Ok(refreshed_secret) = resolve_google_secret_standalone(
@@ -1027,11 +1043,13 @@ impl<'a> GmailTransferAuth<'a> {
                     {
                         self.base = next_base;
                         self.token = refreshed_tok;
-                        res = http_json(
+                        res = http_json_with_limit(
                             method,
                             &format!("{}{}", self.base, path_and_query),
                             &self.token,
                             body,
+                            max_response_bytes,
+                            timeout,
                         );
                     }
                 }
@@ -1117,24 +1135,58 @@ struct HttpOutcome {
     body: Option<Value>,
 }
 
+fn shared_http_runtime() -> Option<&'static tokio::runtime::Runtime> {
+    static RT: OnceLock<Option<tokio::runtime::Runtime>> = OnceLock::new();
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .ok()
+    })
+    .as_ref()
+}
+
+fn shared_http_client() -> Option<&'static reqwest::Client> {
+    static CLIENT: OnceLock<Option<reqwest::Client>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .redirect(Policy::none())
+                .connect_timeout(Duration::from_secs(5))
+                .no_proxy()
+                .build()
+                .ok()
+        })
+        .as_ref()
+}
+
 fn http_json(method: &str, url: &str, token: &str, payload: Option<&Value>) -> HttpOutcome {
-    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    else {
+    http_json_with_limit(
+        method,
+        url,
+        token,
+        payload,
+        MAX_PROVIDER_RESPONSE_BYTES,
+        HTTP_DEFAULT_TIMEOUT,
+    )
+}
+
+fn http_json_with_limit(
+    method: &str,
+    url: &str,
+    token: &str,
+    payload: Option<&Value>,
+    max_response_bytes: usize,
+    timeout: Duration,
+) -> HttpOutcome {
+    let Some(rt) = shared_http_runtime() else {
         return HttpOutcome {
             issued: false,
             status: None,
             body: None,
         };
     };
-    let Ok(client) = reqwest::Client::builder()
-        .redirect(Policy::none())
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(15))
-        .no_proxy()
-        .build()
-    else {
+    let Some(client) = shared_http_client() else {
         return HttpOutcome {
             issued: false,
             status: None,
@@ -1163,6 +1215,7 @@ fn http_json(method: &str, url: &str, token: &str, payload: Option<&Value>) -> H
             "DELETE" => client.delete(url),
             _ => client.post(url),
         };
+        req = req.timeout(timeout);
         if !token.is_empty() {
             req = req.bearer_auth(token);
         }
@@ -1174,7 +1227,7 @@ fn http_json(method: &str, url: &str, token: &str, payload: Option<&Value>) -> H
                 let status = resp.status().as_u16();
                 if resp
                     .content_length()
-                    .is_some_and(|len| len > MAX_PROVIDER_RESPONSE_BYTES as u64)
+                    .is_some_and(|len| len > max_response_bytes as u64)
                 {
                     return HttpOutcome {
                         issued: true,
@@ -1186,8 +1239,7 @@ fn http_json(method: &str, url: &str, token: &str, payload: Option<&Value>) -> H
                 loop {
                     match resp.chunk().await {
                         Ok(Some(chunk)) => {
-                            if bytes.len().saturating_add(chunk.len()) > MAX_PROVIDER_RESPONSE_BYTES
-                            {
+                            if bytes.len().saturating_add(chunk.len()) > max_response_bytes {
                                 return HttpOutcome {
                                     issued: true,
                                     status: None,
@@ -6837,14 +6889,43 @@ impl ImapClient {
             .and_then(|_| self.reader.get_mut().flush())
             .map_err(|_| OpError::new("copy_rejected", "Failed sending IMAP APPEND."))?;
 
-        let mut cont = String::new();
-        self.reader
-            .read_line(&mut cont)
-            .map_err(|_| OpError::new("copy_rejected", "IMAP APPEND continuation failed."))?;
-        if !cont.starts_with('+') {
+        let tag_prefix = format!("{tag} ");
+        let mut ready = false;
+        for _ in 0..256 {
+            let mut cont = String::new();
+            let n = self
+                .reader
+                .read_line(&mut cont)
+                .map_err(|_| OpError::new("copy_rejected", "IMAP APPEND continuation failed."))?;
+            if n == 0 {
+                return Err(OpError::new(
+                    "copy_rejected",
+                    "IMAP server closed connection before APPEND continuation.",
+                ));
+            }
+            let trimmed = cont.trim_end_matches(['\r', '\n']);
+            if trimmed.starts_with('+') {
+                ready = true;
+                break;
+            }
+            if trimmed.starts_with(&tag_prefix) {
+                return Err(OpError::new(
+                    "copy_rejected",
+                    "IMAP server rejected APPEND before accepting bytes.",
+                ));
+            }
+            if trimmed.starts_with("* ") {
+                continue;
+            }
             return Err(OpError::new(
                 "copy_rejected",
-                "IMAP server rejected APPEND before accepting bytes.",
+                "IMAP server sent unexpected response before APPEND continuation.",
+            ));
+        }
+        if !ready {
+            return Err(OpError::new(
+                "copy_rejected",
+                "IMAP APPEND continuation exceeded untagged response limit.",
             ));
         }
         self.reader
@@ -7411,6 +7492,12 @@ pub fn handle_cross_mailbox_copy_with_transport(
                     source_acc_id = Some(msg.account_id.clone());
                 }
                 let msg_len = msg.raw_bytes.as_ref().map_or(0, |b| b.len());
+                if is_local && msg_len == 0 {
+                    return Err(OpError::new(
+                        "copy_rejected",
+                        "Local message has empty raw MIME content and cannot be copied.",
+                    ));
+                }
                 if msg_len > MAX_COPY_SINGLE_BYTES {
                     return Err(OpError::new(
                         "copy_limit",
@@ -7544,16 +7631,21 @@ pub fn handle_cross_mailbox_copy_with_transport(
             let overrides = active_loopback_overrides();
             let raw_bytes = if let Some(bytes) = msg.raw_bytes.clone().filter(|b| !b.is_empty()) {
                 bytes
-            } else {
+            } else if let Some(acc) = src_acc.as_ref() {
                 fetch_source_raw_bytes(
                     profile_dir,
-                    src_acc.as_ref().unwrap(),
+                    acc,
                     &msg,
                     &src_gmail_id,
                     &overrides,
                     read_secret,
                     transport,
                 )?
+            } else {
+                return Err(OpError::new(
+                    "copy_rejected",
+                    "Local message has empty raw MIME content and cannot be copied.",
+                ));
             };
             if raw_bytes.len() > MAX_COPY_SINGLE_BYTES {
                 return Err(OpError::new(
@@ -7768,10 +7860,12 @@ pub fn handle_cross_mailbox_copy_with_transport(
                         now_ms(),
                         &receipt_body,
                     )?;
-                    let up_res = dest_auth.request(
+                    let up_res = dest_auth.request_with_limit(
                         "POST",
                         "/messages/import?internalDateSource=dateHeader",
                         Some(&import_payload),
+                        MAX_PROVIDER_RESPONSE_BYTES,
+                        HTTP_RAW_TRANSFER_TIMEOUT,
                     );
                     let import_rejected = up_res
                         .status
@@ -8136,13 +8230,15 @@ fn fetch_source_raw_bytes(
                 overrides,
                 read_secret,
             )?;
-            let res = src_auth.request(
+            let res = src_auth.request_with_limit(
                 "GET",
                 &format!(
                     "/messages/{}?format=raw",
                     percent_encode_segment(src_gmail_id)
                 ),
                 None,
+                MAX_GMAIL_RAW_RESPONSE_BYTES,
+                HTTP_RAW_TRANSFER_TIMEOUT,
             );
             if !res.status.is_some_and(|s| (200..300).contains(&s)) {
                 return Err(OpError::new(
@@ -8371,7 +8467,13 @@ fn readback_and_verify_copy(
             return mark_unknown("Missing destination Gmail message ID.");
         }
         let enc_id = percent_encode_segment(dest_id);
-        let raw_res = dest_auth.request("GET", &format!("/messages/{enc_id}?format=raw"), None);
+        let raw_res = dest_auth.request_with_limit(
+            "GET",
+            &format!("/messages/{enc_id}?format=raw"),
+            None,
+            MAX_GMAIL_RAW_RESPONSE_BYTES,
+            HTTP_RAW_TRANSFER_TIMEOUT,
+        );
         let Some(raw_json) = raw_res
             .body
             .filter(|_| raw_res.status.is_some_and(|s| (200..300).contains(&s)))
@@ -14847,5 +14949,401 @@ mod tests {
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
         srv.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w9_gmail_raw_fetch_and_readback_accept_over_2mib_payload() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("morrow-ops-w9-gmail-raw-{unique}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1.7 MiB raw MIME -> ~2.27 MiB base64url JSON response (> 2 MiB MAX_PROVIDER_RESPONSE_BYTES).
+        let mut raw_msg = b"From: a@example.test\r\nTo: b@example.test\r\nSubject: Big\r\nMessage-ID: <big@example.test>\r\nDate: Wed, 24 Dec 2026 00:00:00 +0000\r\n\r\n".to_vec();
+        raw_msg.extend(std::iter::repeat_n(b'X', 1_750_000));
+        let raw_b64 = base64_url_encode(&raw_msg);
+        let raw_sha = sha256_hex(&raw_msg);
+        let raw_json_body = json!({
+            "id": "gm-big-1",
+            "raw": raw_b64,
+        })
+        .to_string();
+        assert!(
+            raw_json_body.len() > MAX_PROVIDER_RESPONSE_BYTES,
+            "test fixture must exceed 2 MiB default provider response limit"
+        );
+
+        let raw_json_for_srv = raw_json_body.clone();
+        let (port, stop, srv) = spawn_mock_http_server_with_auth(move |_method, target, _auth, _body| {
+            if target.contains("/messages/gm-big-1?format=raw") {
+                (200, raw_json_for_srv.clone())
+            } else if target.contains("/messages/gm-big-1?format=metadata") {
+                (
+                    200,
+                    json!({ "id": "gm-big-1", "labelIds": ["INBOX", "UNREAD"] }).to_string(),
+                )
+            } else if target.contains("/labels") {
+                (
+                    200,
+                    json!({ "labels": [{ "id": "INBOX", "name": "INBOX" }] }).to_string(),
+                )
+            } else {
+                (404, json!({ "error": "not_found" }).to_string())
+            }
+        });
+
+        let read_secret = move |_k: &str| {
+            Ok(Some(
+                json!({
+                    "accessToken": "tok-big",
+                    "apiBaseUrl": format!("http://127.0.0.1:{port}/gmail/v1/users/me")
+                })
+                .to_string(),
+            ))
+        };
+        let mut transport = PlaintextImapTransport {
+            read_secret: &read_secret,
+        };
+        let acc = AccountRow {
+            id: "gm-acc".to_string(),
+            email: "u@gmail.com".to_string(),
+            username: "u@gmail.com".to_string(),
+            profile: "gmail".to_string(),
+            auth_kind: "oauth2".to_string(),
+            delimiter: "/".to_string(),
+            mail_transport: "gmail_api".to_string(),
+            gmail_generation: 1,
+            imap_host: "imap.gmail.com".to_string(),
+            imap_port: 993,
+            imap_tls: true,
+        };
+        let msg = MessageRow {
+            id: "gm-acc:INBOX:gm-big-1".to_string(),
+            account_id: "gm-acc".to_string(),
+            folder_path: "INBOX".to_string(),
+            uid: 1,
+            uid_validity: 1,
+            rfc_message_id: "<big@example.test>".to_string(),
+            gmail_id: "gm-big-1".to_string(),
+            unread: true,
+            starred: false,
+            is_draft: false,
+            draft_pending: false,
+            date_iso: "2026-12-24T00:00:00Z".to_string(),
+            raw_bytes: None,
+        };
+        let overrides = TestLoopbackEndpoints::default();
+        let fetched = fetch_source_raw_bytes(
+            &dir,
+            &acc,
+            &msg,
+            "gm-big-1",
+            &overrides,
+            &read_secret,
+            &mut transport,
+        )
+        .expect("fetch_source_raw_bytes must accept >2 MiB Gmail format=raw response");
+        assert_eq!(fetched.len(), raw_msg.len());
+        assert_eq!(sha256_hex(&fetched), raw_sha);
+
+        let copy_db = open_copy_journal(&dir.join("copy-recovery.sqlite")).unwrap();
+        let receipt_body = json!({
+            "id": "copy-big-1",
+            "copyKey": "ck-big-1",
+            "sourceKey": "sk-big-1",
+            "destinationKey": "dk-big-1",
+            "phase": "unverified",
+            "updatedAt": now_ms(),
+            "rawSha": raw_sha,
+            "destination": {
+                "accountId": "gm-acc",
+                "folderId": "INBOX",
+                "id": "gm-big-1"
+            }
+        });
+        save_copy_receipt(
+            &copy_db,
+            "copy-big-1",
+            "ck-big-1",
+            "sk-big-1",
+            "dk-big-1",
+            CopyPhase::Unverified,
+            now_ms(),
+            &receipt_body,
+        )
+        .unwrap();
+        let verify = readback_and_verify_copy(
+            &dir,
+            Some("INBOX"),
+            &copy_db,
+            &acc,
+            "INBOX",
+            "copy-big-1",
+            receipt_body,
+            &raw_msg,
+            &raw_sha,
+            true,
+            false,
+            &read_secret,
+            &mut transport,
+            None,
+            false,
+        )
+        .expect("readback_and_verify_copy must succeed for >2 MiB Gmail format=raw");
+        assert_eq!(verify["phase"], "verified");
+        assert_eq!(verify["status"], "copied");
+
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        srv.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w9_local_zero_byte_raw_rejected_without_panic_in_review_and_copy() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("morrow-ops-w9-local-empty-{unique}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mail_conn = Connection::open(dir.join("mail.sqlite")).unwrap();
+        mail_conn
+            .execute_batch(
+                "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, username TEXT, profile TEXT, auth_kind TEXT, delimiter TEXT, mail_transport TEXT, gmail_generation INTEGER, imap_host TEXT, imap_port INTEGER, imap_tls INTEGER);
+                 CREATE TABLE folders (account_id TEXT NOT NULL, path TEXT NOT NULL, name TEXT NOT NULL, well_known TEXT DEFAULT '', provider_id TEXT DEFAULT '', uid_validity INTEGER NOT NULL DEFAULT 0, unread INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (account_id, path));
+                 CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL, uid INTEGER NOT NULL DEFAULT 0, uid_validity INTEGER NOT NULL DEFAULT 1, thread_id TEXT NOT NULL DEFAULT '', rfc_message_id TEXT DEFAULT '', gmail_id TEXT DEFAULT '', subject TEXT DEFAULT '', snippet TEXT DEFAULT '', from_addr TEXT DEFAULT '', date_iso TEXT DEFAULT '', list_sort_ts INTEGER DEFAULT 0, unread INTEGER NOT NULL DEFAULT 1, starred INTEGER NOT NULL DEFAULT 0, is_draft INTEGER NOT NULL DEFAULT 0, draft_pending INTEGER NOT NULL DEFAULT 0);
+                 INSERT INTO accounts VALUES ('dst1', 'dst@example.test', 'dst@example.test', 'custom', 'password', '/', 'imap', 0, '127.0.0.1', 993, 0);
+                 INSERT INTO folders (account_id, path, name, well_known, uid_validity) VALUES ('dst1', 'Archive', 'Archive', '', 1);",
+            )
+            .unwrap();
+        drop(mail_conn);
+
+        let local_conn = Connection::open(dir.join("local-folders.sqlite")).unwrap();
+        local_conn
+            .execute_batch(
+                "CREATE TABLE messages (id TEXT PRIMARY KEY, folder_id TEXT, info TEXT, raw BLOB, unread INTEGER, starred INTEGER);
+                 INSERT INTO messages (id, folder_id, info, raw, unread, starred) VALUES ('local-message:empty', 'local:inbox', '{\"messageId\":\"<empty@local>\"}', X'', 1, 0);",
+            )
+            .unwrap();
+        drop(local_conn);
+
+        let read_secret = |_k: &str| Ok(None);
+        let mut transport = PlaintextImapTransport {
+            read_secret: &read_secret,
+        };
+
+        // 1. review must reject 0-byte local raw.
+        let rev_err = handle_cross_mailbox_copy_with_transport(
+            &dir,
+            &json!({
+                "action": "review",
+                "destinationAccountId": "dst1",
+                "destinationFolderId": "Archive",
+                "items": [{ "emailId": "local-message:empty", "accountId": LOCAL_ACCOUNT_ID }]
+            }),
+            &read_secret,
+            &mut transport,
+        )
+        .unwrap_err();
+        assert_eq!(rev_err.code, "copy_rejected");
+
+        // 2. copy must reject 0-byte local raw with copy_rejected instead of panicking on src_acc.unwrap().
+        let review_id = "crev-w9-empty-local".to_string();
+        review_store()
+            .lock()
+            .unwrap()
+            .entry(dir.clone())
+            .or_default()
+            .copy_reviews
+            .insert(
+                review_id.clone(),
+                CopyReviewTicket {
+                    id: review_id.clone(),
+                    source_account_id: LOCAL_ACCOUNT_ID.to_string(),
+                    dest_account_id: "dst1".to_string(),
+                    dest_folder_id: "Archive".to_string(),
+                    sources: vec!["local-message:empty".to_string()],
+                    created_at_secs: now_secs(),
+                },
+            );
+        let copy_err = handle_cross_mailbox_copy_with_transport(
+            &dir,
+            &json!({
+                "action": "copy",
+                "reviewId": review_id,
+                "emailId": "local-message:empty",
+                "accountId": LOCAL_ACCOUNT_ID
+            }),
+            &read_secret,
+            &mut transport,
+        )
+        .unwrap_err();
+        assert_eq!(copy_err.code, "copy_rejected");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w9_imap_append_skips_untagged_lines_and_rejects_tagged_no() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.write_all(b"* OK [CAPABILITY IMAP4rev1 UIDPLUS] Ready\r\n");
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut append_count = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                if parts.len() < 2 {
+                    continue;
+                }
+                let tag = parts[0];
+                let cmd = parts[1].to_ascii_uppercase();
+                if cmd == "LOGIN" {
+                    let _ = stream.write_all(format!("{tag} OK LOGIN\r\n").as_bytes());
+                } else if cmd == "APPEND" {
+                    append_count += 1;
+                    if append_count == 1 {
+                        // Send RFC 3501 untagged responses before continuation '+'
+                        let _ = stream.write_all(
+                            b"* 5 EXISTS\r\n* OK [ALERT] mailbox updated\r\n+ Ready for literal data\r\n",
+                        );
+                        // Extract literal length {N}
+                        let lit_len: usize = line
+                            .rsplit_once('{')
+                            .and_then(|(_, rest)| rest.split('}').next())
+                            .and_then(|n| n.parse().ok())
+                            .unwrap_or(0);
+                        let mut buf = vec![0u8; lit_len];
+                        let _ = reader.read_exact(&mut buf);
+                        let mut crlf = String::new();
+                        let _ = reader.read_line(&mut crlf);
+                        let _ = stream.write_all(
+                            format!("{tag} OK [APPENDUID 77 101] APPEND completed\r\n").as_bytes(),
+                        );
+                    } else {
+                        // Untagged line followed by tagged NO rejection before '+'
+                        let _ = stream.write_all(
+                            format!("* 6 EXISTS\r\n{tag} NO [OVERQUOTA] Mailbox full\r\n")
+                                .as_bytes(),
+                        );
+                    }
+                } else if cmd == "LOGOUT" {
+                    let _ = stream.write_all(format!("{tag} OK LOGOUT\r\n").as_bytes());
+                    break;
+                }
+            }
+        });
+
+        set_test_loopback(Some(json!({ "destImapPort": port })));
+        let read_secret = |_k: &str| Ok(Some(json!({ "password": "pw" }).to_string()));
+        let mut transport = PlaintextImapTransport {
+            read_secret: &read_secret,
+        };
+        let account = AccountRow {
+            id: "dst-imap".into(),
+            email: "dst@example.test".into(),
+            username: "dst@example.test".into(),
+            profile: "custom".into(),
+            auth_kind: "password".into(),
+            delimiter: "/".into(),
+            mail_transport: "imap".into(),
+            gmail_generation: 0,
+            imap_host: "127.0.0.1".into(),
+            imap_port: port,
+            imap_tls: false,
+        };
+        let mut client = ImapClient::connect_and_auth(&account, true, &mut transport).unwrap();
+        let (uv, uid) = client
+            .append_message("Archive", b"Subject: hi\r\n\r\nbody", true, false)
+            .expect("APPEND must skip untagged '* ' lines before '+'");
+        assert_eq!((uv, uid), (77, 101));
+
+        let err = client
+            .append_message("Archive", b"Subject: hi\r\n\r\nbody", true, false)
+            .expect_err("APPEND must reject tagged NO after untagged lines");
+        assert_eq!(err.code, "copy_rejected");
+
+        client.logout();
+        set_test_loopback(None);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn w9_http_json_reuses_shared_runtime_and_client_with_per_request_timeout() {
+        let rt1 = shared_http_runtime().expect("shared runtime") as *const _;
+        let rt2 = shared_http_runtime().expect("shared runtime") as *const _;
+        assert_eq!(rt1, rt2, "Tokio runtime must be reused via OnceLock");
+
+        let c1 = shared_http_client().expect("shared client") as *const _;
+        let c2 = shared_http_client().expect("shared client") as *const _;
+        assert_eq!(c1, c2, "reqwest Client must be reused via OnceLock");
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_srv = std::sync::Arc::clone(&stop);
+        let srv = std::thread::spawn(move || {
+            while !stop_srv.load(std::sync::atomic::Ordering::SeqCst) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let mut reader = BufReader::new(s.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                if req_line.contains("/slow") {
+                    std::thread::sleep(Duration::from_millis(400));
+                    let _ = s.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 9\r\nConnection: close\r\n\r\n{\"ok\":1}\n",
+                    );
+                } else if req_line.contains("/redir") {
+                    let _ = s.write_all(
+                        b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/never\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                } else {
+                    let _ = s.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 8\r\nConnection: close\r\n\r\n{\"ok\":1}",
+                    );
+                }
+            }
+        });
+
+        // Short per-request timeout fires on /slow
+        let slow = http_json_with_limit(
+            "GET",
+            &format!("http://127.0.0.1:{port}/slow"),
+            "",
+            None,
+            MAX_PROVIDER_RESPONSE_BYTES,
+            Duration::from_millis(120),
+        );
+        assert!(slow.issued);
+        assert!(slow.status.is_none(), "per-request timeout must abort /slow");
+
+        // Redirect policy remains Policy::none() (302 returned directly, not followed)
+        let redir = http_json("GET", &format!("http://127.0.0.1:{port}/redir"), "", None);
+        assert_eq!(redir.status, Some(302));
+
+        // Normal request succeeds on same shared client/runtime
+        let ok = http_json("GET", &format!("http://127.0.0.1:{port}/ok"), "", None);
+        assert_eq!(ok.status, Some(200));
+        assert_eq!(ok.body, Some(json!({ "ok": 1 })));
+
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        srv.join().unwrap();
     }
 }
