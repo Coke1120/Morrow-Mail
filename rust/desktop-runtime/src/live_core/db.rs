@@ -236,6 +236,49 @@ struct FileFingerprint {
     ino: u64,
     #[cfg(unix)]
     nlink: u64,
+    #[cfg(windows)]
+    creation_time: u64,
+    #[cfg(windows)]
+    path: std::path::PathBuf,
+}
+
+impl FileFingerprint {
+    fn empty() -> Self {
+        Self {
+            len: 0,
+            modified_ns: None,
+            #[cfg(unix)]
+            dev: 0,
+            #[cfg(unix)]
+            ino: 0,
+            #[cfg(unix)]
+            nlink: 1,
+            #[cfg(windows)]
+            creation_time: 0,
+            #[cfg(windows)]
+            path: std::path::PathBuf::new(),
+        }
+    }
+
+    fn matches_for_mode(&self, other: &Self, mode: SidecarMode) -> bool {
+        match mode {
+            SidecarMode::StrictSynthetic => self == other,
+            SidecarMode::LiveSqlite => {
+                #[cfg(unix)]
+                {
+                    self.dev == other.dev && self.ino == other.ino && self.nlink == other.nlink
+                }
+                #[cfg(windows)]
+                {
+                    self.creation_time == other.creation_time && self.path == other.path
+                }
+                #[cfg(not(any(unix, windows)))]
+                {
+                    self == other
+                }
+            }
+        }
+    }
 }
 
 fn file_fingerprint(path: &Path) -> io::Result<FileFingerprint> {
@@ -267,6 +310,10 @@ fn file_fingerprint(path: &Path) -> io::Result<FileFingerprint> {
         ino: std::os::unix::fs::MetadataExt::ino(&meta),
         #[cfg(unix)]
         nlink: std::os::unix::fs::MetadataExt::nlink(&meta),
+        #[cfg(windows)]
+        creation_time: std::os::windows::fs::MetadataExt::creation_time(&meta),
+        #[cfg(windows)]
+        path: path.to_path_buf(),
     })
 }
 
@@ -584,6 +631,11 @@ impl DbCache {
         self.mail.is_some()
     }
 
+    #[cfg(test)]
+    pub(crate) fn cached_mail_data_version(&self) -> Option<i64> {
+        self.mail.as_ref().map(|cached| cached.data_version)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn ensure_slot_once<'a>(
         slot: &'a mut Option<CachedDb>,
@@ -617,7 +669,10 @@ impl DbCache {
             ));
         };
         let hit = match slot.as_mut() {
-            Some(cached) if cached.opened_epoch == current_epoch && cached.fingerprint == fp => {
+            Some(cached)
+                if cached.opened_epoch == current_epoch
+                    && cached.fingerprint.matches_for_mode(&fp, mode) =>
+            {
                 cached.refresh_data_version().is_ok()
             }
             _ => false,
@@ -5303,16 +5358,7 @@ pub fn handle_list_from_cache(
     let has_fts_meta = has_table(&db, "message_fts_meta");
     let mut cache = CachedDb {
         conn: db,
-        fingerprint: FileFingerprint {
-            len: 0,
-            modified_ns: None,
-            #[cfg(unix)]
-            dev: 0,
-            #[cfg(unix)]
-            ino: 0,
-            #[cfg(unix)]
-            nlink: 1,
-        },
+        fingerprint: FileFingerprint::empty(),
         data_version: 0,
         schema_version: 0,
         opened_epoch: 0,
@@ -9886,16 +9932,7 @@ mod inbox_attachment_review_tests {
 
         let mut cache = CachedDb {
             conn,
-            fingerprint: FileFingerprint {
-                len: 0,
-                modified_ns: None,
-                #[cfg(unix)]
-                dev: 0,
-                #[cfg(unix)]
-                ino: 0,
-                #[cfg(unix)]
-                nlink: 1,
-            },
+            fingerprint: FileFingerprint::empty(),
             data_version: 0,
             schema_version: 0,
             opened_epoch: 0,
@@ -9987,16 +10024,7 @@ mod inbox_attachment_review_tests {
         });
         let mut cache = CachedDb {
             conn,
-            fingerprint: FileFingerprint {
-                len: 0,
-                modified_ns: None,
-                #[cfg(unix)]
-                dev: 0,
-                #[cfg(unix)]
-                ino: 0,
-                #[cfg(unix)]
-                nlink: 1,
-            },
+            fingerprint: FileFingerprint::empty(),
             data_version: 0,
             schema_version: 0,
             opened_epoch: 0,
@@ -10091,16 +10119,7 @@ mod inbox_attachment_review_tests {
         .unwrap();
         let mut cache = CachedDb {
             conn: file_ro,
-            fingerprint: FileFingerprint {
-                len: 0,
-                modified_ns: None,
-                #[cfg(unix)]
-                dev: 0,
-                #[cfg(unix)]
-                ino: 0,
-                #[cfg(unix)]
-                nlink: 1,
-            },
+            fingerprint: FileFingerprint::empty(),
             data_version: 0,
             schema_version: 0,
             opened_epoch: 0,
@@ -10309,16 +10328,7 @@ mod inbox_attachment_review_tests {
 
         let mut cache = CachedDb {
             conn,
-            fingerprint: FileFingerprint {
-                len: 0,
-                modified_ns: None,
-                #[cfg(unix)]
-                dev: 0,
-                #[cfg(unix)]
-                ino: 0,
-                #[cfg(unix)]
-                nlink: 1,
-            },
+            fingerprint: FileFingerprint::empty(),
             data_version: 0,
             schema_version: 0,
             opened_epoch: 0,
@@ -10585,16 +10595,7 @@ mod inbox_attachment_review_tests {
         // Verify Aggregate Drafts runtime results include both is_draft=1 and Drafts-folder rows, excluding orphaned accounts.
         let mut cache = CachedDb {
             conn,
-            fingerprint: FileFingerprint {
-                len: 0,
-                modified_ns: None,
-                #[cfg(unix)]
-                dev: 0,
-                #[cfg(unix)]
-                ino: 0,
-                #[cfg(unix)]
-                nlink: 1,
-            },
+            fingerprint: FileFingerprint::empty(),
             data_version: 0,
             schema_version: 0,
             opened_epoch: 0,
@@ -10650,16 +10651,7 @@ mod inbox_attachment_review_tests {
 
         let mut cache = CachedDb {
             conn,
-            fingerprint: FileFingerprint {
-                len: 0,
-                modified_ns: None,
-                #[cfg(unix)]
-                dev: 0,
-                #[cfg(unix)]
-                ino: 0,
-                #[cfg(unix)]
-                nlink: 1,
-            },
+            fingerprint: FileFingerprint::empty(),
             data_version: 0,
             schema_version: 0,
             opened_epoch: 0,
@@ -10817,16 +10809,7 @@ mod exact_sender_tests {
         let summary_cols = SummaryColumns::detect(&conn);
         CachedDb {
             conn,
-            fingerprint: FileFingerprint {
-                len: 0,
-                modified_ns: None,
-                #[cfg(unix)]
-                dev: 0,
-                #[cfg(unix)]
-                ino: 0,
-                #[cfg(unix)]
-                nlink: 1,
-            },
+            fingerprint: FileFingerprint::empty(),
             data_version: 0,
             schema_version: 0,
             opened_epoch: 0,

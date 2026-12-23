@@ -1580,6 +1580,10 @@ impl<E: PlatformEffects> LiveCore<E> {
         }
     }
 
+    pub(crate) fn has_foreground_mail_activity(&self) -> bool {
+        self.foreground_mail_activity.load(Ordering::SeqCst) > 0
+    }
+
     pub(crate) fn reconcile_update_gate(&self) -> bool {
         let (closed, reopened, snap) = self.with_state(|state| {
             let reopened = state.updater.reconcile_cancelled_quit();
@@ -1988,6 +1992,15 @@ impl<E: PlatformEffects> LiveCore<E> {
     }
 
     #[cfg(test)]
+    pub(crate) fn fast_cached_mail_data_version(&self) -> Option<i64> {
+        let guard = match self.fast_db_cache.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.cached_mail_data_version()
+    }
+
+    #[cfg(test)]
     pub(crate) fn has_slow_cached_mail(&self) -> bool {
         self.slow_db_pool.has_cached_mail()
     }
@@ -2050,6 +2063,19 @@ impl<E: PlatformEffects> LiveCore<E> {
             guard.close_all();
         }
         self.slow_db_pool.try_close_idle();
+    }
+
+    pub(crate) fn release_cached_db_for_in_place_write(&self) {
+        if self.live_sqlite {
+            // In live_sqlite (DELETE journal) mode, an idle read-only connection
+            // holds no SQLite SHARED lock and refreshes count_cache /
+            // attachment_meta_cache via PRAGMA data_version on the next read.
+            // Preserve fast_db_cache (page cache + prepared statements) and only
+            // release idle slow-pool connections.
+            self.slow_db_pool.try_close_idle();
+        } else {
+            self.release_cached_db_for_write();
+        }
     }
 
     pub fn close_cached_db(&self) {
@@ -2119,6 +2145,15 @@ impl<E: PlatformEffects> LiveCore<E> {
         if self.admit_unless_quiescent().is_err() {
             return Ok(fts_sync::CatchUpReport::default());
         }
+        if self.has_foreground_mail_activity() {
+            self.fts_resync_needed.store(true, Ordering::SeqCst);
+            self.fts_catch_up_clean.store(false, Ordering::SeqCst);
+            return Ok(fts_sync::CatchUpReport {
+                indexed: 0,
+                pruned: 0,
+                remaining: true,
+            });
+        }
         let Ok(_gate) = self.fts_sync_gate.try_lock() else {
             self.fts_resync_needed.store(true, Ordering::SeqCst);
             self.fts_catch_up_clean.store(false, Ordering::SeqCst);
@@ -2159,6 +2194,12 @@ impl<E: PlatformEffects> LiveCore<E> {
             while self.fts_resync_needed.swap(false, Ordering::SeqCst)
                 || !self.fts_dirty_ids_empty()
             {
+                if self.has_foreground_mail_activity() {
+                    self.fts_resync_needed.store(true, Ordering::SeqCst);
+                    self.fts_catch_up_clean.store(false, Ordering::SeqCst);
+                    report.remaining = true;
+                    break;
+                }
                 let extra_dirty = self.take_fts_dirty_ids();
                 let (extra, extra_opened) = match self.with_effects(|effects| {
                     fts_sync::catch_up_slice_for_core(
@@ -3038,5 +3079,52 @@ mod settings_cache_tests {
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
             assert_eq!(opens.load(Ordering::SeqCst), 7);
         }
+    }
+
+    #[test]
+    fn rt1_foreground_activity_gate_yields_fts_catch_up_slice() {
+        let dir = tempfile::tempdir().unwrap();
+        let effects = CountingEffects::new(Arc::new(AtomicUsize::new(0)));
+        mail_schema::ensure_live_mail_db(&effects, dir.path()).unwrap();
+        {
+            let conn = rusqlite::Connection::open(dir.path().join(MAIL_DB)).unwrap();
+            conn.execute(
+                "INSERT INTO accounts (id, email, label, profile) VALUES ('acct-fg', 'fg@example.invalid', 'FG', 'custom')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages (id, account_id, folder_path, subject, from_addr, date_iso, list_sort_ts, text_body)
+                 VALUES ('m-fg-yield', 'acct-fg', 'INBOX', 'Yield Check', 's@example.invalid', '2026-12-23T00:00:00Z', 1798000000000, 'foreground yield token')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let raw_core =
+            LiveCore::new_with_options(dir.path().to_owned(), effects, false, true).unwrap();
+        let core = raw_core.clone_without_scheduler();
+        drop(raw_core);
+        let fg_guard = core.enter_foreground_mail_activity();
+        let yielded = core.run_fts_catch_up_slice().unwrap();
+        assert_eq!(yielded.indexed, 0);
+        assert_eq!(yielded.pruned, 0);
+        assert!(yielded.remaining);
+        assert!(core.has_pending_fts_resync());
+
+        drop(fg_guard);
+        let mut resumed_indexed = 0usize;
+        let mut resumed_remaining = true;
+        for _ in 0..32 {
+            let report = core.run_fts_catch_up_slice().unwrap();
+            resumed_indexed += report.indexed;
+            resumed_remaining = report.remaining;
+            if !resumed_remaining {
+                break;
+            }
+        }
+        assert_eq!(resumed_indexed, 1);
+        assert!(!resumed_remaining);
+        assert!(!core.has_pending_fts_resync());
     }
 }

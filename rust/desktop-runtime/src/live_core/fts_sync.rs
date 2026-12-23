@@ -169,6 +169,42 @@ pub(crate) fn sync_after_write<E: PlatformEffects>(
     if core.with_state(|state| quiescence::admit(state.updater.gate_closed(), false).is_err()) {
         return;
     }
+    match channel {
+        "mail:delete" | "mail:deleteBatch" | "mail:threadTrash" => {
+            if is_permanent_delete(channel, payload, reply) {
+                let mut ids = Vec::new();
+                collect_payload_ids(payload, &mut ids);
+                collect_reply_message_ids(reply, &mut ids);
+                if !ids.is_empty() {
+                    core.mark_fts_dirty_ids(&ids);
+                } else {
+                    mark_catch_up_pending(core);
+                }
+            }
+            return;
+        }
+        "mail:undoRemoval" => {
+            let mut ids = Vec::new();
+            collect_payload_ids(payload, &mut ids);
+            collect_reply_message_ids(reply, &mut ids);
+            if !ids.is_empty() {
+                core.mark_fts_dirty_ids(&ids);
+            } else {
+                mark_catch_up_pending(core);
+            }
+            return;
+        }
+        "mail:archive" | "mail:archiveBatch" | "mail:threadArchive" | "mail:moveToFolder" => {
+            // In-place folder_path moves keep the messages row intact and FTS does
+            // not index folder_path. Skip synchronous FTS DB open / fsync; preserve
+            // synthetic-mode contention signal when the FTS gate is held.
+            if !core.live_sqlite && core.fts_sync_gate.try_lock().is_err() {
+                mark_catch_up_pending(core);
+            }
+            return;
+        }
+        _ => {}
+    }
     let content_ids = content_ids_for_spoke(channel, payload, reply);
     let mark_deferred = || {
         if !content_ids.is_empty() {
@@ -307,8 +343,8 @@ pub(crate) fn catch_up_slice_for_core(
     if !has_fts_tables(&conn) {
         return Ok((CatchUpReport::default(), true));
     }
-    let dirty_indexed = if dirty_ids.is_empty() {
-        0
+    let (dirty_indexed, dirty_pruned) = if dirty_ids.is_empty() {
+        (0, 0)
     } else {
         sync_dirty_ids_on_conn(&mut conn, dirty_ids)
             .map_err(|_| super::error_envelope("mail_db", "Cooperative FTS catch-up failed."))?
@@ -316,6 +352,7 @@ pub(crate) fn catch_up_slice_for_core(
     let mut report = catch_up_slice_on_conn(&mut conn, max_messages, budget)
         .map_err(|_| super::error_envelope("mail_db", "Cooperative FTS catch-up failed."))?;
     report.indexed = report.indexed.saturating_add(dirty_indexed);
+    report.pruned = report.pruned.saturating_add(dirty_pruned);
     Ok((report, true))
 }
 
@@ -358,23 +395,73 @@ pub fn catch_up_slice_with_mode(
     catch_up_slice_with_dirty_mode(effects, directory, max_messages, budget, mode, &[])
 }
 
-fn collect_payload_ids(payload: &Value, out: &mut Vec<String>) {
-    if let Some(id) = payload["emailId"].as_str().filter(|s| !s.is_empty()) {
+fn is_permanent_delete(channel: &str, payload: &Value, reply: &Value) -> bool {
+    if payload.get("permanent").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    if channel == "mail:deleteBatch"
+        && payload.get("moveToTrashOnly").and_then(Value::as_bool) != Some(true)
+        && payload
+            .get("folderWellKnownName")
+            .and_then(Value::as_str)
+            .is_some_and(|w| matches!(w.to_ascii_lowercase().as_str(), "deleteditems" | "trash"))
+    {
+        return true;
+    }
+    for key in ["pending", "outcomes"] {
+        if let Some(arr) = reply["value"]["data"][key].as_array() {
+            if arr.iter().any(|item| {
+                item.get("permanent").and_then(Value::as_bool) == Some(true)
+                    || item
+                        .get("intent")
+                        .and_then(|intent| intent.get("permanent"))
+                        .and_then(Value::as_bool)
+                        == Some(true)
+            }) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn push_unique_id(out: &mut Vec<String>, id: &str) {
+    if !id.is_empty() && !out.iter().any(|existing| existing == id) {
         out.push(id.to_owned());
+    }
+}
+
+fn collect_payload_ids(payload: &Value, out: &mut Vec<String>) {
+    if let Some(id) = payload["emailId"].as_str() {
+        push_unique_id(out, id);
     }
     for key in ["emailIds", "ids"] {
         if let Some(arr) = payload[key].as_array() {
             for item in arr {
-                if let Some(id) = item.as_str().filter(|s| !s.is_empty()) {
-                    out.push(id.to_owned());
+                if let Some(id) = item.as_str() {
+                    push_unique_id(out, id);
                 }
             }
         }
     }
     if let Some(arr) = payload["items"].as_array() {
         for item in arr {
-            if let Some(id) = item["emailId"].as_str().filter(|s| !s.is_empty()) {
-                out.push(id.to_owned());
+            if let Some(id) = item["emailId"].as_str() {
+                push_unique_id(out, id);
+            }
+        }
+    }
+}
+
+fn collect_reply_message_ids(reply: &Value, out: &mut Vec<String>) {
+    for key in ["pending", "outcomes"] {
+        if let Some(arr) = reply["value"]["data"][key].as_array() {
+            for item in arr {
+                for field in ["id", "emailId", "messageId"] {
+                    if let Some(id) = item[field].as_str() {
+                        push_unique_id(out, id);
+                    }
+                }
             }
         }
     }
@@ -776,13 +863,16 @@ fn prune_all_orphan_fts_rows(
     Ok(pruned)
 }
 
-fn sync_dirty_ids_on_conn(conn: &mut Connection, dirty_ids: &[String]) -> rusqlite::Result<usize> {
+fn sync_dirty_ids_on_conn(
+    conn: &mut Connection,
+    dirty_ids: &[String],
+) -> rusqlite::Result<(usize, usize)> {
     if dirty_ids.is_empty() {
-        return Ok(0);
+        return Ok((0, 0));
     }
     let indexed = index_message_ids(conn, dirty_ids)?;
-    let _ = prune_missing_ids(conn, dirty_ids)?;
-    Ok(indexed)
+    let pruned = prune_missing_ids(conn, dirty_ids)?;
+    Ok((indexed, pruned))
 }
 
 pub(crate) fn index_message_ids(conn: &mut Connection, ids: &[String]) -> rusqlite::Result<usize> {
@@ -918,4 +1008,211 @@ pub(crate) fn catch_up_slice_on_conn(
         pruned,
         remaining,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        fs::{self, File, OpenOptions},
+        io,
+        path::{Path, PathBuf},
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+    };
+
+    use rusqlite::Connection;
+    use serde_json::json;
+
+    use super::*;
+    use crate::live_core::{
+        is_allowed_readable_file, mail_schema, updater, ClipboardOutput, ExternalUrlOutput,
+        MemorySandboxSecrets, PlatformEffects, MAIL_DB,
+    };
+
+    struct CountingMailOpenEffects {
+        secrets: MemorySandboxSecrets,
+        mail_db_opens: Arc<AtomicUsize>,
+    }
+
+    impl PlatformEffects for CountingMailOpenEffects {
+        fn platform_tag(&self) -> &'static str {
+            "macos-test"
+        }
+        fn update_nonce_prefix(&self) -> &'static str {
+            "test"
+        }
+        fn manual_update_message(&self) -> &'static str {
+            "manual"
+        }
+        fn write_clipboard(&mut self, _text: &str) -> Result<ClipboardOutput, String> {
+            Ok(ClipboardOutput::InMemory)
+        }
+        fn smoke_clipboard_text(&self) -> Option<&str> {
+            None
+        }
+        fn open_external_url(&mut self, _url: &str) -> Result<ExternalUrlOutput, String> {
+            Ok(ExternalUrlOutput::Recorded)
+        }
+        fn smoke_external_urls(&self) -> &[String] {
+            &[]
+        }
+        fn validate_profile_dir(&self, directory: &Path) -> io::Result<PathBuf> {
+            Ok(directory.to_path_buf())
+        }
+        fn open_regular_profile_file(&self, directory: &Path, filename: &str) -> io::Result<File> {
+            if filename == MAIL_DB {
+                self.mail_db_opens.fetch_add(1, Ordering::SeqCst);
+            }
+            if !is_allowed_readable_file(filename) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Invalid profile file",
+                ));
+            }
+            let path = directory.join(filename);
+            let meta = fs::symlink_metadata(&path)?;
+            if !meta.file_type().is_file() || updater::is_reparse_or_symlink_meta(&meta) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Profile file must be a regular file",
+                ));
+            }
+            morrow_attachment_store::fs_nofollow::stat_regular_nofollow(&path)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.message))?;
+            OpenOptions::new().read(true).open(path)
+        }
+        fn read_secret(&self, account: &str) -> Result<Option<String>, String> {
+            self.secrets.get_raw(account)
+        }
+        fn write_secret(&mut self, account: &str, secret_json: &str) -> Result<(), String> {
+            self.secrets.set_raw(account, secret_json)
+        }
+        fn delete_secret(&mut self, account: &str) -> Result<bool, String> {
+            self.secrets.delete_raw(account)
+        }
+        fn secrets_service(&self) -> &str {
+            "test"
+        }
+        fn secrets_status(&self) -> Value {
+            json!({ "backend": "test" })
+        }
+    }
+
+    #[test]
+    fn rt1_delete_move_to_trash_skips_sync_fts_and_permanent_delete_marks_dirty_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let mail_db_opens = Arc::new(AtomicUsize::new(0));
+        let effects = CountingMailOpenEffects {
+            secrets: MemorySandboxSecrets::default(),
+            mail_db_opens: Arc::clone(&mail_db_opens),
+        };
+        mail_schema::ensure_live_mail_db(&effects, dir.path()).unwrap();
+        {
+            let conn = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+            conn.execute(
+                "INSERT INTO accounts (id, email, label, profile) VALUES ('a1', 'a1@example.invalid', 'A1', 'custom')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages (id, account_id, folder_path, subject, from_addr, date_iso, list_sort_ts, text_body)
+                 VALUES
+                   ('m-soft', 'a1', 'INBOX', 'Soft Delete', 's@example.invalid', '2026-12-23T00:00:00Z', 1000, 'soft body'),
+                   ('m-perm', 'a1', 'Trash', 'Perm Delete', 's@example.invalid', '2026-12-23T00:01:00Z', 2000, 'perm body'),
+                   ('m-undo', 'a1', 'INBOX', 'Undo Restore', 's@example.invalid', '2026-12-23T00:02:00Z', 3000, 'undo body')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let raw_core = LiveCore::new_with_options(dir.path().to_owned(), effects, false, true).unwrap();
+        let core = raw_core.clone_without_scheduler();
+        drop(raw_core);
+        let mut initial_indexed = 0usize;
+        let mut initial_remaining = true;
+        for _ in 0..32 {
+            let report = core.run_fts_catch_up_slice().unwrap();
+            initial_indexed += report.indexed;
+            initial_remaining = report.remaining;
+            if !initial_remaining {
+                break;
+            }
+        }
+        assert!(
+            !initial_remaining,
+            "initial FTS catch-up should drain within bounded slices"
+        );
+        assert_eq!(initial_indexed, 3);
+        mail_db_opens.store(0, Ordering::SeqCst);
+
+        // 1. Move to Trash (permanent == false) must skip FTS completely: 0 DB opens, 0 dirty IDs.
+        sync_after_write(
+            &core,
+            "mail:delete",
+            &json!({ "emailId": "m-soft" }),
+            &json!({ "value": { "success": true, "data": { "pending": [{ "id": "m-soft" }] } } }),
+        );
+        assert_eq!(mail_db_opens.load(Ordering::SeqCst), 0);
+        assert!(core.snapshot_fts_dirty_ids().is_empty());
+        assert!(!core.has_pending_fts_resync());
+
+        // 2. Permanent delete must not open DB synchronously, and must enqueue dirty IDs for async pruning.
+        {
+            let conn = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+            conn.execute("DELETE FROM messages WHERE id = 'm-perm'", [])
+                .unwrap();
+        }
+        sync_after_write(
+            &core,
+            "mail:deleteBatch",
+            &json!({ "ids": ["m-perm"], "folderWellKnownName": "trash" }),
+            &json!({ "value": { "success": true, "data": {} } }),
+        );
+        assert_eq!(mail_db_opens.load(Ordering::SeqCst), 0);
+        assert_eq!(core.snapshot_fts_dirty_ids(), vec!["m-perm".to_owned()]);
+        assert!(core.has_pending_fts_resync());
+
+        // Background catch-up prunes the permanently deleted message from FTS.
+        let mut total_pruned = 0usize;
+        let mut prune_remaining = true;
+        for _ in 0..32 {
+            let report = core.run_fts_catch_up_slice().unwrap();
+            total_pruned += report.pruned;
+            prune_remaining = report.remaining;
+            if !prune_remaining {
+                break;
+            }
+        }
+        assert!(
+            !prune_remaining,
+            "dirty FTS prune should drain within bounded slices"
+        );
+        assert_eq!(total_pruned, 1);
+        assert!(core.snapshot_fts_dirty_ids().is_empty());
+        {
+            let conn = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+            let remaining_doc: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM message_fts_doc WHERE message_id = 'm-perm'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(remaining_doc, 0);
+        }
+
+        // 3. mail:undoRemoval must enqueue dirty IDs from reply outcomes with 0 synchronous DB opens.
+        mail_db_opens.store(0, Ordering::SeqCst);
+        sync_after_write(
+            &core,
+            "mail:undoRemoval",
+            &json!({ "opIds": ["op-1"] }),
+            &json!({ "value": { "success": true, "data": { "outcomes": [{ "id": "m-undo", "status": "completed" }] } } }),
+        );
+        assert_eq!(mail_db_opens.load(Ordering::SeqCst), 0);
+        assert_eq!(core.snapshot_fts_dirty_ids(), vec!["m-undo".to_owned()]);
+        assert!(core.has_pending_fts_resync());
+    }
 }
