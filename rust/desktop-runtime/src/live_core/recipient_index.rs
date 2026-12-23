@@ -533,52 +533,81 @@ fn last_angled(text: &str) -> Option<&str> {
     last
 }
 
+fn precompute_comment_ends(text: &str) -> HashMap<usize, usize> {
+    let mut ends = HashMap::new();
+    if !text.contains('(') || !text.contains(')') {
+        return ends;
+    }
+    let mut stack: Vec<(isize, usize)> = Vec::new();
+    let mut balance: isize = 0;
+    let mut backslash_odd = false;
+
+    for (i, ch) in text.char_indices() {
+        if ch == '\\' {
+            backslash_odd = !backslash_odd;
+            continue;
+        }
+        let escaped = backslash_odd;
+        backslash_odd = false;
+
+        match ch {
+            '(' => {
+                if escaped {
+                    stack.push((balance - 1, i));
+                } else {
+                    stack.push((balance, i));
+                    balance += 1;
+                }
+            }
+            ')' if !escaped => {
+                balance -= 1;
+                let end_idx = i + ch.len_utf8();
+                while stack.last().is_some_and(|&(target, _)| target == balance) {
+                    if let Some((_, open_idx)) = stack.pop() {
+                        ends.insert(open_idx, end_idx);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    ends
+}
+
 fn split_header_addresses(raw: &str) -> Vec<&str> {
+    let comment_ends = precompute_comment_ends(raw);
     let mut parts = Vec::new();
     let mut start = 0usize;
     let mut angle_depth = 0usize;
-    let mut chars = raw.char_indices();
+    let mut unclosed_quote = false;
+    let mut cursor = 0usize;
 
-    while let Some((i, ch)) = chars.next() {
-        if ch == '"' && angle_depth == 0 {
-            let mut snapshot = chars.clone();
-            let mut closed = false;
-            while let Some((_, qch)) = snapshot.next() {
+    while let Some(ch) = raw[cursor..].chars().next() {
+        let i = cursor;
+        cursor += ch.len_utf8();
+
+        if ch == '"' && angle_depth == 0 && !unclosed_quote {
+            let mut end = None;
+            let mut qchars = raw[cursor..].char_indices();
+            while let Some((rel, qch)) = qchars.next() {
                 if qch == '\\' {
-                    snapshot.next();
+                    qchars.next();
                     continue;
                 }
                 if qch == '"' {
-                    closed = true;
+                    end = Some(cursor + rel + qch.len_utf8());
                     break;
                 }
             }
-            if closed {
-                chars = snapshot;
+            if let Some(end_idx) = end {
+                cursor = end_idx;
                 continue;
             }
+            unclosed_quote = true;
         }
         if ch == '(' && angle_depth == 0 {
-            let mut snapshot = chars.clone();
-            let mut depth = 1usize;
-            while let Some((_, cch)) = snapshot.next() {
-                if cch == '\\' {
-                    snapshot.next();
-                    continue;
-                }
-                match cch {
-                    '(' => depth += 1,
-                    ')' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            if depth == 0 {
-                chars = snapshot;
+            if let Some(&end_idx) = comment_ends.get(&i) {
+                cursor = end_idx;
                 continue;
             }
         }
@@ -597,53 +626,41 @@ fn split_header_addresses(raw: &str) -> Vec<&str> {
 }
 
 fn strip_balanced_comments(text: &str) -> String {
+    let comment_ends = precompute_comment_ends(text);
     let mut out = String::with_capacity(text.len());
-    let mut chars = text.char_indices();
+    let mut unclosed_quote = false;
+    let mut cursor = 0usize;
 
-    while let Some((i, ch)) = chars.next() {
-        if ch == '"' {
-            let mut snapshot = chars.clone();
+    while let Some(ch) = text[cursor..].chars().next() {
+        let i = cursor;
+        cursor += ch.len_utf8();
+
+        if ch == '"' && !unclosed_quote {
             let mut end = None;
-            while let Some((qi, qch)) = snapshot.next() {
+            let mut qchars = text[cursor..].char_indices();
+            while let Some((rel, qch)) = qchars.next() {
                 if qch == '\\' {
-                    snapshot.next();
+                    qchars.next();
                     continue;
                 }
                 if qch == '"' {
-                    end = Some(qi + qch.len_utf8());
+                    end = Some(cursor + rel + qch.len_utf8());
                     break;
                 }
             }
             if let Some(end_idx) = end {
                 out.push_str(&text[i..end_idx]);
-                chars = snapshot;
+                cursor = end_idx;
                 continue;
             }
+            unclosed_quote = true;
             out.push('"');
             continue;
         }
         if ch == '(' {
-            let mut snapshot = chars.clone();
-            let mut depth = 1usize;
-            while let Some((_, cch)) = snapshot.next() {
-                if cch == '\\' {
-                    snapshot.next();
-                    continue;
-                }
-                match cch {
-                    '(' => depth += 1,
-                    ')' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            if depth == 0 {
+            if let Some(&end_idx) = comment_ends.get(&i) {
                 out.push(' ');
-                chars = snapshot;
+                cursor = end_idx;
                 continue;
             }
             out.push('(');
@@ -1051,5 +1068,49 @@ mod tests {
             plan.iter().all(|line| !line.contains("DISTINCT")),
             "query plan must not create a temp B-tree for DISTINCT: {plan:?}"
         );
+    }
+
+    #[test]
+    fn w15_rust2_unclosed_comments_parse_in_linear_time() {
+        let db = setup_test_db();
+        let unclosed_all = format!("{} <a@b.c>", "(".repeat(20_000));
+        let unclosed_with_trailing_close = format!("{}) <b@c.d>", "(".repeat(20_000));
+        let escaped_after_quote = "\"a ( b\"\\(comment) <c@d.e>";
+        db.execute(
+            "INSERT INTO messages (id, account_id, from_addr, to_json, cc_json, bcc_json, list_sort_ts, is_draft)
+             VALUES
+               ('m1', 'acc-1', ?1, '[]', '[]', '[]', 1000, 0),
+               ('m2', 'acc-1', ?2, '[]', '[]', '[]', 2000, 0),
+               ('m3', 'acc-1', ?3, '[]', '[]', '[]', 3000, 0)",
+            params![
+                unclosed_all,
+                unclosed_with_trailing_close,
+                escaped_after_quote
+            ],
+        )
+        .unwrap();
+
+        let started = std::time::Instant::now();
+        let mut index = RecipientIndex::default();
+        index.sync(&db, test_db_identity(), 1).unwrap();
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "sync with 20k unclosed comments took too long: {elapsed:?}"
+        );
+
+        let a = index.query("a@b.c");
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0]["email"], "a@b.c");
+
+        let b = index.query("b@c.d");
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0]["email"], "b@c.d");
+
+        let c = index.query("c@d.e");
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0]["email"], "c@d.e");
+        assert_eq!(c[0]["name"], "\"a ( b\"\\");
     }
 }
