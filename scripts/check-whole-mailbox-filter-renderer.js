@@ -887,12 +887,30 @@ test('loadList guards interrupted mail:listFromCache envelopes without painting 
   const repeated = await f.run('loadList(false,0)');
   assert.equal(repeated, null);
   assert.equal(f.run("calls.filter(c => c.channel === 'mail:listFromCache').length"), 2);
+  assert.equal(f.run('state.loadedListFilter'), 'needle');
+  assert.equal(f.run('state.listFilterError'), false);
+  assert.notEqual(f.document.getElementById('list-coverage').textContent, 'Filtering downloaded mail…');
   assert.equal(f.run('state.listTotal'), 250);
   assert.equal(f.run('state.emails[0].id'), 'm400');
   assert.deepEqual(f.json('state.selectedIds'), ['m1', 'm2']);
   assert.equal(f.document.querySelector('#message-list .empty'), null);
 
-  // 3. A superseded listGen returning interrupted exits null immediately without issuing a retry.
+  // 3. Filter change encountering repeated interrupted restores pre-written filter state and updates #list-coverage.
+  f.run('calls.length = 0;');
+  f.input('other');
+  await f.flush();
+  assert.equal(f.run("calls.filter(c => c.channel === 'mail:listFromCache').length"), 2);
+  assert.equal(f.run('state.loadedListFilter'), 'needle');
+  assert.equal(f.run("downloadedListRequest('other', 100, undefined, false, false, true).params.knownTotal"), undefined);
+  assert.equal(f.run('state.listFilterError'), true);
+  assert.notEqual(f.document.getElementById('list-coverage').textContent, 'Filtering downloaded mail…');
+  assert.equal(f.run('state.listTotal'), 250);
+  assert.equal(f.run('state.emails[0].id'), 'm400');
+  assert.deepEqual(f.json('state.selectedIds'), ['m1', 'm2']);
+  assert.equal(f.document.querySelector('#message-list .empty'), null);
+
+  // 4. A superseded listGen returning interrupted exits null immediately without issuing a retry.
+  f.document.getElementById('list-filter').value = 'needle';
   f.run(`calls.length = 0; deferCalls = true; globalThis.firstDone = false;
     answer = (channel, p) => {
       if (channel === 'mail:listFromCache' && !firstDone) {

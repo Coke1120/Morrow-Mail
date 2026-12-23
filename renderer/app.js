@@ -17779,8 +17779,24 @@ async function loadList(fromNetwork, requestedOffset, options) {
   if (localFilterSearchOrigin && localFilterSearchOrigin.folderId !== localFilterSearchFolder()?.id) endLocalFilterSearch();
   noteUnreadScope();
   const scope = currentMailListScope();
+  const prevLoadedListFilter = state.loadedListFilter;
+  const prevListScope = state.listScope;
+  const prevListOffset = state.listOffset;
+  const prevListCursors = state.listCursors;
   const scopeChanged = state.listScope !== scope;
   const filterChanged = state.loadedListFilter !== listFilter;
+  let interruptedBailout = false;
+  const bailInterrupted = () => {
+    if (gen === listGen) {
+      state.loadedListFilter = prevLoadedListFilter;
+      state.listScope = prevListScope;
+      state.listOffset = prevListOffset;
+      state.listCursors = prevListCursors;
+      if (filterChanged) state.listFilterError = true;
+      interruptedBailout = true;
+    }
+    return null;
+  };
   const currentSortKey = JSON.stringify(state.listSort || null);
   const unfilteredView = !listFilter && !state.hasFilesOnly && !state.toMeOnly && !state.recipientFilter && !state.senderFilter;
   state.loadedListFilter = listFilter;
@@ -17860,36 +17876,35 @@ async function loadList(fromNetwork, requestedOffset, options) {
     const pageCursor = state.listCursors.find(entry => entry.offset === offset)?.cursor;
     const useKnownTotal = !!options?.useKnownTotal && !fromNetwork && !scopeChanged && !filterChanged;
     const request = downloadedListRequest(listFilter, offset, pageCursor, fromNetwork, cacheOnly, useKnownTotal);
-    const fetchListPage = async (req) => {
-      let res = await call(req.channel, req.params);
-      if (gen !== listGen) return { stale: true };
-      if (res?.interrupted === true) {
-        res = await call(req.channel, req.params);
-        if (gen !== listGen || res?.interrupted === true) return { stale: true };
-      }
-      return { stale: false, data: res };
-    };
-    let data = resolvedPage;
-    if (!data) {
-      const first = await fetchListPage(request);
-      if (first.stale) return null;
-      data = first.data;
-    } else if (data.interrupted === true) {
-      return null;
+    let data = resolvedPage || await call(request.channel, request.params);
+    if (gen !== listGen) return null;
+    if (data?.interrupted === true) {
+      if (resolvedPage) return bailInterrupted();
+      data = await call(request.channel, request.params);
+      if (gen !== listGen) return null;
+      if (data?.interrupted === true) return bailInterrupted();
     }
     if (offset > 0 && request.params.knownTotal !== undefined && !data?.emails?.length) {
       const recount = downloadedListRequest(listFilter, offset, undefined, false, cacheOnly || !!resolvedPage, false);
-      const next = await fetchListPage(recount);
-      if (next.stale) return null;
-      data = next.data;
+      data = await call(recount.channel, recount.params);
+      if (gen !== listGen) return null;
+      if (data?.interrupted === true) {
+        data = await call(recount.channel, recount.params);
+        if (gen !== listGen) return null;
+        if (data?.interrupted === true) return bailInterrupted();
+      }
     }
     // Deleting the last page or provider changes can shrink the cached list.
     if (offset > 0 && Number.isFinite(data?.total) && offset >= data.total) {
       offset = Math.max(0, Math.ceil(data.total / LIST_PAGE_SIZE) - 1) * LIST_PAGE_SIZE;
       const again = downloadedListRequest(listFilter, offset, undefined, false, cacheOnly || !!resolvedPage, false);
-      const next = await fetchListPage(again);
-      if (next.stale) return null;
-      data = next.data;
+      data = await call(again.channel, again.params);
+      if (gen !== listGen) return null;
+      if (data?.interrupted === true) {
+        data = await call(again.channel, again.params);
+        if (gen !== listGen) return null;
+        if (data?.interrupted === true) return bailInterrupted();
+      }
     }
     state.listOffset = offset;
     if (data?.cursorReset) state.listCursors = [];
@@ -17956,7 +17971,11 @@ async function loadList(fromNetwork, requestedOffset, options) {
     }
     throw error;
   } finally {
-    if (gen === listGen) { state.listLoading = false; paintListPaging(); }
+    if (gen === listGen) {
+      state.listLoading = false;
+      paintListPaging();
+      if (interruptedBailout) paintSearchCoverage(shownEmails());
+    }
   }
 }
 
