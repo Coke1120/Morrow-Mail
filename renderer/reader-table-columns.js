@@ -97,21 +97,33 @@ window.morrowReaderTableColumns = (() => {
   }
 
   function headersOf(table, wrapper, { hidden, text, style }) {
+    // Run pure DOM structural checks before any getComputedStyle or layout read
+    // so newsletter layout tables exit without forcing synchronous reflow.
+    if (table.closest(hiddenMarkup)) return null;
+    const children = table.children;
+    let theadCount = 0;
+    for (let i = 0; i < children.length; i++) {
+      const tag = children[i].localName;
+      if (tag !== "caption" && tag !== "thead" && tag !== "tbody") return null;
+      if (tag === "thead" && ++theadCount > 1) return null;
+    }
+    if (table.tHead && table.tHead.rows.length > 1) return null;
+    const row = table.rows[0];
+    if (!row || (table.tHead && row.parentElement !== table.tHead)) return null;
+    const cells = row.cells;
+    if (cells.length < 1 || cells.length > MAX_COLUMNS) return null;
+    for (let i = 0; i < cells.length; i++) {
+      const cell = cells[i];
+      if (cell.localName !== "th" || failedSpan(cell)) return null;
+    }
     if (!["table", "inline-table"].includes(style(table).display)) return null;
     for (let node = table; node; node = node.parentElement) {
       if (hidden(node)) return null;
     }
-    const sections = Array.from(table.children);
-    if (sections.some(node => !node.matches("caption,thead,tbody")) ||
-        sections.filter(node => node.localName === "thead").length > 1 || table.tHead?.rows.length > 1) return null;
-    const row = table.rows[0];
-    if (!row || hidden(row) || hidden(row.parentElement) || style(row).display !== "table-row" ||
-        (table.tHead && row.parentElement !== table.tHead) ||
-        style(row.parentElement).display !== (table.tHead ? "table-header-group" : "table-row-group") ||
-        row.cells.length < 1 || row.cells.length > MAX_COLUMNS) return null;
-    const labels = Array.from(row.cells, cell =>
-      cell.localName === "th" && style(cell).display === "table-cell" && !failedSpan(cell)
-        ? text(cell, 160)?.trim().replace(/ +/g, " ") : null);
+    if (hidden(row) || hidden(row.parentElement) || style(row).display !== "table-row" ||
+        style(row.parentElement).display !== (table.tHead ? "table-header-group" : "table-row-group")) return null;
+    const labels = Array.from(cells, cell =>
+      style(cell).display === "table-cell" ? text(cell, 160)?.trim().replace(/ +/g, " ") : null);
     if (labels.some(label => !label) ||
         new Set(labels.map(label => label.normalize("NFKC").toLowerCase())).size !== labels.length) return null;
     return labels;
@@ -158,6 +170,11 @@ window.morrowReaderTableColumns = (() => {
       const outer = table.parentElement.closest("table");
       if (outer) { nested.add(outer); nested.add(table); }
     }
+    const isCleanTable = typeof doc.defaultView?.morrowMailSanitizer?.isCleanTable === "function"
+      ? doc.defaultView.morrowMailSanitizer.isCleanTable
+      : (typeof window !== "undefined" && typeof window.morrowMailSanitizer?.isCleanTable === "function"
+        ? window.morrowMailSanitizer.isCleanTable
+        : null);
     const originalIsSimple = sourceCheck(wrapper, html, parkStyles, tables.length);
     // Hidden attributes may have been dropped by the sanitizer. Avoid
     // repeating their text in an entry before checking the original structure.
@@ -183,7 +200,7 @@ window.morrowReaderTableColumns = (() => {
         panel.replaceChildren();
         if (!details.open) return;
         const rows = readRows(table, labels, wrapper);
-        if (!rows || !originalIsSimple(index)) {
+        if (!rows || !(isCleanTable?.(table) || originalIsSimple(index))) {
           panel.append(make("p", "This table can’t be copied as columns. Select text in the message to copy it manually."));
           return;
         }
