@@ -300,6 +300,7 @@ function makeNode(tag, attrs = {}) {
 
   let renderListCalls = 0;
   let renderReaderCalls = 0;
+  let selectionBarCalls = 0;
   let activeFolder = { id: "INBOX", view: null };
   const email1 = { id: "m1", accountId: "acc-1", unread: true, isRead: false, isStarred: false, replied: false, forwarded: false };
   const fx1 = makeRowFixture(email1);
@@ -307,7 +308,7 @@ function makeNode(tag, attrs = {}) {
   const cached1 = { row: fx1.row, stamp: initialStamp, starred: false, replied: false, forwarded: false };
 
   const sandbox = {
-    state: { query: "", outbox: false, allInbox: false, allInboxUnreadOnly: false, allInboxStarredOnly: false, emails: [email1], email: null, thread: [] },
+    state: { query: "", outbox: false, allInbox: false, allInboxUnreadOnly: false, allInboxStarredOnly: false, emails: [email1], email: null, thread: [], selectedIds: [] },
     messageRows: new Map([["acc-1\0m1", cached1]]),
     visibleMessageRows: new Map([["m1", cached1]]),
     document: { createElement: (tag) => makeNode(tag) },
@@ -317,6 +318,7 @@ function makeNode(tag, attrs = {}) {
     mailReplyForwardCell: (m) => makeNode("span", { className: "mail-reply-forward", textContent: `${m.replied ? "R" : ""}${m.forwarded ? "F" : ""}` }),
     renderList: () => { renderListCalls += 1; },
     renderReader: () => { renderReaderCalls += 1; },
+    paintSelectionBar: () => { selectionBarCalls += 1; },
     focusAction: () => {},
   };
   vm.createContext(sandbox);
@@ -351,10 +353,18 @@ function makeNode(tag, attrs = {}) {
   assert.ok(fx1.button.querySelector(".unread-dot"));
   assert.equal(cached1.stamp.split("\x01")[8], "1");
 
-  // paintStars uses O(1) patch in Inbox (0 renderList calls)
+  // Cross-account isolation: patching acc-2/m1 must not mutate acc-1/m1 via visibleMessageRows fallback
+  assert.equal(sandbox.patchMessageRow("acc-2", "m1", { unread: false, isStarred: false }), false, "different accountId with same message id must not patch acc-1 row");
+  assert.equal(fx1.button.classList.contains("unread"), true, "acc-1 unread state must remain intact");
+  assert.equal(cached1.starred, true, "acc-1 starred state must remain intact");
+
+  // paintStars uses O(1) patch in Inbox (0 renderList calls) and syncs selection bar when rows are selected
+  sandbox.state.selectedIds = ["m1"];
   sandbox.paintStars([email1], false, false);
   assert.equal(renderListCalls, 0, "paintStars in Inbox should use patchMessageRow without renderList");
   assert.equal(cached1.starred, false);
+  assert.equal(selectionBarCalls, 1, "paintStars must call paintSelectionBar when selectedIds is non-empty");
+  sandbox.state.selectedIds = [];
 
   // Unread-only view falls back to renderList (patchMessageRow returns false)
   activeFolder = { id: "UNREAD", view: { unread: true } };
@@ -458,9 +468,9 @@ function makeNode(tag, attrs = {}) {
   let ranA = 0;
   let ranB = 0;
 
-  const pA = sandbox.guard(async () => { ranA += 1; await gateA; }, { key: "row:star:acc-1\0m1", button: btnA });
-  const pADup = sandbox.guard(async () => { ranA += 99; }, { key: "row:star:acc-1\0m1", button: btnA });
-  const pB = sandbox.guard(async () => { ranB += 1; await gateB; }, { key: "row:star:acc-1\0m2", button: btnB });
+  const pA = sandbox.guard(async () => { ranA += 1; await gateA; }, { key: "msg-action:star:acc-1\0m1", button: btnA });
+  const pADup = sandbox.guard(async () => { ranA += 99; }, { key: "msg-action:star:acc-1\0m1", button: btnA });
+  const pB = sandbox.guard(async () => { ranB += 1; await gateB; }, { key: "msg-action:star:acc-1\0m2", button: btnB });
 
   assert.equal(sandbox.state.busy, false, "keyed guard must not set global state.busy");
   assert.equal(ranA, 1, "duplicate click on same key must be ignored while in flight");
@@ -483,7 +493,7 @@ function makeNode(tag, attrs = {}) {
   assert.equal(btnB.disabled, false);
 
   // Failure restores aria-busy and disabled in finally, and respects pre-disabled buttons
-  await sandbox.guard(async () => { throw new Error("boom"); }, { key: "row:read:acc-1\0m1", button: preDisabledBtn });
+  await sandbox.guard(async () => { throw new Error("boom"); }, { key: "msg-action:read:acc-1\0m1", button: preDisabledBtn });
   assert.equal(preDisabledBtn.getAttribute("aria-busy"), "false");
   assert.equal(preDisabledBtn.disabled, true, "pre-disabled button must remain disabled after finally");
   assert.equal(statusMessages.length, 1);

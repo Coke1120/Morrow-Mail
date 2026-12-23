@@ -11095,7 +11095,7 @@ function rowAction(action, label, run, iconNode, delegated = false) {
         const row = button.closest?.(".message-row");
         const msg = row?.mailMessage;
         const keyed = ["star", "read", "reply", "reply-all", "show-in-folder"].includes(action) && msg?.id;
-        guard(run, keyed ? { key: `row:${action}:${msg.accountId || ""}\0${msg.id}`, button } : { button });
+        guard(run, keyed ? { key: `msg-action:${action}:${msg.accountId || ""}\0${msg.id}`, button } : { button });
       }
     });
   }
@@ -11209,13 +11209,13 @@ function ensureMailListDelegation(list) {
       const action = actionButton.dataset.action;
       const rowKey = (email.accountId || "") + "\0" + (email.id || "");
       if (action === "forward") { if (!state.busy) attachmentAction(() => replyFromList(row.mailMessage, "forward")); }
-      else if (action === "star") guard(() => toggleStar(row.mailMessage, false), { key: "row:star:" + rowKey, button: actionButton });
-      else if (action === "read") guard(() => setRead(row.mailMessage, !!row.mailMessage.unread), { key: "row:read:" + rowKey, button: actionButton });
-      else if (action === "reply") guard(() => replyFromList(row.mailMessage, "reply"), { key: "row:reply:" + rowKey, button: actionButton });
-      else if (action === "reply-all") guard(() => replyFromList(row.mailMessage, "all"), { key: "row:reply-all:" + rowKey, button: actionButton });
+      else if (action === "star") guard(() => toggleStar(row.mailMessage, false), { key: "msg-action:star:" + rowKey, button: actionButton });
+      else if (action === "read") guard(() => setRead(row.mailMessage, !!row.mailMessage.unread), { key: "msg-action:read:" + rowKey, button: actionButton });
+      else if (action === "reply") guard(() => replyFromList(row.mailMessage, "reply"), { key: "msg-action:reply:" + rowKey, button: actionButton });
+      else if (action === "reply-all") guard(() => replyFromList(row.mailMessage, "all"), { key: "msg-action:reply-all:" + rowKey, button: actionButton });
       else if (action === "delete") guard(() => deleteFromList(row.mailMessage), { button: actionButton });
       else if (action === "undo-outbox") guard(() => undoOutboxItem(row.mailMessage), { button: actionButton });
-      else if (action === "show-in-folder") guard(() => showSearchResultInFolder(row.mailMessage), { key: "row:show-in-folder:" + rowKey, button: actionButton });
+      else if (action === "show-in-folder") guard(() => showSearchResultInFolder(row.mailMessage), { key: "msg-action:show-in-folder:" + rowKey, button: actionButton });
       return;
     }
 
@@ -11648,7 +11648,10 @@ function patchMessageRow(accountId, id, patch) {
     if (hasStarred && starredOnly) return false;
   }
   const key = accountId ? (accountId + "\0" + id) : "";
-  const cached = (key && messageRows.get(key)) || visibleMessageRows.get(id);
+  const visibleCached = visibleMessageRows.get(id);
+  const cached = key
+    ? (messageRows.get(key) || (visibleCached?.row?.mailMessage?.accountId === accountId ? visibleCached : null))
+    : visibleCached;
   if (!cached || !cached.row) return false;
   const row = cached.row;
   const button = row.querySelector("button.message");
@@ -12411,6 +12414,7 @@ function buildMailListEmptyState({ listQuery, folder, account }) {
 
 function renderList(patchHint = null) {
   if (patchHint && typeof patchHint === "object" && patchHint.id
+    && typeof patchMessageRow === "function"
     && patchMessageRow(patchHint.accountId || "", patchHint.id, patchHint.patch || patchHint)) {
     return;
   }
@@ -12448,6 +12452,7 @@ function renderList(patchHint = null) {
   }
   const motionKey = [state.accountId || "", state.folderId || "", state.query, state.listOffset, state.allInbox ? "all" : "", state.outbox ? "outbox" : "", aggregateMailView()].join("\0");
   const scopeRebuilt = motionKey !== listMotionKey;
+  if (scopeRebuilt) cursorMessageId = "";
   const preserveFocusedRow = !!columnHeader?.contains?.(document.activeElement)
     || (!scopeRebuilt && hitCount > 0 && list.contains(document.activeElement));
   const useFragmentCommit = shown.length > 0
@@ -12772,7 +12777,7 @@ function readerButton(action, label, run, iconNode) {
     else {
       const keyedActions = ["star", "read", "reply", "reply-all", "open-in-new-window", "print", "show-in-folder", "copy-link"];
       const key = keyedActions.includes(action)
-        ? `reader:${action}:${state.email?.accountId || ""}\0${state.email?.id || ""}`
+        ? `msg-action:${action}:${state.email?.accountId || ""}\0${state.email?.id || ""}`
         : "";
       guard(run, key ? { key, button } : { button });
     }
@@ -16657,6 +16662,7 @@ function paintStars(emails, isStarred, focus) {
     }
   }
   if (!allPatched) renderList();
+  else if (state.selectedIds?.length && typeof paintSelectionBar === "function") paintSelectionBar(visibleMessageRows);
   if (state.email && ids.has(state.email.id)) {
     renderReader(false);
     if (focus) focusAction("star");
@@ -29134,21 +29140,28 @@ function onShellKey(event) {
   if (event.key !== "ArrowDown" && event.key !== "ArrowUp" && event.key !== "Home" && event.key !== "End" && event.key !== "Enter") return;
   if (shellBlocked(event.target)) return;
   if (event.target.closest && event.target.closest(".row-actions")) return;
+  const useIndexedRows = visibleMessageOrder.length > 0 && visibleMessageOrder.length === visibleMessageRows.size;
   const control = event.target.closest && event.target.closest("button, a[href], summary, [role='button'], [role='link']");
-  if (control && !isMailListMessageButton(control)) return;
+  if (control && !(useIndexedRows ? isMailListMessageButton(control) : messageButtons().includes(control))) return;
   if (event.target.closest && event.target.closest("nav, header, dialog, #reader, #notice, .split")) return;
   if (event.key === "Enter") {
-    if (isMailListMessageButton(document.activeElement)) return;
-    let target = visibleRowButtonById(cursorMessageId);
-    if (!target) {
-      const currentId = typeof readerCurrentId === "function" ? readerCurrentId() : "";
-      target = visibleRowButtonById(currentId);
+    if (useIndexedRows) {
+      if (isMailListMessageButton(document.activeElement)) return;
+      let target = visibleRowButtonById(cursorMessageId);
+      if (target && !target.classList?.contains("cursor")) target = null;
+      if (!target) {
+        const currentId = typeof readerCurrentId === "function" ? readerCurrentId() : "";
+        target = visibleRowButtonById(currentId);
+      }
+      if (!target) return;
+      event.preventDefault();
+      target.click();
+      return;
     }
-    if (!target) {
-      const buttons = messageButtons();
-      target = buttons.find((button) => button.classList.contains("cursor"))
-        || buttons.find((button) => button.getAttribute("aria-current") === "true");
-    }
+    const buttons = messageButtons();
+    if (buttons.includes(document.activeElement)) return;
+    const target = buttons.find((button) => button.classList.contains("cursor"))
+      || buttons.find((button) => button.getAttribute("aria-current") === "true");
     if (!target) return;
     event.preventDefault();
     target.click();
@@ -38160,6 +38173,7 @@ function openCalendarSearchResult(event) {
 }
 
 function paintCalendarSearch() {
+  if (typeof cancelCalendarSearchDebounce === "function") cancelCalendarSearchDebounce();
   syncCalendarSearchScope();
   const input = $("calendar-search-input");
   const clearBtn = $("calendar-search-clear");
