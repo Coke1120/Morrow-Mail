@@ -31,6 +31,9 @@ const READER_BASE_URL: &str = "morrow://renderer/index.html";
 const MAX_ACTIVE_REQUESTS: usize = 16;
 const MAX_SAVE_FILES: usize = 65535;
 const TEMP_OPEN_DIR: &str = "morrow-mail-attachments";
+const TEMP_OPEN_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+const TEMP_OPEN_CLEANUP_SCAN_LIMIT: usize = 128;
+const TEMP_OPEN_CLEANUP_DELETE_LIMIT: usize = 32;
 
 static MONOTONIC_EPOCH: OnceLock<Instant> = OnceLock::new();
 static RUNTIME: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<ProfileRuntime>>>>> = OnceLock::new();
@@ -855,7 +858,29 @@ fn open_mail_readonly(profile_dir: Option<&Path>) -> Result<Option<Connection>, 
     Ok(Some(conn))
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_SNAPSHOT_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_SCHEMA_PRAGMAS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_test_query_counters() {
+    TEST_SNAPSHOT_LOADS.with(|c| c.set(0));
+    TEST_SCHEMA_PRAGMAS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+fn test_query_counters() -> (usize, usize) {
+    (
+        TEST_SNAPSHOT_LOADS.with(std::cell::Cell::get),
+        TEST_SCHEMA_PRAGMAS.with(std::cell::Cell::get),
+    )
+}
+
 fn table_has_columns(conn: &Connection, table: &str) -> HashSet<String> {
+    #[cfg(test)]
+    TEST_SCHEMA_PRAGMAS.with(|c| c.set(c.get() + 1));
     let mut cols = HashSet::new();
     let sql = format!("SELECT name FROM pragma_table_info('{table}') WHERE 1=1");
     if let Ok(mut stmt) = conn.prepare(&sql) {
@@ -869,12 +894,54 @@ fn table_has_columns(conn: &Connection, table: &str) -> HashSet<String> {
 }
 
 fn table_exists(conn: &Connection, table: &str) -> bool {
+    #[cfg(test)]
+    TEST_SCHEMA_PRAGMAS.with(|c| c.set(c.get() + 1));
     conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM pragma_table_list(?) WHERE schema = 'main' AND type = 'table')",
         [table],
         |row| row.get::<_, bool>(0),
     )
     .unwrap_or(false)
+}
+
+#[derive(Default)]
+struct MailSchemaCache {
+    messages_cols: Option<Option<HashSet<String>>>,
+    accounts_cols: Option<Option<HashSet<String>>>,
+    table_present: HashMap<&'static str, bool>,
+}
+
+impl MailSchemaCache {
+    fn has_table(&mut self, conn: &Connection, table: &'static str) -> bool {
+        *self
+            .table_present
+            .entry(table)
+            .or_insert_with(|| table_exists(conn, table))
+    }
+
+    fn messages_columns(&mut self, conn: &Connection) -> Option<&HashSet<String>> {
+        if self.messages_cols.is_none() {
+            let cols = if self.has_table(conn, "messages") {
+                Some(table_has_columns(conn, "messages"))
+            } else {
+                None
+            };
+            self.messages_cols = Some(cols);
+        }
+        self.messages_cols.as_ref().and_then(Option::as_ref)
+    }
+
+    fn accounts_columns(&mut self, conn: &Connection) -> Option<&HashSet<String>> {
+        if self.accounts_cols.is_none() {
+            let cols = if self.has_table(conn, "accounts") {
+                Some(table_has_columns(conn, "accounts"))
+            } else {
+                None
+            };
+            self.accounts_cols = Some(cols);
+        }
+        self.accounts_cols.as_ref().and_then(Option::as_ref)
+    }
 }
 
 #[derive(Clone)]
@@ -894,10 +961,21 @@ fn load_message_snapshot(
     account_filter: Option<&str>,
     email_id: &str,
 ) -> Result<Option<MessageSnapshot>, Error> {
-    if !table_exists(conn, "messages") {
+    let mut schema = MailSchemaCache::default();
+    load_message_snapshot_with_schema(conn, &mut schema, account_filter, email_id)
+}
+
+fn load_message_snapshot_with_schema(
+    conn: &Connection,
+    schema: &mut MailSchemaCache,
+    account_filter: Option<&str>,
+    email_id: &str,
+) -> Result<Option<MessageSnapshot>, Error> {
+    #[cfg(test)]
+    TEST_SNAPSHOT_LOADS.with(|c| c.set(c.get() + 1));
+    let Some(cols) = schema.messages_columns(conn) else {
         return Ok(None);
-    }
-    let cols = table_has_columns(conn, "messages");
+    };
     let col_or_null = |name: &str, fallback: &str| {
         if cols.contains(name) {
             name.to_string()
@@ -906,7 +984,7 @@ fn load_message_snapshot(
         }
     };
     let sql = format!(
-        "SELECT {}, {}, {}, {}, {}, {}, {}, {}, {}, {} FROM main.messages WHERE id COLLATE BINARY = ?1",
+        "SELECT {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {} FROM main.messages WHERE id COLLATE BINARY = ?1",
         "id",
         col_or_null("account_id", "''"),
         col_or_null("folder_path", "''"),
@@ -917,25 +995,15 @@ fn load_message_snapshot(
         col_or_null("uid", "0"),
         col_or_null("uid_validity", "0"),
         col_or_null("gmail_id", "NULL"),
+        col_or_null("rfc_message_id", "NULL"),
     );
-    let rfc_col = if cols.contains("rfc_message_id") {
-        conn.query_row(
-            "SELECT rfc_message_id FROM main.messages WHERE id COLLATE BINARY = ?1",
-            [email_id],
-            |r| r.get::<_, Option<String>>(0),
-        )
-        .optional()
-        .unwrap_or(None)
-        .flatten()
-    } else {
-        None
-    };
 
     let row = conn
         .query_row(&sql, [email_id], |r| {
             let attachments_raw: String = r
                 .get::<_, Option<String>>(6)?
                 .unwrap_or_else(|| "[]".into());
+            let rfc_col = r.get::<_, Option<String>>(10).ok().flatten();
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -947,6 +1015,7 @@ fn load_message_snapshot(
                 r.get::<_, Option<i64>>(7)?.unwrap_or(0),
                 r.get::<_, Option<i64>>(8)?.unwrap_or(0),
                 r.get::<_, Option<String>>(9)?,
+                rfc_col,
             ))
         })
         .optional()
@@ -963,6 +1032,7 @@ fn load_message_snapshot(
         uid,
         uid_validity,
         gmail_id,
+        rfc_col,
     )) = row
     else {
         return Ok(None);
@@ -989,7 +1059,7 @@ fn load_message_snapshot(
         "attachments_json": attachments_raw,
     });
 
-    let acct_row = load_account_json(conn, &account_id);
+    let acct_row = load_account_json_with_schema(conn, schema, &account_id);
     let conn_key = cache::connection_key(&acct_row);
     let snapshot_key = cache::snapshot_key(
         &Value::String(account_id.clone()),
@@ -1010,11 +1080,14 @@ fn load_message_snapshot(
     }))
 }
 
-fn load_account_json(conn: &Connection, account_id: &str) -> Value {
-    if !table_exists(conn, "accounts") {
+fn load_account_json_with_schema(
+    conn: &Connection,
+    schema: &mut MailSchemaCache,
+    account_id: &str,
+) -> Value {
+    let Some(cols) = schema.accounts_columns(conn) else {
         return json!({ "id": account_id });
-    }
-    let cols = table_has_columns(conn, "accounts");
+    };
     let pick = |name: &str| {
         if cols.contains(name) {
             name.to_string()
@@ -1067,6 +1140,19 @@ fn resolve_file_bytes(
     max_bytes: usize,
     use_completed: bool,
 ) -> Result<Vec<u8>, Error> {
+    let mut schema = MailSchemaCache::default();
+    resolve_file_bytes_with_schema(rt, conn, &mut schema, snap, file, max_bytes, use_completed)
+}
+
+fn resolve_file_bytes_with_schema(
+    rt: &Arc<Mutex<ProfileRuntime>>,
+    conn: Option<&Connection>,
+    schema: &mut MailSchemaCache,
+    snap: &MessageSnapshot,
+    file: &Value,
+    max_bytes: usize,
+    use_completed: bool,
+) -> Result<Vec<u8>, Error> {
     let att_id = file.get("id").map(crate::js::string).unwrap_or_default();
     let part_key = cache::part_key(&snap.snapshot_key, file.get("id"));
     let now_epoch = now_epoch_ms();
@@ -1092,7 +1178,7 @@ fn resolve_file_bytes(
     if let Some(storage_url) = file.get("storageUrl").and_then(Value::as_str) {
         if let Some(blob_id) = storage_url.strip_prefix("local:") {
             if let Some(c) = conn {
-                if table_exists(c, "blobs") {
+                if schema.has_table(c, "blobs") {
                     if let Ok(Some(data)) = c
                         .query_row(
                             "SELECT data FROM main.blobs WHERE id COLLATE BINARY = ?1",
@@ -1129,7 +1215,7 @@ fn resolve_file_bytes(
     }
 
     if let Some(c) = conn {
-        if table_exists(c, "zip_attachments") {
+        if schema.has_table(c, "zip_attachments") {
             let email_id = snap.row_json["id"].as_str().unwrap_or("");
             if let Ok(Some(data)) = c
                 .query_row(
@@ -1159,7 +1245,7 @@ fn resolve_file_bytes(
                 return Ok(data);
             }
         }
-        if table_exists(c, "attachment_bytes") {
+        if schema.has_table(c, "attachment_bytes") {
             let email_id = snap.row_json["id"].as_str().unwrap_or("");
             if let Ok(Some(data)) = c
                 .query_row(
@@ -1267,6 +1353,17 @@ fn decode_upload_bytes(payload: &Value) -> Result<Vec<u8>, Error> {
     Ok(bytes)
 }
 
+fn ensure_delete_journal_mode(conn: &Connection) -> Result<(), Error> {
+    let current_mode: String = conn
+        .pragma_query_value(None, "journal_mode", |row| row.get(0))
+        .map_err(|_| err("mail_db", "Mailbox database configuration failed."))?;
+    if !current_mode.eq_ignore_ascii_case("delete") {
+        conn.pragma_update(None, "journal_mode", "DELETE")
+            .map_err(|_| err("mail_db", "Mailbox database configuration failed."))?;
+    }
+    Ok(())
+}
+
 pub fn handle_upload_attachment(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value, Error> {
     if !matches!(host.window(), Window::Main | Window::Compose) {
         return Err(err("invalid", "Unsupported window."));
@@ -1318,8 +1415,7 @@ pub fn handle_upload_attachment(host: &mut dyn SpokeHost, payload: &Value) -> Re
                         .map_err(|_| err("mail_db", "Mailbox database configuration failed."))?;
                     conn.pragma_update(None, "trusted_schema", false)
                         .map_err(|_| err("mail_db", "Mailbox database configuration failed."))?;
-                    conn.pragma_update(None, "journal_mode", "DELETE")
-                        .map_err(|_| err("mail_db", "Mailbox database configuration failed."))?;
+                    ensure_delete_journal_mode(&conn)?;
                     conn.execute_batch(
                         "CREATE TABLE IF NOT EXISTS blobs (id TEXT PRIMARY KEY, filename TEXT NOT NULL, mime TEXT NOT NULL, data BLOB NOT NULL);",
                     )
@@ -1906,6 +2002,64 @@ pub fn handle_download_attachments_zip(
     Ok(json!({ "path": written_path }))
 }
 
+fn cleanup_expired_temp_open_files(dir: &Path) {
+    let Ok((real_dir, dir_id)) = fs_nofollow::inspect_regular_dir(dir) else {
+        return;
+    };
+    let Ok(entries) = fs::read_dir(&real_dir) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    let mut deleted = 0usize;
+    for (scanned, entry) in entries.enumerate() {
+        if scanned >= TEMP_OPEN_CLEANUP_SCAN_LIMIT || deleted >= TEMP_OPEN_CLEANUP_DELETE_LIMIT {
+            break;
+        }
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let file_name = entry.file_name();
+        let Some(name_str) = file_name.to_str() else {
+            continue;
+        };
+        if name_str.is_empty()
+            || name_str == "."
+            || name_str == ".."
+            || name_str.contains(['/', '\\', '\0'])
+        {
+            continue;
+        }
+        let candidate = real_dir.join(name_str);
+        let Ok(meta) = fs::symlink_metadata(&candidate) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        let Ok(age) = now.duration_since(modified) else {
+            continue;
+        };
+        if age <= TEMP_OPEN_MAX_AGE {
+            continue;
+        }
+        let Ok((_, current_dir_id)) = fs_nofollow::inspect_regular_dir(&real_dir) else {
+            return;
+        };
+        if current_dir_id != dir_id {
+            return;
+        }
+        let Ok(file_id) = fs_nofollow::stat_regular_nofollow(&candidate) else {
+            continue;
+        };
+        if fs_nofollow::remove_matching_regular_file(&candidate, &file_id).is_ok() {
+            deleted += 1;
+        }
+    }
+}
+
 pub fn handle_open_attachment_externally(
     host: &mut dyn SpokeHost,
     payload: &Value,
@@ -1949,6 +2103,7 @@ pub fn handle_open_attachment_externally(
 
     let base_tmp = resolve_external_open_base(payload, cfg!(test));
     let clean_dir = fs_nofollow::create_private_dir_nofollow(&base_tmp)?;
+    cleanup_expired_temp_open_files(&clean_dir);
     let safe_suffix = external_open_safe_suffix(filename);
     let leaf = format!("{}-{safe_suffix}", next_uuid_like());
 
@@ -2257,26 +2412,25 @@ fn capture_save_list_entry(host: &dyn SpokeHost, payload: &Value) -> Result<Save
     })
 }
 
-fn verify_entry_current(host: &dyn SpokeHost, conn: Option<&Connection>, entry: &SaveListEntry) -> bool {
+fn verify_entry_current(
+    host: &dyn SpokeHost,
+    conn: Option<&Connection>,
+    schema: &mut MailSchemaCache,
+    entry: &SaveListEntry,
+) -> Option<MessageSnapshot> {
     let snap = if entry.account_id == LOCAL_ACCOUNT_ID {
-        let Ok(Some(snap)) = local_message_snapshot(host, &entry.email_id) else {
-            return false;
-        };
-        snap
+        local_message_snapshot(host, &entry.email_id).ok().flatten()?
     } else {
-        let Some(c) = conn else {
-            return false;
-        };
-        let Ok(Some(snap)) = load_message_snapshot(c, Some(&entry.account_id), &entry.email_id) else {
-            return false;
-        };
-        snap
+        let c = conn?;
+        load_message_snapshot_with_schema(c, schema, Some(&entry.account_id), &entry.email_id)
+            .ok()
+            .flatten()?
     };
     if snap.folder_path != entry.folder_id || snap.snapshot_key != entry.snapshot_fingerprint {
-        return false;
+        return None;
     }
     let sel = json!({ "accountId": entry.account_id, "emailId": entry.email_id, "attachmentId": entry.attachment_id });
-    requests::select(
+    let has_match = requests::select(
         &sel,
         &Value::String(entry.account_id.clone()),
         &snap.attachments,
@@ -2284,7 +2438,12 @@ fn verify_entry_current(host: &dyn SpokeHost, conn: Option<&Connection>, entry: 
     )
     .ok()
     .flatten()
-    .is_some_and(|v| !v.is_empty())
+    .is_some_and(|v| !v.is_empty());
+    if has_match {
+        Some(snap)
+    } else {
+        None
+    }
 }
 
 fn save_list_add(
@@ -2364,10 +2523,11 @@ fn save_list_retry(
         ));
     }
     session.retry_stage = Some(RetryStage::Review);
+    let mut schema = MailSchemaCache::default();
     let mut unavailable = 0usize;
     let mut keep = Vec::with_capacity(session.entries.len());
     for entry in session.entries.drain(..) {
-        if verify_entry_current(host, conn.as_ref(), &entry) {
+        if verify_entry_current(host, conn.as_ref(), &mut schema, &entry).is_some() {
             keep.push(entry);
         } else {
             unavailable += 1;
@@ -2445,10 +2605,11 @@ fn save_list_prepare(
             .save_session
             .as_mut()
             .ok_or_else(|| err("invalid-review", "Review session closed."))?;
+        let mut schema = MailSchemaCache::default();
         let mut unavailable = 0usize;
         let mut keep = Vec::with_capacity(session.entries.len());
         for entry in session.entries.drain(..) {
-            if verify_entry_current(host, mail_conn.as_ref(), &entry) {
+            if verify_entry_current(host, mail_conn.as_ref(), &mut schema, &entry).is_some() {
                 keep.push(entry);
             } else {
                 unavailable += 1;
@@ -2632,6 +2793,7 @@ fn save_list_save(
     };
 
     let conn = open_mail_readonly_if_needed(host.profile_dir(), &plan.sources);
+    let mut schema = MailSchemaCache::default();
     let mut budget = TransferBudget::default();
     let mut outcomes = Vec::with_capacity(plan.sources.len());
     let mut keep_ids = HashSet::new();
@@ -2663,12 +2825,12 @@ fn save_list_save(
                     )
                 })?)
             };
-            if !verify_entry_current(host, mail_conn, entry) {
-                return Err(err(
+            let snap = verify_entry_current(host, mail_conn, &mut schema, entry).ok_or_else(|| {
+                err(
                     "source-unavailable",
                     "The source attachment changed or is unavailable.",
-                ));
-            }
+                )
+            })?;
             let size_val = entry.size.map(|s| json!(s)).unwrap_or(Value::Null);
             let max_bytes = budget.read_limit(&size_val)?;
             let data = if entry.account_id == LOCAL_ACCOUNT_ID {
@@ -2698,13 +2860,6 @@ fn save_list_save(
                         "The source attachment changed or is unavailable.",
                     )
                 })?;
-                let snap = load_message_snapshot(c_ref, Some(&entry.account_id), &entry.email_id)?
-                    .ok_or_else(|| {
-                        err(
-                            "source-unavailable",
-                            "The source attachment changed or is unavailable.",
-                        )
-                    })?;
                 let sel = json!({ "accountId": entry.account_id, "emailId": entry.email_id, "attachmentId": entry.attachment_id });
                 let files = requests::select(
                     &sel,
@@ -2724,8 +2879,16 @@ fn save_list_save(
                         "The source attachment changed or is unavailable.",
                     )
                 })?;
-                resolve_file_bytes(rt, Some(c_ref), &snap, file_val, max_bytes, false).map_err(
-                    |e| {
+                resolve_file_bytes_with_schema(
+                    rt,
+                    Some(c_ref),
+                    &mut schema,
+                    &snap,
+                    file_val,
+                    max_bytes,
+                    false,
+                )
+                .map_err(|e| {
                         if e.code == "too-large" {
                             budget.map_read_too_large(&size_val)
                         } else {
@@ -4503,5 +4666,314 @@ mod tests {
             "remote attachment must fail when mail.db is unavailable: {saved}"
         );
         assert!(!dest.join("remote.txt").exists());
+    }
+
+    #[test]
+    fn w6_rust3_upload_pragma_probe_avoids_busy_timeout_under_shared_reader() {
+        let dir = TempDirGuard::new("w6-rust3-upload-pragma-probe");
+        let canon_dir = fs::canonicalize(&dir.0).unwrap();
+        let db_path = canon_dir.join("mail.sqlite");
+        let init = Connection::open(&db_path).unwrap();
+        init.pragma_update(None, "journal_mode", "DELETE").unwrap();
+        init.execute_batch(
+            "CREATE TABLE blobs (id TEXT PRIMARY KEY, filename TEXT NOT NULL, mime TEXT NOT NULL, data BLOB NOT NULL);",
+        )
+        .unwrap();
+        drop(init);
+
+        // Hold an active SHARED lock on another connection.
+        let reader = Connection::open_with_flags(
+            &db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .unwrap();
+        reader.execute_batch("BEGIN;").unwrap();
+        let _count: i64 = reader
+            .query_row("SELECT COUNT(*) FROM blobs", [], |r| r.get(0))
+            .unwrap();
+
+        let writer = Connection::open_with_flags(
+            &db_path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .unwrap();
+        writer
+            .busy_timeout(std::time::Duration::from_millis(5_000))
+            .unwrap();
+        writer.pragma_update(None, "trusted_schema", false).unwrap();
+
+        let started = Instant::now();
+        let res = ensure_delete_journal_mode(&writer);
+        let elapsed = started.elapsed();
+
+        assert!(
+            res.is_ok(),
+            "ensure_delete_journal_mode should succeed when DB is already DELETE under SHARED lock, got: {res:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "ensure_delete_journal_mode should complete in < 1s under SHARED reader, took {elapsed:?}"
+        );
+
+        drop(writer);
+        reader.execute_batch("COMMIT;").unwrap();
+        drop(reader);
+
+        // Also verify non-DELETE mode is switched back to DELETE by handle_upload_attachment.
+        let switcher = Connection::open(&db_path).unwrap();
+        switcher
+            .pragma_update(None, "journal_mode", "TRUNCATE")
+            .unwrap();
+        drop(switcher);
+
+        let mut host = OpenTestHost {
+            profile: dir.0.clone(),
+        };
+        let uploaded = handle_upload_attachment(
+            &mut host,
+            &json!({
+                "filename": "note.txt",
+                "mimeType": "text/plain",
+                "fileBytes": STANDARD.encode(b"hello"),
+            }),
+        )
+        .unwrap();
+        assert_eq!(uploaded["size"], 5);
+        let verify = Connection::open(&db_path).unwrap();
+        let mode: String = verify
+            .pragma_query_value(None, "journal_mode", |r| r.get(0))
+            .unwrap();
+        assert!(
+            mode.eq_ignore_ascii_case("delete"),
+            "expected DELETE journal_mode after upload, got {mode}"
+        );
+    }
+
+    #[test]
+    fn w6_rust3_open_attachment_externally_cleans_expired_temp_files_safely() {
+        let dir = TempDirGuard::new("w6-rust3-open-temp-cleanup");
+        let db = Connection::open(dir.0.join("mail.sqlite")).unwrap();
+        let attachments = json!([
+            { "id": "att-1", "filename": "report.pdf", "mimeType": "application/pdf", "size": 5, "storageUrl": "local:b1" }
+        ])
+        .to_string();
+        db.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, created_at INTEGER, auth_kind TEXT, mail_transport TEXT, gmail_generation INTEGER, username TEXT, imap_host TEXT, imap_port INTEGER, imap_tls INTEGER);
+             INSERT INTO accounts VALUES ('acct-1', 1000, 'password', 'imap', 0, 'ada', 'imap.invalid', 993, 1);
+             CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT, folder_path TEXT, subject TEXT, from_addr TEXT, date_iso TEXT, attachments_json TEXT);
+             CREATE TABLE blobs (id TEXT PRIMARY KEY, filename TEXT NOT NULL, mime TEXT NOT NULL, data BLOB NOT NULL);",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO messages VALUES ('msg-1', 'acct-1', 'INBOX', 'Subj', 'Ada <ada@example.invalid>', '2026-07-10T10:00:00Z', ?1)",
+            [attachments],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO blobs VALUES ('b1', 'report.pdf', 'application/pdf', ?1)",
+            [b"hello".as_slice()],
+        )
+        .unwrap();
+        drop(db);
+
+        let custom_tmp = dir.0.join("temp-open");
+        fs::create_dir_all(&custom_tmp).unwrap();
+
+        let old_time =
+            std::time::SystemTime::now() - std::time::Duration::from_secs(25 * 60 * 60);
+        let fresh_time =
+            std::time::SystemTime::now() - std::time::Duration::from_secs(60 * 60);
+
+        let stale_path = custom_tmp.join("old-attachment.pdf");
+        fs::write(&stale_path, b"stale").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&stale_path)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+
+        let fresh_path = custom_tmp.join("fresh-attachment.pdf");
+        fs::write(&fresh_path, b"fresh").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&fresh_path)
+            .unwrap()
+            .set_modified(fresh_time)
+            .unwrap();
+
+        // Subdirectory with an old file inside must never be traversed or deleted.
+        let nested_dir = custom_tmp.join("nested");
+        fs::create_dir_all(&nested_dir).unwrap();
+        let nested_old = nested_dir.join("inside-old.pdf");
+        fs::write(&nested_old, b"nested").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&nested_old)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+
+        #[cfg(unix)]
+        let external_target = {
+            let ext = dir.0.join("outside-old.txt");
+            fs::write(&ext, b"keep-me").unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&ext)
+                .unwrap()
+                .set_modified(old_time)
+                .unwrap();
+            std::os::unix::fs::symlink(&ext, custom_tmp.join("stale-symlink.txt")).unwrap();
+            ext
+        };
+
+        let mut host = OpenTestHost {
+            profile: dir.0.clone(),
+        };
+        let res = handle_open_attachment_externally(
+            &mut host,
+            &json!({
+                "accountId": "acct-1",
+                "emailId": "msg-1",
+                "attachmentId": "att-1",
+                "tempDir": custom_tmp.to_str().unwrap(),
+            }),
+        )
+        .unwrap();
+        let opened = PathBuf::from(res["path"].as_str().unwrap());
+        assert!(opened.exists(), "newly written temp attachment must exist");
+        assert!(
+            !stale_path.exists(),
+            "expired (>24h) regular file must be cleaned up"
+        );
+        assert!(
+            fresh_path.exists(),
+            "fresh (<24h) regular file must be preserved"
+        );
+        assert!(
+            nested_old.exists(),
+            "cleanup must not descend into subdirectories"
+        );
+        #[cfg(unix)]
+        {
+            assert!(
+                external_target.exists(),
+                "cleanup must never follow symlinks or delete external targets"
+            );
+            assert!(
+                fs::symlink_metadata(custom_tmp.join("stale-symlink.txt")).is_ok(),
+                "cleanup must skip symlinks"
+            );
+        }
+    }
+
+    #[test]
+    fn w6_rust3_save_list_save_reuses_snapshot_and_caches_schema_pragmas() {
+        let dir = TempDirGuard::new("w6-rust3-save-list-cache");
+        let db = Connection::open(dir.0.join("mail.sqlite")).unwrap();
+        let atts1 = json!([
+            { "id": "att-1", "filename": "one.txt", "mimeType": "text/plain", "size": 3, "storageUrl": "local:b1" },
+            { "id": "att-2", "filename": "two.txt", "mimeType": "text/plain", "size": 3, "storageUrl": "local:b2" }
+        ])
+        .to_string();
+        let atts2 = json!([
+            { "id": "att-3", "filename": "three.txt", "mimeType": "text/plain", "size": 5, "storageUrl": "local:b3" }
+        ])
+        .to_string();
+        db.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, created_at INTEGER, auth_kind TEXT, mail_transport TEXT, gmail_generation INTEGER, username TEXT, imap_host TEXT, imap_port INTEGER, imap_tls INTEGER);
+             INSERT INTO accounts VALUES ('acct-1', 1000, 'password', 'imap', 0, 'ada', 'imap.invalid', 993, 1);
+             CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT, folder_path TEXT, subject TEXT, from_addr TEXT, date_iso TEXT, attachments_json TEXT);
+             CREATE TABLE blobs (id TEXT PRIMARY KEY, filename TEXT NOT NULL, mime TEXT NOT NULL, data BLOB NOT NULL);",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO messages VALUES ('msg-1', 'acct-1', 'INBOX', 'S1', 'Ada <ada@example.invalid>', '2026-07-10T10:00:00Z', ?1)",
+            [atts1],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO messages VALUES ('msg-2', 'acct-1', 'INBOX', 'S2', 'Ada <ada@example.invalid>', '2026-07-10T10:01:00Z', ?1)",
+            [atts2],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO blobs VALUES ('b1', 'one.txt', 'text/plain', ?1)",
+            [b"one".as_slice()],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO blobs VALUES ('b2', 'two.txt', 'text/plain', ?1)",
+            [b"two".as_slice()],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO blobs VALUES ('b3', 'three.txt', 'text/plain', ?1)",
+            [b"three".as_slice()],
+        )
+        .unwrap();
+        drop(db);
+
+        let dest = dir.0.join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        let mut host = OpenTestHost {
+            profile: dir.0.clone(),
+        };
+
+        for (email_id, att_id, name) in [
+            ("msg-1", "att-1", "one.txt"),
+            ("msg-1", "att-2", "two.txt"),
+            ("msg-2", "att-3", "three.txt"),
+        ] {
+            handle_attachment_save_list(
+                &mut host,
+                &json!({
+                    "action": "add",
+                    "accountId": "acct-1",
+                    "emailId": email_id,
+                    "attachmentId": att_id,
+                    "folderId": "INBOX",
+                    "filename": name,
+                }),
+            )
+            .unwrap();
+        }
+
+        let prep = handle_attachment_save_list(
+            &mut host,
+            &json!({ "action": "prepare", "directory": &dest }),
+        )
+        .unwrap();
+        let review_id = prep["reviewId"].as_str().unwrap().to_owned();
+
+        reset_test_query_counters();
+        let saved = handle_attachment_save_list(
+            &mut host,
+            &json!({ "action": "save", "reviewId": review_id }),
+        )
+        .unwrap();
+        let (snapshot_loads, schema_pragmas) = test_query_counters();
+
+        let files = saved["files"].as_array().unwrap();
+        assert_eq!(files.len(), 3);
+        for f in files {
+            assert_eq!(f["status"], "saved", "unexpected file outcome: {f}");
+        }
+        assert_eq!(fs::read(dest.join("one.txt")).unwrap(), b"one");
+        assert_eq!(fs::read(dest.join("two.txt")).unwrap(), b"two");
+        assert_eq!(fs::read(dest.join("three.txt")).unwrap(), b"three");
+        assert_eq!(
+            snapshot_loads, 3,
+            "save_list_save must load each entry's snapshot once via verify_entry_current, not twice"
+        );
+        assert_eq!(
+            schema_pragmas, 5,
+            "save_list_save must cache messages/accounts/blobs schema PRAGMAs per connection (5 total across 3 files, not repeated per load)"
+        );
     }
 }
