@@ -9834,16 +9834,16 @@ fn find_latest_incoming_for_account(
         return Ok(None);
     }
 
-    let from_address_expr = if cols.has_from_address {
-        "m.from_address"
+    let sender_match_clause = if cols.has_from_address {
+        "CASE WHEN instr(COALESCE(m.from_addr, ''), '@') > 0 THEN morrow_has_sender(m.from_addr, NULL, ?2) ELSE morrow_has_sender('', m.from_address, ?2) END = 1"
     } else {
-        "NULL"
+        "morrow_has_sender(m.from_addr, NULL, ?2) = 1"
     };
     let sql = format!(
         "SELECT m.id, m.folder_path, m.list_sort_ts, {rfc_col}, {gmail_col}
          FROM main.messages m
          WHERE m.account_id COLLATE BINARY = ?1{is_draft_guard}{draft_pending_guard}
-           AND morrow_has_sender(m.from_addr, {from_address_expr}, ?2) = 1
+           AND {sender_match_clause}
          ORDER BY m.list_sort_ts DESC, m.id COLLATE BINARY DESC"
     );
     let mut stmt = tx
@@ -10005,7 +10005,7 @@ fn find_latest_sent_for_account(
                 .get::<_, Option<String>>(1)
                 .unwrap_or(None)
                 .unwrap_or_default();
-            if roles.is_excluded_path(&folder_path) {
+            if !roles.is_sent_path(&folder_path) || roles.is_excluded_path(&folder_path) {
                 continue;
             }
             let gmail_id: Option<String> = r.get(4).unwrap_or(None);
