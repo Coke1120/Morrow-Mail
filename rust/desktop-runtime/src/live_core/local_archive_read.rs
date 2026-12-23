@@ -610,6 +610,8 @@ pub(crate) fn handle_local_list_from_cache(
         sort_by: Option<String>,
         sort_direction: Option<String>,
         filter_unread: Option<bool>,
+        #[serde(default, rename = "filterToMe")]
+        filter_to_me: bool,
         filter_attachments: Option<bool>,
         #[serde(default, alias = "attachment_kind")]
         attachment_kind: Option<String>,
@@ -669,6 +671,11 @@ pub(crate) fn handle_local_list_from_cache(
     let filter_attachments = query.filter_attachments == Some(true);
     let attachment_kind = db::parse_attachment_kind(query.attachment_kind.as_deref())
         .map_err(|msg| error_envelope("invalid_list", msg))?;
+    let own_emails = if query.filter_to_me {
+        load_connected_account_emails(effects, directory)
+    } else {
+        Vec::new()
+    };
 
     struct Entry {
         id: String,
@@ -693,6 +700,10 @@ pub(crate) fn handle_local_list_from_cache(
         let sort_ts: i64 = r.get(4).unwrap_or(0);
         let (mut projected, info) =
             project_local_message(&id, folder_id, &info_json, None, unread, starred, sort_ts)?;
+
+        if query.filter_to_me && !info_matches_to_me(&info, &own_emails) {
+            continue;
+        }
 
         let att_slice = info
             .get("attachments")
@@ -2976,5 +2987,152 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn local_list_from_cache_respects_filter_to_me_and_pagination_totals() {
+        let dir = tempfile::Builder::new()
+            .prefix("morrow-local-filter-to-me-")
+            .tempdir()
+            .unwrap();
+        let ldb_path = dir.path().join(LOCAL_FOLDERS_DB);
+        let ldb = Connection::open(&ldb_path).unwrap();
+        ldb.pragma_update(None, "journal_mode", "DELETE").unwrap();
+        ldb.execute_batch(
+            "CREATE TABLE folders (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                parent_id TEXT,
+                system INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE messages (
+                id TEXT PRIMARY KEY,
+                folder_id TEXT NOT NULL,
+                info TEXT NOT NULL,
+                body TEXT NOT NULL DEFAULT '{}',
+                unread INTEGER NOT NULL DEFAULT 1,
+                starred INTEGER NOT NULL DEFAULT 0,
+                sort_ts INTEGER NOT NULL DEFAULT 1700000000000
+             );
+             INSERT INTO folders VALUES ('local-folder:archive', 'Archive', NULL, 1);",
+        )
+        .unwrap();
+        let msg_to_me_1 = json!({
+            "subject": "For me 1",
+            "from": "sender@example.com",
+            "to": ["Me <me@example.com>"],
+        })
+        .to_string();
+        let msg_to_other = json!({
+            "subject": "For someone else",
+            "from": "sender@example.com",
+            "to": [{ "name": "Other", "address": "other@example.com" }],
+        })
+        .to_string();
+        let msg_to_me_2 = json!({
+            "subject": "For me 2",
+            "from": "sender@example.com",
+            "to": [{ "email": "ME@EXAMPLE.COM" }],
+        })
+        .to_string();
+        ldb.execute(
+            "INSERT INTO messages (id, folder_id, info, body, unread, starred, sort_ts) VALUES
+                ('local-message:m1', 'local-folder:archive', ?1, '{}', 1, 0, 1700000000300),
+                ('local-message:m2', 'local-folder:archive', ?2, '{}', 1, 0, 1700000000200),
+                ('local-message:m3', 'local-folder:archive', ?3, '{}', 0, 0, 1700000000100)",
+            params![msg_to_me_1, msg_to_other, msg_to_me_2],
+        )
+        .unwrap();
+        drop(ldb);
+
+        let effects = LocalOpenTestEffects::default();
+
+        // Without any connected account in mail.sqlite, filterToMe: true returns 0 rows.
+        let no_accounts_filtered = handle_local_list_from_cache(
+            &effects,
+            dir.path(),
+            &json!({
+                "folderId": "local-folder:archive",
+                "filterToMe": true,
+            }),
+        )
+        .unwrap();
+        assert_eq!(no_accounts_filtered["emails"].as_array().unwrap().len(), 0);
+        assert_eq!(no_accounts_filtered["total"], 0);
+        assert_eq!(no_accounts_filtered["hasMoreInCache"], false);
+
+        // Seed connected account in mail.sqlite.
+        let mdb = Connection::open(dir.path().join("mail.sqlite")).unwrap();
+        mdb.pragma_update(None, "journal_mode", "DELETE").unwrap();
+        mdb.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT NOT NULL);
+             INSERT INTO accounts VALUES ('acc-1', 'me@example.com');",
+        )
+        .unwrap();
+        drop(mdb);
+
+        // With filterToMe: true, only the 2 messages addressed to me@example.com are returned.
+        let filtered = handle_local_list_from_cache(
+            &effects,
+            dir.path(),
+            &json!({
+                "folderId": "local-folder:archive",
+                "filterToMe": true,
+            }),
+        )
+        .unwrap();
+        let filtered_ids: Vec<&str> = filtered["emails"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(filtered_ids, vec!["local-message:m1", "local-message:m3"]);
+        assert_eq!(filtered["total"], 2);
+        assert_eq!(filtered["hasMoreInCache"], false);
+
+        // Pagination totals and hasMoreInCache reflect the filtered set.
+        let page1 = handle_local_list_from_cache(
+            &effects,
+            dir.path(),
+            &json!({
+                "folderId": "local-folder:archive",
+                "filterToMe": true,
+                "limit": 1,
+                "offset": 0,
+            }),
+        )
+        .unwrap();
+        assert_eq!(page1["emails"].as_array().unwrap().len(), 1);
+        assert_eq!(page1["emails"][0]["id"], "local-message:m1");
+        assert_eq!(page1["total"], 2);
+        assert_eq!(page1["hasMoreInCache"], true);
+
+        let page2 = handle_local_list_from_cache(
+            &effects,
+            dir.path(),
+            &json!({
+                "folderId": "local-folder:archive",
+                "filterToMe": true,
+                "limit": 1,
+                "offset": 1,
+            }),
+        )
+        .unwrap();
+        assert_eq!(page2["emails"].as_array().unwrap().len(), 1);
+        assert_eq!(page2["emails"][0]["id"], "local-message:m3");
+        assert_eq!(page2["total"], 2);
+        assert_eq!(page2["hasMoreInCache"], false);
+
+        // With filterToMe: false (or omitted), all 3 messages are returned.
+        for payload in [
+            json!({ "folderId": "local-folder:archive", "filterToMe": false }),
+            json!({ "folderId": "local-folder:archive" }),
+        ] {
+            let unfiltered = handle_local_list_from_cache(&effects, dir.path(), &payload).unwrap();
+            assert_eq!(unfiltered["emails"].as_array().unwrap().len(), 3);
+            assert_eq!(unfiltered["total"], 3);
+            assert_eq!(unfiltered["hasMoreInCache"], false);
+        }
     }
 }
