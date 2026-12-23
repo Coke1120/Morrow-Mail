@@ -18663,3 +18663,434 @@ fn lf3_readonly_cache_sizes_and_virtual_folder_totals_cache_invalidation() {
         "virtual folder totals cache must be capped at 64 accounts, got {len_after_70}"
     );
 }
+
+#[test]
+fn warm_attachment_meta_cache_in_memory_search_and_refresh_on_data_version() {
+    let dir = temp_profile();
+    let db_path = dir.path().join(super::MAIL_DB);
+    {
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE accounts (
+                id TEXT PRIMARY KEY, email TEXT NOT NULL, username TEXT NOT NULL DEFAULT '',
+                profile TEXT NOT NULL DEFAULT 'custom', created_at INTEGER NOT NULL DEFAULT 1,
+                imap_host TEXT NOT NULL DEFAULT 'imap.invalid', imap_port INTEGER NOT NULL DEFAULT 993,
+                imap_tls INTEGER NOT NULL DEFAULT 1, smtp_host TEXT NOT NULL DEFAULT 'smtp.invalid',
+                smtp_port INTEGER NOT NULL DEFAULT 465, smtp_tls INTEGER NOT NULL DEFAULT 1,
+                mail_transport TEXT NOT NULL DEFAULT 'imap', label TEXT DEFAULT 'A'
+             );
+             CREATE TABLE folders (
+                account_id TEXT NOT NULL, path TEXT NOT NULL, name TEXT NOT NULL,
+                well_known TEXT, unread INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (account_id, path)
+             );
+             CREATE TABLE messages (
+                id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+                uid INTEGER NOT NULL DEFAULT 1, uid_validity INTEGER NOT NULL DEFAULT 1,
+                thread_id TEXT NOT NULL DEFAULT 't-1', subject TEXT NOT NULL DEFAULT '',
+                snippet TEXT NOT NULL DEFAULT '', from_addr TEXT NOT NULL DEFAULT '',
+                from_address TEXT, from_display_name TEXT, to_json TEXT NOT NULL DEFAULT '[]',
+                cc_json TEXT NOT NULL DEFAULT '[]', bcc_json TEXT NOT NULL DEFAULT '[]',
+                date_iso TEXT NOT NULL, date_source TEXT NOT NULL DEFAULT 'header',
+                list_sort_ts INTEGER NOT NULL, unread INTEGER NOT NULL DEFAULT 0,
+                starred INTEGER NOT NULL DEFAULT 0, is_draft INTEGER NOT NULL DEFAULT 0,
+                has_body INTEGER NOT NULL DEFAULT 1, body_complete INTEGER NOT NULL DEFAULT 1,
+                body_warning TEXT NOT NULL DEFAULT '', has_attachments INTEGER NOT NULL DEFAULT 0,
+                attachments_json TEXT NOT NULL DEFAULT '[]', text_body TEXT, html_body TEXT
+             );
+             CREATE TABLE message_fts (
+                term TEXT NOT NULL, message_id TEXT NOT NULL, field TEXT NOT NULL,
+                PRIMARY KEY (term, message_id, field)
+             );
+             CREATE TABLE message_fts_doc (
+                message_id TEXT PRIMARY KEY, subject TEXT NOT NULL, sender TEXT NOT NULL, body TEXT NOT NULL
+             );
+             INSERT INTO accounts (id, email) VALUES ('acct-1', 'owner@example.invalid');
+             INSERT INTO folders (account_id, path, name, well_known) VALUES ('acct-1', 'INBOX', 'Inbox', 'inbox');
+             INSERT INTO messages (id, account_id, folder_path, subject, date_iso, list_sort_ts, has_attachments, attachments_json, is_draft)
+             VALUES
+               ('m-pdf', 'acct-1', 'INBOX', 'Monthly statement', '2026-07-10T00:00:00Z', 1783641600000, 1,
+                '[{\"filename\":\"Q3-Invoice-2026.pdf\",\"contentType\":\"application/pdf\"}]', 0),
+               ('m-xls', 'acct-1', 'INBOX', 'Budget draft', '2026-07-11T00:00:00Z', 1783728000000, 1,
+                '[{\"filename\":\"Q3-Budget.xlsx\",\"contentType\":\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet\"}]', 1);
+             INSERT INTO message_fts_doc (message_id, subject, sender, body) VALUES
+               ('m-pdf', 'Monthly statement', '', ''),
+               ('m-xls', 'Budget draft', '', '');",
+        )
+        .unwrap();
+        db.pragma_update(None, "journal_mode", "DELETE").unwrap();
+    }
+
+    let core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+
+    // 1. First search warms AttachmentMetaCache and matches PDF attachment filename in memory.
+    let (hits1, cache_state1) = core
+        .with_mail_db(|cached| {
+            let res = super::db::handle_search_with_cache_and_dirty(
+                cached,
+                false,
+                &[],
+                &json!({
+                    "query": "invoice",
+                    "attachmentKind": "pdf",
+                    "dateFrom": "2026-07-01",
+                    "dateThrough": "2026-07-31",
+                }),
+            )?;
+            Ok((res, cached.attachment_meta_cache_state()))
+        })
+        .unwrap();
+    let arr1 = hits1.as_array().unwrap();
+    assert_eq!(arr1.len(), 1);
+    assert_eq!(arr1[0]["id"], "m-pdf");
+    let (warm_dv1, entry_count1) = cache_state1.expect("attachment cache present");
+    assert!(warm_dv1.is_some());
+    assert_eq!(entry_count1, 2);
+
+    // 2. External update modifies volatile draft attachment filename -> data_version bumps -> cache refreshes cleanly.
+    {
+        let rw = rusqlite::Connection::open(&db_path).unwrap();
+        rw.execute(
+            "UPDATE messages SET attachments_json = '[{\"filename\":\"Renamed-Invoice-Draft.pdf\",\"contentType\":\"application/pdf\"}]' WHERE id = 'm-xls'",
+            [],
+        )
+        .unwrap();
+    }
+    let hits2 = core
+        .with_mail_db(|cached| {
+            super::db::handle_search_with_cache_and_dirty(
+                cached,
+                false,
+                &[],
+                &json!({
+                    "query": "renamed",
+                    "attachmentKind": "pdf",
+                }),
+            )
+        })
+        .unwrap();
+    let arr2 = hits2.as_array().unwrap();
+    assert_eq!(arr2.len(), 1);
+    assert_eq!(arr2[0]["id"], "m-xls");
+}
+
+#[test]
+fn warm_cached_db_reads_execute_zero_schema_pragmas_and_windowed_preview_works() {
+    let dir = temp_profile();
+    let db_path = dir.path().join(super::MAIL_DB);
+    let huge_body = format!(
+        "{} QuarterlyRevenueTargetAlpha {} ",
+        "padding ".repeat(1500),
+        "tail ".repeat(1500)
+    );
+    {
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE accounts (
+                id TEXT PRIMARY KEY, email TEXT NOT NULL, username TEXT NOT NULL DEFAULT '',
+                profile TEXT NOT NULL DEFAULT 'custom', created_at INTEGER NOT NULL DEFAULT 1,
+                imap_host TEXT NOT NULL DEFAULT 'imap.invalid', imap_port INTEGER NOT NULL DEFAULT 993,
+                imap_tls INTEGER NOT NULL DEFAULT 1, smtp_host TEXT NOT NULL DEFAULT 'smtp.invalid',
+                smtp_port INTEGER NOT NULL DEFAULT 465, smtp_tls INTEGER NOT NULL DEFAULT 1,
+                mail_transport TEXT NOT NULL DEFAULT 'imap', label TEXT DEFAULT 'A'
+             );
+             CREATE TABLE folders (
+                account_id TEXT NOT NULL, path TEXT NOT NULL, name TEXT NOT NULL,
+                well_known TEXT, unread INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (account_id, path)
+             );
+             CREATE TABLE messages (
+                id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+                uid INTEGER NOT NULL DEFAULT 7, uid_validity INTEGER NOT NULL DEFAULT 1,
+                thread_id TEXT NOT NULL DEFAULT 't-1', subject TEXT NOT NULL DEFAULT '',
+                snippet TEXT NOT NULL DEFAULT '', from_addr TEXT NOT NULL DEFAULT '',
+                from_address TEXT, from_display_name TEXT, to_json TEXT NOT NULL DEFAULT '[]',
+                cc_json TEXT NOT NULL DEFAULT '[]', bcc_json TEXT NOT NULL DEFAULT '[]',
+                date_iso TEXT NOT NULL, date_source TEXT NOT NULL DEFAULT 'header',
+                list_sort_ts INTEGER NOT NULL, unread INTEGER NOT NULL DEFAULT 0,
+                starred INTEGER NOT NULL DEFAULT 0, is_draft INTEGER NOT NULL DEFAULT 0,
+                draft_pending INTEGER NOT NULL DEFAULT 0, rfc_message_id TEXT, in_reply_to TEXT,
+                has_body INTEGER NOT NULL DEFAULT 1, body_complete INTEGER NOT NULL DEFAULT 1,
+                body_warning TEXT NOT NULL DEFAULT '', has_attachments INTEGER NOT NULL DEFAULT 0,
+                attachments_json TEXT NOT NULL DEFAULT '[]', text_body TEXT, html_body TEXT
+             );
+             CREATE TABLE message_fts (
+                term TEXT NOT NULL, message_id TEXT NOT NULL, field TEXT NOT NULL,
+                PRIMARY KEY (term, message_id, field)
+             );
+             CREATE TABLE message_fts_doc (
+                message_id TEXT PRIMARY KEY, subject TEXT NOT NULL, sender TEXT NOT NULL, body TEXT NOT NULL
+             );
+             INSERT INTO accounts (id, email) VALUES ('acct-1', 'owner@example.invalid');
+             INSERT INTO folders (account_id, path, name, well_known) VALUES ('acct-1', 'INBOX', 'Inbox', 'inbox');",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO messages (id, account_id, folder_path, thread_id, subject, date_iso, list_sort_ts, text_body)
+             VALUES ('m-big', 'acct-1', 'INBOX', 't-1', 'Big body', '2026-07-10T00:00:00Z', 1783641600000, ?1)",
+            rusqlite::params![&huge_body],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO message_fts (term, message_id, field) VALUES ('quarterlyrevenuetargetalpha', 'm-big', 'body')",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO message_fts_doc (message_id, subject, sender, body) VALUES ('m-big', 'Big body', '', ?1)",
+            rusqlite::params![&huge_body],
+        )
+        .unwrap();
+        db.pragma_update(None, "journal_mode", "DELETE").unwrap();
+    }
+
+    let core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+
+    // Warm the CachedDb once.
+    core.with_mail_db(|_| Ok(())).unwrap();
+
+    // Reset schema probe counter and verify 0 SummaryColumns::detect calls on warm reads.
+    super::db::reset_schema_probe_counter();
+    let (email, thread, target, accounts, search_res) = core
+        .with_mail_db(|cached| {
+            let email = super::db::read_full_email(&cached.conn, Some("acct-1"), "m-big")?;
+            let thread = super::db::read_thread(&cached.conn, "acct-1", "t-1")?;
+            let target = super::db::email_remote_fetch_target(&cached.conn, "acct-1", "m-big");
+            let accounts = super::db::handle_list_accounts_with_db(&cached.conn)?;
+            let search_res = super::db::handle_search_with_cache_and_dirty(
+                cached,
+                false,
+                &[],
+                &json!({
+                    "query": "quarterlyrevenuetargetalpha",
+                    "includeSearchPreview": true,
+                }),
+            )?;
+            Ok((email, thread, target, accounts, search_res))
+        })
+        .unwrap();
+    assert_eq!(
+        super::db::schema_probe_counter(),
+        0,
+        "warm CachedDb reads must not re-run SummaryColumns::detect"
+    );
+    assert!(email.is_some());
+    assert_eq!(thread.len(), 1);
+    assert_eq!(target, Some(("acct-1".to_owned(), false)));
+    assert_eq!(accounts.as_array().unwrap().len(), 1);
+
+    let hits = search_res.as_array().unwrap();
+    assert_eq!(hits.len(), 1);
+    let preview_text = hits[0]["searchPreview"]["text"].as_str().unwrap_or_default();
+    assert!(
+        preview_text.contains("QuarterlyRevenueTargetAlpha"),
+        "windowed preview should contain needle, got: {preview_text}"
+    );
+    assert!(preview_text.starts_with('…') && preview_text.ends_with('…'));
+    assert!(preview_text.chars().count() <= 240);
+}
+
+#[test]
+fn warm_attachment_meta_cache_udf_insert_does_not_leak_to_account_zero_and_chunk_merge_sorts_450_hits() {
+    let dir = temp_profile();
+    let db_path = dir.path().join(super::MAIL_DB);
+    {
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE accounts (
+                id TEXT PRIMARY KEY, email TEXT NOT NULL, username TEXT NOT NULL DEFAULT '',
+                profile TEXT NOT NULL DEFAULT 'custom', created_at INTEGER NOT NULL DEFAULT 1,
+                imap_host TEXT NOT NULL DEFAULT 'imap.invalid', imap_port INTEGER NOT NULL DEFAULT 993,
+                imap_tls INTEGER NOT NULL DEFAULT 1, smtp_host TEXT NOT NULL DEFAULT 'smtp.invalid',
+                smtp_port INTEGER NOT NULL DEFAULT 465, smtp_tls INTEGER NOT NULL DEFAULT 1,
+                mail_transport TEXT NOT NULL DEFAULT 'imap', label TEXT DEFAULT 'A'
+             );
+             CREATE TABLE folders (
+                account_id TEXT NOT NULL, path TEXT NOT NULL, name TEXT NOT NULL,
+                well_known TEXT, unread INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (account_id, path)
+             );
+             CREATE TABLE messages (
+                id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+                uid INTEGER NOT NULL DEFAULT 1, uid_validity INTEGER NOT NULL DEFAULT 1,
+                thread_id TEXT NOT NULL DEFAULT 't-1', subject TEXT NOT NULL DEFAULT '',
+                snippet TEXT NOT NULL DEFAULT '', from_addr TEXT NOT NULL DEFAULT '',
+                from_address TEXT, from_display_name TEXT, to_json TEXT NOT NULL DEFAULT '[]',
+                cc_json TEXT NOT NULL DEFAULT '[]', bcc_json TEXT NOT NULL DEFAULT '[]',
+                date_iso TEXT NOT NULL, date_source TEXT NOT NULL DEFAULT 'header',
+                list_sort_ts INTEGER NOT NULL, unread INTEGER NOT NULL DEFAULT 0,
+                starred INTEGER NOT NULL DEFAULT 0, is_draft INTEGER NOT NULL DEFAULT 0,
+                has_body INTEGER NOT NULL DEFAULT 1, body_complete INTEGER NOT NULL DEFAULT 1,
+                body_warning TEXT NOT NULL DEFAULT '', has_attachments INTEGER NOT NULL DEFAULT 0,
+                attachments_json TEXT NOT NULL DEFAULT '[]', text_body TEXT, html_body TEXT
+             );
+             CREATE TABLE message_fts (
+                term TEXT NOT NULL, message_id TEXT NOT NULL, field TEXT NOT NULL,
+                PRIMARY KEY (term, message_id, field)
+             );
+             CREATE TABLE message_fts_doc (
+                message_id TEXT PRIMARY KEY, subject TEXT NOT NULL, sender TEXT NOT NULL, body TEXT NOT NULL
+             );
+             INSERT INTO accounts (id, email) VALUES
+               ('acct-1', 'one@example.invalid'),
+               ('acct-2', 'two@example.invalid');
+             INSERT INTO folders (account_id, path, name, well_known) VALUES
+               ('acct-1', 'INBOX', 'Inbox', 'inbox'),
+               ('acct-2', 'INBOX', 'Inbox', 'inbox');",
+        )
+        .unwrap();
+
+        let tx = db.unchecked_transaction().unwrap();
+        {
+            let mut ins_msg = tx
+                .prepare(
+                    "INSERT INTO messages (
+                       id, account_id, folder_path, subject, to_json, date_iso, list_sort_ts,
+                       has_attachments, attachments_json, is_draft
+                     ) VALUES (?1, ?2, 'INBOX', ?3, ?4, '2026-07-10T00:00:00Z', ?5, 1, ?6, 0)",
+                )
+                .unwrap();
+            let mut ins_doc = tx
+                .prepare(
+                    "INSERT INTO message_fts_doc (message_id, subject, sender, body) VALUES (?1, ?2, '', '')",
+                )
+                .unwrap();
+            // Insert 450 matching attachment rows in acct-1 (> 400 chunk threshold) with mixed-case subjects.
+            for i in 0..450_i64 {
+                let id = format!("m-{i:04}");
+                let subject = if i == 425 {
+                    "aa-first-subject".to_owned()
+                } else if i == 410 {
+                    "AA-first-subject".to_owned()
+                } else if i == 15 {
+                    "ab-second-subject".to_owned()
+                } else {
+                    format!("zz-item-{i:04}")
+                };
+                let to_json = if i % 2 == 0 || i == 425 || i == 15 {
+                    r#"["one@example.invalid"]"#
+                } else {
+                    r#"["other@example.invalid"]"#
+                };
+                let ts = 1_783_641_600_000_i64 + i * 1_000;
+                ins_msg
+                    .execute(rusqlite::params![
+                        &id,
+                        "acct-1",
+                        &subject,
+                        to_json,
+                        ts,
+                        r#"[{"filename":"BulkReport-2026.pdf","contentType":"application/pdf"}]"#,
+                    ])
+                    .unwrap();
+                ins_doc.execute(rusqlite::params![&id, &subject]).unwrap();
+            }
+            // Insert 1 row in acct-2 with a unique attachment filename.
+            ins_msg
+                .execute(rusqlite::params![
+                    "m-acct2-secret",
+                    "acct-2",
+                    "Other account",
+                    r#"["two@example.invalid"]"#,
+                    1_783_650_000_000_i64,
+                    r#"[{"filename":"Acct2OnlySecret.pdf","contentType":"application/pdf"}]"#,
+                ])
+                .unwrap();
+            ins_doc
+                .execute(rusqlite::params!["m-acct2-secret", "Other account"])
+                .unwrap();
+        }
+        tx.commit().unwrap();
+        db.pragma_update(None, "journal_mode", "DELETE").unwrap();
+    }
+
+    let core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+
+    // 1. Warm cache & exercise > 400-hit chunked merge with non-date NOCASE sort + filterToMe.
+    let chunk_hits = core
+        .with_mail_db(|cached| {
+            super::db::handle_search_with_cache_and_dirty(
+                cached,
+                false,
+                &[],
+                &json!({
+                    "query": "bulkreport",
+                    "accountId": "acct-1",
+                    "filterToMe": true,
+                    "sortBy": "subject",
+                    "sortDirection": "asc",
+                    "limit": 5,
+                }),
+            )
+        })
+        .unwrap();
+    let chunk_arr = chunk_hits.as_array().unwrap();
+    assert_eq!(chunk_arr.len(), 5);
+    // ASCII NOCASE ties ("AA-first-subject" == "aa-first-subject") break by id ASC: m-0410 before m-0425.
+    assert_eq!(chunk_arr[0]["id"], "m-0410");
+    assert_eq!(chunk_arr[1]["id"], "m-0425");
+    assert_eq!(chunk_arr[2]["id"], "m-0015");
+    assert_eq!(chunk_arr[3]["id"], "m-0000");
+    assert_eq!(chunk_arr[4]["id"], "m-0002");
+
+    // 2. Also verify > 400-hit chunked merge with Date DESC + filterToMe.
+    let date_chunk_hits = core
+        .with_mail_db(|cached| {
+            super::db::handle_search_with_cache_and_dirty(
+                cached,
+                false,
+                &[],
+                &json!({
+                    "query": "bulkreport",
+                    "accountId": "acct-1",
+                    "filterToMe": true,
+                    "sortBy": "date",
+                    "sortDirection": "desc",
+                    "limit": 3,
+                }),
+            )
+        })
+        .unwrap();
+    let date_arr = date_chunk_hits.as_array().unwrap();
+    assert_eq!(date_arr.len(), 3);
+    assert_eq!(date_arr[0]["id"], "m-0448");
+    assert_eq!(date_arr[1]["id"], "m-0446");
+    assert_eq!(date_arr[2]["id"], "m-0444");
+
+    // 3. After cache is warm, insert an unmanaged row via UDF (zeroed account_idx=0, gen=0):
+    //    warm_data_version must clear and acct-1 search must never leak the unmanaged row.
+    let (warm_after_udf, leaked_hits) = core
+        .with_mail_db(|cached| {
+            let matched: i64 = cached
+                .conn
+                .query_row(
+                    "SELECT morrow_att_populate_and_match('m-unmanaged-udf', 0, '[{\"filename\":\"UnmanagedLeakToken.pdf\",\"contentType\":\"application/pdf\"}]', 'unmanagedleaktoken')",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(matched, 1);
+            let state = cached.attachment_meta_cache_state();
+            let hits = super::db::handle_search_with_cache_and_dirty(
+                cached,
+                false,
+                &[],
+                &json!({
+                    "query": "unmanagedleaktoken",
+                    "accountId": "acct-1",
+                }),
+            )?;
+            Ok((state, hits))
+        })
+        .unwrap();
+    assert_eq!(
+        warm_after_udf.expect("cache present").0,
+        None,
+        "AttachmentMetaCache::insert must clear warm_data_version"
+    );
+    assert_eq!(
+        leaked_hits.as_array().unwrap().len(),
+        0,
+        "unmanaged UDF-inserted row must not leak into accounts[0] search results"
+    );
+}

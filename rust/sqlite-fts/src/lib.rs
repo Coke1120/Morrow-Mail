@@ -214,6 +214,55 @@ pub struct Search<'a> {
     pub limit: Option<f64>,
 }
 
+/// Parse an ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SS(.sss)?Z`) into Unix epoch milliseconds.
+fn parse_iso_utc_ms(iso: &str) -> Option<i64> {
+    let s = iso.trim();
+    let s = s.strip_suffix('Z').or_else(|| s.strip_suffix('z'))?;
+    let (date_part, time_part) = s.split_once('T').or_else(|| s.split_once('t'))?;
+    let mut d = date_part.split('-');
+    let year: i64 = d.next()?.parse().ok()?;
+    let month: i64 = d.next()?.parse().ok()?;
+    let day: i64 = d.next()?.parse().ok()?;
+    if d.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let (hms, frac) = match time_part.split_once('.') {
+        Some((h, f)) => (h, Some(f)),
+        None => (time_part, None),
+    };
+    let mut t = hms.split(':');
+    let hour: i64 = t.next()?.parse().ok()?;
+    let minute: i64 = t.next()?.parse().ok()?;
+    let second: i64 = t.next()?.parse().ok()?;
+    if t.next().is_some() || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    let ms: i64 = match frac {
+        None => 0,
+        Some(f) if f.is_empty() || !f.bytes().all(|b| b.is_ascii_digit()) => return None,
+        Some(f) => {
+            let mut val: i64 = 0;
+            let bytes = f.as_bytes();
+            for i in 0..3 {
+                val = val * 10 + i64::from(bytes.get(i).copied().unwrap_or(b'0') - b'0');
+            }
+            val
+        }
+    };
+    // Howard Hinnant's civil-to-days algorithm (days since 1970-01-01).
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let m = month + if month > 2 { -3 } else { 9 };
+    let doy = (153 * m + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let secs = days
+        .checked_mul(86_400)?
+        .checked_add(hour * 3_600 + minute * 60 + second)?;
+    secs.checked_mul(1_000)?.checked_add(ms)
+}
+
 pub struct Query {
     pub sql: String,
     pub bindings: Vec<Value>,
@@ -285,41 +334,187 @@ pub fn build_query<E>(
         }
     }
 
-    let mut bindings = vec![seed.1.to_owned().into(), seed.2.clone().into()];
-    let mut scope = String::new();
-    for (value, clause) in [
-        (account, " AND scoped.account_id = ?"),
-        (folder, " AND scoped.folder_path = ?"),
-    ] {
-        if let Some(value) = value {
-            scope.push_str(clause);
-            bindings.push(value.to_owned().into());
+    let has_date_bounds = options.date_from.is_some() || options.date_before.is_some();
+    let (date_from_ms, date_before_ms) = if has_date_bounds {
+        let parsed_from = options.date_from.and_then(parse_iso_utc_ms);
+        let parsed_before = options.date_before.and_then(parse_iso_utc_ms);
+        let can_use_ms = (options.date_from.is_none() || parsed_from.is_some())
+            && (options.date_before.is_none() || parsed_before.is_some());
+        if can_use_ms {
+            // Confirm `list_sort_ts` holds epoch milliseconds (not synthetic small counters)
+            // before pushing down range bounds onto `list_sort_ts`.
+            let non_epoch = count(
+                "SELECT EXISTS (SELECT 1 FROM messages WHERE date_source IS NOT 'unknown' AND list_sort_ts < 100000000000 AND date_iso >= '1974-01-01' LIMIT 1)",
+                &[],
+            )?;
+            if non_epoch == 0 {
+                (parsed_from, parsed_before)
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
         }
-    }
-    if options.date_from.is_some() || options.date_before.is_some() {
-        scope.push_str(" AND scoped.date_source IS NOT 'unknown'");
-        for (value, clause) in [
-            (
-                options.date_from,
-                " AND julianday(scoped.date_iso) >= julianday(?)",
-            ),
-            (
-                options.date_before,
-                " AND julianday(scoped.date_iso) < julianday(?)",
-            ),
-        ] {
-            if let Some(value) = value {
-                scope.push_str(clause);
-                bindings.push(value.to_owned().into());
+    } else {
+        (None, None)
+    };
+
+    let push_message_scope = |alias: &str,
+                              out: &mut String,
+                              params: &mut Vec<Value>,
+                              include_account: bool,
+                              disqualify_account_index: bool| {
+        if include_account {
+            if let Some(value) = account {
+                let prefix = if disqualify_account_index { "+" } else { "" };
+                write!(out, " AND {prefix}{alias}.account_id = ?").unwrap();
+                params.push(value.to_owned().into());
             }
         }
+        if let Some(value) = folder {
+            write!(out, " AND {alias}.folder_path = ?").unwrap();
+            params.push(value.to_owned().into());
+        }
+        if has_date_bounds {
+            write!(out, " AND {alias}.date_source IS NOT 'unknown'").unwrap();
+            if let Some(ms) = date_from_ms {
+                write!(out, " AND {alias}.list_sort_ts >= ?").unwrap();
+                params.push(ms.into());
+            } else if let Some(value) = options.date_from {
+                write!(out, " AND julianday({alias}.date_iso) >= julianday(?)").unwrap();
+                params.push(value.to_owned().into());
+            }
+            if let Some(ms) = date_before_ms {
+                write!(out, " AND {alias}.list_sort_ts < ?").unwrap();
+                params.push(ms.into());
+            } else if let Some(value) = options.date_before {
+                write!(out, " AND julianday({alias}.date_iso) < julianday(?)").unwrap();
+                params.push(value.to_owned().into());
+            }
+        }
+    };
+
+    let limit = if options.timeline {
+        1001
+    } else {
+        options
+            .limit
+            .filter(|n| n.is_finite())
+            .unwrap_or(100.0)
+            .clamp(1.0, 100.0) as i64
+    };
+
+    let high_freq_date_sort =
+        !account_first && seed.0 > SCOPE_PROBE && matches!(options.sort, Some(SortField::Date));
+    let high_freq_single_relevance =
+        !account_first && seed.0 > SCOPE_PROBE && options.sort.is_none() && rest.is_empty();
+
+    if high_freq_date_sort {
+        let mut bindings = vec![seed.1.to_owned().into(), seed.2.clone().into()];
+        let mut sql = String::from(
+            "WITH search_seed AS MATERIALIZED (SELECT f.message_id FROM message_fts f
+             WHERE f.term >= ? AND f.term < ? GROUP BY +f.message_id)",
+        );
+        let mut in_clauses = String::from("+m.id IN (SELECT message_id FROM search_seed)");
+        for (index, (_, token, upper)) in rest.iter().enumerate() {
+            let number = index + 1;
+            write!(
+                sql,
+                ", search_term_{number} AS MATERIALIZED (SELECT f.message_id
+                 FROM message_fts f WHERE f.term >= ? AND f.term < ? GROUP BY +f.message_id)"
+            )
+            .unwrap();
+            bindings.extend([(*token).to_owned().into(), upper.clone().into()]);
+            write!(
+                in_clauses,
+                " AND +m.id IN (SELECT message_id FROM search_term_{number})"
+            )
+            .unwrap();
+        }
+        let mut m_filters = String::new();
+        push_message_scope("m", &mut m_filters, &mut bindings, true, folder.is_none());
+        if options.filter_to_me {
+            m_filters.push_str(" AND EXISTS (SELECT 1 FROM accounts own WHERE own.id = m.account_id AND morrow_to_me(m.to_json, own.email) = 1)");
+        }
+        let direction = if options.ascending { "ASC" } else { "DESC" };
+        bindings.push(limit.into());
+        write!(
+            sql,
+            " SELECT m.id AS message_key
+              FROM messages m
+              CROSS JOIN accounts connected ON connected.id = m.account_id
+              WHERE {in_clauses}{m_filters}
+              ORDER BY m.list_sort_ts {direction}, m.id {direction} LIMIT ?"
+        )
+        .unwrap();
+        return Ok(Some(Query { sql, bindings }));
     }
+
+    if high_freq_single_relevance {
+        let mut bindings = vec![seed.1.to_owned().into(), seed.2.clone().into()];
+        let mut hi_filters = String::new();
+        push_message_scope("m", &mut hi_filters, &mut bindings, true, false);
+        if options.filter_to_me {
+            hi_filters.push_str(" AND EXISTS (SELECT 1 FROM accounts own WHERE own.id = m.account_id AND morrow_to_me(m.to_json, own.email) = 1)");
+        }
+        bindings.push(limit.into());
+
+        // search_lo checks COUNT(*) < limit before scanning m in list_sort_ts DESC order.
+        bindings.push(limit.into());
+        let mut lo_filters = String::new();
+        push_message_scope("m", &mut lo_filters, &mut bindings, true, folder.is_none());
+        if options.filter_to_me {
+            lo_filters.push_str(" AND EXISTS (SELECT 1 FROM accounts own WHERE own.id = m.account_id AND morrow_to_me(m.to_json, own.email) = 1)");
+        }
+        bindings.push(limit.into());
+        bindings.push(limit.into());
+
+        let sql = format!(
+            "WITH search_seed AS MATERIALIZED (
+               SELECT f.message_id, MAX(CASE f.field WHEN 'subject' THEN 6 WHEN 'sender' THEN 4 ELSE 1 END) AS weight
+               FROM message_fts f
+               WHERE f.term >= ? AND f.term < ?
+               GROUP BY +f.message_id
+             ), search_hi AS MATERIALIZED (
+               SELECT m.id AS message_key, m.list_sort_ts AS sort_key, t0.weight AS relevance
+               FROM search_seed t0
+               CROSS JOIN messages m ON m.id = t0.message_id
+               CROSS JOIN accounts connected ON connected.id = m.account_id
+               WHERE t0.weight >= 4{hi_filters}
+               ORDER BY relevance DESC, sort_key DESC, message_key DESC LIMIT ?
+             ), search_lo AS MATERIALIZED (
+               SELECT m.id AS message_key, m.list_sort_ts AS sort_key, 1 AS relevance
+               FROM messages m
+               CROSS JOIN accounts connected ON connected.id = m.account_id
+               WHERE (SELECT COUNT(*) FROM search_hi) < ?
+                 AND +m.id IN (SELECT message_id FROM search_seed WHERE weight = 1){lo_filters}
+               ORDER BY m.list_sort_ts DESC, m.id DESC LIMIT ?
+             ), search_page AS MATERIALIZED (
+               SELECT message_key, sort_key, relevance FROM (
+                 SELECT message_key, sort_key, relevance FROM search_hi
+                 UNION ALL
+                 SELECT message_key, sort_key, relevance FROM search_lo
+               )
+               ORDER BY relevance DESC, sort_key DESC, message_key DESC LIMIT ?
+             ) SELECT message_key FROM search_page ORDER BY relevance DESC, sort_key DESC, message_key DESC"
+        );
+        return Ok(Some(Query { sql, bindings }));
+    }
+
+    let mut bindings = vec![seed.1.to_owned().into(), seed.2.clone().into()];
+    let mut scope = String::new();
+    push_message_scope("scoped", &mut scope, &mut bindings, true, false);
     let seed_from = if scope.is_empty() {
         "message_fts f"
     } else if account_first {
         "messages scoped CROSS JOIN message_fts f ON f.message_id = scoped.id"
     } else {
         "message_fts f CROSS JOIN messages scoped ON scoped.id = f.message_id"
+    };
+    let seed_group_by = if account_first {
+        "GROUP BY f.message_id"
+    } else {
+        "GROUP BY +f.message_id"
     };
     let weight = if options.sort.is_none() {
         ", MAX(CASE f.field WHEN 'subject' THEN 6 WHEN 'sender' THEN 4 ELSE 1 END) AS weight"
@@ -329,21 +524,27 @@ pub fn build_query<E>(
 
     let mut sql = format!(
         "WITH search_seed AS MATERIALIZED (SELECT f.message_id{weight} FROM {seed_from}
-         WHERE f.term >= ? AND f.term < ?{scope} GROUP BY f.message_id)"
+         WHERE f.term >= ? AND f.term < ?{scope} {seed_group_by})"
     );
     let mut joins = String::new();
     let mut rank = String::from("t0.weight");
-    let term_from = if account_first || seed.0 <= SCOPE_PROBE {
+    let term_uses_seed = account_first || seed.0 <= SCOPE_PROBE;
+    let term_from = if term_uses_seed {
         "search_seed s CROSS JOIN message_fts f ON f.message_id = s.message_id"
     } else {
         "message_fts f"
+    };
+    let term_group_by = if term_uses_seed {
+        "GROUP BY f.message_id"
+    } else {
+        "GROUP BY +f.message_id"
     };
     for (index, (_, token, upper)) in rest.iter().enumerate() {
         let number = index + 1;
         write!(
             sql,
             ", search_term_{number} AS MATERIALIZED (SELECT f.message_id{weight}
-             FROM {term_from} WHERE f.term >= ? AND f.term < ? GROUP BY f.message_id)"
+             FROM {term_from} WHERE f.term >= ? AND f.term < ? {term_group_by})"
         )
         .unwrap();
         bindings.extend([(*token).to_owned().into(), upper.clone().into()]);
@@ -399,15 +600,6 @@ pub fn build_query<E>(
         format!(", ({rank}) AS relevance")
     } else {
         String::new()
-    };
-    let limit = if options.timeline {
-        1001
-    } else {
-        options
-            .limit
-            .filter(|n| n.is_finite())
-            .unwrap_or(100.0)
-            .clamp(1.0, 100.0) as i64
     };
     bindings.push(limit.into());
 
@@ -693,5 +885,232 @@ mod tests {
             .map(Result::unwrap)
             .collect();
         assert_eq!(hits, vec!["m-hit"]);
+    }
+
+    #[test]
+    fn high_freq_prefix_search_avoids_message_fts_message_scan_and_preserves_order() {
+        use rusqlite::{params_from_iter, Connection};
+
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY);
+             CREATE TABLE messages (
+                 id TEXT PRIMARY KEY,
+                 account_id TEXT NOT NULL,
+                 folder_path TEXT NOT NULL,
+                 list_sort_ts INTEGER NOT NULL,
+                 date_iso TEXT NOT NULL,
+                 date_source TEXT NOT NULL,
+                 from_addr TEXT NOT NULL,
+                 from_display_name TEXT NOT NULL,
+                 subject TEXT NOT NULL
+             );
+             CREATE INDEX idx_messages_global_sort ON messages(list_sort_ts DESC, id DESC);
+             CREATE INDEX idx_messages_account_folder_sort
+                 ON messages(account_id, folder_path, list_sort_ts DESC, id DESC);
+             CREATE TABLE message_fts (
+                 term TEXT NOT NULL,
+                 message_id TEXT NOT NULL,
+                 field TEXT NOT NULL,
+                 PRIMARY KEY (term, message_id, field)
+             );
+             CREATE INDEX message_fts_message ON message_fts(message_id);
+             INSERT INTO accounts (id) VALUES ('acc-1');",
+        )
+        .unwrap();
+
+        let total = 2_400_i64;
+        let tx = db.unchecked_transaction().unwrap();
+        {
+            let mut ins_msg = tx
+                .prepare(
+                    "INSERT INTO messages (id, account_id, folder_path, list_sort_ts, date_iso, date_source, from_addr, from_display_name, subject)
+                     VALUES (?1, 'acc-1', 'INBOX', ?2, '2026-07-01T00:00:00Z', 'header', '', '', '')",
+                )
+                .unwrap();
+            let mut ins_fts = tx
+                .prepare("INSERT OR IGNORE INTO message_fts (term, message_id, field) VALUES (?1, ?2, ?3)")
+                .unwrap();
+            for i in 0..total {
+                let id = format!("m-{i:05}");
+                let ts = 1_780_000_000_000_i64 + i * 1_000;
+                ins_msg.execute((&id, ts)).unwrap();
+                ins_fts.execute(("update", &id, "body")).unwrap();
+                if i == 10 || i == 20 {
+                    ins_fts.execute(("update", &id, "subject")).unwrap();
+                } else if i == 30 || i == 40 {
+                    ins_fts.execute(("update", &id, "sender")).unwrap();
+                }
+                // Extra unrelated terms so message_fts_message would be much larger than prefix range.
+                ins_fts.execute(("noisealpha", &id, "body")).unwrap();
+                ins_fts.execute(("noisebeta", &id, "body")).unwrap();
+            }
+        }
+        tx.commit().unwrap();
+
+        let explain_and_run = |search: &Search<'_>| -> (Vec<String>, Vec<String>) {
+            let query = build_query(search, |sql, bindings| {
+                db.query_row(sql, params_from_iter(bindings), |row| {
+                    row.get::<_, i64>(0).map(|n| n as u64)
+                })
+            })
+            .unwrap()
+            .unwrap();
+            let plan: Vec<String> = db
+                .prepare(&format!("EXPLAIN QUERY PLAN {}", query.sql))
+                .unwrap()
+                .query_map(params_from_iter(&query.bindings), |row| {
+                    row.get::<_, String>(3)
+                })
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            let hits: Vec<String> = db
+                .prepare(&query.sql)
+                .unwrap()
+                .query_map(params_from_iter(&query.bindings), |row| row.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            (plan, hits)
+        };
+
+        // 1. Default relevance sort on high-freq single term: subject (6) -> sender (4) -> newest body (1), no duplicates.
+        let (rel_plan, rel_hits) = explain_and_run(&Search {
+            query: "update",
+            limit: Some(10.0),
+            ..Search::default()
+        });
+        assert!(
+            !rel_plan
+                .iter()
+                .any(|line| line.contains("SCAN") && line.contains("message_fts_message")),
+            "unexpected SCAN message_fts_message in relevance plan: {rel_plan:?}"
+        );
+        assert!(
+            rel_plan
+                .iter()
+                .any(|line| line.contains("COVERING INDEX sqlite_autoindex_message_fts_1")),
+            "expected covering PK seek in relevance plan: {rel_plan:?}"
+        );
+        let search_lo_start = rel_plan
+            .iter()
+            .position(|line| line.contains("MATERIALIZE search_lo"))
+            .expect("expected MATERIALIZE search_lo in relevance plan");
+        let search_lo_end = rel_plan[search_lo_start + 1..]
+            .iter()
+            .position(|line| {
+                line.starts_with("MATERIALIZE ")
+                    || line == "SCAN search_lo"
+                    || line == "SCAN search_page"
+            })
+            .map(|offset| search_lo_start + 1 + offset)
+            .unwrap_or(rel_plan.len());
+        let search_lo_plan = &rel_plan[search_lo_start..search_lo_end];
+        assert!(
+            search_lo_plan
+                .iter()
+                .any(|line| line.contains("idx_messages_global_sort")),
+            "expected idx_messages_global_sort in search_lo plan: {search_lo_plan:?}"
+        );
+        assert!(
+            !search_lo_plan
+                .iter()
+                .any(|line| line.contains("USE TEMP B-TREE FOR ORDER BY")),
+            "unexpected temp B-tree order by in search_lo plan: {search_lo_plan:?}"
+        );
+        assert_eq!(rel_hits.len(), 10);
+        assert_eq!(
+            &rel_hits[..4],
+            &["m-00020", "m-00010", "m-00040", "m-00030"]
+        );
+        assert_eq!(rel_hits[4], "m-02399");
+        assert_eq!(rel_hits[9], "m-02394");
+
+        // 2. Date sort DESC with list_sort_ts bounds: 0 SCAN message_fts_message, 0 temp B-tree, and exact range.
+        // 2026-05-29T18:13:20.000Z == 1_780_078_400_000; test base is 1_780_000_000_000
+        let from_iso = "2026-05-28T20:43:20.000Z"; // 1_780_001_000_000 (i = 1000)
+        let before_iso = "2026-05-28T20:43:30.000Z"; // 1_780_001_010_000 (i = 1010)
+        assert_eq!(parse_iso_utc_ms(from_iso), Some(1_780_001_000_000));
+        assert_eq!(parse_iso_utc_ms(before_iso), Some(1_780_001_010_000));
+        let (date_plan, date_hits) = explain_and_run(&Search {
+            query: "update",
+            sort: Some(SortField::Date),
+            date_from: Some(from_iso),
+            date_before: Some(before_iso),
+            limit: Some(5.0),
+            ..Search::default()
+        });
+        assert!(
+            !date_plan
+                .iter()
+                .any(|line| line.contains("SCAN") && line.contains("message_fts_message")),
+            "unexpected SCAN message_fts_message in date plan: {date_plan:?}"
+        );
+        assert!(
+            date_plan
+                .iter()
+                .any(|line| line.contains("idx_messages_global_sort")),
+            "expected idx_messages_global_sort in date plan: {date_plan:?}"
+        );
+        assert!(
+            !date_plan
+                .iter()
+                .any(|line| line.contains("USE TEMP B-TREE FOR ORDER BY")),
+            "unexpected temp B-tree order by in date plan: {date_plan:?}"
+        );
+        assert_eq!(
+            date_hits,
+            vec!["m-01009", "m-01008", "m-01007", "m-01006", "m-01005"]
+        );
+
+        // 3. Account-scoped (without folder) high-freq date sort must keep idx_messages_global_sort with 0 temp B-tree.
+        let (acct_date_plan, acct_date_hits) = explain_and_run(&Search {
+            query: "update",
+            account: Some("acc-1"),
+            sort: Some(SortField::Date),
+            date_from: Some(from_iso),
+            date_before: Some(before_iso),
+            limit: Some(5.0),
+            ..Search::default()
+        });
+        assert!(
+            acct_date_plan
+                .iter()
+                .any(|line| line.contains("idx_messages_global_sort")),
+            "expected idx_messages_global_sort in account-only date plan: {acct_date_plan:?}"
+        );
+        assert!(
+            !acct_date_plan
+                .iter()
+                .any(|line| line.contains("USE TEMP B-TREE FOR ORDER BY")),
+            "unexpected temp B-tree order by in account-only date plan: {acct_date_plan:?}"
+        );
+        assert_eq!(acct_date_hits, date_hits);
+
+        // 4. Account + folder high-freq date sort uses idx_messages_account_folder_sort with 0 temp B-tree.
+        let (folder_date_plan, folder_date_hits) = explain_and_run(&Search {
+            query: "update",
+            account: Some("acc-1"),
+            folder: Some("INBOX"),
+            sort: Some(SortField::Date),
+            date_from: Some(from_iso),
+            date_before: Some(before_iso),
+            limit: Some(5.0),
+            ..Search::default()
+        });
+        assert!(
+            folder_date_plan
+                .iter()
+                .any(|line| line.contains("idx_messages_account_folder_sort")),
+            "expected idx_messages_account_folder_sort in account+folder date plan: {folder_date_plan:?}"
+        );
+        assert!(
+            !folder_date_plan
+                .iter()
+                .any(|line| line.contains("USE TEMP B-TREE FOR ORDER BY")),
+            "unexpected temp B-tree order by in account+folder date plan: {folder_date_plan:?}"
+        );
+        assert_eq!(folder_date_hits, date_hits);
     }
 }
