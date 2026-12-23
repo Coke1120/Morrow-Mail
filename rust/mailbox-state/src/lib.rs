@@ -10,6 +10,11 @@ pub mod receipts;
 pub mod recipients;
 pub mod virtual_folders;
 
+pub use actions::{
+    any_foreground_write_waiting, foreground_write_waiting_count, lock_mail_db_write,
+    MailDbWriteGuard,
+};
+
 fn js_space(ch: char) -> bool {
     (ch.is_whitespace() && ch != '\u{85}') || ch == '\u{feff}'
 }
