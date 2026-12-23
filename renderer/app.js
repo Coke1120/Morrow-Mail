@@ -8656,12 +8656,15 @@ function paintSidebarFolderTree(createConnectButton = connectButton) {
   }
 }
 
-function renderAccounts() {
+function renderAccounts({ skipVacation = false } = {}) {
   if (state.view === "templates") window.morrowMailTemplates?.refresh();
   paintDraftRecipients();
   observeCrossMailboxMoveContext();
   renderSettingsAccounts();
-  if (state.view === "mail") afterPaint(() => { if (state.view === "mail") refreshMailVacation(); });
+  if (state.view === "mail") {
+    if (skipVacation) paintMailVacation();
+    else refreshMailVacation();
+  }
   paintSidebarFolderTree(() => connectButton());
 }
 
@@ -12309,7 +12312,8 @@ function renderList() {
   }
   const motionKey = [state.accountId || "", state.folderId || "", state.query, state.listOffset, state.allInbox ? "all" : "", state.outbox ? "outbox" : "", aggregateMailView()].join("\0");
   const scopeRebuilt = motionKey !== listMotionKey;
-  const preserveFocusedRow = !scopeRebuilt && hitCount > 0 && list.contains(document.activeElement);
+  const preserveFocusedRow = !!columnHeader?.contains?.(document.activeElement)
+    || (!scopeRebuilt && hitCount > 0 && list.contains(document.activeElement));
   const useFragmentCommit = shown.length > 0
     && typeof list.replaceChildren === "function"
     && !preserveFocusedRow
@@ -12413,7 +12417,9 @@ function renderList() {
         ? (mailbox ? accountLabel(mailbox) : "Mailbox unavailable") + " · "
           + (locations.get(email.accountId)?.get(email.folderId) || "Folder unavailable")
         : "";
-      const toStamp = Array.isArray(email.to) ? email.to.join("\x02") : (email.to ?? "");
+      const toStamp = Array.isArray(email.to)
+        ? (email.to.every((entry) => typeof entry === "string") ? email.to.join("\x02") : mailRecipientText(email))
+        : (typeof email.to === "string" ? email.to : mailRecipientText(email));
       const stamp = `${email.folderId ?? ""}\x01${email.from ?? ""}\x01${toStamp}\x01${email.subject ?? ""}\x01${email.snippet ?? ""}\x01${searchPreviewLine(email) ?? ""}\x01${matchedAttachmentSummary(email) ?? ""}\x01${email.date ?? ""}\x01${email.unread ? 1 : 0}\x01${state.query ? 1 : 0}\x01${state.allInbox ? 1 : 0}\x01${state.outbox ? 1 : 0}\x01${columnKey}\x01${location}\x01${state.allInbox && mailbox ? accountLabel(mailbox) : ""}\x01${state.query && mailbox ? mailbox.email : ""}\x01${state.prefs.timeFormat ?? ""}\x01${state.prefs.dateFormat ?? ""}`;
       let cached = messageRows.get(key);
       if (!cached || cached.stamp !== stamp) {
@@ -16894,23 +16900,23 @@ async function toggleStar(email, focus = true) {
 }
 
 const readWrites = new Map();
-let prePaintedReadState = null;
-async function setRead(email, isRead) {
-  const prePaintedMatch = typeof prePaintedReadState !== "undefined" && prePaintedReadState
-    && prePaintedReadState.id === email.id && prePaintedReadState.isRead === !!isRead
-    ? prePaintedReadState
+async function setRead(email, isRead, prePainted = null) {
+  const prePaintedMatch = prePainted
+    && prePainted.id === email.id
+    && (prePainted.accountId ?? "") === (email.accountId ?? "")
+    && prePainted.isRead === !!isRead
+    ? prePainted
     : null;
-  if (prePaintedMatch) prePaintedReadState = null;
   const previousWrite = readWrites.get(email.id);
   if (previousWrite) {
     await previousWrite.catch(() => {});
-    return setRead(email, isRead);
+    return setRead(email, isRead, prePaintedMatch ? { ...prePaintedMatch, waited: true } : null);
   }
-  const prePainted = !!prePaintedMatch;
-  const previous = prePainted ? !!prePaintedMatch.priorUnread : !!email.unread;
-  const priorHold = prePainted ? (prePaintedMatch.priorHold ?? null) : (state.unreadHold || null);
+  const hasPrePainted = !!prePaintedMatch;
+  const previous = hasPrePainted ? !!prePaintedMatch.priorUnread : !!email.unread;
+  const priorHold = hasPrePainted ? (prePaintedMatch.priorHold ?? null) : (state.unreadHold || null);
   // check-mail-reader evals setRead without the hold helpers.
-  if (!prePainted && typeof applyUnreadHold === "function") {
+  if (!hasPrePainted && typeof applyUnreadHold === "function") {
     state.unreadHold = applyUnreadHold(priorHold, {
       kind: "mark",
       id: email.id,
@@ -16925,7 +16931,15 @@ async function setRead(email, isRead) {
     eachStarRow(email, (row) => { row.unread = unread; row.isRead = !unread; });
     renderList();
   };
-  if (!prePainted) paint(!isRead);
+  const targetUnread = !isRead;
+  let needsInitialPaint = !hasPrePainted;
+  if (!needsInitialPaint && prePaintedMatch.waited) {
+    if (!!email.unread !== targetUnread) needsInitialPaint = true;
+    else eachStarRow(email, (row) => {
+      if (!!row.unread !== targetUnread || !!row.isRead !== !targetUnread) needsInitialPaint = true;
+    });
+  }
+  if (needsInitialPaint) paint(targetUnread);
   const write = call("mail:markRead", { emailId: email.id, accountId: email.accountId, isRead });
   readWrites.set(email.id, write);
   let data;
@@ -16967,7 +16981,6 @@ async function setRead(email, isRead) {
     if (tracked.pendingCount > 0) return data;
     if (tracked.batch.settled.some((row) => row && row.status === "superseded")) return data;
   }
-  const targetUnread = !isRead;
   let needsRepaint = (typeof listGen === "number" ? listGen : 0) !== startListGen;
   if (!needsRepaint) {
     eachStarRow(email, (row) => {
@@ -17936,6 +17949,7 @@ function downloadedListRequest(listFilter, offset, pageCursor, fromNetwork, cach
 }
 
 let listScopePendingTimer = null;
+let scopeClearPending = false;
 function clearListScopePendingTimer() {
   if (!listScopePendingTimer) return;
   clearTimeout(listScopePendingTimer);
@@ -17971,6 +17985,11 @@ async function loadList(fromNetwork, requestedOffset, options) {
       state.listOffset = prevListOffset;
       state.listCursors = prevListCursors;
       if (filterChanged) state.listFilterError = true;
+      if (scopeClearPending) {
+        scopeClearPending = false;
+        state.emails = [];
+        renderList();
+      }
       interruptedBailout = true;
     }
     return null;
@@ -17992,18 +18011,22 @@ async function loadList(fromNetwork, requestedOffset, options) {
     state.listCursors = [];
   }
   state.listLoading = true;
-  const deferScopeClear = scopeChanged && !fromNetwork && !state.query && !state.outbox && messageRows.size > 0;
-  if (scopeChanged) {
+  const needsScopeClear = scopeChanged || scopeClearPending;
+  const deferScopeClear = needsScopeClear && !fromNetwork && !state.query && !state.outbox && messageRows.size > 0;
+  if (needsScopeClear) {
     if (deferScopeClear) {
+      scopeClearPending = true;
       if (!resolvedPage) {
         listScopePendingTimer = setTimeout(() => {
           listScopePendingTimer = null;
           if (gen !== listGen || !state.listLoading) return;
+          scopeClearPending = false;
           state.emails = [];
           renderList();
         }, 60);
       }
     } else {
+      scopeClearPending = false;
       state.emails = [];
       renderList();
     }
@@ -18013,6 +18036,7 @@ async function loadList(fromNetwork, requestedOffset, options) {
     if (state.outbox && !state.query) {
       await loadScheduled();
       if (gen !== listGen) return null;
+      scopeClearPending = false;
       loadedListMeta = null;
       state.emails = outboxEmails(state.outboxRows);
       state.listOffset = 0;
@@ -18027,6 +18051,7 @@ async function loadList(fromNetwork, requestedOffset, options) {
       const request = mailListRequest(state, state.searchAccountId !== LOCAL_ACCOUNT_ID && $("search-match-previews")?.checked === true);
       const data = await call(request.channel, request.params);
       if (gen !== listGen || scope !== currentMailListScope()) return null;
+      scopeClearPending = false;
       completedSearchScope = scope;
       if (listFilterEditPending && state.selectedIds.length) {
         for (const email of selectedMessages()) filterSelection.set(String(email.id), email);
@@ -18057,6 +18082,7 @@ async function loadList(fromNetwork, requestedOffset, options) {
     }
     const account = selectedAccount();
     if (!state.allInbox && (!account || !state.folderId)) {
+      scopeClearPending = false;
       state.emails = [];
       state.listLoading = false;
       renderList();
@@ -18147,6 +18173,7 @@ async function loadList(fromNetwork, requestedOffset, options) {
     }
     if (!state.allInbox && data && data.sync) rememberSyncStatus(Object.assign({ accountId: account.id }, data.sync));
     clearListScopePendingTimer();
+    scopeClearPending = false;
     state.listLoading = false;
     renderList();
     loadedFolderListGen = gen;
@@ -18156,16 +18183,21 @@ async function loadList(fromNetwork, requestedOffset, options) {
     if (gen === listGen) clearListScopePendingTimer();
     if (gen === listGen && scopeChanged && state.allInbox) state.listScope = "";
     if (gen === listGen && state.query) {
+      scopeClearPending = false;
       state.emails = [];
       state.listSearchError = error instanceof Error ? error.message : String(error || "Search failed.");
       state.listLoading = false;
       renderList();
     } else if (gen === listGen && (listFilter || cacheOnly || state.hasFilesOnly) && !state.query && !state.outbox) {
-      if (scopeChanged) state.emails = [];
+      if (scopeChanged || scopeClearPending) {
+        scopeClearPending = false;
+        state.emails = [];
+      }
       state.listFilterError = true;
       state.listLoading = false;
       renderList();
-    } else if (gen === listGen && deferScopeClear) {
+    } else if (gen === listGen && (deferScopeClear || scopeClearPending)) {
+      scopeClearPending = false;
       state.emails = [];
       state.listLoading = false;
       renderList();
@@ -18333,7 +18365,8 @@ async function loadAccounts(preferredId, supplied, options = null) {
   const listChanged = options?.localBadgeOnly
     ? (state.allInbox ? allStructureChanged : structureChanged)
     : (state.allInbox ? allAccountsChanged : providerChanged);
-  const skipListReload = (!!supplied || !!options?.localBadgeOnly)
+  const skipListReload = !options?.initialBoot
+    && (!!supplied || !!options?.localBadgeOnly)
     && !draftView
     && !isUnreadOrFlaggedView()
     && !listChanged;
@@ -18341,7 +18374,7 @@ async function loadAccounts(preferredId, supplied, options = null) {
     if (openDraftDirty || (state.email && state.email.isDraft)) await refreshOpenDraft();
     return;
   }
-  if (!supplied || (state.allInbox ? allAccountsChanged : previous?.id !== account?.id)) await loadSnoozed();
+  if (!supplied || options?.initialBoot || (state.allInbox ? allAccountsChanged : previous?.id !== account?.id)) await loadSnoozed();
   if (gen !== accountGen) return;
   await loadList();
   if (gen !== accountGen) return;
@@ -20974,7 +21007,7 @@ async function selectFolder(accountId, folderId, reveal = null) {
   state.selectionAnchor = "";
   if (reveal?.historyContext) { restoreReaderHistoryFilters(reveal.historyContext); paintFolderSortControls(); }
   else syncMailListSortForCurrentView();
-  renderAccounts();
+  renderAccounts({ skipVacation: true });
   if (state.view === "folders") paintProviderPage();
   syncRemove();
   renderReader(false);
@@ -20988,6 +21021,8 @@ async function selectFolder(accountId, folderId, reveal = null) {
   }).catch((error) => {
     if (navigation === mailboxNavigationGen && state.accountId === accountId && state.folderId === folderId) showStatus(error.message, true);
   });
+  const shouldLoadProviderFolders = (previous !== accountId || wasAllInbox || wasOutbox || snoozedMode !== accountId || snoozeDirty)
+    && !reveal && (previous !== accountId || wasAllInbox);
   if (previous !== accountId || wasAllInbox || wasOutbox || snoozedMode !== accountId || snoozeDirty) {
     snoozeDirty = false;
     clearSnoozeExpiryTimer();
@@ -20996,21 +21031,16 @@ async function selectFolder(accountId, folderId, reveal = null) {
         renderReader(false, true);
       }
     });
-    if (!reveal && (previous !== accountId || wasAllInbox)) {
-      if (state.providerFolders && state.providerFolders.accountId !== accountId) state.providerFolders = null;
-      const targetAccountGen = accountGen;
-      afterPaint(() => {
-        if (navigation === mailboxNavigationGen && targetAccountGen === accountGen && state.accountId === accountId) {
-          loadProviderFolders(targetAccountGen);
-        }
-      });
+    if (shouldLoadProviderFolders && state.providerFolders && state.providerFolders.accountId !== accountId) {
+      state.providerFolders = null;
     }
   }
-  if (!reveal) {
-    afterPaint(() => {
-      if (navigation === mailboxNavigationGen && state.accountId === accountId) refreshMailVacation();
-    });
-  }
+  const targetAccountGen = accountGen;
+  afterPaint(() => {
+    if (navigation !== mailboxNavigationGen || state.accountId !== accountId) return;
+    if (shouldLoadProviderFolders && targetAccountGen === accountGen) loadProviderFolders(targetAccountGen);
+    if (state.view === "mail") refreshMailVacation();
+  });
 }
 
 function readerHistoryPosition(selection) {
@@ -21376,22 +21406,9 @@ function cachedBodyValuesEqual(a, b, depth = 0) {
   return true;
 }
 
-function cachedBodyFieldChanged(prev, next, field) {
+function cachedBodyFieldChanged(prev, next) {
   if (prev === next) return false;
   if (prev == null || next == null || typeof prev !== "object" || typeof next !== "object") return true;
-  if (field === "attachments" && Array.isArray(prev) && Array.isArray(next)) {
-    if (prev.length !== next.length) return true;
-    for (let i = 0; i < prev.length; i += 1) {
-      const a = prev[i], b = next[i];
-      if (a === b) continue;
-      if (!a || !b || a.id !== b.id || a.filename !== b.filename || a.size !== b.size
-          || a.mimeType !== b.mimeType || a.contentType !== b.contentType
-          || a.contentId !== b.contentId || !!a.inline !== !!b.inline || !!a.cached !== !!b.cached) {
-        return true;
-      }
-    }
-    return false;
-  }
   return !cachedBodyValuesEqual(prev, next, 0);
 }
 
@@ -21412,7 +21429,7 @@ function applyCachedBody(email) {
       "to", "cc", "bcc", "subject", "messageId", "inReplyTo", "threadId", "conversationId", "isDraft", "unsubscribe", "unsubscribeChecked", "dsnRedraftAvailable", "headerTimes"]) {
       if (Object.hasOwn(email, field)) {
         metadata[field] = email[field];
-        if (!changed && cachedBodyFieldChanged(target.email[field], email[field], field)) changed = true;
+        if (!changed && cachedBodyFieldChanged(target.email[field], email[field])) changed = true;
       }
     }
     // Fresh local snapshots preserve body-associated draft/attachment identity.
@@ -21819,10 +21836,9 @@ async function openMessage(emailId, focus, full = false, keepUnread = false, nav
   }
   if (!shouldMarkRead || deferMarkRead) return;
   try {
-    prePaintedReadState = prePaintedRead
-      ? { id: email.id, isRead: true, priorUnread: true, priorHold: prePaintedReadHold }
-      : null;
-    await setRead(email, true);
+    await setRead(email, true, prePaintedRead
+      ? { id: email.id, accountId: email.accountId, isRead: true, priorUnread: true, priorHold: prePaintedReadHold }
+      : null);
   } catch (error) {
     if (gen === openGen) showStatus("Message opened, but marking it read was not confirmed. Other clients may still show it unread. " + (error.message || String(error)), true);
   }
@@ -42445,12 +42461,14 @@ async function boot() {
   watchMailListDates();
   setNavCollapsed(readNavCollapsed());
   watchNetwork();
+  let bootLocalFoldersUpdated = false;
   api.on("mail:accountsUpdated", onAccountsUpdated);
   api.on("mail:accountsUpdated", (payload) => {
     if (shouldRefreshSentFollowupsOnAccountsUpdated(payload)) sentFollowups?.refresh();
   });
   api.on("mail:localFoldersUpdated", payload => {
     if (!payload?.account) return;
+    bootLocalFoldersUpdated = true;
     state.localAccount = payload.account; rememberSelection(); renderAccounts();
     paintLocalFilterSearch();
   });
@@ -42483,6 +42501,7 @@ async function boot() {
   api.on("emailBrain:rebuildState", onBrainRebuildState);
   api.on("emailBrain:scheduleFired", onScheduleFired);
   window.addEventListener("focus", () => { refreshBodySyncStatus().catch(() => {}); });
+  const bootAccountGenBefore = accountGen;
   const bootAccountsPromise = typeof api.invoke === "function" ? api.invoke("mail:listAccounts").catch(() => null) : null;
   const bootLocalFoldersPromise = typeof api.invoke === "function" ? api.invoke("mail:localFolders").catch(() => null) : null;
   await Promise.allSettled([
@@ -42497,18 +42516,24 @@ async function boot() {
   ]);
   // The first cached list and reader render use the saved mail preferences.
   const bootAccountsEnvelope = bootAccountsPromise ? await bootAccountsPromise : null;
-  if (bootAccountsEnvelope && !envelopeError(bootAccountsEnvelope) && Array.isArray(bootAccountsEnvelope.data)) {
-    const bootLocalEnvelope = bootLocalFoldersPromise ? await bootLocalFoldersPromise : null;
-    if (bootLocalEnvelope && !envelopeError(bootLocalEnvelope)) {
-      state.localAccount = bootLocalEnvelope.data;
+  if (accountGen === bootAccountGenBefore) {
+    if (bootAccountsEnvelope && !envelopeError(bootAccountsEnvelope) && Array.isArray(bootAccountsEnvelope.data)) {
+      const bootLocalEnvelope = bootLocalFoldersPromise ? await bootLocalFoldersPromise : null;
+      if (!bootLocalFoldersUpdated) {
+        if (bootLocalEnvelope && !envelopeError(bootLocalEnvelope)) {
+          state.localAccount = bootLocalEnvelope.data;
+        } else {
+          await loadLocalFolders().catch((error) => {
+            showStatus("Local Folders could not be opened. " + error.message, true);
+          });
+        }
+      }
+      if (accountGen === bootAccountGenBefore) {
+        await loadAccounts(undefined, bootAccountsEnvelope.data, { initialBoot: true });
+      }
     } else {
-      await loadLocalFolders().catch((error) => {
-        showStatus("Local Folders could not be opened. " + error.message, true);
-      });
+      await loadAccounts(undefined, undefined, { initialBoot: true });
     }
-    await loadAccounts(undefined, bootAccountsEnvelope.data);
-  } else {
-    await loadAccounts();
   }
   notificationShellReady = true;
   await onMailNotificationClick().catch(() => {});

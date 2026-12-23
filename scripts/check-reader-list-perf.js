@@ -63,11 +63,15 @@ function createFixture(invokeImpl) {
     textBody: "Hi", unread: true, bodyComplete: true, hasBody: true, bodyEpoch: 1, bodyVersion: 2,
   };
   let cacheGate = null;
+  let markReadHandler = null;
   const inboxRows = makeRows("INBOX", "in", 200);
   const archiveRows = makeRows("ARCHIVE", "ar", 200);
   const f = createFixture(async (channel, payload) => {
     if (channel === "mail:openEmail") return { success: true, data: { email: { ...htmlEmail, id: payload.emailId } } };
-    if (channel === "mail:markRead") return { success: true, data: { outcomes: [{ id: payload.emailId, status: "completed" }] } };
+    if (channel === "mail:markRead") {
+      if (markReadHandler) return markReadHandler(payload);
+      return { success: true, data: { outcomes: [{ id: payload.emailId, status: "completed" }] } };
+    }
     if (channel === "mail:listFromCache") {
       if (cacheGate) await cacheGate;
       const rows = payload.folderId === "ARCHIVE" ? archiveRows : inboxRows;
@@ -115,7 +119,30 @@ function createFixture(invokeImpl) {
     assert.equal(syncRectReads, 0);
     assert.equal(document.getElementById("reader").style.getPropertyValue("--reader-actions-height"), "48px");
 
-    // 2. applyCachedBody lightweight diff without JSON.stringify
+    // 2. Concurrent setRead + failure rollback preserves prePainted priorUnread
+    let releaseFirstWrite;
+    const firstWriteGate = new Promise((r) => { releaseFirstWrite = r; });
+    let markReadAttempt = 0;
+    markReadHandler = async (payload) => {
+      markReadAttempt += 1;
+      if (markReadAttempt === 1) {
+        await firstWriteGate;
+        return { success: true, data: { outcomes: [{ id: payload.emailId, status: "completed" }] } };
+      }
+      return { success: false, error: "Simulated markRead failure" };
+    };
+    const firstWritePromise = ui.run(`setRead(state.emails[2], false)`);
+    const openConcurrentPromise = ui.run(`openMessage("in-2", false)`);
+    releaseFirstWrite();
+    await firstWritePromise;
+    await openConcurrentPromise;
+    await settle();
+    markReadHandler = null;
+    assert.equal(markReadAttempt, 2, "concurrent openMessage must serialize after previousWrite");
+    assert.equal(ui.run("state.emails[2].unread"), true, "failed concurrent prePainted setRead must roll back unread=true");
+    assert.equal(ui.run("state.emails[2].isRead"), false, "failed concurrent prePainted setRead must roll back isRead=false");
+
+    // 3. applyCachedBody lightweight diff without JSON.stringify
     const origStringify = JSON.stringify;
     let stringifyCalls = 0;
     JSON.stringify = (...a) => { stringifyCalls += 1; return origStringify(...a); };
