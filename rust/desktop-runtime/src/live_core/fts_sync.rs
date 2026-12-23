@@ -30,6 +30,7 @@ pub(crate) fn should_sync_after_spoke(channel: &str) -> bool {
             | "mail:upsertDraft"
             | "mail:dsnRedraft"
             | "mail:send"
+            | "mail:editScheduled"
             | "mail:removeAccount"
             | "mail:archive"
             | "mail:archiveBatch"
@@ -41,10 +42,32 @@ pub(crate) fn should_sync_after_spoke(channel: &str) -> bool {
             | "mail:moveToFolder"
             | "mail:moveProviderMessage"
             | "mail:crossMailboxMove"
+            | "mail:crossMailboxCopy"
             | "mail:folderManagement"
+            | "mail:deleteProviderFolder"
             | "mail:undoRemoval"
             | "mail:transferToLocal"
     )
+}
+
+pub(crate) fn spoke_may_mutate_fts_content(channel: &str, payload: &Value) -> bool {
+    if !should_sync_after_spoke(channel) {
+        return false;
+    }
+    if matches!(
+        channel,
+        "mail:archive" | "mail:archiveBatch" | "mail:threadArchive" | "mail:moveToFolder"
+    ) {
+        return false;
+    }
+    if matches!(
+        channel,
+        "mail:folderManagement" | "mail:crossMailboxMove" | "mail:crossMailboxCopy"
+    ) && matches!(payload["action"].as_str(), Some("review" | "cancelReview"))
+    {
+        return false;
+    }
+    true
 }
 
 pub(super) fn content_ids_for_spoke(channel: &str, payload: &Value, reply: &Value) -> Vec<String> {
@@ -155,14 +178,24 @@ pub(crate) fn sync_after_write<E: PlatformEffects>(
     payload: &Value,
     reply: &Value,
 ) {
-    if !should_sync_after_spoke(channel) || reply["value"]["success"] != true {
+    if !should_sync_after_spoke(channel) {
+        return;
+    }
+    if reply["value"]["success"] != true {
+        if channel == "mail:listFromNetwork"
+            && core.with_state(|state| quiescence::admit(state.updater.gate_closed(), false).is_ok())
+        {
+            mark_catch_up_pending(core);
+        }
         return;
     }
     if channel == "mail:transferToLocal" && reply["value"]["data"]["status"] != "moved" {
         return;
     }
-    if matches!(channel, "mail:folderManagement" | "mail:crossMailboxMove")
-        && matches!(payload["action"].as_str(), Some("review" | "cancelReview"))
+    if matches!(
+        channel,
+        "mail:folderManagement" | "mail:crossMailboxMove" | "mail:crossMailboxCopy"
+    ) && matches!(payload["action"].as_str(), Some("review" | "cancelReview"))
     {
         return;
     }
@@ -281,7 +314,10 @@ pub(crate) fn sync_after_write<E: PlatformEffects>(
         | "mail:moveToFolder"
         | "mail:moveProviderMessage"
         | "mail:crossMailboxMove"
+        | "mail:crossMailboxCopy"
         | "mail:folderManagement"
+        | "mail:deleteProviderFolder"
+        | "mail:editScheduled"
         | "mail:undoRemoval"
         | "mail:transferToLocal" => {
             let mut ids = Vec::new();
@@ -1310,5 +1346,72 @@ mod tests {
             .unwrap();
         assert!(!orphan_exists);
         assert!(new_exists);
+    }
+
+    #[test]
+    fn w3_fts_spoke_pre_clear_rules_and_list_from_network_failure_marks_pending() {
+        assert!(should_sync_after_spoke("mail:editScheduled"));
+        assert!(should_sync_after_spoke("mail:crossMailboxCopy"));
+        assert!(should_sync_after_spoke("mail:deleteProviderFolder"));
+
+        for mutating in [
+            "mail:listFromNetwork",
+            "mail:upsertDraft",
+            "mail:send",
+            "mail:editScheduled",
+            "mail:crossMailboxCopy",
+            "mail:deleteProviderFolder",
+        ] {
+            assert!(
+                spoke_may_mutate_fts_content(mutating, &json!({})),
+                "{mutating} must clear fts_catch_up_clean pre-spoke"
+            );
+        }
+        for fast_path in [
+            "mail:markRead",
+            "mail:toggleStar",
+            "mail:archive",
+            "mail:archiveBatch",
+            "mail:threadArchive",
+            "mail:moveToFolder",
+            "mail:snoozeThread",
+        ] {
+            assert!(
+                !spoke_may_mutate_fts_content(fast_path, &json!({})),
+                "{fast_path} must preserve fts_catch_up_clean fast path"
+            );
+        }
+        assert!(!spoke_may_mutate_fts_content(
+            "mail:crossMailboxCopy",
+            &json!({ "action": "review" })
+        ));
+
+        let dir = tempfile::tempdir().unwrap();
+        let effects = CountingMailOpenEffects {
+            secrets: MemorySandboxSecrets::default(),
+            mail_db_opens: Arc::new(AtomicUsize::new(0)),
+        };
+        mail_schema::ensure_live_mail_db(&effects, dir.path()).unwrap();
+        let raw_core =
+            LiveCore::new_with_options(dir.path().to_owned(), effects, false, true).unwrap();
+        let core = raw_core.clone_without_scheduler();
+        drop(raw_core);
+
+        core.fts_catch_up_clean.store(true, Ordering::SeqCst);
+        core.fts_resync_needed.store(false, Ordering::SeqCst);
+        sync_after_write(
+            &core,
+            "mail:listFromNetwork",
+            &json!({ "accountId": "acct-1", "folderId": "INBOX" }),
+            &json!({ "value": { "success": false, "error": "network timeout" } }),
+        );
+        assert!(
+            !core.fts_catch_up_clean.load(Ordering::SeqCst),
+            "failed mail:listFromNetwork must clear fts_catch_up_clean"
+        );
+        assert!(
+            core.has_pending_fts_resync(),
+            "failed mail:listFromNetwork must mark FTS catch-up pending"
+        );
     }
 }

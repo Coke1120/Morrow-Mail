@@ -1056,10 +1056,6 @@ impl SlowDbPool {
         }
     }
 
-    pub(crate) fn try_close_idle_older_than(&self, max_idle_ms: u64) -> usize {
-        self.try_close_idle_older_than_at(now_epoch_ms(), max_idle_ms)
-    }
-
     pub(crate) fn try_close_idle_older_than_at(&self, now_ms: u64, max_idle_ms: u64) -> usize {
         let mut closed = 0usize;
         for (idx, slot) in self.slots.iter().enumerate() {
@@ -1125,6 +1121,7 @@ struct SlotEpochGuard<'a> {
     epoch_counter: &'a AtomicU64,
     entry_epoch: u64,
     last_used_ms: Option<&'a AtomicU64>,
+    mail_cached: Option<bool>,
 }
 
 impl Drop for SlotEpochGuard<'_> {
@@ -1135,7 +1132,11 @@ impl Drop for SlotEpochGuard<'_> {
                 stamp.store(0, Ordering::Release);
             }
         } else if let Some(stamp) = self.last_used_ms {
-            stamp.store(now_epoch_ms(), Ordering::Release);
+            match self.mail_cached {
+                Some(true) => stamp.store(now_epoch_ms(), Ordering::Release),
+                Some(false) => stamp.store(0, Ordering::Release),
+                None => {}
+            }
         }
     }
 }
@@ -1870,6 +1871,7 @@ impl<E: PlatformEffects> LiveCore<E> {
             epoch_counter: &self.db_cache_epoch,
             entry_epoch,
             last_used_ms: None,
+            mail_cached: None,
         }
     }
 
@@ -1881,6 +1883,7 @@ impl<E: PlatformEffects> LiveCore<E> {
             epoch_counter: &self.db_cache_epoch,
             entry_epoch,
             last_used_ms: Some(last_used_ms),
+            mail_cached: None,
         }
     }
 
@@ -1911,13 +1914,21 @@ impl<E: PlatformEffects> LiveCore<E> {
         let open_file = |dir: &Path, name: &str| {
             self.with_effects(|effects| effects.open_regular_profile_file(dir, name))
         };
-        guard.cache.with_mail_db_shared_at_epoch(
+        let mut opened_mail = false;
+        let res = guard.cache.with_mail_db_shared_at_epoch(
             &open_file,
             &self.active_spokes,
             &self.directory,
             current_epoch,
-            f,
-        )
+            |cached| {
+                opened_mail = true;
+                f(cached)
+            },
+        );
+        if opened_mail {
+            guard.mail_cached = Some(true);
+        }
+        res
     }
 
     pub(crate) fn begin_cancellable_query(&self, lane: QueryLane) -> u64 {
@@ -1947,12 +1958,14 @@ impl<E: PlatformEffects> LiveCore<E> {
         let open_file = |dir: &Path, name: &str| {
             self.with_effects(|effects| effects.open_regular_profile_file(dir, name))
         };
-        guard.cache.with_mail_db_shared_at_epoch(
+        let mut opened_mail = false;
+        let res = guard.cache.with_mail_db_shared_at_epoch(
             &open_file,
             &self.active_spokes,
             &self.directory,
             current_epoch,
             |cached| {
+                opened_mail = true;
                 if self.query_interrupts.is_stale(lane, gen) {
                     return Ok(on_interrupt());
                 }
@@ -1982,7 +1995,11 @@ impl<E: PlatformEffects> LiveCore<E> {
                     other => other,
                 }
             },
-        )
+        );
+        if opened_mail {
+            guard.mail_cached = Some(true);
+        }
+        res
     }
 
     pub(crate) fn with_recipient_index<R>(
@@ -2023,13 +2040,19 @@ impl<E: PlatformEffects> LiveCore<E> {
         let open_file = |dir: &Path, name: &str| {
             self.with_effects(|effects| effects.open_regular_profile_file(dir, name))
         };
-        guard.cache.with_optional_mail_db_shared_at_epoch(
+        let mut opened_mail = false;
+        let res = guard.cache.with_optional_mail_db_shared_at_epoch(
             &open_file,
             &self.active_spokes,
             &self.directory,
             current_epoch,
-            f,
-        )
+            |cached_opt| {
+                opened_mail = cached_opt.is_some();
+                f(cached_opt)
+            },
+        );
+        guard.mail_cached = Some(opened_mail);
+        res
     }
 
     pub(crate) fn with_templates_db<T>(
@@ -3260,6 +3283,26 @@ mod settings_cache_tests {
         assert!(
             core.has_cached_mail(),
             "reclaiming idle slow_db_pool slots must keep fast_db_cache warm"
+        );
+    }
+
+    #[test]
+    fn w3_slow_db_pool_empty_slot_drop_does_not_schedule_reclaim() {
+        let dir = tempfile::tempdir().unwrap();
+        let effects = CountingEffects::new(Arc::new(AtomicUsize::new(0)));
+        let raw_core =
+            LiveCore::new_with_options(dir.path().to_owned(), effects, false, false).unwrap();
+        let core = raw_core.clone_without_scheduler();
+        drop(raw_core);
+
+        let had_db = core.with_slow_optional_mail_db(|cached_opt| cached_opt.is_some());
+        assert!(!had_db);
+        assert!(!core.slow_db_pool.has_cached_mail());
+        assert_eq!(
+            core.slow_db_pool
+                .next_idle_reclaim_at(SLOW_DB_POOL_IDLE_TTL_MS),
+            None,
+            "dropping an empty slow slot must not stamp last_used_ms or schedule reclaim"
         );
     }
 }
