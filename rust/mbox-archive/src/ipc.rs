@@ -2,7 +2,7 @@ use crate::{
     content_key, export, import,
     mime::{
         envelope_metadata, frame_mboxrd_message, new_uuid, parse_archive, recognize_eml_headers,
-        sha256_hex, SourceHint,
+        sha256_hex, SourceHint, RAW_LIMIT,
     },
     reader,
     store::{
@@ -1479,7 +1479,7 @@ fn load_eml_item(
             original.from,
             original.date,
             Some(original.size),
-            crate::MESSAGE_LIMIT,
+            RAW_LIMIT,
         )
     } else {
         let db = open_eml_mail_db(profile, transport)?;
@@ -1556,16 +1556,12 @@ fn fetch_eml(
         let meta = store
             .original_metadata(email)?
             .ok_or_else(|| eml_error("That local message is no longer available."))?;
-        if meta.size > crate::MESSAGE_LIMIT {
+        if meta.size > RAW_LIMIT {
             return Err(eml_error(
-                "Original EML exceeds the 32 MiB Local Folders limit.",
+                "Original EML exceeds the 64 MiB Local Folders limit.",
             ));
         }
-        (
-            store.raw(email)?,
-            crate::MESSAGE_LIMIT,
-            SourceHint::default(),
-        )
+        (store.raw(email)?, RAW_LIMIT, SourceHint::default())
     } else {
         let (source, gmail_id) = {
             let db = open_eml_mail_db(profile, transport)?;
@@ -5660,5 +5656,204 @@ mod tests {
         assert_eq!(saved["value"]["success"], true);
         assert_eq!(saved["value"]["data"]["count"], 1);
         assert!(ok_path.exists());
+    }
+
+    #[test]
+    fn local_eml_export_allows_messages_between_32_and_64_mib() {
+        let profile = TempProfile::new("local-eml-33mib");
+        let mut host = TestHost::new(&profile.dir);
+
+        let header = b"From: sender@example.invalid\r\nSubject: Large Local Archive\r\n\r\n";
+        let target_len = crate::MESSAGE_LIMIT + 1024;
+        let mut large_raw = Vec::with_capacity(target_len);
+        large_raw.extend_from_slice(header);
+        large_raw.resize(target_len, b'a');
+        assert!(large_raw.len() > crate::MESSAGE_LIMIT);
+        assert!(large_raw.len() <= crate::mime::RAW_LIMIT);
+
+        let small_raw = b"From: sender@example.invalid\r\nSubject: Small Companion\r\n\r\nhi\r\n";
+        let large_archive = parse_archive(&large_raw, &SourceHint::default()).unwrap();
+        let small_archive = parse_archive(small_raw, &SourceHint::default()).unwrap();
+
+        let (large_id, small_id) = {
+            let mut store = LocalStore::open(&profile.dir).unwrap();
+            let large_id = store
+                .save_message("large-local-k1", ARCHIVE_ID, &large_archive, false, false, None)
+                .unwrap()
+                .message_id;
+            let small_id = store
+                .save_message("small-local-k2", ARCHIVE_ID, &small_archive, false, false, None)
+                .unwrap()
+                .message_id;
+            (large_id, small_id)
+        };
+
+        let export_dir = profile.dir.canonicalize().unwrap();
+        let single_out = export_dir.join("large-single.eml");
+        let single_res = host.call(
+            "mail:exportLocalMessage",
+            json!({
+                "accountId": ACCOUNT_ID,
+                "emailId": large_id,
+                "filePath": single_out,
+            }),
+        );
+        assert_eq!(
+            single_res["value"]["success"], true,
+            "single EML export failed: {single_res}"
+        );
+        assert_eq!(fs::read(&single_out).unwrap(), large_raw);
+
+        let review_res = host.call(
+            "mail:exportLocalMessage",
+            json!({
+                "action": "reviewBatch",
+                "items": [
+                    { "accountId": ACCOUNT_ID, "emailId": large_id },
+                    { "accountId": ACCOUNT_ID, "emailId": small_id }
+                ]
+            }),
+        );
+        assert_eq!(
+            review_res["value"]["success"], true,
+            "reviewBatch failed: {review_res}"
+        );
+        assert_eq!(
+            review_res["value"]["data"]["items"][0]["maxBytes"],
+            crate::mime::RAW_LIMIT
+        );
+        assert_eq!(
+            review_res["value"]["data"]["items"][0]["cachedSize"],
+            large_raw.len()
+        );
+        let session_id = review_res["value"]["data"]["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let batch_dir = export_dir.join("batch-out");
+        fs::create_dir_all(&batch_dir).unwrap();
+        let choose_res = host.call(
+            "mail:exportLocalMessage",
+            json!({
+                "action": "chooseBatchFolder",
+                "sessionId": session_id,
+                "directory": batch_dir,
+            }),
+        );
+        assert_eq!(choose_res["value"]["success"], true);
+
+        let batch_item_res = host.call(
+            "mail:exportLocalMessage",
+            json!({
+                "action": "exportBatchItem",
+                "sessionId": session_id,
+                "index": 0,
+            }),
+        );
+        assert_eq!(
+            batch_item_res["value"]["success"], true,
+            "exportBatchItem failed: {batch_item_res}"
+        );
+        let batch_path = PathBuf::from(batch_item_res["value"]["data"]["path"].as_str().unwrap());
+        assert_eq!(fs::read(&batch_path).unwrap(), large_raw);
+    }
+
+    #[test]
+    fn local_eml_export_rejects_messages_exceeding_64_mib_raw_limit() {
+        let profile = TempProfile::new("local-eml-over-64mib");
+        let mut host = TestHost::new(&profile.dir);
+
+        let raw_a = b"From: sender@example.invalid\r\nSubject: Over 64 MiB\r\n\r\nbody\r\n";
+        let raw_b = b"From: sender@example.invalid\r\nSubject: Companion\r\n\r\nbody\r\n";
+        let archive_a = parse_archive(raw_a, &SourceHint::default()).unwrap();
+        let archive_b = parse_archive(raw_b, &SourceHint::default()).unwrap();
+
+        let (over_id, ok_id) = {
+            let mut store = LocalStore::open(&profile.dir).unwrap();
+            let over_id = store
+                .save_message("over-64mib-k1", ARCHIVE_ID, &archive_a, false, false, None)
+                .unwrap()
+                .message_id;
+            let ok_id = store
+                .save_message("over-64mib-k2", ARCHIVE_ID, &archive_b, false, false, None)
+                .unwrap()
+                .message_id;
+            (over_id, ok_id)
+        };
+
+        let conn = Connection::open(profile.dir.join("local-folders.sqlite")).unwrap();
+        conn.execute(
+            "UPDATE messages SET raw_size = ?1 WHERE id = ?2",
+            params![(crate::mime::RAW_LIMIT + 1) as i64, over_id],
+        )
+        .unwrap();
+        drop(conn);
+
+        let export_dir = profile.dir.canonicalize().unwrap();
+        let single_out = export_dir.join("over-64mib.eml");
+        let single_res = host.call(
+            "mail:exportLocalMessage",
+            json!({
+                "accountId": ACCOUNT_ID,
+                "emailId": over_id,
+                "filePath": single_out,
+            }),
+        );
+        assert_eq!(single_res["value"]["success"], false);
+        let single_msg = single_res["value"]["error"]["message"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            single_msg.contains("64 MiB"),
+            "expected 64 MiB error message, got: {single_msg}"
+        );
+        assert!(!single_out.exists());
+
+        let review_res = host.call(
+            "mail:exportLocalMessage",
+            json!({
+                "action": "reviewBatch",
+                "items": [
+                    { "accountId": ACCOUNT_ID, "emailId": over_id },
+                    { "accountId": ACCOUNT_ID, "emailId": ok_id }
+                ]
+            }),
+        );
+        assert_eq!(review_res["value"]["success"], true);
+        let session_id = review_res["value"]["data"]["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let batch_dir = export_dir.join("batch-over-64mib");
+        fs::create_dir_all(&batch_dir).unwrap();
+        let choose_res = host.call(
+            "mail:exportLocalMessage",
+            json!({
+                "action": "chooseBatchFolder",
+                "sessionId": session_id,
+                "directory": batch_dir,
+            }),
+        );
+        assert_eq!(choose_res["value"]["success"], true);
+
+        let batch_item_res = host.call(
+            "mail:exportLocalMessage",
+            json!({
+                "action": "exportBatchItem",
+                "sessionId": session_id,
+                "index": 0,
+            }),
+        );
+        assert_eq!(batch_item_res["value"]["success"], false);
+        let batch_msg = batch_item_res["value"]["error"]["message"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            batch_msg.contains("64 MiB"),
+            "expected 64 MiB error message, got: {batch_msg}"
+        );
+        assert_eq!(fs::read_dir(&batch_dir).unwrap().count(), 0);
     }
 }
