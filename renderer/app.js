@@ -16840,6 +16840,7 @@ async function setRead(email, isRead) {
     });
   }
   const appliedHold = state.unreadHold;
+  const startListGen = typeof listGen === "number" ? listGen : 0;
   const paint = (unread) => {
     eachStarRow(email, (row) => { row.unread = unread; row.isRead = !unread; });
     renderList();
@@ -16886,8 +16887,15 @@ async function setRead(email, isRead) {
     if (tracked.pendingCount > 0) return data;
     if (tracked.batch.settled.some((row) => row && row.status === "superseded")) return data;
   }
-  // Re-paint after success so a list reload during the network wait still gets the confirmed unread flag.
-  paint(!isRead);
+  const targetUnread = !isRead;
+  let needsRepaint = (typeof listGen === "number" ? listGen : 0) !== startListGen;
+  if (!needsRepaint) {
+    eachStarRow(email, (row) => {
+      if (!!row.unread !== targetUnread || !!row.isRead !== !targetUnread) needsRepaint = true;
+    });
+  }
+  // Re-paint after success only if a list reload or external mutation changed the row during the wait.
+  if (needsRepaint) paint(targetUnread);
   await settleOpenView();
   if (isLocalMail(email) && !isReaderWindow() && typeof loadLocalFolders === "function") {
     try {
@@ -16898,12 +16906,88 @@ async function setRead(email, isRead) {
   return data;
 }
 
+function beginOptimisticRemoval(messages, primaryEmail, epoch = null) {
+  const list = Array.isArray(messages) ? messages.filter((row) => row && row.id) : [];
+  const removedIds = new Set(list.map((row) => row.id));
+  const visibleBefore = typeof shownEmails === "function" ? shownEmails() : [];
+  const anchorId = primaryEmail?.id || list[0]?.id;
+  const anchorIdx = visibleBefore.findIndex((row) => row && row.id === anchorId);
+  let nextRow = null;
+  if (anchorIdx >= 0) {
+    nextRow = visibleBefore.slice(anchorIdx + 1).find((row) => row && !removedIds.has(row.id))
+      || visibleBefore.slice(0, anchorIdx).reverse().find((row) => row && !removedIds.has(row.id))
+      || null;
+  }
+  const optimistic = new Map();
+  for (const message of list) {
+    const entry = { generation: (actionGeneration.get(message.id) || 0) + 1 };
+    optimistic.set(message.id, entry);
+    optimisticRemovals.set(message.id, entry);
+  }
+  const prevSelectedIds = state.selectedIds.slice();
+  state.selectedIds = state.selectedIds.filter((id) => !removedIds.has(id));
+  const prevEmail = state.email;
+  const prevThread = state.thread;
+  const clearedOpen = removedIds.has(pendingOpenId) || !!(state.email && removedIds.has(state.email.id));
+  if (clearedOpen) {
+    invalidateReaderOpen();
+    state.email = null;
+    state.thread = [];
+    renderReader(false);
+  }
+  renderList();
+  if (nextRow && !isReaderWindow()) {
+    const listEl = $("message-list");
+    if (listEl && typeof listEl.querySelectorAll === "function") {
+      const targetId = String(nextRow.id);
+      for (const li of listEl.querySelectorAll("[data-email-id]")) {
+        if (li.dataset?.emailId === targetId) {
+          const btn = li.querySelector("button.message");
+          if (btn && typeof btn.focus === "function") btn.focus({ preventScroll: true });
+          break;
+        }
+      }
+    }
+  }
+  const restoreOpen = (completedIds = new Set(), acceptedIds = new Set()) => {
+    if (!clearedOpen || !prevEmail || state.email || pendingOpenId) return;
+    if (completedIds.has(prevEmail.id) || acceptedIds.has(prevEmail.id)) return;
+    state.email = prevEmail;
+    state.thread = Array.isArray(prevThread)
+      ? prevThread.filter((row) => !row || !completedIds.has(row.id))
+      : prevThread;
+    renderReader(false);
+  };
+  const rollback = () => {
+    for (const [id, entry] of optimistic) {
+      if (optimisticRemovals.get(id) === entry) optimisticRemovals.delete(id);
+    }
+    for (const message of list) {
+      const id = String(message.id);
+      const pending = pendingRemovalMessages.get(id);
+      if (pending && (epoch == null || pending.epoch === epoch)) pendingRemovalMessages.delete(id);
+    }
+    state.selectedIds = prevSelectedIds;
+    restoreOpen();
+    renderList();
+  };
+  return { optimistic, rollback, restoreOpen };
+}
+
 async function deleteFromList(email) {
   if (isLocalMail(email)) return trashLocalMessages([email]);
   const answer = await askConfirm(bulkConfirmCopy("trash", 1, { scope: selectionScopeCopy([email], [email]) }));
   if (!answer || !answer.ok) return;
   const epoch = beginRemovalRequest([email], "trash");
-  await finishRemoval(email, "Move to Trash", await call("mail:delete", removalPayload(email, false)), undefined, epoch);
+  const { optimistic, rollback, restoreOpen } = beginOptimisticRemoval([email], email, epoch);
+  let data;
+  try {
+    data = await call("mail:delete", removalPayload(email, false));
+  } catch (error) {
+    rollback();
+    throw error;
+  }
+  await finishRemoval(email, "Move to Trash", data, undefined, epoch, optimistic, restoreOpen);
 }
 
 async function replyFromList(email, kind) {
@@ -16923,7 +17007,7 @@ async function replyFromList(email, kind) {
   await presentCompose(composeSeed(opened, kind, self));
 }
 
-async function finishRemoval(email, label, data, destinationLabel, epoch) {
+async function finishRemoval(email, label, data, destinationLabel, epoch, optimistic, restoreOpen) {
   rememberRemovalReceipt(data, epoch);
   const outcomes = receiptRows(data, { params: { emailId: email.id } });
   return finishBulkRemoval(label, {
@@ -16935,6 +17019,8 @@ async function finishRemoval(email, label, data, destinationLabel, epoch) {
     messages: [email],
     action: removalAction(label),
     destinationLabel,
+    ...(optimistic ? { optimistic } : {}),
+    ...(restoreOpen ? { restoreOpen } : {}),
   });
 }
 
@@ -16945,9 +17031,13 @@ async function removeOpen(email, channel, label) {
   const answer = await askConfirm(bulkConfirmCopy(kind, review.rows.length, review.detail));
   if (!answer || !answer.ok) return;
   const epoch = beginRemovalRequest(review.rows, kind);
-  await finishBulkRemoval(kind === "trash" ? "Move to Trash" : "Archive", await runBulk(review.calls, epoch), review.rows.map((row) => row.id), {
+  const { optimistic, restoreOpen } = beginOptimisticRemoval(review.rows, email, epoch);
+  const outcome = await runBulk(review.calls, epoch);
+  await finishBulkRemoval(kind === "trash" ? "Move to Trash" : "Archive", outcome, review.rows.map((row) => row.id), {
     messages: review.rows,
     action: kind === "trash" ? "trash" : "archive",
+    optimistic,
+    restoreOpen,
   });
 }
 
@@ -17981,6 +18071,8 @@ async function loadList(fromNetwork, requestedOffset, options) {
 
 let mailAccountKey = "";
 let mailAllAccountsKey = "";
+let mailAccountStructureKey = "";
+let mailAllAccountsStructureKey = "";
 let loadedListMeta = null;
 let openDraftDirty = false;
 function isDraftsFolderNode(folder) {
@@ -18064,17 +18156,28 @@ async function refreshOpenDraft() {
   }
   return false;
 }
+function accountFolderStructureKey(account) {
+  return JSON.stringify([account?.id, account?.bodyEpoch, account?.authKind, account?.mailTransport, account?.needsReauth,
+    foldersOf(account).map(folder => [
+      folder.id,
+      folder.path || "",
+      folder.name,
+      folder.wellKnownName || folder.wellKnown || "",
+    ])]);
+}
+
 function accountFolderKey(account) {
   return JSON.stringify([account?.id, account?.bodyEpoch, account?.authKind, account?.mailTransport, account?.needsReauth,
     foldersOf(account).map(folder => [
       folder.id,
+      folder.path || "",
       folder.name,
-      folder.unreadCount ?? folder.unread ?? 0,
+      folder.wellKnownName || folder.wellKnown || "",
       folder.totalCount ?? folder.total ?? 0,
     ])]);
 }
 
-async function loadAccounts(preferredId, supplied) {
+async function loadAccounts(preferredId, supplied, options = null) {
   const gen = ++accountGen;
   const previous = selectedAccount();
   let data = supplied;
@@ -18102,14 +18205,27 @@ async function loadAccounts(preferredId, supplied) {
   const account = selectedAccount();
   const key = accountFolderKey(account);
   const allKey = JSON.stringify(state.accounts.map(accountFolderKey));
+  const structureKey = accountFolderStructureKey(account);
+  const allStructureKey = JSON.stringify(state.accounts.map(accountFolderStructureKey));
   const providerChanged = mailAccountKey !== key;
   const allAccountsChanged = mailAllAccountsKey !== allKey;
+  const structureChanged = mailAccountStructureKey !== structureKey;
+  const allStructureChanged = mailAllAccountsStructureKey !== allStructureKey;
   mailAccountKey = key;
   mailAllAccountsKey = allKey;
+  mailAccountStructureKey = structureKey;
+  mailAllAccountsStructureKey = allStructureKey;
   if (state.view === "folders" && (providerChanged || !state.providerFolders)) loadProviderFolders(gen);
   if (state.view !== "mail") { mailListDirty = true; return; }
   const draftView = isDraftsMailView();
-  if (supplied && !draftView && !(state.allInbox ? allAccountsChanged : providerChanged)) {
+  const listChanged = options?.localBadgeOnly
+    ? (state.allInbox ? allStructureChanged : structureChanged)
+    : (state.allInbox ? allAccountsChanged : providerChanged);
+  const skipListReload = (!!supplied || !!options?.localBadgeOnly)
+    && !draftView
+    && !isUnreadOrFlaggedView()
+    && !listChanged;
+  if (skipListReload) {
     if (openDraftDirty || (state.email && state.email.isDraft)) await refreshOpenDraft();
     return;
   }
@@ -19703,11 +19819,14 @@ async function finishBulkRemoval(label, outcome, ids, extra) {
   if (outcome.removalEpoch == null) startRemovalSession(text, [], !!outcome.error, []);
   const epoch = outcome.removalEpoch ?? undoEpoch;
   rememberRemovalReceipt(outcome, epoch);
+  const acceptedIds = new Set((outcome.outcomes || []).filter((row) => row.phase === "accepted").map((row) => row.id));
   if (epoch === undoEpoch) {
     if (state.email && completed.has(state.email.id)) {
       state.email = null;
       state.thread = [];
       renderReader(false);
+    } else if (extra?.restoreOpen) {
+      extra.restoreOpen(completed, acceptedIds);
     }
     state.selectedIds = state.selectedIds.filter((id) => !completed.has(id));
     if (outcome.opIds.length && (undoBusy || undoPending.size)) undoSettleQueue.push(outcome);
@@ -19718,9 +19837,41 @@ async function finishBulkRemoval(label, outcome, ids, extra) {
     else if (hasPendingRemovalUndo()) showStatus(text, !!outcome.error);
     else { clearUndo(); showStatus(text, !!outcome.error); }
   }
-  if (completed.size) await loadList();
-  else renderList();
+  if (completed.size) {
+    const beforeCount = state.emails.length;
+    const remaining = state.emails.filter((row) => !row || !completed.has(row.id));
+    const removedFromPage = beforeCount - remaining.length;
+    const noNextPage = Number.isFinite(state.listTotal)
+      && (state.listOffset + beforeCount) >= state.listTotal;
+    const removedMultiMessageThread = state.prefs.conversation
+      && state.emails.some((row) => row && completed.has(row.id) && (row.threadCount || 1) > 1);
+    const canDeductLocally = removedFromPage > 0
+      && remaining.length > 0
+      && noNextPage
+      && epoch === undoEpoch
+      && restoredUndoOpIds.size === 0
+      && state.view === "mail"
+      && !state.outbox
+      && !state.query
+      && !isDraftsMailView()
+      && !removedMultiMessageThread
+      && !(state.prefs.conversation && completed.size > removedFromPage);
+    if (canDeductLocally) {
+      state.emails = remaining;
+      if (Number.isFinite(state.listTotal)) {
+        state.listTotal = Math.max(remaining.length, state.listTotal - removedFromPage);
+      }
+      state.listCursors = [];
+      renderList();
+    } else {
+      await loadList();
+    }
+  } else {
+    renderList();
+  }
 }
+
+const BULK_REMOVAL_BATCH_SIZE = 100;
 
 function queueBulkRemoval(label, calls, messages, action, receipt = null) {
   const epoch = beginRemovalRequest(messages, action);
@@ -19743,8 +19894,8 @@ function queueBulkRemoval(label, calls, messages, action, receipt = null) {
   const chunks = calls.flatMap((spec) => {
     if (!spec.params.items) return [spec];
     const batches = [];
-    for (let offset = 0; offset < spec.params.items.length; offset += 4) {
-      const items = spec.params.items.slice(offset, offset + 4);
+    for (let offset = 0; offset < spec.params.items.length; offset += BULK_REMOVAL_BATCH_SIZE) {
+      const items = spec.params.items.slice(offset, offset + BULK_REMOVAL_BATCH_SIZE);
       const params = { ...spec.params, items };
       if (Array.isArray(params.contextOwners)) {
         const itemIds = new Set(items.map((item) => item.emailId || item.id));
@@ -21545,6 +21696,8 @@ async function applySearch() {
 let reloadAccounts = false;
 let reloadPreferred = "";
 let reloadSnapshot = null;
+let reloadLocalBadgeOnly = false;
+let reloadScheduledUpdated = false;
 let mailListDirty = false;
 let reloadMail = false;
 let snoozeDirty = false;
@@ -21626,10 +21779,27 @@ let reloadRunning = false;
 let reloadAgain = false;
 let reloadListStarted = false;
 let reloadStartedAt = 0;
-function scheduleReload(preferredId, accountsChanged = false, snapshot = null) {
-  reloadAccounts ||= accountsChanged;
-  reloadMail ||= !accountsChanged;
-  if (snapshot) reloadSnapshot = snapshot;
+function isLocalBadgeOnlyAccountsUpdate(payload) {
+  return payload?.source === "local"
+    && (payload?.reason === "read" || payload?.reason === "star" || payload?.reason === "remove");
+}
+
+function shouldRefreshSentFollowupsOnAccountsUpdated(payload) {
+  return !(payload?.source === "local" && (payload?.reason === "read" || payload?.reason === "star"));
+}
+
+function scheduleReload(preferredId, accountsChanged = false, snapshot = null, options = null) {
+  if (accountsChanged) {
+    const localBadgeOnly = !!options?.localBadgeOnly;
+    if (!reloadAccounts) reloadLocalBadgeOnly = localBadgeOnly;
+    else if (!localBadgeOnly) reloadLocalBadgeOnly = false;
+    reloadAccounts = true;
+    reloadSnapshot = snapshot || null;
+    if (options?.scheduledUpdated) reloadScheduledUpdated = true;
+  } else {
+    reloadMail = true;
+    if (snapshot) reloadSnapshot = snapshot;
+  }
   if (typeof preferredId === "string" && preferredId) reloadPreferred = preferredId;
   if (reloadRunning) {
     const withinBurst = (Date.now() - reloadStartedAt) < 16;
@@ -21645,14 +21815,25 @@ function scheduleReload(preferredId, accountsChanged = false, snapshot = null) {
     reloadAgain = false;
     reloadListStarted = false;
     reloadStartedAt = Date.now();
-    const accounts = reloadAccounts, preferred = reloadPreferred, snapshot = reloadSnapshot, mail = reloadMail;
-    reloadAccounts = false; reloadPreferred = "";
+    const accounts = reloadAccounts;
+    const preferred = reloadPreferred;
+    const snapshot = reloadSnapshot;
+    const mail = reloadMail;
+    const localBadgeOnly = reloadLocalBadgeOnly;
+    const scheduledUpdated = reloadScheduledUpdated;
+    reloadAccounts = false;
+    reloadPreferred = "";
     reloadSnapshot = null;
     reloadMail = false;
+    reloadLocalBadgeOnly = false;
+    reloadScheduledUpdated = false;
     try {
-      const loaded = accounts ? await loadAccounts(preferred || undefined, snapshot) : false;
+      const loaded = accounts
+        ? await loadAccounts(preferred || undefined, snapshot, { localBadgeOnly })
+        : false;
+      if (scheduledUpdated) loadScheduled({ invalidate: true }).catch(() => {});
       const wantMail = mail || (reloadMail && !reloadListStarted);
-      if (wantMail || loaded) reloadMail = false;
+      if (wantMail || (loaded && !reloadAgain)) reloadMail = false;
       if (wantMail && state.view === "mail") {
         if (snoozeDirty && !state.outbox) { snoozeDirty = false; await loadSnoozed(); renderReader(false, true); }
         if (!loaded) { mailListDirty = false; await loadList(); }
@@ -21661,12 +21842,34 @@ function scheduleReload(preferredId, accountsChanged = false, snapshot = null) {
     } catch (error) { pushDebug("sync", error.message); }
     finally {
       reloadRunning = false;
-      if (reloadAgain) scheduleReload(reloadPreferred, reloadAccounts, reloadSnapshot);
+      if (reloadAgain) {
+        if (reloadAccounts) {
+          scheduleReload(reloadPreferred, true, reloadSnapshot, {
+            localBadgeOnly: reloadLocalBadgeOnly,
+            scheduledUpdated: reloadScheduledUpdated,
+          });
+        } else {
+          scheduleReload(reloadPreferred, false, reloadSnapshot);
+        }
+      }
     }
   }, 150);
 }
 
 function onAccountsUpdated(payload) {
+  if (payload && payload.outboxReceipt) {
+    const notice = payload.outboxReceipt;
+    if (notice.uncertain) showStatus(notice.message || "Delivery is uncertain. Check Sent and Scheduled delivery review.", true);
+    else separatePartialReceipt(notice.seed || {}, notice.message || "").catch(() => {});
+  }
+  if (payload && payload.outboxRestore) {
+    const { draft, message } = payload.outboxRestore;
+    showStatus(message, true);
+    if (draft) resumeDraft({ id: draft.emailId, accountId: draft.accountId }, {
+      status: message,
+      ...(explicitAgentTodo(draft.agentTodo) ? { agentTodo: explicitAgentTodo(draft.agentTodo) } : {}),
+    }).catch(() => showStatus("Message was not sent. Compose could not open. Resume the saved copy from Drafts.", true));
+  }
   const preferred = preferredAccountId(payload);
   const accounts = payload && Array.isArray(payload.accounts) ? payload.accounts : null;
   if (accounts) {
@@ -21686,21 +21889,10 @@ function onAccountsUpdated(payload) {
       }
     }
   }
-  if (payload && payload.outboxReceipt) {
-    const notice = payload.outboxReceipt;
-    if (notice.uncertain) showStatus(notice.message || "Delivery is uncertain. Check Sent and Scheduled delivery review.", true);
-    else separatePartialReceipt(notice.seed || {}, notice.message || "").catch(() => {});
-  }
-  if (payload && payload.outboxRestore) {
-    const { draft, message } = payload.outboxRestore;
-    showStatus(message, true);
-    if (draft) resumeDraft({ id: draft.emailId, accountId: draft.accountId }, {
-      status: message,
-      ...(explicitAgentTodo(draft.agentTodo) ? { agentTodo: explicitAgentTodo(draft.agentTodo) } : {}),
-    }).catch(() => showStatus("Message was not sent. Compose could not open. Resume the saved copy from Drafts.", true));
-  }
-  scheduleReload(preferred, true, accounts);
-  if (payload?.scheduledUpdated) loadScheduled({ invalidate: true }).catch(() => {});
+  scheduleReload(preferred, true, accounts, {
+    localBadgeOnly: isLocalBadgeOnlyAccountsUpdate(payload),
+    scheduledUpdated: !!payload?.scheduledUpdated,
+  });
 }
 
 function connectPayload() {
@@ -42039,7 +42231,9 @@ async function boot() {
   setNavCollapsed(readNavCollapsed());
   watchNetwork();
   api.on("mail:accountsUpdated", onAccountsUpdated);
-  api.on("mail:accountsUpdated", () => sentFollowups?.refresh());
+  api.on("mail:accountsUpdated", (payload) => {
+    if (shouldRefreshSentFollowupsOnAccountsUpdated(payload)) sentFollowups?.refresh();
+  });
   api.on("mail:localFoldersUpdated", payload => {
     if (!payload?.account) return;
     state.localAccount = payload.account; rememberSelection(); renderAccounts();
