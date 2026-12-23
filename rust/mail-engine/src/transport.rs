@@ -16,9 +16,11 @@ use crate::storage::{
     load_gmail_folder_sync_state, now_iso_utc, now_ms, ok, open_mail_db, random_hex,
     read_bounded_regular_file, reconcile_gmail_folder_page, reconcile_imap_folder_list,
     record_unknown_delivery_recovery, save_gmail_folder_sync_state, set_auth_error,
-    set_folder_provider_id, sha256_hex, table_columns, table_exists, upsert_account_and_folders,
-    validate_outgoing_from, AccountRecord, FolderSpec, OutboxJournal, OutboxState,
-    SentMessageLocal, SubmittedDraftRemoteRef, SyncedMessage, UpsertAccountInput,
+    set_folder_provider_id, sha256_hex, should_flush_sync_micro_batch, table_columns, table_exists,
+    upsert_account_and_folders, validate_outgoing_from, yield_after_sync_micro_batch,
+    AccountRecord, FolderSpec, OutboxJournal, OutboxState, SentMessageLocal,
+    SubmittedDraftRemoteRef, SyncedMessage, UpsertAccountInput, SYNC_WRITE_MICRO_BATCH_BUDGET,
+    SYNC_WRITE_MICRO_BATCH_MAX_ITEMS,
 };
 use base64::alphabet::IMAP_MUTF7;
 use base64::engine::general_purpose::{
@@ -8728,10 +8730,12 @@ fn reconcile_imap_folder_sync_detailed(
     }
     ensure_messages_sync_columns(db);
     crate::storage::ensure_mail_actions_reconciled_column(db);
-    let tx = db
-        .transaction()
+    let mut tx = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|_| "Could not start IMAP sync transaction.".to_owned())?;
-    let guards = crate::storage::load_pending_action_guards(&tx, account_id, folder_id);
+    let mut batch_started = std::time::Instant::now();
+    let mut ops_in_tx = 0usize;
+    let mut guards = crate::storage::load_pending_action_guards(&tx, account_id, folder_id);
     let action_candidates = load_unreconciled_imap_candidates(&tx, account_id);
     let folder_is_drafts = table_exists(&tx, "folders")
         && tx
@@ -8797,7 +8801,7 @@ fn reconcile_imap_folder_sync_detailed(
             );
             let stale_ids: Vec<String> = {
                 let mut stmt = tx
-                    .prepare(&scan_sql)
+                    .prepare_cached(&scan_sql)
                     .map_err(|_| "Could not inspect cached messages.".to_owned())?;
                 let collected: Vec<String> = stmt
                     .query_map(params![account_id, folder_id], |r| {
@@ -8812,81 +8816,199 @@ fn reconcile_imap_folder_sync_detailed(
                     .collect();
                 collected
             };
-            for id in stale_ids {
-                let _ = tx.execute("DELETE FROM messages WHERE id = ?1", [id]);
+            for (idx, id) in stale_ids.iter().enumerate() {
+                if !guards.protected_move_ids.contains(id) {
+                    if let Ok(mut del) = tx.prepare_cached("DELETE FROM messages WHERE id = ?1") {
+                        let _ = del.execute([id]);
+                        ops_in_tx += 1;
+                    }
+                }
+                let has_more =
+                    idx + 1 < stale_ids.len() || !flag_updates.is_empty() || !rows.is_empty();
+                if has_more
+                    && should_flush_sync_micro_batch(
+                        ops_in_tx,
+                        batch_started,
+                        SYNC_WRITE_MICRO_BATCH_MAX_ITEMS,
+                        SYNC_WRITE_MICRO_BATCH_BUDGET,
+                    )
+                {
+                    tx.commit()
+                        .map_err(|_| "Could not commit IMAP sync transaction.".to_owned())?;
+                    yield_after_sync_micro_batch();
+                    tx = db
+                        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                        .map_err(|_| "Could not start IMAP sync transaction.".to_owned())?;
+                    batch_started = std::time::Instant::now();
+                    ops_in_tx = 0;
+                    guards = crate::storage::load_pending_action_guards(&tx, account_id, folder_id);
+                }
             }
         } else if window_reconciled && !deleted_window_uids.is_empty() {
-            for del_uid in deleted_window_uids {
-                let sel_sql = format!(
-                    "SELECT id FROM messages WHERE account_id = ?1 AND folder_path = ?2 AND uid = ?3 AND uid_validity = ?4 AND {not_pending}"
-                );
+            let sel_sql = format!(
+                "SELECT id FROM messages WHERE account_id = ?1 AND folder_path = ?2 AND uid = ?3 AND uid_validity = ?4 AND {not_pending}"
+            );
+            for (idx, del_uid) in deleted_window_uids.iter().enumerate() {
                 crate::storage::delete_matching_ids_unless_protected(
                     &tx,
                     &sel_sql,
                     params![account_id, folder_id, del_uid, eff_uv],
                     &guards.protected_move_ids,
                 );
-            }
-        }
-
-        // Apply lightweight FLAGS updates ONLY when local unread/starred actually differs!
-        for &(uid, remote_unread, remote_starred) in flag_updates {
-            if guards.is_suppressed_imap_source(uid, eff_uv) {
-                continue;
-            }
-            let starred_expr = if has_starred {
-                "COALESCE(starred, 0)"
-            } else {
-                "0"
-            };
-            let existing: Option<(String, i64, i64)> = tx
-                .query_row(
-                    &format!(
-                        "SELECT id, COALESCE(unread, 0), {starred_expr} FROM messages
-                         WHERE account_id = ?1 AND folder_path = ?2 AND uid = ?3 AND uid_validity = ?4 AND {not_pending}
-                         ORDER BY rowid ASC LIMIT 1"
-                    ),
-                    params![account_id, folder_id, uid, eff_uv],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )
-                .optional()
-                .ok()
-                .flatten();
-            if let Some((kept_id, local_unread_i, local_starred_i)) = existing {
-                let keep_unread = guards.protected_read_ids.contains(&kept_id);
-                let eff_unread = if keep_unread {
-                    local_unread_i != 0
-                } else {
-                    remote_unread
-                };
-                let keep_starred = guards.protected_star_ids.contains(&kept_id);
-                let eff_starred = if keep_starred {
-                    local_starred_i != 0
-                } else {
-                    remote_starred
-                };
-                let unread_changed = eff_unread != (local_unread_i != 0);
-                let starred_changed = has_starred && eff_starred != (local_starred_i != 0);
-                if unread_changed || starred_changed {
-                    if has_starred {
-                        tx.execute(
-                            "UPDATE messages SET unread = ?1, starred = ?2 WHERE id = ?3",
-                            params![i64::from(eff_unread), i64::from(eff_starred), kept_id],
-                        )
-                        .map_err(|_| "Could not update IMAP message flags.".to_owned())?;
-                    } else {
-                        tx.execute(
-                            "UPDATE messages SET unread = ?1 WHERE id = ?2",
-                            params![i64::from(eff_unread), kept_id],
-                        )
-                        .map_err(|_| "Could not update IMAP message flags.".to_owned())?;
-                    }
+                ops_in_tx += 1;
+                let has_more = idx + 1 < deleted_window_uids.len()
+                    || !flag_updates.is_empty()
+                    || !rows.is_empty();
+                if has_more
+                    && should_flush_sync_micro_batch(
+                        ops_in_tx,
+                        batch_started,
+                        SYNC_WRITE_MICRO_BATCH_MAX_ITEMS,
+                        SYNC_WRITE_MICRO_BATCH_BUDGET,
+                    )
+                {
+                    tx.commit()
+                        .map_err(|_| "Could not commit IMAP sync transaction.".to_owned())?;
+                    yield_after_sync_micro_batch();
+                    tx = db
+                        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                        .map_err(|_| "Could not start IMAP sync transaction.".to_owned())?;
+                    batch_started = std::time::Instant::now();
+                    ops_in_tx = 0;
+                    guards = crate::storage::load_pending_action_guards(&tx, account_id, folder_id);
                 }
             }
         }
 
+        // Apply lightweight FLAGS updates ONLY when local unread/starred actually differs!
+        let flag_select_sql = format!(
+            "SELECT id, COALESCE(unread, 0), {} FROM messages
+             WHERE account_id = ?1 AND folder_path = ?2 AND uid = ?3 AND uid_validity = ?4 AND {not_pending}
+             ORDER BY rowid ASC LIMIT 1",
+            if has_starred {
+                "COALESCE(starred, 0)"
+            } else {
+                "0"
+            }
+        );
+        for (idx, &(uid, remote_unread, remote_starred)) in flag_updates.iter().enumerate() {
+            if !guards.is_suppressed_imap_source(uid, eff_uv) {
+                let existing: Option<(String, i64, i64)> = tx
+                    .prepare_cached(&flag_select_sql)
+                    .ok()
+                    .and_then(|mut stmt| {
+                        stmt.query_row(params![account_id, folder_id, uid, eff_uv], |r| {
+                            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                        })
+                        .optional()
+                        .ok()
+                        .flatten()
+                    });
+                if let Some((kept_id, local_unread_i, local_starred_i)) = existing {
+                    let keep_unread = guards.protected_read_ids.contains(&kept_id);
+                    let eff_unread = if keep_unread {
+                        local_unread_i != 0
+                    } else {
+                        remote_unread
+                    };
+                    let keep_starred = guards.protected_star_ids.contains(&kept_id);
+                    let eff_starred = if keep_starred {
+                        local_starred_i != 0
+                    } else {
+                        remote_starred
+                    };
+                    let unread_changed = eff_unread != (local_unread_i != 0);
+                    let starred_changed = has_starred && eff_starred != (local_starred_i != 0);
+                    if unread_changed || starred_changed {
+                        if has_starred {
+                            let mut stmt = tx
+                                .prepare_cached(
+                                    "UPDATE messages SET unread = ?1, starred = ?2 WHERE id = ?3",
+                                )
+                                .map_err(|_| "Could not update IMAP message flags.".to_owned())?;
+                            stmt.execute(params![
+                                i64::from(eff_unread),
+                                i64::from(eff_starred),
+                                kept_id
+                            ])
+                            .map_err(|_| "Could not update IMAP message flags.".to_owned())?;
+                        } else {
+                            let mut stmt = tx
+                                .prepare_cached("UPDATE messages SET unread = ?1 WHERE id = ?2")
+                                .map_err(|_| "Could not update IMAP message flags.".to_owned())?;
+                            stmt.execute(params![i64::from(eff_unread), kept_id])
+                                .map_err(|_| "Could not update IMAP message flags.".to_owned())?;
+                        }
+                    }
+                }
+            }
+            ops_in_tx += 1;
+            let has_more = idx + 1 < flag_updates.len() || !rows.is_empty();
+            if has_more
+                && should_flush_sync_micro_batch(
+                    ops_in_tx,
+                    batch_started,
+                    SYNC_WRITE_MICRO_BATCH_MAX_ITEMS,
+                    SYNC_WRITE_MICRO_BATCH_BUDGET,
+                )
+            {
+                tx.commit()
+                    .map_err(|_| "Could not commit IMAP sync transaction.".to_owned())?;
+                yield_after_sync_micro_batch();
+                tx = db
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                    .map_err(|_| "Could not start IMAP sync transaction.".to_owned())?;
+                batch_started = std::time::Instant::now();
+                ops_in_tx = 0;
+                guards = crate::storage::load_pending_action_guards(&tx, account_id, folder_id);
+            }
+        }
+
         let extended = mcols.contains("gmail_id") && has_body_complete;
-        for row in rows {
+        let row_select_sql = format!(
+            "SELECT id, COALESCE(unread, 0), {}, {}, {},
+                    COALESCE(subject, ''), COALESCE(text_body, ''),
+                    {}, {}, {}, {}
+             FROM messages
+             WHERE account_id = ?1 AND folder_path = ?2 AND uid = ?3 AND uid_validity = ?4
+             ORDER BY rowid ASC LIMIT 1",
+            if has_starred {
+                "COALESCE(starred, 0)"
+            } else {
+                "0"
+            },
+            if has_body_complete {
+                "COALESCE(body_complete, 0)"
+            } else {
+                "1"
+            },
+            if has_has_att {
+                "COALESCE(has_attachments, 0)"
+            } else {
+                "0"
+            },
+            if has_pending {
+                "COALESCE(draft_pending, 0)"
+            } else {
+                "0"
+            },
+            if has_is_draft {
+                "COALESCE(is_draft, 0)"
+            } else {
+                "0"
+            },
+            if has_rh {
+                "CASE WHEN recipient_headers_json IS NULL THEN 1 ELSE 0 END"
+            } else {
+                "0"
+            },
+            if has_list_unsub {
+                "CASE WHEN list_unsubscribe_json IS NULL THEN 1 ELSE 0 END"
+            } else {
+                "0"
+            },
+        );
+        for (idx, row) in rows.iter().enumerate() {
             if guards.is_suppressed_imap_source(row.uid, row.uid_validity) {
                 continue;
             }
@@ -8900,41 +9022,6 @@ fn reconcile_imap_folder_sync_detailed(
                 "[]"
             } else {
                 row.cc_json.as_str()
-            };
-            let starred_expr = if has_starred {
-                "COALESCE(starred, 0)"
-            } else {
-                "0"
-            };
-            let complete_expr = if has_body_complete {
-                "COALESCE(body_complete, 0)"
-            } else {
-                "1"
-            };
-            let att_expr = if has_has_att {
-                "COALESCE(has_attachments, 0)"
-            } else {
-                "0"
-            };
-            let pending_expr = if has_pending {
-                "COALESCE(draft_pending, 0)"
-            } else {
-                "0"
-            };
-            let draft_expr = if has_is_draft {
-                "COALESCE(is_draft, 0)"
-            } else {
-                "0"
-            };
-            let rh_missing_expr = if has_rh {
-                "CASE WHEN recipient_headers_json IS NULL THEN 1 ELSE 0 END"
-            } else {
-                "0"
-            };
-            let unsub_missing_expr = if has_list_unsub {
-                "CASE WHEN list_unsubscribe_json IS NULL THEN 1 ELSE 0 END"
-            } else {
-                "0"
             };
             struct ExistingImapSyncRow {
                 kept_id: String,
@@ -8950,35 +9037,31 @@ fn reconcile_imap_folder_sync_detailed(
                 local_unsub_missing_i: i64,
             }
             let existing: Option<ExistingImapSyncRow> = tx
-                .query_row(
-                    &format!(
-                        "SELECT id, COALESCE(unread, 0), {starred_expr}, {complete_expr}, {att_expr},
-                                COALESCE(subject, ''), COALESCE(text_body, ''),
-                                {pending_expr}, {draft_expr}, {rh_missing_expr}, {unsub_missing_expr}
-                         FROM messages
-                         WHERE account_id = ?1 AND folder_path = ?2 AND uid = ?3 AND uid_validity = ?4
-                         ORDER BY rowid ASC LIMIT 1"
-                    ),
-                    params![account_id, folder_id, row.uid, row.uid_validity],
-                    |r| {
-                        Ok(ExistingImapSyncRow {
-                            kept_id: r.get(0)?,
-                            local_unread_i: r.get(1)?,
-                            local_starred_i: r.get(2)?,
-                            local_complete_i: r.get(3)?,
-                            local_att_i: r.get(4)?,
-                            local_subj: r.get(5)?,
-                            local_text: r.get(6)?,
-                            local_pending_i: r.get(7)?,
-                            local_draft_i: r.get(8)?,
-                            local_rh_missing_i: r.get(9)?,
-                            local_unsub_missing_i: r.get(10)?,
-                        })
-                    },
-                )
-                .optional()
+                .prepare_cached(&row_select_sql)
                 .ok()
-                .flatten();
+                .and_then(|mut stmt| {
+                    stmt.query_row(
+                        params![account_id, folder_id, row.uid, row.uid_validity],
+                        |r| {
+                            Ok(ExistingImapSyncRow {
+                                kept_id: r.get(0)?,
+                                local_unread_i: r.get(1)?,
+                                local_starred_i: r.get(2)?,
+                                local_complete_i: r.get(3)?,
+                                local_att_i: r.get(4)?,
+                                local_subj: r.get(5)?,
+                                local_text: r.get(6)?,
+                                local_pending_i: r.get(7)?,
+                                local_draft_i: r.get(8)?,
+                                local_rh_missing_i: r.get(9)?,
+                                local_unsub_missing_i: r.get(10)?,
+                            })
+                        },
+                    )
+                    .optional()
+                    .ok()
+                    .flatten()
+                });
 
             if let Some(ExistingImapSyncRow {
                 kept_id,
@@ -9128,7 +9211,10 @@ fn reconcile_imap_folder_sync_detailed(
                 let id_p = vals.len();
                 let update_sql =
                     format!("UPDATE messages SET {} WHERE id = ?{id_p}", sets.join(", "));
-                tx.execute(&update_sql, rusqlite::params_from_iter(vals))
+                let mut stmt = tx
+                    .prepare_cached(&update_sql)
+                    .map_err(|_| "Could not update synced IMAP message.".to_owned())?;
+                stmt.execute(rusqlite::params_from_iter(vals))
                     .map_err(|_| "Could not update synced IMAP message.".to_owned())?;
                 if !row.decoded_attachments.is_empty() {
                     upsert_attachment_bytes_batch(
@@ -9138,17 +9224,15 @@ fn reconcile_imap_folder_sync_detailed(
                         &row.decoded_attachments,
                     );
                 }
+                ops_in_tx += 1;
             } else {
                 let mut chosen_id = row.id.clone();
                 let mut suffix = 1usize;
                 while tx
-                    .query_row(
-                        "SELECT 1 FROM messages WHERE id = ?1 LIMIT 1",
-                        [&chosen_id],
-                        |_| Ok(1),
-                    )
-                    .optional()
-                    .unwrap_or(None)
+                    .prepare_cached("SELECT 1 FROM messages WHERE id = ?1 LIMIT 1")
+                    .ok()
+                    .and_then(|mut stmt| stmt.query_row([&chosen_id], |_| Ok(1)).optional().ok())
+                    .flatten()
                     .is_some()
                 {
                     chosen_id = format!("{}:{suffix}", row.id);
@@ -9304,7 +9388,10 @@ fn reconcile_imap_folder_sync_detailed(
                     conflict_updates.join(", "),
                     pending_guard,
                 );
-                tx.execute(&insert_sql, rusqlite::params_from_iter(vals))
+                let mut stmt = tx
+                    .prepare_cached(&insert_sql)
+                    .map_err(|_| "Could not persist synced IMAP message.".to_owned())?;
+                stmt.execute(rusqlite::params_from_iter(vals))
                     .map_err(|_| "Could not persist synced IMAP message.".to_owned())?;
                 if !row.decoded_attachments.is_empty() && !chosen_id_for_att.is_empty() {
                     upsert_attachment_bytes_batch(
@@ -9314,6 +9401,26 @@ fn reconcile_imap_folder_sync_detailed(
                         &row.decoded_attachments,
                     );
                 }
+                ops_in_tx += 1;
+            }
+            let has_more = idx + 1 < rows.len();
+            if has_more
+                && should_flush_sync_micro_batch(
+                    ops_in_tx,
+                    batch_started,
+                    SYNC_WRITE_MICRO_BATCH_MAX_ITEMS,
+                    SYNC_WRITE_MICRO_BATCH_BUDGET,
+                )
+            {
+                tx.commit()
+                    .map_err(|_| "Could not commit IMAP sync transaction.".to_owned())?;
+                yield_after_sync_micro_batch();
+                tx = db
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                    .map_err(|_| "Could not start IMAP sync transaction.".to_owned())?;
+                batch_started = std::time::Instant::now();
+                ops_in_tx = 0;
+                guards = crate::storage::load_pending_action_guards(&tx, account_id, folder_id);
             }
         }
 
@@ -9338,8 +9445,13 @@ fn reconcile_imap_folder_sync_detailed(
                  FROM messages WHERE account_id = ?1 AND folder_path = ?2 AND {count_not_pending}"
             );
             let (db_total, db_unread) = tx
-                .query_row(&count_sql, params![account_id, folder_id], |r| {
-                    Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+                .prepare_cached(&count_sql)
+                .ok()
+                .and_then(|mut stmt| {
+                    stmt.query_row(params![account_id, folder_id], |r| {
+                        Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+                    })
+                    .ok()
                 })
                 .unwrap_or((0, 0));
             let complete_sync = if let Some(done) = initial_sync_done_opt {
@@ -9437,24 +9549,25 @@ fn reconcile_imap_folder_sync_detailed(
     if !action_candidates.is_empty() && table_columns(&tx, "mail_actions").contains("reconciled_at")
     {
         let reconciled_ts = synced_at_ms.max(1);
-        for cand in action_candidates {
-            if cand.src_folder != folder_id {
-                continue;
-            }
-            let uv_changed = (prev_uv > 0 && eff_uv > 0 && prev_uv != eff_uv)
-                || (cand.src_uv > 0 && eff_uv > 0 && cand.src_uv != eff_uv);
-            let folder_empty = exists_count == 0;
-            let full_list_confirmed = search_all_ok;
-            let warm_uid_confirmed = window_reconciled
-                && cand.src_uid > 0
-                && (flag_updates.iter().any(|&(u, _, _)| u == cand.src_uid)
-                    || deleted_window_uids.contains(&cand.src_uid)
-                    || rows.iter().any(|r| r.uid == cand.src_uid));
-            if uv_changed || folder_empty || full_list_confirmed || warm_uid_confirmed {
-                let _ = tx.execute(
-                    "UPDATE mail_actions SET reconciled_at = ?1 WHERE id = ?2 AND phase = 'closed'",
-                    params![reconciled_ts, cand.action_id],
-                );
+        if let Ok(mut stmt) = tx.prepare_cached(
+            "UPDATE mail_actions SET reconciled_at = ?1 WHERE id = ?2 AND phase = 'closed'",
+        ) {
+            for cand in action_candidates {
+                if cand.src_folder != folder_id {
+                    continue;
+                }
+                let uv_changed = (prev_uv > 0 && eff_uv > 0 && prev_uv != eff_uv)
+                    || (cand.src_uv > 0 && eff_uv > 0 && cand.src_uv != eff_uv);
+                let folder_empty = exists_count == 0;
+                let full_list_confirmed = search_all_ok;
+                let warm_uid_confirmed = window_reconciled
+                    && cand.src_uid > 0
+                    && (flag_updates.iter().any(|&(u, _, _)| u == cand.src_uid)
+                        || deleted_window_uids.contains(&cand.src_uid)
+                        || rows.iter().any(|r| r.uid == cand.src_uid));
+                if uv_changed || folder_empty || full_list_confirmed || warm_uid_confirmed {
+                    let _ = stmt.execute(params![reconciled_ts, cand.action_id]);
+                }
             }
         }
     }
@@ -34860,6 +34973,175 @@ mod tests {
         stop.store(true, Ordering::SeqCst);
         let _ = http_srv.join();
         let _ = imap_srv.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn me1_imap_reconcile_micro_batch_waits_for_concurrent_immediate_writer_without_busy_or_missed_deletes(
+    ) {
+        let dir = std::env::temp_dir().join(format!(
+            "morrow-me1-imap-concurrent-busy-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        drop(rusqlite::Connection::open(dir.join("mail.sqlite")).unwrap());
+
+        {
+            let mut setup = open_mail_db(Some(&dir)).unwrap();
+            let journal_mode: String = setup
+                .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+                .unwrap();
+            assert!(
+                journal_mode.eq_ignore_ascii_case("delete"),
+                "expected DELETE journal_mode, got {journal_mode}"
+            );
+            setup
+                .execute_batch(
+                    "CREATE TABLE folders (
+                        account_id TEXT NOT NULL,
+                        path TEXT NOT NULL,
+                        name TEXT NOT NULL,
+                        well_known TEXT,
+                        total INTEGER NOT NULL DEFAULT 0,
+                        unread INTEGER NOT NULL DEFAULT 0,
+                        uid_validity INTEGER NOT NULL DEFAULT 0,
+                        synced_at INTEGER,
+                        initial_sync_done INTEGER NOT NULL DEFAULT 0,
+                        uid_cursor INTEGER NOT NULL DEFAULT 0,
+                        PRIMARY KEY (account_id, path)
+                    );
+                    CREATE TABLE messages (
+                        id TEXT PRIMARY KEY,
+                        account_id TEXT NOT NULL,
+                        folder_path TEXT NOT NULL,
+                        uid INTEGER NOT NULL,
+                        uid_validity INTEGER NOT NULL,
+                        thread_id TEXT NOT NULL,
+                        subject TEXT NOT NULL DEFAULT '',
+                        snippet TEXT NOT NULL DEFAULT '',
+                        from_addr TEXT NOT NULL DEFAULT '',
+                        date_iso TEXT NOT NULL,
+                        list_sort_ts INTEGER NOT NULL,
+                        unread INTEGER NOT NULL DEFAULT 0,
+                        starred INTEGER NOT NULL DEFAULT 0
+                    );
+                    CREATE TABLE mail_actions (
+                        id TEXT PRIMARY KEY,
+                        account_id TEXT NOT NULL,
+                        message_id TEXT NOT NULL,
+                        phase TEXT NOT NULL,
+                        receipt TEXT,
+                        intent_json TEXT NOT NULL,
+                        source_json TEXT NOT NULL
+                    );
+                    INSERT INTO folders (account_id, path, name, well_known, total, unread, uid_validity)
+                    VALUES ('acct-busy', 'INBOX', 'Inbox', 'inbox', 220, 0, 77);",
+                )
+                .unwrap();
+            let tx = setup
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .unwrap();
+            {
+                let mut stmt = tx
+                    .prepare(
+                        "INSERT INTO messages (
+                            id, account_id, folder_path, uid, uid_validity, thread_id,
+                            subject, snippet, from_addr, date_iso, list_sort_ts, unread, starred
+                        ) VALUES (?1, 'acct-busy', 'INBOX', ?2, 77, ?3, 'Subj', 'Snip', 'a@ex', '2026-12-23T00:00:00.000Z', ?4, 0, 0)",
+                    )
+                    .unwrap();
+                for uid in 1..=220i64 {
+                    stmt.execute(params![
+                        format!("acct-busy:INBOX:{uid}"),
+                        uid,
+                        format!("t-{uid}"),
+                        1_700_000_000_000 + uid
+                    ])
+                    .unwrap();
+                }
+            }
+            tx.commit().unwrap();
+        }
+
+        let (lock_ready_tx, lock_ready_rx) = std::sync::mpsc::channel::<()>();
+        let dir_a = dir.clone();
+        let writer_a = std::thread::spawn(move || -> Result<(), String> {
+            let mut conn_a = open_mail_db(Some(&dir_a)).map_err(|e| e.to_string())?;
+            for burst in 0..3 {
+                let tx = conn_a
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                    .map_err(|e| format!("conn_a begin burst {burst}: {e}"))?;
+                tx.execute(
+                    "UPDATE folders SET synced_at = ?1 WHERE account_id = 'acct-busy' AND path = 'INBOX'",
+                    params![1_765_200_000_000i64 + burst],
+                )
+                .map_err(|e| format!("conn_a update burst {burst}: {e}"))?;
+                if burst == 0 {
+                    let _ = lock_ready_tx.send(());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(40));
+                tx.commit()
+                    .map_err(|e| format!("conn_a commit burst {burst}: {e}"))?;
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            Ok(())
+        });
+
+        lock_ready_rx.recv().unwrap();
+        let mut conn_b = open_mail_db(Some(&dir)).unwrap();
+        let all_server_uids: HashSet<i64> = (141..=220i64).collect();
+        let flag_updates: Vec<(i64, bool, bool)> = (141..=220i64).map(|u| (u, false, false)).collect();
+        let sync_res = reconcile_imap_folder_sync_detailed(
+            &mut conn_b,
+            "acct-busy",
+            "INBOX",
+            80,
+            77,
+            77,
+            true,
+            &all_server_uids,
+            &[],
+            &flag_updates,
+            &[],
+            true,
+            Some(true),
+            1_765_200_005_000,
+        );
+        let writer_res = writer_a.join().unwrap();
+
+        assert!(writer_res.is_ok(), "writer_a failed: {writer_res:?}");
+        assert!(sync_res.is_ok(), "reconcile_imap_folder_sync_detailed failed: {sync_res:?}");
+
+        let remaining: i64 = conn_b
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE account_id = 'acct-busy' AND folder_path = 'INBOX'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let stale_left: i64 = conn_b
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE account_id = 'acct-busy' AND folder_path = 'INBOX' AND uid <= 140",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let folder_total: i64 = conn_b
+            .query_row(
+                "SELECT total FROM folders WHERE account_id = 'acct-busy' AND path = 'INBOX'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stale_left, 0, "stale messages must have 0 missed deletes");
+        assert_eq!(remaining, 80);
+        assert_eq!(folder_total, 80);
+
+        drop(conn_b);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
