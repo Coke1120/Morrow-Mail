@@ -23,6 +23,7 @@ pub(crate) const CHATGPT_SECRET: &str = "ai:chatgpt_credentials";
 const LOGIN_TIMEOUT_MS: i64 = 10 * 60 * 1000;
 const MAX_HTTP_BYTES: usize = 4 * 1024 * 1024;
 const MAX_JSON_FILE_BYTES: usize = 1024 * 1024;
+const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 
 static SEQ: AtomicU64 = AtomicU64::new(1);
@@ -2278,19 +2279,48 @@ fn execute_api_completion(
     }
 }
 
+pub(crate) fn shared_http_runtime() -> Result<&'static tokio::runtime::Runtime, String> {
+    static TOKIO_RT: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
+    TOKIO_RT
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+pub(crate) fn shared_http_client() -> Result<&'static reqwest::Client, String> {
+    static HTTP_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    HTTP_CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(HTTP_CONNECT_TIMEOUT)
+                .build()
+                .map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
 fn http_get_json(url: &str, api_key: &str) -> Result<(u16, Value), String> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| e.to_string())?;
+    http_get_json_with_timeout(url, api_key, HTTP_TIMEOUT)
+}
+
+fn http_get_json_with_timeout(
+    url: &str,
+    api_key: &str,
+    timeout: Duration,
+) -> Result<(u16, Value), String> {
+    let rt = shared_http_runtime()?;
+    let client = shared_http_client()?;
     rt.block_on(async {
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(HTTP_TIMEOUT)
-            .build()
-            .map_err(|e| e.to_string())?;
         let resp = client
             .get(url)
+            .timeout(timeout)
             .header(reqwest::header::AUTHORIZATION, format!("Bearer {api_key}"))
             .send()
             .await
@@ -2303,19 +2333,22 @@ fn http_get_json(url: &str, api_key: &str) -> Result<(u16, Value), String> {
 }
 
 fn http_post_json(url: &str, api_key: &str, body: &Value) -> Result<(u16, String), String> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| e.to_string())?;
+    http_post_json_with_timeout(url, api_key, body, HTTP_TIMEOUT)
+}
+
+fn http_post_json_with_timeout(
+    url: &str,
+    api_key: &str,
+    body: &Value,
+    timeout: Duration,
+) -> Result<(u16, String), String> {
+    let rt = shared_http_runtime()?;
+    let client = shared_http_client()?;
+    let payload_bytes = serde_json::to_vec(body).map_err(|e| e.to_string())?;
     rt.block_on(async {
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(HTTP_TIMEOUT)
-            .build()
-            .map_err(|e| e.to_string())?;
-        let payload_bytes = serde_json::to_vec(body).map_err(|e| e.to_string())?;
         let resp = client
             .post(url)
+            .timeout(timeout)
             .header(reqwest::header::AUTHORIZATION, format!("Bearer {api_key}"))
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(payload_bytes)
@@ -2696,5 +2729,96 @@ mod tests {
             chatgpt_status(&host, &profile.0).unwrap()["connected"],
             false
         );
+    }
+
+    #[test]
+    fn shared_http_runtime_and_client_reuse_timeout_and_no_redirect() {
+        let rt1 = shared_http_runtime().expect("shared runtime");
+        let rt2 = shared_http_runtime().expect("shared runtime");
+        assert!(
+            std::ptr::eq(rt1, rt2),
+            "Tokio runtime must be reused via OnceLock"
+        );
+
+        let c1 = shared_http_client().expect("shared client");
+        let c2 = shared_http_client().expect("shared client");
+        assert!(
+            std::ptr::eq(c1, c2),
+            "reqwest Client must be reused via OnceLock"
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let srv = thread::spawn(move || {
+            while !stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                if first_line.contains("/slow") {
+                    thread::sleep(Duration::from_millis(350));
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
+                    );
+                } else if first_line.contains("/redir") {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/never\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                } else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
+                    );
+                }
+            }
+        });
+
+        let base = format!("http://127.0.0.1:{port}");
+        let (get_status, get_val) =
+            http_get_json_with_timeout(&format!("{base}/ok"), "k", Duration::from_secs(2)).unwrap();
+        assert_eq!(get_status, 200);
+        assert_eq!(get_val["ok"], true);
+
+        let (post_status, post_body) = http_post_json_with_timeout(
+            &format!("{base}/ok"),
+            "k",
+            &json!({"ping": 1}),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(post_status, 200);
+        assert_eq!(post_body, "{\"ok\":true}");
+
+        let (redir_status, _) =
+            http_get_json_with_timeout(&format!("{base}/redir"), "k", Duration::from_secs(2))
+                .unwrap();
+        assert_eq!(
+            redir_status, 302,
+            "redirect Policy::none() must be preserved on shared client"
+        );
+
+        let slow_err =
+            http_get_json_with_timeout(&format!("{base}/slow"), "k", Duration::from_millis(120))
+                .expect_err("per-request timeout must abort slow response");
+        assert!(!slow_err.is_empty());
+
+        let (after_status, after_val) =
+            http_get_json_with_timeout(&format!("{base}/ok"), "k", Duration::from_secs(2)).unwrap();
+        assert_eq!(after_status, 200);
+        assert_eq!(after_val["ok"], true);
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = srv.join();
     }
 }
