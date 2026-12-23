@@ -3826,7 +3826,7 @@ fn decode_mime_part_raw_bytes_classified(
         let max_qp = max_decoded_bytes
             .saturating_mul(3)
             .saturating_add(65_536)
-            .clamp(MAX_INLINE_CID_TOTAL_BYTES, MAX_QP_WIRE_HARD_CAP_BYTES);
+            .clamp(MAX_INLINE_CID_TOTAL_BYTES, MAX_ATTACHMENT_RAW_RESPONSE_BYTES);
         if raw_body.len() > max_qp {
             return BoundedMimeDecodeResult::Oversize;
         }
@@ -38757,6 +38757,33 @@ mod tests {
             }
             BoundedMimeDecodeResult::Oversize => {
                 panic!("1.5 MiB CJK quoted-printable (3x wire) was falsely rejected as Oversize");
+            }
+            BoundedMimeDecodeResult::InvalidBase64 => {
+                panic!("unexpected InvalidBase64 for quoted-printable");
+            }
+        }
+    }
+
+    #[test]
+    fn decode_mime_part_raw_bytes_classified_allows_large_qp_attachment_above_body_hard_cap() {
+        // 12 MiB wire (> MAX_QP_WIRE_HARD_CAP_BYTES = 10 MiB, <= MAX_ATTACHMENT_RAW_RESPONSE_BYTES = 35 MiB)
+        // encoding 4 MiB decoded bytes (<= MAX_ATTACHMENT_BYTES_CACHE = 25 MiB).
+        let decoded_len = 4 * 1024 * 1024;
+        let qp_wire = b"=41".repeat(decoded_len);
+        assert!(qp_wire.len() > MAX_QP_WIRE_HARD_CAP_BYTES);
+        assert!(qp_wire.len() <= MAX_ATTACHMENT_RAW_RESPONSE_BYTES);
+
+        match decode_mime_part_raw_bytes_classified(
+            &qp_wire,
+            "quoted-printable",
+            MAX_ATTACHMENT_BYTES_CACHE,
+        ) {
+            BoundedMimeDecodeResult::Decoded(decoded) => {
+                assert_eq!(decoded.len(), decoded_len);
+                assert!(decoded.iter().all(|&b| b == b'A'));
+            }
+            BoundedMimeDecodeResult::Oversize => {
+                panic!("12 MiB wire QP attachment (4 MiB decoded) was falsely rejected as Oversize");
             }
             BoundedMimeDecodeResult::InvalidBase64 => {
                 panic!("unexpected InvalidBase64 for quoted-printable");
