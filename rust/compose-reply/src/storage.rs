@@ -8,11 +8,12 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row};
 use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const ATTACHMENT_CAP: u64 = 25 * 1024 * 1024;
@@ -23,8 +24,82 @@ const LOCAL_FOLDERS_DB: &str = "local-folders.sqlite";
 const SETTINGS_FILE: &str = "settings.json";
 const JOURNAL_FILE: &str = "mail-writes.morrowj1";
 const SQLITE_BUSY_TIMEOUT_MS: u64 = 5_000;
+const PREPARED_STATEMENT_CACHE_CAPACITY: usize = 32;
+const MAX_VERIFIED_JOURNAL_DBS: usize = 64;
 
 static NONCE: AtomicU64 = AtomicU64::new(1);
+static VERIFIED_DELETE_JOURNAL_DBS: OnceLock<Mutex<HashSet<DbFileIdentity>>> = OnceLock::new();
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct DbFileIdentity {
+    path: PathBuf,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(windows)]
+    creation_time: u64,
+}
+
+impl DbFileIdentity {
+    fn from_path_and_meta(path: PathBuf, meta: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            Self {
+                path,
+                dev: meta.dev(),
+                ino: meta.ino(),
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt as _;
+            Self {
+                path,
+                creation_time: meta.creation_time(),
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = meta;
+            Self { path }
+        }
+    }
+}
+
+fn ensure_delete_journal_mode(conn: &Connection, identity: &DbFileIdentity, wal_sidecar: &Path) {
+    let wal_exists = wal_sidecar.exists();
+    if !wal_exists {
+        let cache = VERIFIED_DELETE_JOURNAL_DBS.get_or_init(|| Mutex::new(HashSet::new()));
+        let guard = cache.lock().unwrap_or_else(|err| err.into_inner());
+        if guard.contains(identity) {
+            return;
+        }
+    }
+
+    let current_mode: String = conn
+        .pragma_query_value(None, "journal_mode", |row| row.get(0))
+        .unwrap_or_default();
+    let is_delete = if current_mode.eq_ignore_ascii_case("delete") && !wal_exists {
+        true
+    } else {
+        conn.pragma_update(None, "journal_mode", "DELETE").is_ok()
+            && conn
+                .pragma_query_value(None, "journal_mode", |row| row.get::<_, String>(0))
+                .map(|mode| mode.eq_ignore_ascii_case("delete"))
+                .unwrap_or(false)
+    };
+
+    if is_delete && !wal_sidecar.exists() {
+        let cache = VERIFIED_DELETE_JOURNAL_DBS.get_or_init(|| Mutex::new(HashSet::new()));
+        let mut guard = cache.lock().unwrap_or_else(|err| err.into_inner());
+        if guard.len() >= MAX_VERIFIED_JOURNAL_DBS {
+            guard.clear();
+        }
+        guard.insert(identity.clone());
+    }
+}
 
 pub fn ok(data: Value) -> Value {
     json!({ "value": { "success": true, "data": data } })
@@ -211,7 +286,10 @@ pub fn profile_dir(host: &dyn SpokeHost) -> Result<&Path, Value> {
     })
 }
 
-fn ensure_safe_regular_file(path: &Path, allow_missing: bool) -> Result<bool, Value> {
+fn ensure_safe_regular_file_meta(
+    path: &Path,
+    allow_missing: bool,
+) -> Result<Option<fs::Metadata>, Value> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.is_file() {
@@ -224,11 +302,15 @@ fn ensure_safe_regular_file(path: &Path, allow_missing: bool) -> Result<bool, Va
                     return Err(fail("unsafe_path", "Refusing multi-link file."));
                 }
             }
-            Ok(true)
+            Ok(Some(meta))
         }
-        Err(err) if allow_missing && err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) if allow_missing && err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(_) => Err(fail("unsafe_path", "Path metadata check failed.")),
     }
+}
+
+fn ensure_safe_regular_file(path: &Path, allow_missing: bool) -> Result<bool, Value> {
+    Ok(ensure_safe_regular_file_meta(path, allow_missing)?.is_some())
 }
 
 #[cfg(windows)]
@@ -252,11 +334,11 @@ fn check_db_and_sidecars(
     profile: &Path,
     db_name: &str,
     allow_missing: bool,
-) -> Result<Option<std::path::PathBuf>, Value> {
+) -> Result<Option<(PathBuf, DbFileIdentity, PathBuf)>, Value> {
     let db_path = profile.join(db_name);
-    if !ensure_safe_regular_file(&db_path, allow_missing)? {
+    let Some(meta) = ensure_safe_regular_file_meta(&db_path, allow_missing)? else {
         return Ok(None);
-    }
+    };
     for suffix in ["-wal", "-shm", "-journal"] {
         let sidecar = profile.join(format!("{db_name}{suffix}"));
         ensure_safe_regular_file(&sidecar, true)?;
@@ -264,12 +346,15 @@ fn check_db_and_sidecars(
     let canon_dir = fs::canonicalize(profile)
         .map(strip_windows_verbatim)
         .map_err(|_| fail("unsafe_path", "Database directory could not be resolved."))?;
-    Ok(Some(canon_dir.join(db_name)))
+    let canon_db = canon_dir.join(db_name);
+    let wal_sidecar = canon_dir.join(format!("{db_name}-wal"));
+    let identity = DbFileIdentity::from_path_and_meta(canon_db.clone(), &meta);
+    Ok(Some((canon_db, identity, wal_sidecar)))
 }
 
 pub fn open_mail_rw(profile: &Path) -> Result<Connection, Value> {
-    let canon_db = match check_db_and_sidecars(profile, MAIL_DB, true) {
-        Ok(Some(p)) => p,
+    let (canon_db, identity, wal_sidecar) = match check_db_and_sidecars(profile, MAIL_DB, true) {
+        Ok(Some(found)) => found,
         Ok(None) => {
             return Err(fail(
                 "mail_not_ready",
@@ -287,17 +372,18 @@ pub fn open_mail_rw(profile: &Path) -> Result<Connection, Value> {
             | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .map_err(|_| fail("mail_db", "Local mail database could not be opened."))?;
+    conn.set_prepared_statement_cache_capacity(PREPARED_STATEMENT_CACHE_CAPACITY);
     let _ = conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS));
     let _ = conn.pragma_update(None, "foreign_keys", false);
     let _ = conn.pragma_update(None, "temp_store", "MEMORY");
     let _ = conn.pragma_update(None, "trusted_schema", false);
-    let _ = conn.pragma_update(None, "journal_mode", "DELETE");
+    ensure_delete_journal_mode(&conn, &identity, &wal_sidecar);
     Ok(conn)
 }
 
 pub fn open_mail_ro_if_present(profile: &Path) -> Result<Option<Connection>, Value> {
-    let canon_db = match check_db_and_sidecars(profile, MAIL_DB, true) {
-        Ok(Some(p)) => p,
+    let (canon_db, _, _) = match check_db_and_sidecars(profile, MAIL_DB, true) {
+        Ok(Some(found)) => found,
         Ok(None) => return Ok(None),
         Err(_) => {
             return Err(fail("mail_db", "Local mail database path is unsafe."));
@@ -310,6 +396,7 @@ pub fn open_mail_ro_if_present(profile: &Path) -> Result<Option<Connection>, Val
             | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .map_err(|_| fail("mail_db", "Local mail database could not be opened."))?;
+    conn.set_prepared_statement_cache_capacity(PREPARED_STATEMENT_CACHE_CAPACITY);
     let _ = conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS));
     let _ = conn.pragma_update(None, "temp_store", "MEMORY");
     let _ = conn.pragma_update(None, "trusted_schema", false);
@@ -317,7 +404,9 @@ pub fn open_mail_ro_if_present(profile: &Path) -> Result<Option<Connection>, Val
 }
 
 pub fn open_templates_rw_if_present(profile: &Path) -> Option<Connection> {
-    let Ok(Some(canon_db)) = check_db_and_sidecars(profile, TEMPLATES_DB, true) else {
+    let Ok(Some((canon_db, identity, wal_sidecar))) =
+        check_db_and_sidecars(profile, TEMPLATES_DB, true)
+    else {
         return None;
     };
     let conn = Connection::open_with_flags(
@@ -327,15 +416,16 @@ pub fn open_templates_rw_if_present(profile: &Path) -> Option<Connection> {
             | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .ok()?;
+    conn.set_prepared_statement_cache_capacity(PREPARED_STATEMENT_CACHE_CAPACITY);
     let _ = conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS));
     let _ = conn.pragma_update(None, "temp_store", "MEMORY");
     let _ = conn.pragma_update(None, "trusted_schema", false);
-    let _ = conn.pragma_update(None, "journal_mode", "DELETE");
+    ensure_delete_journal_mode(&conn, &identity, &wal_sidecar);
     Some(conn)
 }
 
 pub fn open_local_ro(profile: &Path) -> Result<Connection, Value> {
-    let Ok(Some(canon_db)) = check_db_and_sidecars(profile, LOCAL_FOLDERS_DB, false) else {
+    let Ok(Some((canon_db, _, _))) = check_db_and_sidecars(profile, LOCAL_FOLDERS_DB, false) else {
         return Err(fail(
             "local_archive",
             "Local Folders database is unavailable.",
@@ -353,6 +443,7 @@ pub fn open_local_ro(profile: &Path) -> Result<Connection, Value> {
             "Local Folders database could not be opened.",
         )
     })?;
+    conn.set_prepared_statement_cache_capacity(PREPARED_STATEMENT_CACHE_CAPACITY);
     let _ = conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS));
     let _ = conn.pragma_update(None, "temp_store", "MEMORY");
     let _ = conn.pragma_update(None, "trusted_schema", false);
@@ -1469,4 +1560,107 @@ pub fn save_followup_settings(
         return Ok(settings);
     }
     Err(write_error())
+}
+
+#[cfg(test)]
+mod w4_rs1_storage_tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn unique_test_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "morrow-compose-storage-{tag}-{}-{}",
+            std::process::id(),
+            NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn open_mail_rw_skips_delete_pragma_write_under_shared_reader_and_caches_identity() {
+        let dir = unique_test_dir("shared-reader");
+        let db_path = dir.join(MAIL_DB);
+        {
+            let setup = Connection::open(&db_path).unwrap();
+            setup.pragma_update(None, "journal_mode", "DELETE").unwrap();
+            setup
+                .execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1);")
+                .unwrap();
+        }
+
+        // Hold a SHARED read lock on mail.sqlite; an unconditional `PRAGMA journal_mode = DELETE`
+        // would stall waiting for a write lock upgrade, whereas read-only probe + identity cache
+        // succeeds immediately.
+        let reader = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        reader.execute_batch("BEGIN DEFERRED;").unwrap();
+        let count: i64 = reader
+            .query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+
+        let started = Instant::now();
+        let rw1 = open_mail_rw(&dir).unwrap();
+        let mode1: String = rw1
+            .pragma_query_value(None, "journal_mode", |r| r.get(0))
+            .unwrap();
+        assert!(mode1.eq_ignore_ascii_case("delete"), "got {mode1}");
+        drop(rw1);
+
+        let rw2 = open_mail_rw(&dir).unwrap();
+        let mode2: String = rw2
+            .pragma_query_value(None, "journal_mode", |r| r.get(0))
+            .unwrap();
+        assert!(mode2.eq_ignore_ascii_case("delete"), "got {mode2}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "open_mail_rw must not stall on SHARED reader"
+        );
+        drop(rw2);
+        drop(reader);
+
+        let ro = open_mail_ro_if_present(&dir).unwrap().unwrap();
+        let ro_count: i64 = ro
+            .query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ro_count, 1);
+        drop(ro);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_rw_converts_wal_back_to_delete_for_mail_and_templates() {
+        let dir = unique_test_dir("wal-to-delete");
+        for name in [MAIL_DB, TEMPLATES_DB] {
+            let db_path = dir.join(name);
+            let setup = Connection::open(&db_path).unwrap();
+            setup.pragma_update(None, "journal_mode", "WAL").unwrap();
+            setup
+                .execute_batch("CREATE TABLE k (id INTEGER PRIMARY KEY); INSERT INTO k VALUES (1);")
+                .unwrap();
+        }
+
+        let mail_conn = open_mail_rw(&dir).unwrap();
+        let mail_mode: String = mail_conn
+            .pragma_query_value(None, "journal_mode", |r| r.get(0))
+            .unwrap();
+        assert!(
+            mail_mode.eq_ignore_ascii_case("delete"),
+            "mail.sqlite must be converted back to DELETE, got {mail_mode}"
+        );
+        drop(mail_conn);
+
+        let tpl_conn = open_templates_rw_if_present(&dir).unwrap();
+        let tpl_mode: String = tpl_conn
+            .pragma_query_value(None, "journal_mode", |r| r.get(0))
+            .unwrap();
+        assert!(
+            tpl_mode.eq_ignore_ascii_case("delete"),
+            "templates.sqlite must be converted back to DELETE, got {tpl_mode}"
+        );
+        drop(tpl_conn);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
