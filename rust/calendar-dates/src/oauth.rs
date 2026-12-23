@@ -13,12 +13,21 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use url::Url;
 
-pub fn block_on<F: std::future::Future>(fut: F) -> Result<F::Output, ApiError> {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
+fn shared_runtime() -> Result<&'static tokio::runtime::Runtime, ApiError> {
+    static RUNTIME: OnceLock<Result<tokio::runtime::Runtime, ()>> = OnceLock::new();
+    RUNTIME
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|_| ())
+        })
+        .as_ref()
         .map_err(|_| ApiError::new("provider", "Could not initialize async HTTP runtime."))
-        .map(|rt| rt.block_on(fut))
+}
+
+pub fn block_on<F: std::future::Future>(fut: F) -> Result<F::Output, ApiError> {
+    Ok(shared_runtime()?.block_on(fut))
 }
 
 pub const MICROSOFT_CLIENT_ID: &str =
@@ -3268,5 +3277,12 @@ mod tests {
             h.join().unwrap();
         }
         server_handle.join().unwrap();
+    }
+
+    #[test]
+    fn block_on_reuses_shared_tokio_runtime() {
+        let id1 = block_on(async { tokio::runtime::Handle::current().id() }).unwrap();
+        let id2 = block_on(async { tokio::runtime::Handle::current().id() }).unwrap();
+        assert_eq!(id1, id2);
     }
 }
