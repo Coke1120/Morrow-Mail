@@ -8565,6 +8565,7 @@ fn warm_attachment_meta_cache(
         }
         guard.gen = guard.gen.wrapping_add(1).max(1);
         cur_gen = guard.gen;
+        guard.warm_data_version = None;
         guard.uncacheable_ids.clear();
         guard.overflowed = false;
 
@@ -8652,16 +8653,6 @@ fn warm_attachment_meta_cache(
         return Ok(false);
     };
     if guard.gen != cur_gen {
-        if !guard.overflowed {
-            for (id, entry, cacheable) in parsed_new {
-                if cacheable
-                    && !guard.entries.contains_key(id.as_str())
-                    && guard.entries.len() < ATTACHMENT_META_CACHE_MAX_ENTRIES
-                {
-                    guard.entries.insert(id.into_boxed_str(), entry);
-                }
-            }
-        }
         return Ok(!guard.overflowed && guard.warm_data_version == Some(data_version));
     }
     for (id, entry, cacheable) in parsed_new {
@@ -12706,6 +12697,12 @@ mod w8_rust_3_tests {
             [],
         )
         .unwrap();
+        conn.execute(
+            "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, date_iso, list_sort_ts, has_attachments, attachments_json)
+             VALUES ('m3', 'a1', 'INBOX', 3, 1, 't3', 'Doc 3', 'body', 'a@b.invalid', '2026-12-01T10:02:00Z', 1002, 1, '[{\"filename\":\"gamma.pdf\"}]')",
+            [],
+        )
+        .unwrap();
 
         let cols = SummaryColumns::detect(&conn);
         let cache_arc = Arc::new(Mutex::new(AttachmentMetaCache::default()));
@@ -12725,6 +12722,8 @@ mod w8_rust_3_tests {
                 newer_entry.list_sort_ts = 2000;
                 newer_entry.gen = newer_gen;
                 guard.entries.insert("m2".into(), newer_entry);
+                // Simulate m1 deleted and m3 moved to uncacheable_ids in the newer generation.
+                guard.uncacheable_ids.push("m3".into());
                 guard.warm_data_version = Some(2);
             }));
         });
@@ -12744,12 +12743,103 @@ mod w8_rust_3_tests {
             "stale warm generation must not overwrite newer warm_data_version"
         );
         assert!(
-            guard.entries.contains_key("m1"),
-            "missing cacheable entry from stale warm may still be populated safely"
+            !guard.entries.contains_key("m1"),
+            "stale warm generation must not write back deleted entry into newer generation cache"
+        );
+        assert!(
+            !guard.entries.contains_key("m3"),
+            "stale warm generation must not resurrect uncacheable entry into guard.entries"
+        );
+        assert!(
+            guard.uncacheable_ids.iter().any(|id| id.as_ref() == "m3"),
+            "newer generation uncacheable_ids must remain intact"
         );
         assert!(
             !warm_ok,
             "stale warm for older data_version should report false when cache is at a different warm_data_version"
+        );
+    }
+
+    #[test]
+    fn warm_attachment_meta_cache_phase1_clears_warm_data_version_for_old_dv() {
+        struct HookReset;
+        impl Drop for HookReset {
+            fn drop(&mut self) {
+                TEST_WARM_ATTACHMENT_AFTER_FETCH_HOOK.with(|slot| {
+                    *slot.borrow_mut() = None;
+                });
+            }
+        }
+        let _reset = HookReset;
+
+        let conn = seed_basic_mail_db();
+        conn.execute(
+            "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, date_iso, list_sort_ts, has_attachments, attachments_json)
+             VALUES ('m1', 'a1', 'INBOX', 1, 1, 't1', 'Doc 1', 'body', 'a@b.invalid', '2026-12-01T10:00:00Z', 1000, 1, '[{\"filename\":\"alpha.pdf\"}]')",
+            [],
+        )
+        .unwrap();
+
+        let cols = SummaryColumns::detect(&conn);
+        let cache_arc = Arc::new(Mutex::new(AttachmentMetaCache::default()));
+
+        // First warm succeeds for data_version = 1.
+        {
+            let tx = conn.unchecked_transaction().unwrap();
+            assert!(warm_attachment_meta_cache(&tx, cols, &cache_arc, 1).unwrap());
+            tx.commit().unwrap();
+        }
+        assert_eq!(cache_arc.lock().unwrap().warm_data_version, Some(1));
+
+        // Add a new attachment row so the next warm (data_version = 2) enters Phase 2.
+        conn.execute(
+            "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, date_iso, list_sort_ts, has_attachments, attachments_json)
+             VALUES ('m2', 'a1', 'INBOX', 2, 1, 't2', 'Doc 2', 'body', 'a@b.invalid', '2026-12-01T10:01:00Z', 1001, 1, '[{\"filename\":\"beta.pdf\"}]')",
+            [],
+        )
+        .unwrap();
+
+        let hook_cache = Arc::clone(&cache_arc);
+        let saw_none_dv = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_none_dv_hook = Arc::clone(&saw_none_dv);
+        let old_dv_returned_ok_true = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let old_dv_hook = Arc::clone(&old_dv_returned_ok_true);
+
+        TEST_WARM_ATTACHMENT_AFTER_FETCH_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                let in_progress_dv = hook_cache.lock().unwrap().warm_data_version;
+                if in_progress_dv.is_none() {
+                    saw_none_dv_hook.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+
+                // Concurrent caller with old data_version = 1 must not hit the fast path and
+                // falsely return Ok(true) while data_version = 2 is warming.
+                let thread_cache = Arc::clone(&hook_cache);
+                let res = std::thread::spawn(move || {
+                    let probe_conn = Connection::open_in_memory().unwrap();
+                    let probe_tx = probe_conn.unchecked_transaction().unwrap();
+                    warm_attachment_meta_cache(&probe_tx, cols, &thread_cache, 1)
+                })
+                .join()
+                .unwrap();
+                old_dv_hook.store(
+                    matches!(res, Ok(true)),
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+            }));
+        });
+
+        let tx = conn.unchecked_transaction().unwrap();
+        let _ = warm_attachment_meta_cache(&tx, cols, &cache_arc, 2).unwrap();
+        tx.commit().unwrap();
+
+        assert!(
+            saw_none_dv.load(std::sync::atomic::Ordering::SeqCst),
+            "Phase 1 must clear warm_data_version to None while a new generation is in progress"
+        );
+        assert!(
+            !old_dv_returned_ok_true.load(std::sync::atomic::Ordering::SeqCst),
+            "concurrent call with old data_version must not falsely return Ok(true) during in-progress warm"
         );
     }
 
