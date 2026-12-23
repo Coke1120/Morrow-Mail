@@ -17860,19 +17860,36 @@ async function loadList(fromNetwork, requestedOffset, options) {
     const pageCursor = state.listCursors.find(entry => entry.offset === offset)?.cursor;
     const useKnownTotal = !!options?.useKnownTotal && !fromNetwork && !scopeChanged && !filterChanged;
     const request = downloadedListRequest(listFilter, offset, pageCursor, fromNetwork, cacheOnly, useKnownTotal);
-    let data = resolvedPage || await call(request.channel, request.params);
-    if (gen !== listGen) return null;
+    const fetchListPage = async (req) => {
+      let res = await call(req.channel, req.params);
+      if (gen !== listGen) return { stale: true };
+      if (res?.interrupted === true) {
+        res = await call(req.channel, req.params);
+        if (gen !== listGen || res?.interrupted === true) return { stale: true };
+      }
+      return { stale: false, data: res };
+    };
+    let data = resolvedPage;
+    if (!data) {
+      const first = await fetchListPage(request);
+      if (first.stale) return null;
+      data = first.data;
+    } else if (data.interrupted === true) {
+      return null;
+    }
     if (offset > 0 && request.params.knownTotal !== undefined && !data?.emails?.length) {
       const recount = downloadedListRequest(listFilter, offset, undefined, false, cacheOnly || !!resolvedPage, false);
-      data = await call(recount.channel, recount.params);
-      if (gen !== listGen) return null;
+      const next = await fetchListPage(recount);
+      if (next.stale) return null;
+      data = next.data;
     }
     // Deleting the last page or provider changes can shrink the cached list.
     if (offset > 0 && Number.isFinite(data?.total) && offset >= data.total) {
       offset = Math.max(0, Math.ceil(data.total / LIST_PAGE_SIZE) - 1) * LIST_PAGE_SIZE;
       const again = downloadedListRequest(listFilter, offset, undefined, false, cacheOnly || !!resolvedPage, false);
-      data = await call(again.channel, again.params);
-      if (gen !== listGen) return null;
+      const next = await fetchListPage(again);
+      if (next.stale) return null;
+      data = next.data;
     }
     state.listOffset = offset;
     if (data?.cursorReset) state.listCursors = [];
