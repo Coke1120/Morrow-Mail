@@ -82,6 +82,27 @@ fn project_sections(
         })
         .or_else(|| sections.len().checked_sub(1));
 
+    let cached_messages = if let Some(dir) = profile_dir {
+        let lookup_ids: Vec<&str> = items
+            .iter()
+            .filter_map(|item| {
+                let mid = item["messageId"].as_str().unwrap_or("");
+                if mid.is_empty() {
+                    return None;
+                }
+                if let Some(mark) = todos.get(mid) {
+                    if matches!(mark["status"].as_str(), Some("done" | "dismissed")) {
+                        return None;
+                    }
+                }
+                Some(mid)
+            })
+            .collect();
+        mailbox::messages_by_ids(dir, &lookup_ids)
+    } else {
+        HashMap::new()
+    };
+
     for item in items {
         let mid = item["messageId"].as_str().unwrap_or("");
         if mid.is_empty() {
@@ -104,15 +125,13 @@ fn project_sections(
         let thread_clipped = clip_str(&thread_direct, 120);
         let mut folder_id = String::new();
         let mut cached_thread = String::new();
-        if let Some(dir) = profile_dir {
-            if let Some(cached) = mailbox::message_by_id(dir, mid) {
-                let item_account = item["accountId"].as_str().unwrap_or("");
-                if item_account == cached.account_id {
-                    folder_id = cached.folder_path;
-                }
-                if item_account.is_empty() || item_account == cached.account_id {
-                    cached_thread = clip_str(&cached.thread_id, 120);
-                }
+        if let Some(cached) = cached_messages.get(mid) {
+            let item_account = item["accountId"].as_str().unwrap_or("");
+            if item_account == cached.account_id {
+                folder_id = cached.folder_path.clone();
+            }
+            if item_account.is_empty() || item_account == cached.account_id {
+                cached_thread = clip_str(&cached.thread_id, 120);
             }
         }
         projected["threadId"] = json!(if thread_clipped.is_empty() {

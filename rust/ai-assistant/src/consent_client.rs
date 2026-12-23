@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        mpsc, Arc, OnceLock,
     },
     time::Duration,
 };
@@ -20,6 +20,65 @@ pub const AUTO_BLOCKED_MSG: &str =
 pub const MANUAL_CONSENT_BLOCKED_MSG: &str =
     "AI data permission is unavailable or revoked. Review AI settings in Settings -> AI.";
 const MAX_HTTP_BYTES: usize = 4 * 1024 * 1024;
+
+pub(crate) fn shared_ai_runtime_handle() -> Result<&'static tokio::runtime::Handle, String> {
+    static AI_RUNTIME_HANDLE: OnceLock<Result<tokio::runtime::Handle, String>> = OnceLock::new();
+    AI_RUNTIME_HANDLE
+        .get_or_init(|| {
+            let (tx, rx) = mpsc::sync_channel::<Result<tokio::runtime::Handle, String>>(1);
+            std::thread::Builder::new()
+                .name("morrow-ai-http-reactor".to_owned())
+                .spawn(move || {
+                    match tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    {
+                        Ok(rt) => {
+                            let handle = rt.handle().clone();
+                            if tx.send(Ok(handle)).is_ok() {
+                                rt.block_on(std::future::pending::<()>());
+                            }
+                        }
+                        Err(err) => {
+                            let _ = tx.send(Err(err.to_string()));
+                        }
+                    }
+                })
+                .map_err(|err| format!("Failed starting AI HTTP runtime: {err}"))?;
+            rx.recv()
+                .unwrap_or_else(|_| Err("AI HTTP runtime failed to initialize.".to_owned()))
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+pub(crate) fn run_ai_future<F, T>(fut: F) -> Result<T, String>
+where
+    F: std::future::Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    let handle = shared_ai_runtime_handle()?;
+    let (tx, rx) = mpsc::sync_channel(1);
+    handle.spawn(async move {
+        let _ = tx.send(fut.await);
+    });
+    rx.recv()
+        .map_err(|_| "AI runtime task ended unexpectedly.".to_owned())
+}
+
+pub(crate) fn shared_ai_http_client() -> Result<&'static reqwest::Client, String> {
+    static AI_HTTP_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    AI_HTTP_CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(10))
+                .build()
+                .map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
 
 fn is_cancelled(
     cancel: Option<&Arc<AtomicBool>>,
@@ -582,10 +641,26 @@ pub fn verify_manual_skill_consent(
     Ok(())
 }
 
-fn extract_responses_output_text(resp: &Value) -> String {
+fn extract_responses_output_text(resp: &Value) -> Result<String, String> {
+    if let Some(items) = resp.get("output").and_then(Value::as_array) {
+        for item in items {
+            if let Some(parts) = item.get("content").and_then(Value::as_array) {
+                for part in parts {
+                    if part.get("type").and_then(Value::as_str) == Some("refusal") {
+                        let msg = part
+                            .get("refusal")
+                            .or_else(|| part.get("text"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("ChatGPT declined the request.");
+                        return Err(msg.to_owned());
+                    }
+                }
+            }
+        }
+    }
     if let Some(text) = resp.get("output_text").and_then(Value::as_str) {
         if !text.is_empty() {
-            return text.to_owned();
+            return Ok(text.to_owned());
         }
     }
     let mut out = String::new();
@@ -605,10 +680,10 @@ fn extract_responses_output_text(resp: &Value) -> String {
             }
         }
     }
-    out
+    Ok(out)
 }
 
-fn parse_chatgpt_responses_body(raw: &str) -> Result<String, String> {
+pub(crate) fn parse_chatgpt_responses_body(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim_start();
     if trimmed.starts_with('{') {
         let parsed: Value = serde_json::from_str(trimmed)
@@ -624,7 +699,7 @@ fn parse_chatgpt_responses_body(raw: &str) -> Result<String, String> {
                 return Err(format!("ChatGPT response was {status}."));
             }
         }
-        let text = extract_responses_output_text(&parsed);
+        let text = extract_responses_output_text(&parsed)?;
         if text.is_empty() {
             return Err("The model returned no text content.".into());
         }
@@ -658,6 +733,9 @@ fn parse_chatgpt_responses_body(raw: &str) -> Result<String, String> {
                 if let Some(err_msg) = resp_obj["error"]["message"].as_str() {
                     return Err(format!("ChatGPT request failed: {err_msg}"));
                 }
+                if resp_obj.get("error").is_some_and(|v| !v.is_null()) {
+                    return Err("ChatGPT request failed.".into());
+                }
                 let status = resp_obj.get("status").and_then(Value::as_str).unwrap_or("");
                 if status != "completed" {
                     return Err(format!(
@@ -670,7 +748,7 @@ fn parse_chatgpt_responses_body(raw: &str) -> Result<String, String> {
                     ));
                 }
                 seen_completed = true;
-                completed_text = extract_responses_output_text(resp_obj);
+                completed_text = extract_responses_output_text(resp_obj)?;
             }
             "response.incomplete" | "response.failed" => {
                 let msg = ev["response"]["error"]["message"]
@@ -679,9 +757,10 @@ fn parse_chatgpt_responses_body(raw: &str) -> Result<String, String> {
                     .unwrap_or("ChatGPT response ended early.");
                 return Err(msg.to_owned());
             }
-            "response.refusal.delta" => {
+            "response.refusal.delta" | "response.refusal.done" => {
                 let msg = ev["delta"]
                     .as_str()
+                    .or_else(|| ev["refusal"].as_str())
                     .unwrap_or("ChatGPT declined the request.");
                 return Err(msg.to_owned());
             }
@@ -745,17 +824,9 @@ pub fn chat_completions_with_cancel(
         return Err(CANCELLED_ERR.to_owned());
     }
 
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = shared_ai_http_client()?;
 
-    rt.block_on(async move {
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(30))
-            .build()
-            .map_err(|e| e.to_string())?;
+    run_ai_future(async move {
         let payload = if is_chatgpt {
             let input: Vec<Value> = messages
                 .into_iter()
@@ -787,6 +858,7 @@ pub fn chat_completions_with_cancel(
         };
         let mut req = client
             .post(&url)
+            .timeout(Duration::from_secs(30))
             .bearer_auth(&bearer_token)
             .header("content-type", "application/json")
             .body(payload);
@@ -822,7 +894,7 @@ pub fn chat_completions_with_cancel(
             return Ok(content.to_owned());
         }
         Err("The model returned no text content.".into())
-    })
+    })?
 }
 
 pub fn extract_json(raw: &str) -> Result<Value, String> {
@@ -943,5 +1015,63 @@ mod tests {
             "server streamed too many bytes before client aborted: {}",
             sent_bytes.load(Ordering::SeqCst)
         );
+    }
+
+    #[test]
+    fn shared_ai_runtime_and_client_reuse_and_run_concurrently_without_blocking() {
+        use std::time::Instant;
+
+        let h1 = shared_ai_runtime_handle().expect("shared handle");
+        let h2 = shared_ai_runtime_handle().expect("shared handle");
+        assert!(std::ptr::eq(h1, h2), "runtime handle must be reused");
+
+        let c1 = shared_ai_http_client().expect("shared client");
+        let c2 = shared_ai_http_client().expect("shared client");
+        assert!(std::ptr::eq(c1, c2), "HTTP client must be reused");
+
+        // Concurrent calls from two OS threads (mirroring SpokePool's 2 AI workers) must not
+        // serialize behind a single current_thread block_on mutex.
+        let slow_started = Arc::new(AtomicBool::new(false));
+        let slow_started_bg = Arc::clone(&slow_started);
+        let slow_thread = std::thread::spawn(move || {
+            run_ai_future(async move {
+                slow_started_bg.store(true, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                "slow"
+            })
+            .unwrap()
+        });
+        while !slow_started.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let fast_start = Instant::now();
+        let fast_res = run_ai_future(async { "fast" }).unwrap();
+        let fast_elapsed = fast_start.elapsed();
+        assert_eq!(fast_res, "fast");
+        assert!(
+            fast_elapsed < Duration::from_millis(180),
+            "fast concurrent future serialized behind slow call: {fast_elapsed:?}"
+        );
+        assert_eq!(slow_thread.join().unwrap(), "slow");
+
+        // Safe when invoked from inside an existing Tokio runtime context.
+        let nested_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let nested_val = nested_rt.block_on(async { run_ai_future(async { 42usize }).unwrap() });
+        assert_eq!(nested_val, 42);
+    }
+
+    #[test]
+    fn parse_chatgpt_responses_body_rejects_json_and_sse_refusal() {
+        let json_refusal = r#"{"status":"completed","output":[{"content":[{"type":"refusal","refusal":"policy"},{"type":"output_text","text":"ok"}]}]}"#;
+        assert!(parse_chatgpt_responses_body(json_refusal).is_err());
+
+        let sse_refusal = concat!(
+            "data: {\"type\":\"response.refusal.done\",\"refusal\":\"declined\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}]}}\n\n"
+        );
+        assert!(parse_chatgpt_responses_body(sse_refusal).is_err());
     }
 }

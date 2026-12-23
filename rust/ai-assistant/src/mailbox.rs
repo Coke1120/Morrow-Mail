@@ -1,6 +1,11 @@
 use crate::store::{address_in, open_regular_file_nofollow};
 use rusqlite::{params, params_from_iter, types::Value as SqlValue, Connection, OpenFlags};
-use std::{collections::HashSet, fs, io, path::Path, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    fs, io,
+    path::Path,
+    time::Duration,
+};
 
 const MAIL_DB: &str = "mail.sqlite";
 
@@ -447,6 +452,45 @@ pub fn message_by_id(profile_dir: &Path, message_id: &str) -> Option<MailboxMess
     );
     let mut stmt = db.prepare(&sql).ok()?;
     stmt.query_row(params![message_id], map_mailbox_row).ok()
+}
+
+pub fn messages_by_ids(profile_dir: &Path, ids: &[&str]) -> HashMap<String, MailboxMessage> {
+    if ids.is_empty() {
+        return HashMap::new();
+    }
+    let mut seen = HashSet::with_capacity(ids.len());
+    let mut unique_ids = Vec::with_capacity(ids.len());
+    for &id in ids {
+        if !id.is_empty() && seen.insert(id) {
+            unique_ids.push(id);
+        }
+    }
+    if unique_ids.is_empty() {
+        return HashMap::new();
+    }
+    let Some(db) = open_readonly_mail_db(profile_dir) else {
+        return HashMap::new();
+    };
+    let mcols = table_cols(&db, "messages");
+    let select_cols = mailbox_select_columns(&mcols);
+    let mut out = HashMap::with_capacity(unique_ids.len());
+    for chunk in unique_ids.chunks(200) {
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let sql = format!(
+            "SELECT {select_cols}
+             FROM main.messages m
+             WHERE m.id COLLATE BINARY IN ({placeholders})"
+        );
+        let Ok(mut stmt) = db.prepare(&sql) else {
+            continue;
+        };
+        if let Ok(rows) = stmt.query_map(params_from_iter(chunk.iter().copied()), map_mailbox_row) {
+            for msg in rows.filter_map(Result::ok) {
+                out.entry(msg.id.clone()).or_insert(msg);
+            }
+        };
+    }
+    out
 }
 
 pub fn inbox_messages(profile_dir: &Path, limit: usize) -> Vec<MailboxMessage> {
@@ -1764,5 +1808,59 @@ mod tests {
             mode_after.eq_ignore_ascii_case("delete"),
             "WAL mail.sqlite must convert back to DELETE, got {mode_after}"
         );
+    }
+
+    #[test]
+    fn w13_messages_by_ids_batches_over_200_and_enforces_readonly_guards() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join(MAIL_DB);
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE messages (
+                 id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+                 thread_id TEXT NOT NULL DEFAULT '', subject TEXT NOT NULL DEFAULT '',
+                 snippet TEXT NOT NULL DEFAULT '', from_addr TEXT NOT NULL DEFAULT '',
+                 date_iso TEXT NOT NULL DEFAULT '', unread INTEGER NOT NULL DEFAULT 0
+             );",
+        )
+        .unwrap();
+        let mut expected_ids = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare(
+                    "INSERT INTO messages (id, account_id, folder_path, thread_id, subject)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                )
+                .unwrap();
+            for idx in 0..205usize {
+                let id = format!("m-{idx:03}");
+                stmt.execute(params![
+                    &id,
+                    "acc-1",
+                    if idx % 2 == 0 { "INBOX" } else { "Work" },
+                    format!("th-{idx:03}"),
+                    format!("Subject {idx}")
+                ])
+                .unwrap();
+                expected_ids.push(id);
+            }
+        }
+        drop(conn);
+
+        assert!(messages_by_ids(dir.path(), &[]).is_empty());
+        assert!(messages_by_ids(dir.path(), &[""]).is_empty());
+
+        let mut lookup: Vec<&str> = expected_ids.iter().map(String::as_str).collect();
+        lookup.push("m-000"); // duplicate
+        lookup.push("missing-id");
+        let map = messages_by_ids(dir.path(), &lookup);
+        assert_eq!(map.len(), 205);
+        assert_eq!(map["m-000"].folder_path, "INBOX");
+        assert_eq!(map["m-204"].thread_id, "th-204");
+        assert!(!map.contains_key("missing-id"));
+
+        // Sidecar guard must fail closed when a stray .live file is present.
+        fs::write(dir.path().join(format!("{MAIL_DB}.live")), b"bad").unwrap();
+        assert!(messages_by_ids(dir.path(), &["m-000"]).is_empty());
     }
 }
