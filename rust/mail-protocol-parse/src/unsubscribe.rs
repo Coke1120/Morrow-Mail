@@ -8,7 +8,7 @@ use std::{
     path::{Component, Path, PathBuf},
     sync::{
         atomic::{AtomicUsize, Ordering},
-        mpsc,
+        mpsc, OnceLock,
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -31,6 +31,65 @@ const DNS_TIMEOUT: Duration = Duration::from_secs(5);
 const ONE_CLICK_BODY: &str = "List-Unsubscribe=One-Click";
 
 static ACTIVE_DNS_THREADS: AtomicUsize = AtomicUsize::new(0);
+static HTTP_REACTOR: OnceLock<Result<tokio::runtime::Handle, ()>> = OnceLock::new();
+static LOOPBACK_VERIFY_CLIENT: OnceLock<Option<reqwest::Client>> = OnceLock::new();
+
+fn http_reactor_handle() -> Option<&'static tokio::runtime::Handle> {
+    HTTP_REACTOR
+        .get_or_init(|| {
+            let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+            let spawned = std::thread::Builder::new()
+                .name("morrow-unsub-http-reactor".to_owned())
+                .spawn(move || {
+                    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    else {
+                        let _ = ready_tx.send(Err(()));
+                        return;
+                    };
+                    let handle = rt.handle().clone();
+                    if ready_tx.send(Ok(handle)).is_err() {
+                        return;
+                    }
+                    rt.block_on(std::future::pending::<()>());
+                });
+            if spawned.is_err() {
+                return Err(());
+            }
+            ready_rx.recv().unwrap_or(Err(()))
+        })
+        .as_ref()
+        .ok()
+}
+
+fn run_http_future<F, T>(fut: F) -> Option<T>
+where
+    F: std::future::Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    let handle = http_reactor_handle()?;
+    let (tx, rx) = mpsc::sync_channel(1);
+    handle.spawn(async move {
+        let out = fut.await;
+        let _ = tx.send(out);
+    });
+    rx.recv().ok()
+}
+
+fn loopback_verify_client() -> Option<&'static reqwest::Client> {
+    LOOPBACK_VERIFY_CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .redirect(Policy::none())
+                .connect_timeout(Duration::from_secs(2))
+                .timeout(Duration::from_secs(5))
+                .no_proxy()
+                .build()
+                .ok()
+        })
+        .as_ref()
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -321,21 +380,22 @@ pub fn verify_one_click_bytes(
     if raw.is_empty() || raw.len() > MAX_SOURCE_BYTES {
         return None;
     }
-    for line in raw.split(|&b| b == b'\n') {
+    let header_scan = &raw[..raw.len().min(MAX_HEADER_BYTES + 4)];
+    let header_end = header_scan.windows(4).position(|w| w == b"\r\n\r\n")?;
+    if header_end > MAX_HEADER_BYTES {
+        return None;
+    }
+    let header_bytes = &raw[..header_end];
+    for line in header_bytes.split(|&b| b == b'\n') {
         if line.len() + 1 > MAX_LINE_BYTES {
             return None;
         }
-    }
-    let header_end = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
-    if header_end > MAX_HEADER_BYTES {
-        return None;
     }
     let url = if allow_loopback_url {
         list::dkim_candidate_with_loopback(raw, true)?
     } else {
         list::dkim_candidate(raw)?
     };
-    let header_bytes = &raw[..header_end];
     let body_bytes = &raw[header_end + 4..];
 
     let mut dkim_headers: Vec<String> = Vec::new();
@@ -439,10 +499,21 @@ fn extract_from_domain(header_bytes: &[u8]) -> Option<String> {
             }
             continue;
         }
+        if angle_end.is_some() {
+            if ch == '(' {
+                comment_depth = 1;
+                continue;
+            }
+            if ch.is_ascii_whitespace() {
+                continue;
+            }
+            return None;
+        }
         match ch {
             '"' => in_quote = true,
             '(' => comment_depth = 1,
             ',' => return None,
+            ';' if angle_start.is_none() => return None,
             '<' => {
                 if angle_start.is_some() {
                     return None;
@@ -456,7 +527,7 @@ fn extract_from_domain(header_bytes: &[u8]) -> Option<String> {
                 angle_end = Some(idx);
             }
             _ => {
-                if angle_start.is_none() || angle_end.is_some() {
+                if angle_start.is_none() {
                     unquoted.push(ch);
                 }
             }
@@ -466,7 +537,15 @@ fn extract_from_domain(header_bytes: &[u8]) -> Option<String> {
         return None;
     }
     let addr = match (angle_start, angle_end) {
-        (Some(start), Some(end)) => decoded[start..end].trim(),
+        (Some(start), Some(end)) => {
+            if unquoted
+                .chars()
+                .any(|c| matches!(c, '@' | '<' | '>' | '\\'))
+            {
+                return None;
+            }
+            decoded[start..end].trim()
+        }
         (None, None) => unquoted.trim(),
         _ => return None,
     };
@@ -486,8 +565,14 @@ fn extract_from_domain(header_bytes: &[u8]) -> Option<String> {
 }
 
 fn domains_aligned(dkim_domain: &str, from_domain: &str) -> bool {
-    let d = dkim_domain.trim().trim_end_matches('.').to_ascii_lowercase();
-    let f = from_domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    let d = dkim_domain
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let f = from_domain
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
     if d.is_empty()
         || f.is_empty()
         || !d
@@ -524,7 +609,9 @@ fn verify_single_dkim(
     let mut signed_headers = None;
     let mut bh = None;
     let mut sig = None;
+    let mut timestamp = None;
     let mut exp = None;
+    let mut auid = None;
 
     let mut seen_tags = HashSet::new();
 
@@ -543,12 +630,19 @@ fn verify_single_dkim(
             "v" => version = Some(val),
             "a" => algo = Some(val),
             "d" => domain = Some(val),
+            "i" => auid = Some(val),
             "s" => selector = Some(val),
             "c" => canon = val,
             "h" => signed_headers = Some(val),
             "bh" => bh = Some(val.replace([' ', '\t', '\r', '\n'], "")),
             "b" => sig = Some(val.replace([' ', '\t', '\r', '\n'], "")),
             "l" => return None, // Never allow canonBodyLengthLimited signatures
+            "t" => {
+                if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                timestamp = Some(val.parse::<u64>().ok()?);
+            }
             "x" => {
                 if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
                     return None;
@@ -570,9 +664,37 @@ fn verify_single_dkim(
     if !from_domain.is_some_and(|from| domains_aligned(domain, from)) {
         return None;
     }
+    if let Some(raw_auid) = auid {
+        let cleaned = raw_auid.replace([' ', '\t'], "");
+        let (_, auid_dom_raw) = cleaned.rsplit_once('@')?;
+        let auid_dom = auid_dom_raw.trim_end_matches('.').to_ascii_lowercase();
+        let d_norm = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+        if auid_dom.is_empty()
+            || !auid_dom.contains('.')
+            || auid_dom.starts_with('.')
+            || auid_dom.contains("..")
+            || !auid_dom
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+        {
+            return None;
+        }
+        let auid_aligned = auid_dom == d_norm
+            || (auid_dom.len() > d_norm.len()
+                && auid_dom.ends_with(&d_norm)
+                && auid_dom.as_bytes()[auid_dom.len() - d_norm.len() - 1] == b'.');
+        if !auid_aligned {
+            return None;
+        }
+    }
     let selector = selector.filter(|s| !s.is_empty())?;
     if exp.is_some_and(|x| x <= now_secs) {
         return None;
+    }
+    if let (Some(ts), Some(x)) = (timestamp, exp) {
+        if x <= ts {
+            return None;
+        }
     }
     let covered: Vec<String> = signed_headers?
         .split(':')
@@ -845,8 +967,7 @@ enum DnsPreflight {
     LoopbackTest,
     Pinned {
         host: String,
-        port: u16,
-        ip: IpAddr,
+        addrs: Vec<SocketAddr>,
         is_domain: bool,
     },
 }
@@ -878,8 +999,7 @@ where
             }
             Ok(DnsPreflight::Pinned {
                 host: v4.to_string(),
-                port,
-                ip,
+                addrs: vec![SocketAddr::new(ip, port)],
                 is_domain: false,
             })
         }
@@ -890,8 +1010,7 @@ where
             }
             Ok(DnsPreflight::Pinned {
                 host: v6.to_string(),
-                port,
-                ip,
+                addrs: vec![SocketAddr::new(ip, port)],
                 is_domain: false,
             })
         }
@@ -900,6 +1019,7 @@ where
             if answers.is_empty() || answers.len() > MAX_DNS_ANSWERS {
                 return Err(());
             }
+            let mut addrs = Vec::with_capacity(answers.len());
             for addr in &answers {
                 if let SocketAddr::V6(v6) = addr {
                     if v6.scope_id() != 0 {
@@ -909,11 +1029,11 @@ where
                 if !list::public_ip(addr.ip()) {
                     return Err(());
                 }
+                addrs.push(SocketAddr::new(addr.ip(), port));
             }
             Ok(DnsPreflight::Pinned {
                 host: domain.to_string(),
-                port,
-                ip: answers[0].ip(),
+                addrs,
                 is_domain: true,
             })
         }
@@ -933,18 +1053,7 @@ fn verify_signature_loopback(
     bh_hex: &str,
     header_hash_hex: &str,
 ) -> bool {
-    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    else {
-        return false;
-    };
-    let Ok(client) = reqwest::Client::builder()
-        .redirect(Policy::none())
-        .timeout(Duration::from_secs(5))
-        .no_proxy()
-        .build()
-    else {
+    let Some(client) = loopback_verify_client().cloned() else {
         return false;
     };
     let payload = serde_json::to_vec(&json!({
@@ -958,9 +1067,10 @@ fn verify_signature_loopback(
     let Ok(body) = payload else {
         return false;
     };
-    rt.block_on(async move {
+    let endpoint = endpoint.to_owned();
+    run_http_future(async move {
         let Ok(resp) = client
-            .post(endpoint)
+            .post(&endpoint)
             .header("content-type", "application/json")
             .body(body)
             .send()
@@ -979,6 +1089,7 @@ fn verify_signature_loopback(
             .and_then(|v| v.get("valid").and_then(Value::as_bool))
             == Some(true)
     })
+    .unwrap_or(false)
 }
 
 pub fn post_one_click(
@@ -1015,16 +1126,13 @@ pub fn post_one_click(
             "message": "The mailbox or message changed. Reopen it before trying again."
         });
     }
-    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    else {
+    if http_reactor_handle().is_none() {
         return json!({
             "status": "error",
             "issued": false,
             "message": "Could not initialize HTTP runtime."
         });
-    };
+    }
     let mut client_builder = reqwest::Client::builder()
         .redirect(Policy::none())
         .connect_timeout(Duration::from_secs(5))
@@ -1032,12 +1140,11 @@ pub fn post_one_click(
         .no_proxy();
     if let DnsPreflight::Pinned {
         host,
-        port,
-        ip,
+        addrs,
         is_domain: true,
     } = dns
     {
-        client_builder = client_builder.resolve(&host, SocketAddr::new(ip, port));
+        client_builder = client_builder.resolve_to_addrs(&host, &addrs);
     }
     let Ok(client) = client_builder.build() else {
         return json!({
@@ -1056,10 +1163,11 @@ pub fn post_one_click(
         });
     }
 
+    let url = url.to_owned();
     // One single POST, no redirects, no cookies, no credentials, zero retries.
-    rt.block_on(async move {
+    run_http_future(async move {
         match client
-            .post(url)
+            .post(&url)
             .header("content-type", "application/x-www-form-urlencoded")
             .header("accept", "*/*")
             .body(ONE_CLICK_BODY)
@@ -1106,6 +1214,13 @@ pub fn post_one_click(
                 "message": "The request may have reached the sender. No retry or fallback was made; removal is not confirmed."
             }),
         }
+    })
+    .unwrap_or_else(|| {
+        json!({
+            "status": "uncertain",
+            "issued": true,
+            "message": "The request may have reached the sender. No retry or fallback was made; removal is not confirmed."
+        })
     })
 }
 
@@ -1443,8 +1558,8 @@ impl Sha256 {
     fn new() -> Self {
         Self {
             h: [
-                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c,
-                0x1f83d9ab, 0x5be0cd19,
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
             ],
             buf: [0u8; 64],
             buf_len: 0,
@@ -2015,7 +2130,8 @@ mod tests {
                 let reference = sha256_digest(&canonicalize_body(body, mode).unwrap());
                 let streamed = canonicalize_body_sha256(body, mode).unwrap();
                 assert_eq!(
-                    streamed, reference,
+                    streamed,
+                    reference,
                     "digest mismatch for mode={mode}, len={}",
                     body.len()
                 );
@@ -2040,8 +2156,7 @@ mod tests {
         // RFC 6376 l= length-limited DKIM signatures remain strictly rejected by verify_one_click_bytes.
         let body = b"hello world\r\n";
         let d = canonicalize_body_sha256(&body[..5], "relaxed").unwrap();
-        const B64: &[u8; 64] =
-            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
         let mut bh_b64 = String::new();
         for chunk in d.chunks(3) {
             let b0 = chunk[0] as usize;
@@ -2076,6 +2191,252 @@ mod tests {
                 false
             ),
             None
+        );
+    }
+
+    fn encode_b64_for_test(bytes: &[u8]) -> String {
+        const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let b0 = chunk[0] as usize;
+            let b1 = chunk.get(1).copied().unwrap_or(0) as usize;
+            let b2 = chunk.get(2).copied().unwrap_or(0) as usize;
+            out.push(B64[b0 >> 2] as char);
+            out.push(B64[((b0 & 0x3) << 4) | (b1 >> 4)] as char);
+            out.push(if chunk.len() > 1 {
+                B64[((b1 & 0xf) << 2) | (b2 >> 6)] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                B64[b2 & 0x3f] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+
+    fn spawn_ok_json_server() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let reply_body = r#"{"valid":true}"#;
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    reply_body.len(),
+                    reply_body
+                );
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    #[test]
+    fn w17_nested_tokio_runtime_verify_and_post_do_not_panic() {
+        let base_url = spawn_ok_json_server();
+        let endpoint = format!("{base_url}/verify");
+        let unsub_url = format!("{base_url}/unsub");
+        let body = b"hello\r\n";
+        let bh = encode_b64_for_test(&canonicalize_body_sha256(body, "relaxed").unwrap());
+        let raw = format!(
+            "From: list@example.com\r\n\
+             List-Unsubscribe: <{unsub_url}>\r\n\
+             List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n\
+             DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed; d=example.com; s=sel1; \
+             h=from:list-unsubscribe:list-unsubscribe-post; bh={bh}; b=c2ln\r\n\r\nhello\r\n"
+        );
+
+        let outer_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        outer_rt.block_on(async {
+            let verified =
+                verify_one_click_bytes(raw.as_bytes(), 1_700_000_000, Some(&endpoint), true);
+            assert_eq!(
+                verified,
+                Some((unsub_url.clone(), "example.com".to_owned()))
+            );
+            let posted = post_one_click(&unsub_url, true, || true);
+            assert_eq!(posted["status"], "requested");
+            assert_eq!(posted["issued"], true);
+        });
+    }
+
+    #[test]
+    fn w17_long_body_line_accepted_and_long_header_line_rejected() {
+        let base_url = spawn_ok_json_server();
+        let endpoint = format!("{base_url}/verify");
+        let long_body = format!("<html>{}</html>\r\n", "a".repeat(MAX_LINE_BYTES + 4096));
+        let bh = encode_b64_for_test(
+            &canonicalize_body_sha256(long_body.as_bytes(), "relaxed").unwrap(),
+        );
+        let raw = format!(
+            "From: list@example.com\r\n\
+             List-Unsubscribe: <https://example.com/unsub>\r\n\
+             List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n\
+             DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed; d=example.com; s=sel1; \
+             h=from:list-unsubscribe:list-unsubscribe-post; bh={bh}; b=c2ln\r\n\r\n{long_body}"
+        );
+        assert_eq!(
+            verify_one_click_bytes(raw.as_bytes(), 1_700_000_000, Some(&endpoint), false),
+            Some((
+                "https://example.com/unsub".to_owned(),
+                "example.com".to_owned()
+            ))
+        );
+
+        // Header line exceeding MAX_LINE_BYTES must still be rejected.
+        let long_hdr_raw = format!(
+            "From: list@example.com\r\n\
+             X-Pad: {}\r\n\
+             List-Unsubscribe: <https://example.com/unsub>\r\n\
+             List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n\
+             DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed; d=example.com; s=sel1; \
+             h=from:list-unsubscribe:list-unsubscribe-post; bh={bh}; b=c2ln\r\n\r\n{long_body}",
+            "p".repeat(MAX_LINE_BYTES + 64)
+        );
+        assert_eq!(
+            verify_one_click_bytes(
+                long_hdr_raw.as_bytes(),
+                1_700_000_000,
+                Some(&endpoint),
+                false
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn w17_extract_from_domain_blocks_spoofing_trailing_and_group_syntax() {
+        for bad in [
+            b"From: ceo@bank.com <news@attacker.com>\r\n\r\n".as_slice(),
+            b"From: <news@attacker.com> trailing\r\n\r\n".as_slice(),
+            b"From: <news@attacker.com> \"trailing\"\r\n\r\n".as_slice(),
+            b"From: Group: news@example.com;\r\n\r\n".as_slice(),
+            b"From: a\\b <news@example.com>\r\n\r\n".as_slice(),
+            b"From: <news@example.com> (unclosed\r\n\r\n".as_slice(),
+        ] {
+            assert_eq!(
+                extract_from_domain(bad),
+                None,
+                "expected rejection for {:?}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+
+        assert_eq!(
+            extract_from_domain(b"From: \"Ren\xe9 <spoof@evil.com>\" <news@example.com>\r\n\r\n")
+                .as_deref(),
+            Some("example.com")
+        );
+        assert_eq!(
+            extract_from_domain(b"From: Alice (Ops @ HQ) <news@example.com>\r\n\r\n").as_deref(),
+            Some("example.com")
+        );
+        assert_eq!(
+            extract_from_domain(b"From: <news@example.com> (Team (HK))\r\n\r\n").as_deref(),
+            Some("example.com")
+        );
+    }
+
+    #[test]
+    fn w17_dkim_validates_optional_t_and_i_tags() {
+        let base_url = spawn_ok_json_server();
+        let endpoint = format!("{base_url}/verify");
+        let body = b"hello\r\n";
+        let bh = encode_b64_for_test(&canonicalize_body_sha256(body, "simple").unwrap());
+
+        let build_raw = |from: &str, dkim: &str| -> Vec<u8> {
+            format!(
+                "From: {from}\r\n\
+                 List-Unsubscribe: <https://example.com/unsub>\r\n\
+                 List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n\
+                 DKIM-Signature: {dkim}\r\n\r\nhello\r\n"
+            )
+            .into_bytes()
+        };
+
+        let base = format!(
+            "v=1; a=rsa-sha256; d=example.com; s=sel1; h=from:list-unsubscribe:list-unsubscribe-post; bh={bh}; b=c2ln"
+        );
+
+        for good_extra in [
+            "t=1699999000; x=1800000000",
+            "t=1699999000",
+            "i=user@example.com",
+            "i=@example.com",
+            "i=user@sub.example.com",
+            "i=user@ sub.example.com.",
+        ] {
+            let raw = build_raw("list@example.com", &format!("{base}; {good_extra}"));
+            assert_eq!(
+                verify_one_click_bytes(&raw, 1_700_000_000, Some(&endpoint), false),
+                Some((
+                    "https://example.com/unsub".to_owned(),
+                    "example.com".to_owned()
+                )),
+                "expected valid DKIM for {good_extra}"
+            );
+        }
+
+        for bad_extra in [
+            "t=1800000000; x=1750000000",
+            "t=1800000000; x=1800000000",
+            "t=abc",
+            "t=",
+            "i=user@other.org",
+            "i=user@evil-example.com",
+            "i=no-at-sign",
+            "i=user@",
+            "i=user@..example.com",
+        ] {
+            let raw = build_raw("list@example.com", &format!("{base}; {bad_extra}"));
+            assert_eq!(
+                verify_one_click_bytes(&raw, 1_700_000_000, Some(&endpoint), false),
+                None,
+                "expected DKIM rejection for {bad_extra}"
+            );
+        }
+
+        // RFC 6376 §6.1.1: i= must be same domain or subdomain of d=, never parent domain.
+        let parent_i_raw = build_raw(
+            "list@mail.example.com",
+            &format!(
+                "v=1; a=rsa-sha256; d=mail.example.com; i=user@example.com; s=sel1; \
+                 h=from:list-unsubscribe:list-unsubscribe-post; bh={bh}; b=c2ln"
+            ),
+        );
+        assert_eq!(
+            verify_one_click_bytes(&parent_i_raw, 1_700_000_000, Some(&endpoint), false),
+            None
+        );
+    }
+
+    #[test]
+    fn w17_dns_preflight_pins_all_verified_public_socket_addrs() {
+        let ipv4 = IpAddr::from([8, 8, 8, 8]);
+        let ipv6: IpAddr = "2606:4700:4700::1111".parse().unwrap();
+        let pinned = check_public_dns_with("https://example.net/unsub", false, |_, port| {
+            Ok(vec![
+                SocketAddr::new(ipv4, port),
+                SocketAddr::new(ipv6, port),
+            ])
+        })
+        .unwrap();
+        assert_eq!(
+            pinned,
+            DnsPreflight::Pinned {
+                host: "example.net".to_owned(),
+                addrs: vec![SocketAddr::new(ipv4, 443), SocketAddr::new(ipv6, 443)],
+                is_domain: true,
+            }
         );
     }
 }
