@@ -860,9 +860,21 @@ fn reply_main<E: PlatformEffects>(
             }
         }
         "mail:listFromCache" => {
-            let gen = core.begin_cancellable_query(QueryLane::List);
+            let is_non_preempting = payload.get("inboxAttachmentReview").is_some()
+                || payload.get("strictLocal").is_some()
+                || payload
+                    .get("revealId")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty());
+            let list_gen = if is_non_preempting {
+                None
+            } else {
+                Some(core.begin_cancellable_query(QueryLane::List))
+            };
             if payload["accountId"].as_str() == Some(LOCAL_ACCOUNT_ID) {
-                let res = if core.query_interrupts.is_stale(QueryLane::List, gen) {
+                let res = if list_gen
+                    .is_some_and(|gen| core.query_interrupts.is_stale(QueryLane::List, gen))
+                {
                     Ok(json!({
                         "emails": [],
                         "total": 0,
@@ -904,51 +916,61 @@ fn reply_main<E: PlatformEffects>(
             }
             let mut db_sync_snapshot: Option<Value> = None;
             let mut has_recent_incomplete = false;
-            let res = core.with_cancellable_mail_db(
-                QueryLane::List,
-                gen,
-                || {
-                    json!({
-                        "emails": [],
-                        "total": 0,
-                        "initialSyncDone": true,
-                        "hasMoreInCache": false,
-                        "interrupted": true,
-                    })
-                },
-                |cached| {
-                    let data = db::handle_list_from_cache_with_db(cached, payload)?;
-                    if !account_id.is_empty() && data.get("interrupted") != Some(&json!(true)) {
-                        if scope_changed && morrow_mail_engine::transport::is_online() {
-                            has_recent_incomplete = db::has_recent_incomplete_in_folder(
-                                &cached.conn,
-                                &account_id,
-                                &folder_id,
-                                BG_SCOPE_WARMUP_LOOKAHEAD,
-                            );
-                        }
-                        if let Some((acct_lbl, fld_lbl, synced_at)) =
-                            db::read_sync_scope_labels_and_synced_at(
-                                &cached.conn,
-                                &account_id,
-                                &folder_id,
-                            )
-                        {
-                            let now = i64::try_from(now_epoch_ms()).unwrap_or(i64::MAX);
-                            db_sync_snapshot = Some(json!({
-                                "accountId": account_id,
-                                "accountLabel": acct_lbl,
-                                "folderId": folder_id,
-                                "folderLabel": fld_lbl,
-                                "state": "done",
-                                "lastSuccessAt": synced_at,
-                                "updatedAt": synced_at.unwrap_or(now),
-                            }));
-                        }
+            let dirty_fts_ids = core.snapshot_fts_dirty_ids();
+            let run_list_query = |cached: &mut db::CachedDb| -> Result<Value, Value> {
+                let data = db::handle_list_from_cache_with_db_and_dirty(
+                    cached,
+                    payload,
+                    &dirty_fts_ids,
+                )?;
+                if !account_id.is_empty() && data.get("interrupted") != Some(&json!(true)) {
+                    if scope_changed && morrow_mail_engine::transport::is_online() {
+                        has_recent_incomplete = db::has_recent_incomplete_in_folder(
+                            &cached.conn,
+                            &account_id,
+                            &folder_id,
+                            BG_SCOPE_WARMUP_LOOKAHEAD,
+                        );
                     }
-                    Ok(data)
-                },
-            );
+                    if let Some((acct_lbl, fld_lbl, synced_at)) =
+                        db::read_sync_scope_labels_and_synced_at(
+                            &cached.conn,
+                            &account_id,
+                            &folder_id,
+                        )
+                    {
+                        let now = i64::try_from(now_epoch_ms()).unwrap_or(i64::MAX);
+                        db_sync_snapshot = Some(json!({
+                            "accountId": account_id,
+                            "accountLabel": acct_lbl,
+                            "folderId": folder_id,
+                            "folderLabel": fld_lbl,
+                            "state": "done",
+                            "lastSuccessAt": synced_at,
+                            "updatedAt": synced_at.unwrap_or(now),
+                        }));
+                    }
+                }
+                Ok(data)
+            };
+            let res = if let Some(gen) = list_gen {
+                core.with_cancellable_mail_db(
+                    QueryLane::List,
+                    gen,
+                    || {
+                        json!({
+                            "emails": [],
+                            "total": 0,
+                            "initialSyncDone": true,
+                            "hasMoreInCache": false,
+                            "interrupted": true,
+                        })
+                    },
+                    run_list_query,
+                )
+            } else {
+                core.with_mail_db(run_list_query)
+            };
             if scope_changed
                 && has_recent_incomplete
                 && morrow_mail_engine::transport::is_online()

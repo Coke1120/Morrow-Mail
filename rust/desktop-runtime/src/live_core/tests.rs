@@ -17772,3 +17772,474 @@ fn ics_preview_over_256_kib_reports_ics_limit_error() {
     assert_eq!(db_err["error"]["code"], "too-large", "{db_err}");
     assert_eq!(db_err["error"]["message"], expected_msg, "{db_err}");
 }
+
+#[test]
+fn literal_contains_folded_unicode_equivalence_cjk_nfd_greek() {
+    use super::db::literal_contains_folded;
+    use super::local_archive_read::fold_nfc_lower;
+
+    let cases: &[(&str, &str, bool)] = &[
+        ("Hello World", "world", true),
+        ("Hello World", "xyz", false),
+        ("月結單與發票通知", "發票", true),
+        ("月結單與發票通知", "收據", false),
+        ("Re: [GitHub] 12月 Invoice 發票", "12月 invoice", true),
+        ("Re: [GitHub] 12月 Invoice 發票", "github", true),
+        ("E\u{0301}COLE Supérieure", "école", true),
+        ("E\u{0301}COLE Supérieure", "ecole", false),
+        ("ΟΔΥΣΣΕΥΣ", "οδυσσευς", true),
+        ("ΟΔΥΣΣΕΥΣ", "οδυσσευσ", false),
+        ("İSTANBUL", "i\u{0307}stanbul", true),
+        ("", "a", false),
+        ("anything", "", true),
+    ];
+
+    for &(haystack, needle, expected) in cases {
+        let folded_needle = fold_nfc_lower(needle);
+        let fast = literal_contains_folded(haystack, &folded_needle);
+        let reference = fold_nfc_lower(haystack).contains(&folded_needle);
+        assert_eq!(
+            fast, reference,
+            "mismatch vs reference for haystack={haystack:?} needle={needle:?}"
+        );
+        assert_eq!(
+            fast, expected,
+            "unexpected result for haystack={haystack:?} needle={needle:?}"
+        );
+    }
+
+    // Exercise >64 KiB scratch buffer path + shrink_to cleanup.
+    let big_mixed = format!("{}中文Invoice發票", "A".repeat(70_000));
+    assert!(literal_contains_folded(&big_mixed, &fold_nfc_lower("中文invoice發票")));
+    assert!(!literal_contains_folded(&big_mixed, &fold_nfc_lower("missing")));
+}
+
+#[test]
+fn list_filter_attachment_json_key_no_false_positive_and_inline_cid_excluded() {
+    let dir = temp_profile();
+    {
+        let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        db.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT);
+             CREATE TABLE folders (account_id TEXT, path TEXT, name TEXT, well_known TEXT, PRIMARY KEY (account_id, path));
+             CREATE TABLE messages (
+                 id TEXT PRIMARY KEY,
+                 account_id TEXT NOT NULL,
+                 folder_path TEXT NOT NULL,
+                 uid INTEGER NOT NULL,
+                 uid_validity INTEGER NOT NULL DEFAULT 0,
+                 thread_id TEXT NOT NULL DEFAULT '',
+                 subject TEXT NOT NULL DEFAULT '',
+                 snippet TEXT NOT NULL DEFAULT '',
+                 from_addr TEXT NOT NULL DEFAULT '',
+                 date_iso TEXT NOT NULL DEFAULT '2026-12-20T00:00:00Z',
+                 list_sort_ts INTEGER NOT NULL,
+                 unread INTEGER NOT NULL DEFAULT 0,
+                 starred INTEGER NOT NULL DEFAULT 0,
+                 is_draft INTEGER NOT NULL DEFAULT 0,
+                 has_attachments INTEGER NOT NULL DEFAULT 0,
+                 attachments_json TEXT NOT NULL DEFAULT '[]'
+             );
+             INSERT INTO accounts (id, email) VALUES ('acct-att', 'me@example.invalid');
+             INSERT INTO folders (account_id, path, name, well_known) VALUES ('acct-att', 'INBOX', 'INBOX', 'inbox');",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO messages (id, account_id, folder_path, uid, subject, from_addr, list_sort_ts, has_attachments, attachments_json)
+             VALUES (?1, 'acct-att', 'INBOX', 1, 'Logo sig only', 'a@example.invalid', 1000, 1, ?2)",
+            rusqlite::params![
+                "m-inline-only",
+                r#"[{"id":"1","filename":"logo-pdf-signature.png","mimeType":"image/png","contentId":"<sig@cid>","disposition":"inline"}]"#
+            ],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO messages (id, account_id, folder_path, uid, subject, from_addr, list_sort_ts, has_attachments, attachments_json)
+             VALUES (?1, 'acct-att', 'INBOX', 2, 'Plain doc', 'b@example.invalid', 2000, 1, ?2)",
+            rusqlite::params![
+                "m-real-att",
+                r#"[{"id":"2","filename":"季度報表-Q4.pdf","mimeType":"application/pdf","disposition":"attachment"}]"#
+            ],
+        )
+        .unwrap();
+        db.pragma_update(None, "journal_mode", "DELETE").unwrap();
+    }
+
+    let core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+
+    // JSON key names ("filename", "inline", "mime") must NOT falsely match unrelated attachments.
+    for key_query in ["filename", "inline", "mimeType", "disposition"] {
+        let res = core.reply(
+            Window::Main,
+            &json!({
+                "channel": "mail:listFromCache",
+                "payload": {
+                    "accountId": "acct-att",
+                    "folderId": "INBOX",
+                    "listFilter": key_query,
+                    "limit": 50,
+                    "offset": 0
+                }
+            }),
+        );
+        assert_eq!(res["value"]["success"], true, "{res}");
+        assert_eq!(
+            res["value"]["data"]["total"], 0,
+            "JSON key query {key_query:?} must not false-match: {res}"
+        );
+    }
+
+    // "pdf" must match only real attachment m-real-att, excluding inline CID logo-pdf-signature.png.
+    for pass in 0..2 {
+        let res = core.reply(
+            Window::Main,
+            &json!({
+                "channel": "mail:listFromCache",
+                "payload": {
+                    "accountId": "acct-att",
+                    "folderId": "INBOX",
+                    "listFilter": "pdf",
+                    "limit": 50,
+                    "offset": 0
+                }
+            }),
+        );
+        assert_eq!(res["value"]["success"], true, "pass {pass}: {res}");
+        assert_eq!(res["value"]["data"]["total"], 1, "pass {pass}: {res}");
+        assert_eq!(
+            res["value"]["data"]["emails"][0]["id"], "m-real-att",
+            "pass {pass}: {res}"
+        );
+    }
+
+    // Unicode filename hit on hot AttachmentMetaCache.
+    let cjk = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:listFromCache",
+            "payload": {
+                "accountId": "acct-att",
+                "folderId": "INBOX",
+                "listFilter": "季度報表",
+                "limit": 50,
+                "offset": 0
+            }
+        }),
+    );
+    assert_eq!(cjk["value"]["data"]["total"], 1, "{cjk}");
+    assert_eq!(cjk["value"]["data"]["emails"][0]["id"], "m-real-att");
+}
+
+#[test]
+fn list_filter_sender_display_name_hit_and_reordered_no_false_positive() {
+    let dir = temp_profile();
+    {
+        let db = Connection::open(dir.path().to_owned().join(MAIL_DB)).unwrap();
+        db.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT);
+             CREATE TABLE folders (account_id TEXT, path TEXT, name TEXT, well_known TEXT, PRIMARY KEY (account_id, path));
+             CREATE TABLE messages (
+                 id TEXT PRIMARY KEY,
+                 account_id TEXT NOT NULL,
+                 folder_path TEXT NOT NULL,
+                 uid INTEGER NOT NULL,
+                 uid_validity INTEGER NOT NULL DEFAULT 0,
+                 thread_id TEXT NOT NULL DEFAULT '',
+                 subject TEXT NOT NULL DEFAULT '',
+                 snippet TEXT NOT NULL DEFAULT '',
+                 from_addr TEXT NOT NULL DEFAULT '',
+                 from_address TEXT,
+                 from_display_name TEXT,
+                 date_iso TEXT NOT NULL DEFAULT '2026-12-20T00:00:00Z',
+                 list_sort_ts INTEGER NOT NULL,
+                 unread INTEGER NOT NULL DEFAULT 0,
+                 starred INTEGER NOT NULL DEFAULT 0,
+                 is_draft INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE message_fts (
+                 term TEXT NOT NULL,
+                 message_id TEXT NOT NULL,
+                 field TEXT NOT NULL,
+                 PRIMARY KEY (term, message_id, field)
+             ) WITHOUT ROWID;
+             INSERT INTO accounts (id, email) VALUES ('acct-s', 'me@example.invalid');
+             INSERT INTO folders (account_id, path, name, well_known) VALUES ('acct-s', 'INBOX', 'INBOX', 'inbox');
+             INSERT INTO messages (id, account_id, folder_path, uid, subject, from_addr, from_address, from_display_name, list_sort_ts)
+             VALUES
+               ('m-disp', 'acct-s', 'INBOX', 1, 'Hello', 'alice@example.invalid', 'alice@example.invalid', 'Alice Display', 2000),
+               ('m-accent', 'acct-s', 'INBOX', 2, 'Bonjour', 'prof@example.invalid', 'prof@example.invalid', 'ÉCOLE Directrice', 1000);
+             INSERT INTO message_fts (term, message_id, field) VALUES
+               ('alice', 'm-disp', 'sender'),
+               ('display', 'm-disp', 'sender'),
+               ('ecole', 'm-accent', 'sender'),
+               ('directrice', 'm-accent', 'sender');",
+        )
+        .unwrap();
+        db.pragma_update(None, "journal_mode", "DELETE").unwrap();
+    }
+
+    let core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+
+    // Exact phrase in from_display_name hits.
+    let hit = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:listFromCache",
+            "payload": {
+                "accountId": "acct-s",
+                "folderId": "INBOX",
+                "listFilter": "Alice Display",
+                "limit": 50,
+                "offset": 0
+            }
+        }),
+    );
+    assert_eq!(hit["value"]["data"]["total"], 1, "{hit}");
+    assert_eq!(hit["value"]["data"]["emails"][0]["id"], "m-disp");
+
+    // Reordered multi-word query must NOT false-positive via FTS token intersection.
+    let reordered = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:listFromCache",
+            "payload": {
+                "accountId": "acct-s",
+                "folderId": "INBOX",
+                "listFilter": "Display Alice",
+                "limit": 50,
+                "offset": 0
+            }
+        }),
+    );
+    assert_eq!(reordered["value"]["data"]["total"], 0, "{reordered}");
+
+    // Unaccented "ecole" must NOT false-positive against accented "ÉCOLE Directrice".
+    let unaccented = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:listFromCache",
+            "payload": {
+                "accountId": "acct-s",
+                "folderId": "INBOX",
+                "listFilter": "ecole",
+                "limit": 50,
+                "offset": 0
+            }
+        }),
+    );
+    assert_eq!(unaccented["value"]["data"]["total"], 0, "{unaccented}");
+}
+
+#[test]
+fn list_filter_streaming_exact_total_and_reveal_id_window() {
+    let dir = temp_profile();
+    {
+        let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        db.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT);
+             CREATE TABLE folders (account_id TEXT, path TEXT, name TEXT, well_known TEXT, PRIMARY KEY (account_id, path));
+             CREATE TABLE messages (
+                 id TEXT PRIMARY KEY,
+                 account_id TEXT NOT NULL,
+                 folder_path TEXT NOT NULL,
+                 uid INTEGER NOT NULL,
+                 uid_validity INTEGER NOT NULL DEFAULT 0,
+                 thread_id TEXT NOT NULL DEFAULT '',
+                 subject TEXT NOT NULL DEFAULT '',
+                 snippet TEXT NOT NULL DEFAULT '',
+                 from_addr TEXT NOT NULL DEFAULT '',
+                 date_iso TEXT NOT NULL DEFAULT '2026-12-20T00:00:00Z',
+                 list_sort_ts INTEGER NOT NULL,
+                 unread INTEGER NOT NULL DEFAULT 0,
+                 starred INTEGER NOT NULL DEFAULT 0
+             );
+             INSERT INTO accounts (id, email) VALUES ('acct-st', 'me@example.invalid');
+             INSERT INTO folders (account_id, path, name, well_known) VALUES ('acct-st', 'INBOX', 'INBOX', 'inbox');",
+        )
+        .unwrap();
+        for i in 0..25_i64 {
+            db.execute(
+                "INSERT INTO messages (id, account_id, folder_path, uid, subject, from_addr, list_sort_ts)
+                 VALUES (?1, 'acct-st', 'INBOX', ?2, ?3, 'sender@example.invalid', ?4)",
+                rusqlite::params![
+                    format!("m-{i:02}"),
+                    i + 1,
+                    format!("Invoice batch #{i:02}"),
+                    10_000 - i
+                ],
+            )
+            .unwrap();
+        }
+        db.pragma_update(None, "journal_mode", "DELETE").unwrap();
+    }
+
+    let core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+
+    // 1. Streaming count without revealId: exact total = 25, offset = 10, limit = 5 -> m-10..m-14.
+    let page = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:listFromCache",
+            "payload": {
+                "accountId": "acct-st",
+                "folderId": "INBOX",
+                "listFilter": "invoice",
+                "limit": 5,
+                "offset": 10
+            }
+        }),
+    );
+    assert_eq!(page["value"]["data"]["total"], 25, "{page}");
+    assert_eq!(page["value"]["data"]["hasMoreInCache"], true, "{page}");
+    let ids: Vec<&str> = page["value"]["data"]["emails"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec!["m-10", "m-11", "m-12", "m-13", "m-14"]);
+
+    // 2. Streaming rolling window with revealId = m-17 -> lands on offset 15 (m-15..m-19), exact total = 25.
+    let revealed = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:listFromCache",
+            "payload": {
+                "accountId": "acct-st",
+                "folderId": "INBOX",
+                "listFilter": "invoice",
+                "limit": 5,
+                "offset": 0,
+                "revealId": "m-17"
+            }
+        }),
+    );
+    assert_eq!(revealed["value"]["data"]["total"], 25, "{revealed}");
+    assert_eq!(revealed["value"]["data"]["offset"], 15, "{revealed}");
+    let rev_ids: Vec<&str> = revealed["value"]["data"]["emails"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(rev_ids, vec!["m-15", "m-16", "m-17", "m-18", "m-19"]);
+
+    // 3. Missing revealId falls back to requested offset with exact total = 25.
+    let missing = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:listFromCache",
+            "payload": {
+                "accountId": "acct-st",
+                "folderId": "INBOX",
+                "listFilter": "invoice",
+                "limit": 5,
+                "offset": 5,
+                "revealId": "m-does-not-exist"
+            }
+        }),
+    );
+    assert_eq!(missing["value"]["data"]["total"], 25, "{missing}");
+    assert_eq!(missing["value"]["data"]["offset"], 5, "{missing}");
+    let miss_ids: Vec<&str> = missing["value"]["data"]["emails"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(miss_ids, vec!["m-05", "m-06", "m-07", "m-08", "m-09"]);
+}
+
+#[test]
+fn list_from_cache_non_preempting_requests_do_not_cancel_query_lane_list() {
+    use super::QueryLane;
+    let dir = temp_profile();
+    {
+        let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        db.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT);
+             CREATE TABLE folders (account_id TEXT, path TEXT, name TEXT, well_known TEXT, PRIMARY KEY (account_id, path));
+             CREATE TABLE messages (
+                 id TEXT PRIMARY KEY,
+                 account_id TEXT NOT NULL,
+                 folder_path TEXT NOT NULL,
+                 uid INTEGER NOT NULL,
+                 uid_validity INTEGER NOT NULL DEFAULT 0,
+                 thread_id TEXT NOT NULL DEFAULT '',
+                 subject TEXT NOT NULL DEFAULT '',
+                 snippet TEXT NOT NULL DEFAULT '',
+                 from_addr TEXT NOT NULL DEFAULT '',
+                 date_iso TEXT NOT NULL DEFAULT '2026-12-20T00:00:00Z',
+                 list_sort_ts INTEGER NOT NULL,
+                 unread INTEGER NOT NULL DEFAULT 0,
+                 starred INTEGER NOT NULL DEFAULT 0
+             );
+             INSERT INTO accounts (id, email) VALUES ('acct-lane', 'me@example.invalid');
+             INSERT INTO folders (account_id, path, name, well_known) VALUES ('acct-lane', 'INBOX', 'INBOX', 'inbox');
+             INSERT INTO messages (id, account_id, folder_path, uid, subject, from_addr, list_sort_ts)
+             VALUES ('m-1', 'acct-lane', 'INBOX', 1, 'Hi', 'a@example.invalid', 1000);",
+        )
+        .unwrap();
+        db.pragma_update(None, "journal_mode", "DELETE").unwrap();
+    }
+
+    let core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+    let list_gen = core.begin_cancellable_query(QueryLane::List);
+    assert!(!core.query_interrupts.is_stale(QueryLane::List, list_gen));
+
+    // revealId request must NOT preempt QueryLane::List.
+    let rev = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:listFromCache",
+            "payload": {
+                "accountId": "acct-lane",
+                "folderId": "INBOX",
+                "limit": 50,
+                "offset": 0,
+                "revealId": "m-1"
+            }
+        }),
+    );
+    assert_eq!(rev["value"]["success"], true, "{rev}");
+    assert!(
+        !core.query_interrupts.is_stale(QueryLane::List, list_gen),
+        "revealId must not cancel active QueryLane::List"
+    );
+
+    // strictLocal / inboxAttachmentReview request must NOT preempt QueryLane::List.
+    let _strict = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:listFromCache",
+            "payload": {
+                "strictLocal": true,
+                "inboxAttachmentReview": {}
+            }
+        }),
+    );
+    assert!(
+        !core.query_interrupts.is_stale(QueryLane::List, list_gen),
+        "strictLocal / inboxAttachmentReview must not cancel active QueryLane::List"
+    );
+
+    // Regular list browse/filter request DOES preempt QueryLane::List.
+    let reg = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:listFromCache",
+            "payload": {
+                "accountId": "acct-lane",
+                "folderId": "INBOX",
+                "listFilter": "hi",
+                "limit": 50,
+                "offset": 0
+            }
+        }),
+    );
+    assert_eq!(reg["value"]["success"], true, "{reg}");
+    assert!(
+        core.query_interrupts.is_stale(QueryLane::List, list_gen),
+        "regular listFromCache should still preempt older QueryLane::List"
+    );
+}

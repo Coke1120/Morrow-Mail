@@ -1,9 +1,15 @@
 use std::{
+    borrow::Cow,
+    cell::RefCell,
     collections::{HashMap, HashSet},
     fmt::Write as _,
     fs, io,
+    panic::AssertUnwindSafe,
     path::Path,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant, UNIX_EPOCH},
 };
 
@@ -20,9 +26,13 @@ use rusqlite::{
     functions::FunctionFlags, params, params_from_iter, Connection, OpenFlags, OptionalExtension,
     Row,
 };
-use serde::Deserialize;
+use serde::{
+    de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor},
+    Deserialize,
+};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use unicode_normalization::{is_nfc_quick, IsNormalized, UnicodeNormalization};
 
 use crate::zip_directory;
 
@@ -40,6 +50,18 @@ pub(crate) const FAST_READONLY_CACHE_SIZE_KIB: i64 = -16_384;
 pub(crate) const SLOW_READONLY_CACHE_SIZE_KIB: i64 = -8_192;
 const STATEMENT_CACHE_CAPACITY: usize = 64;
 const LIST_COUNT_CACHE_CAPACITY: usize = 16;
+const ATTACHMENT_META_CACHE_MAX_ENTRIES: usize = 65_536;
+const ATTACHMENT_META_MAX_NAMES_PER_MSG: usize = 64;
+const ATTACHMENT_META_MAX_NAME_BYTES: usize = 1_024;
+const FOLD_SCRATCH_MAX_CAP: usize = 65_536;
+const FOLD_SCRATCH_SHRINK_CAP: usize = 4_096;
+const SENDER_FTS_PROBE_LIMIT: i64 = 16_384;
+const ATT_KIND_ALL: u8 = 1 << 0;
+const ATT_KIND_PDF: u8 = 1 << 1;
+const ATT_KIND_SPREADSHEETS: u8 = 1 << 2;
+const ATT_KIND_IMAGES: u8 = 1 << 3;
+const ATT_KIND_ZIP: u8 = 1 << 4;
+const ATT_KIND_DOCUMENTS: u8 = 1 << 5;
 pub(crate) const QUERY_INTERRUPTED_CODE: &str = "__query_interrupted__";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -272,6 +294,37 @@ struct CachedCount {
     valid_until_iso: Option<String>,
 }
 
+struct AttachmentMetaEntry {
+    folded_names: Box<[Box<str>]>,
+    kind_mask: u8,
+    not_only_inline: bool,
+    volatile: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct AttachmentMetaCache {
+    entries: HashMap<Box<str>, AttachmentMetaEntry>,
+}
+
+impl AttachmentMetaCache {
+    fn get(&self, id: &str) -> Option<&AttachmentMetaEntry> {
+        self.entries.get(id)
+    }
+
+    fn insert(&mut self, id: &str, entry: AttachmentMetaEntry) {
+        if !self.entries.contains_key(id)
+            && self.entries.len() >= ATTACHMENT_META_CACHE_MAX_ENTRIES
+        {
+            self.entries.clear();
+        }
+        self.entries.insert(id.into(), entry);
+    }
+
+    fn invalidate_volatile(&mut self) {
+        self.entries.retain(|_, entry| !entry.volatile);
+    }
+}
+
 pub(crate) struct CachedDb {
     pub(crate) conn: Connection,
     fingerprint: FileFingerprint,
@@ -279,6 +332,7 @@ pub(crate) struct CachedDb {
     schema_version: i64,
     opened_epoch: u64,
     count_cache: Vec<(ListCountScope, CachedCount)>,
+    attachment_meta_cache: Option<Arc<Mutex<AttachmentMetaCache>>>,
     pub(crate) summary_cols: SummaryColumns,
     pub(crate) db_identity: Option<DbIdentity>,
     pub(crate) has_fts: bool,
@@ -332,6 +386,11 @@ impl CachedDb {
             .map_err(|_| ())?;
         if dv != self.data_version {
             self.count_cache.clear();
+            if let Some(att_cache) = &self.attachment_meta_cache {
+                if let Ok(mut guard) = att_cache.lock() {
+                    guard.invalidate_volatile();
+                }
+            }
             self.fts_doc_complete = None;
             self.fts_cjk_substrings_ready = None;
             self.data_version = dv;
@@ -443,14 +502,22 @@ impl DbCache {
                 mode,
                 cache_size_kib,
             )?;
-            if register_functions {
-                register_sqlite_functions(&db).map_err(|_| {
+            let attachment_meta_cache = if register_functions {
+                let att_cache = if filename == MAIL_DB {
+                    Some(Arc::new(Mutex::new(AttachmentMetaCache::default())))
+                } else {
+                    None
+                };
+                register_sqlite_functions_with_cache(&db, att_cache.clone()).map_err(|_| {
                     (
                         error_envelope("mail_db", "Synthetic mailbox functions failed."),
                         false,
                     )
                 })?;
-            }
+                att_cache
+            } else {
+                None
+            };
             let dv = db
                 .pragma_query_value(None, "data_version", |row| row.get(0))
                 .unwrap_or(0);
@@ -476,6 +543,7 @@ impl DbCache {
                 schema_version: sv,
                 opened_epoch: current_epoch,
                 count_cache: Vec::new(),
+                attachment_meta_cache,
                 summary_cols,
                 db_identity,
                 has_fts,
@@ -1376,7 +1444,53 @@ pub(crate) fn has_column(db: &Connection, table: &str, column: &str) -> bool {
     .unwrap_or(false)
 }
 
-fn literal_contains_folded(haystack: &str, folded_needle: &str) -> bool {
+thread_local! {
+    static FOLD_NFC_SCRATCH: RefCell<String> = const { RefCell::new(String::new()) };
+    static FOLD_LOWER_SCRATCH: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+#[inline]
+fn trim_fold_scratch(buf: &mut String) {
+    if buf.capacity() > FOLD_SCRATCH_MAX_CAP {
+        buf.clear();
+        buf.shrink_to(FOLD_SCRATCH_SHRINK_CAP);
+    }
+}
+
+fn contains_folded_nfc(nfc_ref: &str, folded_needle: &str) -> bool {
+    let mut has_ascii_upper = false;
+    let mut has_non_ascii_case_change = false;
+    for ch in nfc_ref.chars() {
+        if ch.is_ascii() {
+            if ch.is_ascii_uppercase() {
+                has_ascii_upper = true;
+            }
+        } else {
+            let mut lower = ch.to_lowercase();
+            if lower.next() != Some(ch) || lower.next().is_some() {
+                has_non_ascii_case_change = true;
+                break;
+            }
+        }
+    }
+    if has_non_ascii_case_change {
+        return nfc_ref.to_lowercase().contains(folded_needle);
+    }
+    if !has_ascii_upper {
+        return nfc_ref.contains(folded_needle);
+    }
+    FOLD_LOWER_SCRATCH.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        buf.clear();
+        buf.push_str(nfc_ref);
+        buf.make_ascii_lowercase();
+        let hit = buf.contains(folded_needle);
+        trim_fold_scratch(&mut buf);
+        hit
+    })
+}
+
+pub(crate) fn literal_contains_folded(haystack: &str, folded_needle: &str) -> bool {
     if folded_needle.is_empty() {
         return true;
     }
@@ -1390,10 +1504,27 @@ fn literal_contains_folded(haystack: &str, folded_needle: &str) -> bool {
             .windows(needle_bytes.len())
             .any(|w| w.eq_ignore_ascii_case(needle_bytes));
     }
-    fold_nfc_lower(haystack).contains(folded_needle)
+    if is_nfc_quick(haystack.chars()) == IsNormalized::Yes {
+        return contains_folded_nfc(haystack, folded_needle);
+    }
+    FOLD_NFC_SCRATCH.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        buf.clear();
+        buf.extend(haystack.nfc());
+        let hit = contains_folded_nfc(&buf, folded_needle);
+        trim_fold_scratch(&mut buf);
+        hit
+    })
 }
 
 pub fn register_sqlite_functions(db: &Connection) -> rusqlite::Result<()> {
+    register_sqlite_functions_with_cache(db, None)
+}
+
+fn register_sqlite_functions_with_cache(
+    db: &Connection,
+    att_cache: Option<Arc<Mutex<AttachmentMetaCache>>>,
+) -> rusqlite::Result<()> {
     db.create_scalar_function(
         "morrow_to_me",
         2,
@@ -1635,13 +1766,17 @@ pub fn register_sqlite_functions(db: &Connection) -> rusqlite::Result<()> {
                 return Ok(0_i64);
             };
             let trimmed = raw.trim();
-            if trimmed.is_empty() || trimmed == "[]" || !literal_contains_folded(trimmed, needle) {
+            if trimmed.is_empty()
+                || trimmed == "[]"
+                || !raw_json_filename_value_may_match(trimmed, needle)
+            {
                 return Ok(0_i64);
             }
-            let Ok(Value::Array(items)) = serde_json::from_str::<Value>(trimmed) else {
+            let Ok(items) = serde_json::from_str::<Vec<BorrowedAttachmentEntry<'_>>>(trimmed)
+            else {
                 return Ok(0_i64);
             };
-            let matched = !matched_attachment_filenames(&items, &[needle], needle).is_empty();
+            let matched = borrowed_attachments_match_single(&items, needle);
             Ok(i64::from(matched))
         },
     )?;
@@ -1667,20 +1802,192 @@ pub fn register_sqlite_functions(db: &Connection) -> rusqlite::Result<()> {
             if terms.is_empty() && full_query.is_empty() {
                 return Ok(0_i64);
             }
-            let raw_hit = (!full_query.is_empty() && literal_contains_folded(trimmed, full_query))
-                || (!terms.is_empty() && terms.iter().all(|t| literal_contains_folded(trimmed, t)));
-            if !raw_hit {
+            if !raw_json_filename_value_may_match_terms(trimmed, &terms, full_query) {
                 return Ok(0_i64);
             }
-            let Ok(Value::Array(items)) = serde_json::from_str::<Value>(trimmed) else {
+            let Ok(items) = serde_json::from_str::<Vec<BorrowedAttachmentEntry<'_>>>(trimmed)
+            else {
                 return Ok(0_i64);
             };
-            let term_refs: Vec<&str> = terms.iter().map(String::as_str).collect();
-            let matched =
-                !matched_attachment_filenames_strict(&items, &term_refs, full_query).is_empty();
+            let matched = borrowed_attachments_match_terms(&items, &terms, full_query);
             Ok(i64::from(matched))
         },
     )?;
+    {
+        let cache_match = AssertUnwindSafe(att_cache.clone());
+        db.create_scalar_function(
+            "morrow_att_cache_match",
+            2,
+            FunctionFlags::SQLITE_UTF8,
+            move |ctx| {
+                let Some(needle) = ctx.get_raw(1).as_str_or_null()?.filter(|s| !s.is_empty())
+                else {
+                    return Ok(0_i64);
+                };
+                let Some(id) = ctx.get_raw(0).as_str_or_null()? else {
+                    return Ok(-1_i64);
+                };
+                let Some(cache) = cache_match.0.as_ref() else {
+                    return Ok(-1_i64);
+                };
+                let Ok(guard) = cache.lock() else {
+                    return Ok(-1_i64);
+                };
+                match guard.get(id) {
+                    Some(entry) => Ok(i64::from(
+                        entry.folded_names.iter().any(|n| n.contains(needle)),
+                    )),
+                    None => Ok(-1_i64),
+                }
+            },
+        )?;
+    }
+    {
+        let cache_pop = AssertUnwindSafe(att_cache.clone());
+        db.create_scalar_function(
+            "morrow_att_populate_and_match",
+            4,
+            FunctionFlags::SQLITE_UTF8,
+            move |ctx| {
+                let Some(needle) = ctx.get_raw(3).as_str_or_null()?.filter(|s| !s.is_empty())
+                else {
+                    return Ok(0_i64);
+                };
+                let id = ctx.get_raw(0).as_str_or_null()?;
+                let is_draft = ctx.get_raw(1).as_i64().unwrap_or(0) != 0;
+                let raw = ctx.get_raw(2).as_str_or_null()?;
+                if let (Some(id), Some(cache)) = (id, cache_pop.0.as_ref()) {
+                    let (entry, cacheable) = parse_attachment_meta(raw, is_draft);
+                    let matched = entry.folded_names.iter().any(|n| n.contains(needle));
+                    if cacheable {
+                        if let Ok(mut guard) = cache.lock() {
+                            guard.insert(id, entry);
+                        }
+                    }
+                    return Ok(i64::from(matched));
+                }
+                let Some(raw) = raw else {
+                    return Ok(0_i64);
+                };
+                let trimmed = raw.trim();
+                if trimmed.is_empty()
+                    || trimmed == "[]"
+                    || !raw_json_filename_value_may_match(trimmed, needle)
+                {
+                    return Ok(0_i64);
+                }
+                let Ok(items) = serde_json::from_str::<Vec<BorrowedAttachmentEntry<'_>>>(trimmed)
+                else {
+                    return Ok(0_i64);
+                };
+                Ok(i64::from(borrowed_attachments_match_single(&items, needle)))
+            },
+        )?;
+    }
+    {
+        let cache_inline = AssertUnwindSafe(att_cache.clone());
+        db.create_scalar_function(
+            "morrow_att_cache_not_only_inline",
+            1,
+            FunctionFlags::SQLITE_UTF8,
+            move |ctx| {
+                let Some(id) = ctx.get_raw(0).as_str_or_null()? else {
+                    return Ok(-1_i64);
+                };
+                let Some(cache) = cache_inline.0.as_ref() else {
+                    return Ok(-1_i64);
+                };
+                let Ok(guard) = cache.lock() else {
+                    return Ok(-1_i64);
+                };
+                match guard.get(id) {
+                    Some(entry) => Ok(i64::from(entry.not_only_inline)),
+                    None => Ok(-1_i64),
+                }
+            },
+        )?;
+    }
+    {
+        let cache_pop_inline = AssertUnwindSafe(att_cache.clone());
+        db.create_scalar_function(
+            "morrow_att_populate_not_only_inline",
+            3,
+            FunctionFlags::SQLITE_UTF8,
+            move |ctx| {
+                let id = ctx.get_raw(0).as_str_or_null()?;
+                let is_draft = ctx.get_raw(1).as_i64().unwrap_or(0) != 0;
+                let raw = ctx.get_raw(2).as_str_or_null()?;
+                let (entry, cacheable) = parse_attachment_meta(raw, is_draft);
+                let result = entry.not_only_inline;
+                if cacheable {
+                    if let (Some(id), Some(cache)) = (id, cache_pop_inline.0.as_ref()) {
+                        if let Ok(mut guard) = cache.lock() {
+                            guard.insert(id, entry);
+                        }
+                    }
+                }
+                Ok(i64::from(result))
+            },
+        )?;
+    }
+    {
+        let cache_kind = AssertUnwindSafe(att_cache.clone());
+        db.create_scalar_function(
+            "morrow_att_cache_has_kind",
+            2,
+            FunctionFlags::SQLITE_UTF8,
+            move |ctx| {
+                let Some(kind_str) = ctx.get_raw(1).as_str_or_null()? else {
+                    return Ok(0_i64);
+                };
+                let Ok(Some(kind)) = parse_attachment_kind(Some(kind_str)) else {
+                    return Ok(0_i64);
+                };
+                let Some(id) = ctx.get_raw(0).as_str_or_null()? else {
+                    return Ok(-1_i64);
+                };
+                let Some(cache) = cache_kind.0.as_ref() else {
+                    return Ok(-1_i64);
+                };
+                let Ok(guard) = cache.lock() else {
+                    return Ok(-1_i64);
+                };
+                match guard.get(id) {
+                    Some(entry) => Ok(i64::from((entry.kind_mask & kind.bit()) != 0)),
+                    None => Ok(-1_i64),
+                }
+            },
+        )?;
+    }
+    {
+        let cache_pop_kind = AssertUnwindSafe(att_cache);
+        db.create_scalar_function(
+            "morrow_att_populate_has_kind",
+            4,
+            FunctionFlags::SQLITE_UTF8,
+            move |ctx| {
+                let Some(kind_str) = ctx.get_raw(3).as_str_or_null()? else {
+                    return Ok(0_i64);
+                };
+                let Ok(Some(kind)) = parse_attachment_kind(Some(kind_str)) else {
+                    return Ok(0_i64);
+                };
+                let id = ctx.get_raw(0).as_str_or_null()?;
+                let is_draft = ctx.get_raw(1).as_i64().unwrap_or(0) != 0;
+                let raw = ctx.get_raw(2).as_str_or_null()?;
+                let (entry, cacheable) = parse_attachment_meta(raw, is_draft);
+                let result = (entry.kind_mask & kind.bit()) != 0;
+                if cacheable {
+                    if let (Some(id), Some(cache)) = (id, cache_pop_kind.0.as_ref()) {
+                        if let Ok(mut guard) = cache.lock() {
+                            guard.insert(id, entry);
+                        }
+                    }
+                }
+                Ok(i64::from(result))
+            },
+        )?;
+    }
     Ok(())
 }
 
@@ -1705,6 +2012,539 @@ impl AttachmentKindFilter {
             Self::Documents => "documents",
         }
     }
+
+    fn bit(self) -> u8 {
+        match self {
+            Self::All => ATT_KIND_ALL,
+            Self::Pdf => ATT_KIND_PDF,
+            Self::Spreadsheets => ATT_KIND_SPREADSHEETS,
+            Self::Images => ATT_KIND_IMAGES,
+            Self::Zip => ATT_KIND_ZIP,
+            Self::Documents => ATT_KIND_DOCUMENTS,
+        }
+    }
+}
+
+fn scan_json_string_end(bytes: &[u8], quote_pos: usize) -> Option<(usize, bool)> {
+    let mut i = quote_pos + 1;
+    let mut has_escape = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                has_escape = true;
+                i += 2;
+            }
+            b'"' => return Some((i, has_escape)),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn for_each_raw_json_filename_value(raw: &str, mut pred: impl FnMut(&str) -> bool) -> bool {
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'"' {
+            i += 1;
+            continue;
+        }
+        let Some((key_end, key_escaped)) = scan_json_string_end(bytes, i) else {
+            break;
+        };
+        let is_name_key = if !key_escaped {
+            let key_slice = &bytes[i + 1..key_end];
+            key_slice == b"filename" || key_slice == b"name"
+        } else if key_end - i <= 64 {
+            serde_json::from_str::<String>(&raw[i..=key_end])
+                .is_ok_and(|k| k == "filename" || k == "name")
+        } else {
+            false
+        };
+        i = key_end + 1;
+        if !is_name_key {
+            continue;
+        }
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b':' {
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'"' {
+            continue;
+        }
+        let Some((val_end, val_escaped)) = scan_json_string_end(bytes, i) else {
+            break;
+        };
+        let matched = if !val_escaped {
+            pred(&raw[i + 1..val_end])
+        } else if let Ok(decoded) = serde_json::from_str::<String>(&raw[i..=val_end]) {
+            pred(&decoded)
+        } else {
+            false
+        };
+        if matched {
+            return true;
+        }
+        i = val_end + 1;
+    }
+    false
+}
+
+fn raw_json_filename_value_may_match(raw: &str, folded_needle: &str) -> bool {
+    for_each_raw_json_filename_value(raw, |val| literal_contains_folded(val, folded_needle))
+}
+
+fn raw_json_filename_value_may_match_terms(
+    raw: &str,
+    terms: &[String],
+    full_query: &str,
+) -> bool {
+    for_each_raw_json_filename_value(raw, |val| {
+        (!full_query.is_empty() && literal_contains_folded(val, full_query))
+            || (!terms.is_empty()
+                && terms
+                    .iter()
+                    .all(|t| !t.is_empty() && literal_contains_folded(val, t)))
+    })
+}
+
+fn de_opt_cow_str<'de, D>(deserializer: D) -> Result<Option<Cow<'de, str>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct OptCowStrVisitor;
+    impl<'de> Visitor<'de> for OptCowStrVisitor {
+        type Value = Option<Cow<'de, str>>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("any JSON value")
+        }
+        fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E> {
+            Ok(Some(Cow::Borrowed(v)))
+        }
+        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(Some(Cow::Owned(v.to_owned())))
+        }
+        fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+            Ok(Some(Cow::Owned(v)))
+        }
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+    }
+    deserializer.deserialize_any(OptCowStrVisitor)
+}
+
+fn de_opt_bool<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct OptBoolVisitor;
+    impl<'de> Visitor<'de> for OptBoolVisitor {
+        type Value = Option<bool>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("any JSON value")
+        }
+        fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+    }
+    deserializer.deserialize_any(OptBoolVisitor)
+}
+
+#[derive(Deserialize)]
+struct BorrowedAttachment<'a> {
+    #[serde(default, borrow, deserialize_with = "de_opt_cow_str")]
+    filename: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "de_opt_cow_str")]
+    name: Option<Cow<'a, str>>,
+    #[serde(default, borrow, rename = "mimeType", deserialize_with = "de_opt_cow_str")]
+    mime_type_camel: Option<Cow<'a, str>>,
+    #[serde(default, borrow, rename = "contentType", deserialize_with = "de_opt_cow_str")]
+    content_type_camel: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "de_opt_cow_str")]
+    mime_type: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "de_opt_cow_str")]
+    content_type: Option<Cow<'a, str>>,
+    #[serde(default, borrow, rename = "contentId", deserialize_with = "de_opt_cow_str")]
+    content_id_camel: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "de_opt_cow_str")]
+    content_id: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "de_opt_cow_str")]
+    cid: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "de_opt_cow_str")]
+    disposition: Option<Cow<'a, str>>,
+    #[serde(
+        default,
+        borrow,
+        rename = "contentDisposition",
+        deserialize_with = "de_opt_cow_str"
+    )]
+    content_disposition_camel: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "de_opt_cow_str")]
+    content_disposition: Option<Cow<'a, str>>,
+    #[serde(default, deserialize_with = "de_opt_bool")]
+    inline: Option<bool>,
+    #[serde(default, rename = "isInline", deserialize_with = "de_opt_bool")]
+    is_inline_camel: Option<bool>,
+    #[serde(default, deserialize_with = "de_opt_bool")]
+    is_inline: Option<bool>,
+}
+
+enum BorrowedAttachmentEntry<'a> {
+    Object(BorrowedAttachment<'a>),
+    Ignored,
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for BorrowedAttachmentEntry<'a> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct EntryVisitor<'a>(std::marker::PhantomData<&'a ()>);
+        impl<'de: 'a, 'a> Visitor<'de> for EntryVisitor<'a> {
+            type Value = BorrowedAttachmentEntry<'a>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("an attachment object or ignored JSON value")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                BorrowedAttachment::deserialize(de::value::MapAccessDeserializer::new(map))
+                    .map(BorrowedAttachmentEntry::Object)
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(BorrowedAttachmentEntry::Ignored)
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(BorrowedAttachmentEntry::Ignored)
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(BorrowedAttachmentEntry::Ignored)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(BorrowedAttachmentEntry::Ignored)
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(BorrowedAttachmentEntry::Ignored)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(BorrowedAttachmentEntry::Ignored)
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(BorrowedAttachmentEntry::Ignored)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(BorrowedAttachmentEntry::Ignored)
+            }
+        }
+        deserializer.deserialize_any(EntryVisitor(std::marker::PhantomData))
+    }
+}
+
+impl<'a> BorrowedAttachment<'a> {
+    fn filename(&self) -> Option<&str> {
+        self.filename
+            .as_deref()
+            .or(self.name.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    fn mime(&self) -> String {
+        self.mime_type_camel
+            .as_deref()
+            .or(self.content_type_camel.as_deref())
+            .or(self.mime_type.as_deref())
+            .or(self.content_type.as_deref())
+            .map(|s| s.split(';').next().unwrap_or(s).trim().to_ascii_lowercase())
+            .unwrap_or_default()
+    }
+
+    fn is_inline_cid_or_signature_image(&self) -> bool {
+        let has_content_id = self
+            .content_id_camel
+            .as_deref()
+            .or(self.content_id.as_deref())
+            .or(self.cid.as_deref())
+            .is_some_and(|s| !s.trim().is_empty());
+        let disp_raw = self
+            .disposition
+            .as_deref()
+            .or(self.content_disposition_camel.as_deref())
+            .or(self.content_disposition.as_deref())
+            .map(|s| s.split(';').next().unwrap_or(s).trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let is_explicit_inline = disp_raw == "inline"
+            || self.inline == Some(true)
+            || self.is_inline_camel == Some(true)
+            || self.is_inline == Some(true);
+        let is_explicit_attachment = disp_raw == "attachment";
+        let is_image = is_image_attachment(self.filename(), &self.mime());
+        if has_content_id && (is_image || !is_explicit_attachment) {
+            return true;
+        }
+        is_explicit_inline && is_image
+    }
+
+    fn kind_mask(&self) -> u8 {
+        if self.is_inline_cid_or_signature_image() {
+            return 0;
+        }
+        let filename = self.filename();
+        let mime = self.mime();
+        let ext = filename.and_then(attachment_extension);
+        let ext_ref = ext.as_deref();
+        let mut mask = ATT_KIND_ALL;
+        if ext_ref == Some("pdf") || mime == "application/pdf" || mime == "application/x-pdf" {
+            mask |= ATT_KIND_PDF;
+        }
+        if matches!(
+            ext_ref,
+            Some("xls" | "xlsx" | "xlsm" | "xlsb" | "csv" | "tsv" | "ods" | "numbers")
+        ) || matches!(
+            mime.as_str(),
+            "text/csv"
+                | "text/tab-separated-values"
+                | "application/vnd.ms-excel"
+                | "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                | "application/vnd.ms-excel.sheet.macroenabled.12"
+                | "application/vnd.ms-excel.sheet.binary.macroenabled.12"
+                | "application/vnd.oasis.opendocument.spreadsheet"
+                | "application/vnd.apple.numbers"
+        ) || mime.contains("spreadsheet")
+            || mime.contains("excel")
+        {
+            mask |= ATT_KIND_SPREADSHEETS;
+        }
+        if is_image_attachment(filename, &mime) {
+            mask |= ATT_KIND_IMAGES;
+        }
+        if matches!(
+            ext_ref,
+            Some("zip" | "7z" | "rar" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "zst")
+        ) || matches!(
+            mime.as_str(),
+            "application/zip"
+                | "application/x-zip-compressed"
+                | "application/x-7z-compressed"
+                | "application/vnd.rar"
+                | "application/x-rar-compressed"
+                | "application/x-tar"
+                | "application/gzip"
+                | "application/x-gzip"
+                | "application/x-bzip2"
+                | "application/x-xz"
+                | "application/zstd"
+        ) {
+            mask |= ATT_KIND_ZIP;
+        }
+        if matches!(
+            ext_ref,
+            Some(
+                "doc"
+                    | "docx"
+                    | "docm"
+                    | "odt"
+                    | "rtf"
+                    | "txt"
+                    | "md"
+                    | "pages"
+                    | "ppt"
+                    | "pptx"
+                    | "odp"
+                    | "key"
+                    | "epub"
+            )
+        ) || matches!(
+            mime.as_str(),
+            "application/msword"
+                | "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                | "application/vnd.oasis.opendocument.text"
+                | "application/rtf"
+                | "text/rtf"
+                | "text/plain"
+                | "text/markdown"
+                | "application/vnd.ms-powerpoint"
+                | "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+                | "application/vnd.oasis.opendocument.presentation"
+                | "application/vnd.apple.pages"
+                | "application/vnd.apple.keynote"
+                | "application/epub+zip"
+        ) || mime.contains("wordprocessingml")
+            || mime.contains("presentationml")
+            || mime.contains("opendocument.text")
+            || mime.contains("opendocument.presentation")
+        {
+            mask |= ATT_KIND_DOCUMENTS;
+        }
+        mask
+    }
+}
+
+fn borrowed_attachments_match_single(
+    items: &[BorrowedAttachmentEntry<'_>],
+    folded_needle: &str,
+) -> bool {
+    items.iter().any(|entry| {
+        let BorrowedAttachmentEntry::Object(att) = entry else {
+            return false;
+        };
+        if att.is_inline_cid_or_signature_image() {
+            return false;
+        }
+        att.filename()
+            .is_some_and(|name| literal_contains_folded(name, folded_needle))
+    })
+}
+
+fn borrowed_attachments_match_terms(
+    items: &[BorrowedAttachmentEntry<'_>],
+    terms: &[String],
+    full_query_folded: &str,
+) -> bool {
+    items.iter().any(|entry| {
+        let BorrowedAttachmentEntry::Object(att) = entry else {
+            return false;
+        };
+        if att.is_inline_cid_or_signature_image() {
+            return false;
+        }
+        let Some(name) = att.filename() else {
+            return false;
+        };
+        (!full_query_folded.is_empty() && literal_contains_folded(name, full_query_folded))
+            || (!terms.is_empty()
+                && terms
+                    .iter()
+                    .all(|t| !t.is_empty() && literal_contains_folded(name, t)))
+    })
+}
+
+fn parse_attachment_meta(raw: Option<&str>, is_draft: bool) -> (AttachmentMetaEntry, bool) {
+    let Some(raw) = raw else {
+        return (
+            AttachmentMetaEntry {
+                folded_names: Box::new([]),
+                kind_mask: 0,
+                not_only_inline: true,
+                volatile: true,
+            },
+            true,
+        );
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "[]" {
+        return (
+            AttachmentMetaEntry {
+                folded_names: Box::new([]),
+                kind_mask: 0,
+                not_only_inline: true,
+                volatile: true,
+            },
+            true,
+        );
+    }
+    let Ok(items) = serde_json::from_str::<Vec<BorrowedAttachmentEntry<'_>>>(trimmed) else {
+        return (
+            AttachmentMetaEntry {
+                folded_names: Box::new([]),
+                kind_mask: 0,
+                not_only_inline: true,
+                volatile: true,
+            },
+            false,
+        );
+    };
+    let mut all_inline = !items.is_empty();
+    let mut kind_mask = 0_u8;
+    let mut names: Vec<Box<str>> = Vec::new();
+    let mut cacheable = true;
+    for entry in &items {
+        match entry {
+            BorrowedAttachmentEntry::Ignored => {
+                all_inline = false;
+            }
+            BorrowedAttachmentEntry::Object(att) => {
+                if att.is_inline_cid_or_signature_image() {
+                    continue;
+                }
+                all_inline = false;
+                kind_mask |= att.kind_mask();
+                if let Some(name) = att.filename() {
+                    let folded = fold_nfc_lower(name);
+                    if folded.len() > ATTACHMENT_META_MAX_NAME_BYTES
+                        || names.len() >= ATTACHMENT_META_MAX_NAMES_PER_MSG
+                    {
+                        cacheable = false;
+                    }
+                    names.push(folded.into_boxed_str());
+                }
+            }
+        }
+    }
+    (
+        AttachmentMetaEntry {
+            folded_names: names.into_boxed_slice(),
+            kind_mask,
+            not_only_inline: !all_inline,
+            volatile: is_draft,
+        },
+        cacheable,
+    )
 }
 
 pub(crate) fn parse_attachment_kind(
@@ -4278,6 +5118,7 @@ pub fn handle_list_from_cache(
         schema_version: 0,
         opened_epoch: 0,
         count_cache: Vec::new(),
+        attachment_meta_cache: None,
         summary_cols,
         db_identity: None,
         has_fts,
@@ -4330,6 +5171,168 @@ fn gmail_short_circuit_filter_sql(subquery_body: &str) -> String {
 pub(crate) fn handle_list_from_cache_with_db(
     cached: &mut CachedDb,
     payload: &Value,
+) -> Result<Value, Value> {
+    handle_list_from_cache_with_db_and_dirty(cached, payload, &[])
+}
+
+fn resolve_extra_sender_filter_ids(
+    cached: &CachedDb,
+    cols: &SummaryColumns,
+    raw_filter: &str,
+    folded_needle: &str,
+    dirty_fts_ids: &[String],
+) -> Result<Vec<String>, Value> {
+    if !cols.has_from_display_name && !cols.has_from_address {
+        return Ok(Vec::new());
+    }
+    let mut candidate_set: HashSet<String> = HashSet::new();
+    let mut candidate_ids: Vec<String> = Vec::new();
+    let mut push_candidate = |id: String| {
+        if candidate_set.insert(id.clone()) {
+            candidate_ids.push(id);
+        }
+    };
+
+    let mut probed_fts = false;
+    if cached.has_fts {
+        let tokens = inspect_terms(raw_filter).tokens;
+        if !tokens.is_empty() {
+            let mut best: Option<(i64, String, String)> = None;
+            let probe_sql = "SELECT COUNT(*) FROM (
+                SELECT 1 FROM main.message_fts
+                WHERE term >= ?1 AND term < ?2
+                LIMIT 16385
+            )";
+            for tok in tokens.iter().take(8) {
+                let hi = prefix_upper(tok);
+                let cnt: i64 = cached
+                    .conn
+                    .prepare_cached(probe_sql)
+                    .map_err(|err| map_db_err(err, "mail_db", "Sender FTS probe failed."))?
+                    .query_row(params![tok, hi], |row| row.get(0))
+                    .map_err(|err| map_db_err(err, "mail_db", "Sender FTS probe failed."))?;
+                if best.as_ref().is_none_or(|(min_c, _, _)| cnt < *min_c) {
+                    best = Some((cnt, tok.clone(), hi));
+                }
+                if cnt == 0 {
+                    break;
+                }
+            }
+            if let Some((min_count, best_tok, best_hi)) = best {
+                if min_count == 0 {
+                    probed_fts = true;
+                } else if min_count <= SENDER_FTS_PROBE_LIMIT {
+                    let mut stmt = cached
+                        .conn
+                        .prepare_cached(
+                            "SELECT DISTINCT message_id FROM main.message_fts
+                             WHERE field = 'sender' AND term >= ?1 AND term < ?2",
+                        )
+                        .map_err(|err| map_db_err(err, "mail_db", "Sender FTS lookup failed."))?;
+                    let mut rows = stmt
+                        .query(params![best_tok, best_hi])
+                        .map_err(|err| map_db_err(err, "mail_db", "Sender FTS lookup failed."))?;
+                    while let Some(row) = rows
+                        .next()
+                        .map_err(|err| map_db_err(err, "mail_db", "Sender FTS lookup failed."))?
+                    {
+                        let id: String = row.get(0).map_err(|err| {
+                            map_db_err(err, "mail_db", "Sender FTS lookup failed.")
+                        })?;
+                        push_candidate(id);
+                    }
+                    probed_fts = true;
+                }
+            }
+        }
+    }
+
+    if !probed_fts && cols.has_is_draft {
+        let mut stmt = cached
+            .conn
+            .prepare_cached("SELECT id FROM main.messages WHERE is_draft = 1")
+            .map_err(|err| map_db_err(err, "mail_db", "Draft sender scan failed."))?;
+        let mut rows = stmt
+            .query([])
+            .map_err(|err| map_db_err(err, "mail_db", "Draft sender scan failed."))?;
+        while let Some(row) = rows
+            .next()
+            .map_err(|err| map_db_err(err, "mail_db", "Draft sender scan failed."))?
+        {
+            let id: String = row
+                .get(0)
+                .map_err(|err| map_db_err(err, "mail_db", "Draft sender scan failed."))?;
+            push_candidate(id);
+        }
+    }
+
+    for id in dirty_fts_ids {
+        push_candidate(id.clone());
+    }
+
+    if candidate_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let from_address_expr = if cols.has_from_address {
+        "from_address"
+    } else {
+        "NULL"
+    };
+    let from_display_name_expr = if cols.has_from_display_name {
+        "from_display_name"
+    } else {
+        "NULL"
+    };
+    let mut extra_ids: Vec<String> = Vec::new();
+    for chunk in candidate_ids.chunks(500) {
+        let placeholders = (1..=chunk.len())
+            .map(|idx| format!("?{idx}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT id, COALESCE(from_addr, ''), {from_address_expr}, {from_display_name_expr}
+             FROM main.messages
+             WHERE id COLLATE BINARY IN ({placeholders})"
+        );
+        let mut stmt = cached
+            .conn
+            .prepare(&sql)
+            .map_err(|err| map_db_err(err, "mail_db", "Sender verification failed."))?;
+        let mut rows = stmt
+            .query(params_from_iter(chunk.iter()))
+            .map_err(|err| map_db_err(err, "mail_db", "Sender verification failed."))?;
+        while let Some(row) = rows
+            .next()
+            .map_err(|err| map_db_err(err, "mail_db", "Sender verification failed."))?
+        {
+            let id: String = row
+                .get(0)
+                .map_err(|err| map_db_err(err, "mail_db", "Sender verification failed."))?;
+            let from_addr: String = row
+                .get(1)
+                .map_err(|err| map_db_err(err, "mail_db", "Sender verification failed."))?;
+            let from_address: Option<String> = row
+                .get(2)
+                .map_err(|err| map_db_err(err, "mail_db", "Sender verification failed."))?;
+            let from_display_name: Option<String> = row
+                .get(3)
+                .map_err(|err| map_db_err(err, "mail_db", "Sender verification failed."))?;
+            let preview = sender_preview(from_addr.clone(), from_address, from_display_name);
+            if !literal_contains_folded(&from_addr, folded_needle)
+                && literal_contains_folded(&preview, folded_needle)
+            {
+                extra_ids.push(id);
+            }
+        }
+    }
+    Ok(extra_ids)
+}
+
+pub(crate) fn handle_list_from_cache_with_db_and_dirty(
+    cached: &mut CachedDb,
+    payload: &Value,
+    dirty_fts_ids: &[String],
 ) -> Result<Value, Value> {
     if payload.get("inboxAttachmentReview").is_some() || payload.get("strictLocal").is_some() {
         return handle_inbox_attachment_review(&cached.conn, payload);
@@ -4813,23 +5816,27 @@ pub(crate) fn handle_list_from_cache_with_db(
         };
     }
 
+    let is_draft_expr = if cols.has_is_draft { "is_draft" } else { "0" };
+
     if let Some(kind) = attachment_kind {
         if cols.has_attachments_json {
             let pk = push_param(&mut bindings, kind.as_key().to_owned().into());
+            let kind_case = format!(
+                "CASE morrow_att_cache_has_kind(id, {pk}) WHEN 1 THEN 1 WHEN 0 THEN 0 ELSE morrow_att_populate_has_kind(id, {is_draft_expr}, attachments_json, {pk}) END = 1"
+            );
             if cols.has_has_attachments {
                 if kind == AttachmentKindFilter::All {
+                    let inline_case = format!(
+                        "CASE morrow_att_cache_not_only_inline(id) WHEN 1 THEN 1 WHEN 0 THEN 0 ELSE morrow_att_populate_not_only_inline(id, {is_draft_expr}, attachments_json) END = 1"
+                    );
                     where_parts.push(format!(
-                        "has_attachments = 1 AND (morrow_not_only_inline_attachments(attachments_json) = 1 OR morrow_has_attachment_kind(attachments_json, {pk}) = 1)"
+                        "has_attachments = 1 AND ({inline_case} OR {kind_case})"
                     ));
                 } else {
-                    where_parts.push(format!(
-                        "has_attachments = 1 AND morrow_has_attachment_kind(attachments_json, {pk}) = 1"
-                    ));
+                    where_parts.push(format!("has_attachments = 1 AND {kind_case}"));
                 }
             } else {
-                where_parts.push(format!(
-                    "morrow_has_attachment_kind(attachments_json, {pk}) = 1"
-                ));
+                where_parts.push(kind_case);
             }
         } else {
             where_parts.push("0 = 1".to_owned());
@@ -4837,10 +5844,9 @@ pub(crate) fn handle_list_from_cache_with_db(
     } else if filter_attachments {
         if cols.has_has_attachments {
             if cols.has_attachments_json {
-                where_parts.push(
-                    "has_attachments = 1 AND morrow_not_only_inline_attachments(attachments_json) = 1"
-                        .to_owned(),
-                );
+                where_parts.push(format!(
+                    "has_attachments = 1 AND CASE morrow_att_cache_not_only_inline(id) WHEN 1 THEN 1 WHEN 0 THEN 0 ELSE morrow_att_populate_not_only_inline(id, {is_draft_expr}, attachments_json) END = 1"
+                ));
             } else {
                 where_parts.push("has_attachments = 1".to_owned());
             }
@@ -4956,19 +5962,20 @@ pub(crate) fn handle_list_from_cache_with_db(
 
     if let Some(raw_filter) = list_filter_raw.as_deref() {
         let folded = fold_nfc_lower(raw_filter);
+        let extra_sender_ids =
+            resolve_extra_sender_filter_ids(cached, &cols, raw_filter, &folded, dirty_fts_ids)?;
         let pn = push_param(&mut bindings, folded.into());
         let mut or_terms = vec![format!(
             "morrow_list_matches(subject, from_addr, snippet, {pn}) = 1"
         )];
         if cols.has_attachments_json {
+            let att_case = format!(
+                "CASE morrow_att_cache_match(id, {pn}) WHEN 1 THEN 1 WHEN 0 THEN 0 ELSE morrow_att_populate_and_match(id, {is_draft_expr}, attachments_json, {pn}) END = 1"
+            );
             if cols.has_has_attachments {
-                or_terms.push(format!(
-                    "(has_attachments = 1 AND morrow_attachment_name_matches(attachments_json, {pn}) = 1)"
-                ));
+                or_terms.push(format!("(has_attachments = 1 AND {att_case})"));
             } else {
-                or_terms.push(format!(
-                    "morrow_attachment_name_matches(attachments_json, {pn}) = 1"
-                ));
+                or_terms.push(att_case);
             }
         }
         if cols.has_to_json {
@@ -4980,32 +5987,15 @@ pub(crate) fn handle_list_from_cache_with_db(
                 ));
             }
         }
-        if cached.has_fts {
-            let tokens = inspect_terms(raw_filter).tokens;
-            if tokens.len() == 1 {
-                let lo = tokens[0].clone();
-                let hi = prefix_upper(&lo);
-                let plo = push_param(&mut bindings, lo.into());
-                let phi = push_param(&mut bindings, hi.into());
-                or_terms.push(format!(
-                    "id IN (SELECT message_id FROM main.message_fts WHERE field = 'sender' AND term >= {plo} AND term < {phi})"
-                ));
-            } else if !tokens.is_empty() {
-                let mut fts_sub = String::new();
-                for (idx, tok) in tokens.iter().take(8).enumerate() {
-                    let hi = prefix_upper(tok);
-                    let plo = push_param(&mut bindings, tok.clone().into());
-                    let phi = push_param(&mut bindings, hi.into());
-                    if idx > 0 {
-                        fts_sub.push_str(" INTERSECT ");
-                    }
-                    let _ = write!(
-                        fts_sub,
-                        "SELECT message_id FROM main.message_fts WHERE field = 'sender' AND term >= {plo} AND term < {phi}"
-                    );
-                }
-                or_terms.push(format!("id IN ({fts_sub})"));
+        if !extra_sender_ids.is_empty() {
+            let mut id_placeholders = Vec::with_capacity(extra_sender_ids.len());
+            for id in extra_sender_ids {
+                id_placeholders.push(push_param(&mut bindings, id.into()));
             }
+            or_terms.push(format!(
+                "id COLLATE BINARY IN ({})",
+                id_placeholders.join(", ")
+            ));
         }
         where_parts.push(format!("({})", or_terms.join(" OR ")));
     }
@@ -5064,42 +6054,93 @@ pub(crate) fn handle_list_from_cache_with_db(
 
     let (total, effective_offset, page_ids): (i64, usize, Vec<String>) =
         if reveal_id.is_some() || (has_expensive_filter && !can_reuse_total) {
-            // Single-pass Phase 1 positioning / total without double full-folder scan.
+            // Single-pass Phase 1 streaming count + O(limit) page slice / revealId rolling window.
             let full_id_sql = format!(
                 "SELECT id FROM main.messages WHERE {where_sql}
                  ORDER BY {order_col} {direction}, id COLLATE BINARY {direction}"
             );
-            let all_ids: Vec<String> = {
+            let mut total_len: usize = 0;
+            let mut eff_off = query.offset as usize;
+            let page_ids: Vec<String> = {
                 let mut stmt = cached
                     .conn
                     .prepare_cached(&full_id_sql)
                     .map_err(|err| map_db_err(err, "mail_db", "Message list query failed."))?;
-                let rows = stmt
-                    .query_map(params_from_iter(&bindings), |row| row.get::<_, String>(0))
-                    .map_err(|err| map_db_err(err, "mail_db", "Message list query failed."))?
-                    .collect::<rusqlite::Result<Vec<_>>>()
+                let mut rows = stmt
+                    .query(params_from_iter(&bindings))
                     .map_err(|err| map_db_err(err, "mail_db", "Message list query failed."))?;
-                rows
-            };
-            let total_len = all_ids.len() as i64;
-            if reveal_id.is_none() && snooze_probe_ok {
-                cached.insert_count(count_scope, total_len, next_snooze_until);
-            }
-            let eff_off = if let Some(target_id) = reveal_id.as_deref() {
-                if let Some(pos) = all_ids.iter().position(|id| id == target_id) {
-                    (pos / limit_usize) * limit_usize
+                let req_offset = query.offset as usize;
+                let cap = limit_usize.min(256);
+                if let Some(target_id) = reveal_id.as_deref() {
+                    let mut found_target = false;
+                    let mut fallback_page: Vec<String> = Vec::with_capacity(cap);
+                    let mut current_window: Vec<String> = Vec::with_capacity(cap);
+                    let mut locked_page: Vec<String> = Vec::new();
+                    while let Some(row) = rows
+                        .next()
+                        .map_err(|err| map_db_err(err, "mail_db", "Message list query failed."))?
+                    {
+                        let idx = total_len;
+                        total_len += 1;
+                        if found_target {
+                            if locked_page.len() < limit_usize && idx < eff_off + limit_usize {
+                                let id = row.get::<_, String>(0).map_err(|err| {
+                                    map_db_err(err, "mail_db", "Message list query failed.")
+                                })?;
+                                locked_page.push(id);
+                            }
+                            continue;
+                        }
+                        let id_str = row
+                            .get_ref(0)
+                            .map_err(|err| map_db_err(err, "mail_db", "Message list query failed."))?
+                            .as_str()
+                            .map_err(|err| {
+                                map_db_err(err.into(), "mail_db", "Message list query failed.")
+                            })?;
+                        if idx % limit_usize == 0 {
+                            current_window.clear();
+                        }
+                        let id_owned = id_str.to_owned();
+                        if idx >= req_offset && fallback_page.len() < limit_usize {
+                            fallback_page.push(id_owned.clone());
+                        }
+                        let is_match = id_owned == target_id;
+                        current_window.push(id_owned);
+                        if is_match {
+                            found_target = true;
+                            eff_off = (idx / limit_usize) * limit_usize;
+                            locked_page = std::mem::take(&mut current_window);
+                        }
+                    }
+                    if found_target {
+                        locked_page
+                    } else {
+                        fallback_page
+                    }
                 } else {
-                    query.offset as usize
+                    let mut slice: Vec<String> = Vec::with_capacity(cap);
+                    while let Some(row) = rows
+                        .next()
+                        .map_err(|err| map_db_err(err, "mail_db", "Message list query failed."))?
+                    {
+                        let idx = total_len;
+                        total_len += 1;
+                        if idx >= req_offset && slice.len() < limit_usize {
+                            let id = row.get::<_, String>(0).map_err(|err| {
+                                map_db_err(err, "mail_db", "Message list query failed.")
+                            })?;
+                            slice.push(id);
+                        }
+                    }
+                    slice
                 }
-            } else {
-                query.offset as usize
             };
-            let slice: Vec<String> = all_ids
-                .into_iter()
-                .skip(eff_off)
-                .take(limit_usize)
-                .collect();
-            (total_len, eff_off, slice)
+            let total_len_i64 = total_len as i64;
+            if reveal_id.is_none() && snooze_probe_ok {
+                cached.insert_count(count_scope, total_len_i64, next_snooze_until);
+            }
+            (total_len_i64, eff_off, page_ids)
         } else {
             let total = if let Some(known) = query
                 .known_total
@@ -8533,6 +9574,7 @@ mod inbox_attachment_review_tests {
             schema_version: 0,
             opened_epoch: 0,
             count_cache: Vec::new(),
+            attachment_meta_cache: None,
             summary_cols: SummaryColumns::default(),
             db_identity: None,
             has_fts: false,
@@ -8632,6 +9674,7 @@ mod inbox_attachment_review_tests {
             schema_version: 0,
             opened_epoch: 0,
             count_cache: Vec::new(),
+            attachment_meta_cache: None,
             summary_cols: SummaryColumns::default(),
             db_identity: None,
             has_fts: false,
@@ -8734,6 +9777,7 @@ mod inbox_attachment_review_tests {
             schema_version: 0,
             opened_epoch: 0,
             count_cache: Vec::new(),
+            attachment_meta_cache: None,
             summary_cols: SummaryColumns::default(),
             db_identity: None,
             has_fts: false,
@@ -8950,6 +9994,7 @@ mod inbox_attachment_review_tests {
             schema_version: 0,
             opened_epoch: 0,
             count_cache: Vec::new(),
+            attachment_meta_cache: None,
             summary_cols: SummaryColumns::default(),
             db_identity: None,
             has_fts: false,
@@ -9224,6 +10269,7 @@ mod inbox_attachment_review_tests {
             schema_version: 0,
             opened_epoch: 0,
             count_cache: Vec::new(),
+            attachment_meta_cache: None,
             summary_cols: SummaryColumns::default(),
             db_identity: None,
             has_fts: true,
@@ -9287,6 +10333,7 @@ mod inbox_attachment_review_tests {
             schema_version: 0,
             opened_epoch: 0,
             count_cache: Vec::new(),
+            attachment_meta_cache: None,
             summary_cols: SummaryColumns::default(),
             db_identity: None,
             has_fts: false,
@@ -9452,6 +10499,7 @@ mod exact_sender_tests {
             schema_version: 0,
             opened_epoch: 0,
             count_cache: Vec::new(),
+            attachment_meta_cache: None,
             summary_cols,
             db_identity: None,
             has_fts: with_fts,
