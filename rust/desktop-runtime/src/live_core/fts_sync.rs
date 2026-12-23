@@ -918,6 +918,14 @@ pub(crate) fn prune_missing_ids(conn: &mut Connection, ids: &[String]) -> rusqli
     Ok(pruned)
 }
 
+fn fts_doc_counts_equal(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT (SELECT COUNT(*) FROM main.messages) = (SELECT COUNT(*) FROM main.message_fts_doc)",
+        [],
+        |row| row.get(0),
+    )
+}
+
 pub(crate) fn catch_up_slice_on_conn(
     conn: &mut Connection,
     max_messages: usize,
@@ -957,7 +965,12 @@ pub(crate) fn catch_up_slice_on_conn(
     }
 
     let mut pruned = 0usize;
-    if !budget_hit && indexed < max_messages {
+    // When missing_ids is empty (indexed == 0), every messages.id exists in
+    // message_fts_doc (both PRIMARY KEY unique). Equal row counts then prove
+    // zero orphans without scanning message_fts_doc via LEFT JOIN.
+    let skip_orphan_scan =
+        missing_ids.is_empty() && fts_doc_counts_equal(conn).unwrap_or(false);
+    if !budget_hit && indexed < max_messages && !skip_orphan_scan {
         let orphan_limit = (max_messages - indexed).clamp(1, CATCH_UP_BATCH_LIMIT) as i64;
         let orphan_ids: Vec<String> = {
             let mut stmt = conn.prepare_cached(
@@ -992,13 +1005,24 @@ pub(crate) fn catch_up_slice_on_conn(
     }
 
     let remaining = if budget_hit || indexed >= max_messages || pruned >= max_messages {
-        conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM main.messages m LEFT JOIN main.message_fts_doc d ON d.message_id = m.id WHERE d.message_id IS NULL LIMIT 1)
-                 OR EXISTS (SELECT 1 FROM main.message_fts_doc d LEFT JOIN main.messages m ON m.id = d.message_id WHERE m.id IS NULL LIMIT 1)",
-            [],
-            |row| row.get::<_, bool>(0),
-        )
-        .unwrap_or(false)
+        match fts_doc_counts_equal(conn) {
+            Ok(false) => true,
+            Ok(true) => conn
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM main.messages m LEFT JOIN main.message_fts_doc d ON d.message_id = m.id WHERE d.message_id IS NULL LIMIT 1)",
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )
+                .unwrap_or(false),
+            Err(_) => conn
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM main.messages m LEFT JOIN main.message_fts_doc d ON d.message_id = m.id WHERE d.message_id IS NULL LIMIT 1)
+                         OR EXISTS (SELECT 1 FROM main.message_fts_doc d LEFT JOIN main.messages m ON m.id = d.message_id WHERE m.id IS NULL LIMIT 1)",
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )
+                .unwrap_or(false),
+        }
     } else {
         false
     };
@@ -1214,5 +1238,77 @@ mod tests {
         assert_eq!(mail_db_opens.load(Ordering::SeqCst), 0);
         assert_eq!(core.snapshot_fts_dirty_ids(), vec!["m-undo".to_owned()]);
         assert!(core.has_pending_fts_resync());
+    }
+
+    #[test]
+    fn w3_catch_up_slice_fast_count_check_handles_clean_and_swap_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let effects = CountingMailOpenEffects {
+            secrets: MemorySandboxSecrets::default(),
+            mail_db_opens: Arc::new(AtomicUsize::new(0)),
+        };
+        mail_schema::ensure_live_mail_db(&effects, dir.path()).unwrap();
+        let mut conn = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        conn.execute(
+            "INSERT INTO accounts (id, email, label, profile) VALUES ('acct-1', 'a@ex.test', 'A', 'custom')",
+            [],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO messages (id, account_id, folder_path, subject, from_addr, date_iso, list_sort_ts, text_body)
+             VALUES
+                ('m-1', 'acct-1', 'INBOX', 'Alpha', 'a@ex.test', '2026-12-23T00:00:00Z', 1000, 'alpha body'),
+                ('m-2', 'acct-1', 'INBOX', 'Beta', 'b@ex.test', '2026-12-23T00:01:00Z', 2000, 'beta body');",
+        )
+        .unwrap();
+
+        // Batch of 1 leaves 1 missing -> count mismatch quickly flags remaining = true.
+        let r1 = catch_up_slice_on_conn(&mut conn, 1, Duration::from_secs(5)).unwrap();
+        assert_eq!(r1.indexed, 1);
+        assert_eq!(r1.pruned, 0);
+        assert!(r1.remaining);
+
+        // Finish indexing the remaining message -> clean.
+        let r2 = catch_up_slice_on_conn(&mut conn, 10, Duration::from_secs(5)).unwrap();
+        assert_eq!(r2.indexed, 1);
+        assert_eq!(r2.pruned, 0);
+        assert!(!r2.remaining);
+
+        // Clean state: missing_ids is empty and row counts match -> skips orphan scan and stays clean.
+        let r_clean = catch_up_slice_on_conn(&mut conn, 10, Duration::from_secs(5)).unwrap();
+        assert_eq!(r_clean.indexed, 0);
+        assert_eq!(r_clean.pruned, 0);
+        assert!(!r_clean.remaining);
+
+        // Equal-count swap edge case: delete m-2 (creating 1 orphan) and insert m-3 (creating 1 missing).
+        conn.execute("DELETE FROM messages WHERE id = 'm-2'", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO messages (id, account_id, folder_path, subject, from_addr, date_iso, list_sort_ts, text_body)
+             VALUES ('m-3', 'acct-1', 'INBOX', 'Gamma', 'c@ex.test', '2026-12-23T00:02:00Z', 3000, 'gamma body')",
+            [],
+        )
+        .unwrap();
+        let r_swap = catch_up_slice_on_conn(&mut conn, 10, Duration::from_secs(5)).unwrap();
+        assert_eq!(r_swap.indexed, 1);
+        assert_eq!(r_swap.pruned, 1);
+        assert!(!r_swap.remaining);
+
+        let orphan_exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM message_fts_doc WHERE message_id = 'm-2')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let new_exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM message_fts_doc WHERE message_id = 'm-3')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!orphan_exists);
+        assert!(new_exists);
     }
 }
