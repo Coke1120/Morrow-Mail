@@ -13,21 +13,49 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use url::Url;
 
-fn shared_runtime() -> Result<&'static tokio::runtime::Runtime, ApiError> {
-    static RUNTIME: OnceLock<Result<tokio::runtime::Runtime, ()>> = OnceLock::new();
-    RUNTIME
+fn shared_runtime_handle() -> Result<&'static tokio::runtime::Handle, ApiError> {
+    static HANDLE: OnceLock<Result<tokio::runtime::Handle, ()>> = OnceLock::new();
+    HANDLE
         .get_or_init(|| {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|_| ())
+            let (tx, rx) = std::sync::mpsc::sync_channel::<Result<tokio::runtime::Handle, ()>>(1);
+            let spawn_res = std::thread::Builder::new()
+                .name("morrow-calendar-http-reactor".to_owned())
+                .spawn(move || {
+                    match tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    {
+                        Ok(rt) => {
+                            let handle = rt.handle().clone();
+                            let _ = tx.send(Ok(handle));
+                            rt.block_on(std::future::pending::<()>());
+                        }
+                        Err(_) => {
+                            let _ = tx.send(Err(()));
+                        }
+                    }
+                });
+            if spawn_res.is_err() {
+                return Err(());
+            }
+            rx.recv().unwrap_or(Err(()))
         })
         .as_ref()
         .map_err(|_| ApiError::new("provider", "Could not initialize async HTTP runtime."))
 }
 
-pub fn block_on<F: std::future::Future>(fut: F) -> Result<F::Output, ApiError> {
-    Ok(shared_runtime()?.block_on(fut))
+pub fn block_on<F>(fut: F) -> Result<F::Output, ApiError>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    let handle = shared_runtime_handle()?;
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    handle.spawn(async move {
+        let _ = tx.send(fut.await);
+    });
+    rx.recv()
+        .map_err(|_| ApiError::new("provider", "Async HTTP task terminated unexpectedly."))
 }
 
 pub const MICROSOFT_CLIENT_ID: &str =
@@ -1498,16 +1526,14 @@ pub fn exchange_refresh_token(
         }
     };
 
-    let (status, body_res) = block_on(async {
-        let resp = http
-            .post(token_url)
-            .header("accept", "application/json")
-            .form(&form)
-            .send()
-            .await
-            .map_err(|_| {
-                ApiError::new("provider", "Could not refresh OAuth access token.").retryable(true)
-            })?;
+    let req = http
+        .post(token_url)
+        .header("accept", "application/json")
+        .form(&form);
+    let (status, body_res) = block_on(async move {
+        let resp = req.send().await.map_err(|_| {
+            ApiError::new("provider", "Could not refresh OAuth access token.").retryable(true)
+        })?;
         let status = resp.status().as_u16();
         let body_res = read_bounded_response(resp, MAX_OAUTH_HTTP_BODY_BYTES).await;
         Ok::<_, ApiError>((status, body_res))
@@ -1933,11 +1959,12 @@ pub fn connect_calendar_pkce(
         form.push(("scope", scope.to_owned()));
     }
 
-    let (token_status, token_body_res) = block_on(async {
-        let resp = http
-            .post(token_url)
-            .header("accept", "application/json")
-            .form(&form)
+    let req = http
+        .post(token_url)
+        .header("accept", "application/json")
+        .form(&form);
+    let (token_status, token_body_res) = block_on(async move {
+        let resp = req
             .send()
             .await
             .map_err(|_| ApiError::new("oauth", "Could not exchange OAuth authorization code."))?;
@@ -1987,11 +2014,12 @@ pub fn connect_calendar_pkce(
         Provider::Microsoft => endpoints.microsoft_profile.as_str(),
         Provider::Imap => unreachable!(),
     };
-    let (prof_status, prof_body_res) = block_on(async {
-        let resp = http
-            .get(profile_url)
-            .header("accept", "application/json")
-            .bearer_auth(&access_token)
+    let req = http
+        .get(profile_url)
+        .header("accept", "application/json")
+        .bearer_auth(&access_token);
+    let (prof_status, prof_body_res) = block_on(async move {
+        let resp = req
             .send()
             .await
             .map_err(|_| ApiError::new("oauth", "Could not verify the signed-in account email."))?;
@@ -3284,5 +3312,45 @@ mod tests {
         let id1 = block_on(async { tokio::runtime::Handle::current().id() }).unwrap();
         let id2 = block_on(async { tokio::runtime::Handle::current().id() }).unwrap();
         assert_eq!(id1, id2);
+    }
+
+    #[test]
+    fn block_on_works_inside_outer_tokio_runtime_and_concurrently() {
+        let outer = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let outer_id = outer.handle().id();
+        let inner_id = outer.block_on(async {
+            block_on(async { tokio::runtime::Handle::current().id() }).unwrap()
+        });
+        assert_ne!(outer_id, inner_id);
+
+        // Concurrent caller threads must make progress simultaneously on the reactor
+        // instead of deadlocking behind a single-thread runtime mutex.
+        let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+        let gate_waiter = gate.clone();
+        let ready = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let ready_waiter = ready.clone();
+
+        let t1 = std::thread::spawn(move || {
+            block_on(async move {
+                let notified = gate_waiter.notified();
+                ready_waiter.wait();
+                tokio::time::timeout(Duration::from_secs(2), notified)
+                    .await
+                    .is_ok()
+            })
+            .unwrap()
+        });
+        ready.wait();
+        block_on(async move {
+            gate.notify_one();
+        })
+        .unwrap();
+        assert!(
+            t1.join().unwrap(),
+            "concurrent block_on waiter must complete"
+        );
     }
 }

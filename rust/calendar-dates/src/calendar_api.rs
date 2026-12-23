@@ -1,4 +1,4 @@
-use std::{collections::HashSet, time::Duration};
+use std::{collections::HashSet, sync::OnceLock, time::Duration};
 
 use chrono::NaiveDate;
 use jiff::tz::TimeZone;
@@ -41,8 +41,18 @@ impl Default for CalendarEndpoints {
 
 pub fn build_http_client() -> Result<Client, ApiError> {
     Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(30))
         .build()
+        .map_err(|_| ApiError::new("provider", "Could not initialize HTTP client."))
+}
+
+pub fn shared_http_client() -> Result<&'static Client, ApiError> {
+    static CLIENT: OnceLock<Result<Client, ()>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| build_http_client().map_err(|_| ()))
+        .as_ref()
         .map_err(|_| ApiError::new("provider", "Could not initialize HTTP client."))
 }
 
@@ -447,7 +457,7 @@ pub fn normalize_google_event(item: &Value, calendar_id: &str) -> Option<Value> 
         return None;
     }
     let start_obj = item.get("start")?;
-    let start = start_obj
+    let raw_start = start_obj
         .get("dateTime")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
@@ -457,7 +467,7 @@ pub fn normalize_google_event(item: &Value, calendar_id: &str) -> Option<Value> 
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
         })?;
-    let end = item
+    let raw_end = item
         .get("end")
         .and_then(|e| {
             e.get("dateTime")
@@ -478,6 +488,20 @@ pub fn normalize_google_event(item: &Value, calendar_id: &str) -> Option<Value> 
             .get("dateTime")
             .and_then(Value::as_str)
             .is_none_or(str::is_empty);
+    let start_zone = start_obj
+        .get("timeZone")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let end_zone = item
+        .get("end")
+        .and_then(|e| e.get("timeZone").and_then(Value::as_str))
+        .unwrap_or("");
+    let start = zoned_date_time(raw_start, start_zone, all_day)?;
+    let end = if raw_end.trim().is_empty() {
+        String::new()
+    } else {
+        zoned_date_time(raw_end, end_zone, all_day)?
+    };
 
     let full_desc = plain_description(
         item.get("description")
@@ -495,24 +519,8 @@ pub fn normalize_google_event(item: &Value, calendar_id: &str) -> Option<Value> 
         json!(safe_id(Some(&Value::String(calendar_id.to_owned())))),
     );
     normalize_event_title(item.get("summary"), &mut map);
-    map.insert(
-        "start".to_owned(),
-        json!(if all_day {
-            start.chars().take(10).collect::<String>()
-        } else {
-            start.to_owned()
-        }),
-    );
-    map.insert(
-        "end".to_owned(),
-        json!(if end.is_empty() {
-            String::new()
-        } else if all_day {
-            end.chars().take(10).collect::<String>()
-        } else {
-            end.to_owned()
-        }),
-    );
+    map.insert("start".to_owned(), json!(start));
+    map.insert("end".to_owned(), json!(end));
     map.insert("allDay".to_owned(), json!(all_day));
     if item["transparency"] == "transparent" {
         map.insert("blocksAvailability".to_owned(), json!(false));
@@ -785,17 +793,17 @@ pub fn api_json(
                     .map_err(|_| ApiError::new("invalid", "Invalid calendar payload."))
             })
             .transpose()?;
-        let (status, retry_hdr, ok_text, err_bytes) = block_on(async {
-            let mut req = http
-                .request(req_method, url)
-                .header("accept", "application/json")
-                .bearer_auth(&credential);
-            for (k, v) in extra_headers {
-                req = req.header(*k, *v);
-            }
-            if let Some(encoded) = encoded_body {
-                req = req.header("content-type", "application/json").body(encoded);
-            }
+        let mut req = http
+            .request(req_method, url)
+            .header("accept", "application/json")
+            .bearer_auth(&credential);
+        for (k, v) in extra_headers {
+            req = req.header(*k, *v);
+        }
+        if let Some(encoded) = encoded_body {
+            req = req.header("content-type", "application/json").body(encoded);
+        }
+        let (status, retry_hdr, ok_text, err_bytes) = block_on(async move {
             let resp = req.send().await.map_err(|_| {
                 ApiError::new(
                     "provider",
@@ -2521,5 +2529,152 @@ mod tests {
         assert_eq!(page_token(Some(&json!("bad?query"))), "");
         assert_eq!(page_token(Some(&json!("a".repeat(512)))).len(), 512);
         assert_eq!(page_token(Some(&json!("a".repeat(513)))), "");
+    }
+
+    #[test]
+    fn build_http_client_does_not_follow_redirects() {
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let server = std::thread::spawn(move || {
+            listener.set_nonblocking(false).unwrap();
+            if let Ok((mut stream, _)) = listener.accept() {
+                hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = std::io::Read::read(&mut stream, &mut buf);
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{addr}/redirected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = std::io::Write::write_all(&mut stream, resp.as_bytes());
+            }
+            // If client wrongly follows the redirect, accept the second request so it doesn't hang.
+            listener.set_nonblocking(true).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_millis(200);
+            while std::time::Instant::now() < deadline {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let mut buf = [0u8; 1024];
+                    let _ = std::io::Read::read(&mut stream, &mut buf);
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                    let _ = std::io::Write::write_all(&mut stream, resp.as_bytes());
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+
+        let client = shared_http_client().unwrap().clone();
+        assert!(std::ptr::eq(
+            shared_http_client().unwrap(),
+            shared_http_client().unwrap()
+        ));
+        let url = format!("http://{addr}/start");
+        let status =
+            block_on(async move { client.get(url).send().await.unwrap().status().as_u16() })
+                .unwrap();
+        server.join().unwrap();
+        assert_eq!(status, 302, "HTTP client must not follow 3xx redirects");
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "redirect target must not be fetched"
+        );
+    }
+
+    #[test]
+    fn normalize_google_event_validates_zoned_date_time_and_flags_incomplete_availability() {
+        // Invalid all-day date and floating non-UTC dateTime must be rejected.
+        assert!(normalize_google_event(
+            &json!({
+                "id": "g-bad-allday",
+                "summary": "Impossible Date",
+                "start": { "date": "2026-02-30" },
+                "end": { "date": "2026-03-01" },
+            }),
+            "primary",
+        )
+        .is_none());
+        assert!(normalize_google_event(
+            &json!({
+                "id": "g-floating",
+                "summary": "Floating Local",
+                "start": { "dateTime": "2026-05-01T10:00:00", "timeZone": "America/Los_Angeles" },
+                "end": { "dateTime": "2026-05-01T11:00:00", "timeZone": "America/Los_Angeles" },
+            }),
+            "primary",
+        )
+        .is_none());
+        assert!(normalize_google_event(
+            &json!({
+                "id": "g-bad-end",
+                "summary": "Bad End",
+                "start": { "dateTime": "2026-05-01T10:00:00Z" },
+                "end": { "dateTime": "2026-05-01T11:00:00" },
+            }),
+            "primary",
+        )
+        .is_none());
+
+        // Valid UTC timeZone without suffix normalizes to Z.
+        let utc_ev = normalize_google_event(
+            &json!({
+                "id": "g-utc-tz",
+                "summary": "UTC Event",
+                "start": { "dateTime": "2026-05-01T10:00:00", "timeZone": "UTC" },
+                "end": { "dateTime": "2026-05-01T11:00:00", "timeZone": "Etc/UTC" },
+            }),
+            "primary",
+        )
+        .expect("UTC timeZone event must normalize");
+        assert_eq!(utc_ev["start"], "2026-05-01T10:00:00Z");
+        assert_eq!(utc_ev["end"], "2026-05-01T11:00:00Z");
+
+        // End-to-end list_google_events must mark availability_incomplete when a floating event is skipped.
+        let (base, handle) = spawn_test_http(1, |_base_url, _method, _path, _body| {
+            (
+                200,
+                json!({
+                    "items": [
+                        {
+                            "id": "g-ok",
+                            "summary": "Valid",
+                            "start": { "dateTime": "2026-05-01T10:00:00Z" },
+                            "end": { "dateTime": "2026-05-01T11:00:00Z" },
+                        },
+                        {
+                            "id": "g-floating-2",
+                            "summary": "Floating",
+                            "start": { "dateTime": "2026-05-01T12:00:00", "timeZone": "America/New_York" },
+                            "end": { "dateTime": "2026-05-01T13:00:00", "timeZone": "America/New_York" },
+                        }
+                    ]
+                })
+                .to_string(),
+            )
+        });
+        let http = build_http_client().unwrap();
+        let endpoints = CalendarEndpoints {
+            google_root: format!("{base}/google"),
+            graph_root: format!("{base}/graph"),
+            graph_next_origin: None,
+        };
+        let mut token = StaticToken;
+        let page = list_google_events(
+            &http,
+            &endpoints,
+            &mut token,
+            "primary",
+            "2026-05-01T00:00:00Z",
+            "2026-05-02T00:00:00Z",
+        )
+        .unwrap();
+        handle.join().unwrap();
+        assert_eq!(page.events.len(), 1);
+        assert_eq!(page.events[0]["id"], "g-ok");
+        assert!(
+            page.availability_incomplete,
+            "list_google_events must flag availability_incomplete when malformed/floating event is dropped"
+        );
     }
 }
