@@ -21,6 +21,8 @@ const MAX_MANAGESIEVE_REPLY_BYTES: usize = 512 * 1024;
 const MAX_SMTP_LINE_BYTES: usize = 8 * 1024;
 const MAX_SMTP_REPLY_LINES: usize = 128;
 const MAX_SMTP_REPLY_BYTES: usize = 64 * 1024;
+const MAX_HTTP_WRITE_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_IMAP_LINE_BYTES: usize = 16 * 1024;
 const LOOPBACK_IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -343,10 +345,21 @@ pub fn execute_http_write_loopback(req: &LoopbackHttpWrite<'_>) -> WriteOutcome 
         return WriteOutcome::unknown(req.provider, "disconnect_during_write");
     }
 
-    let mut raw = String::new();
-    if stream.read_to_string(&mut raw).is_err() || raw.is_empty() {
+    let mut raw_bytes = Vec::new();
+    if (&mut stream)
+        .take((MAX_HTTP_WRITE_RESPONSE_BYTES as u64).saturating_add(1))
+        .read_to_end(&mut raw_bytes)
+        .is_err()
+        || raw_bytes.is_empty()
+    {
         return WriteOutcome::unknown(req.provider, "disconnect_after_write");
     }
+    if raw_bytes.len() > MAX_HTTP_WRITE_RESPONSE_BYTES {
+        return WriteOutcome::unknown(req.provider, "http_response_too_large");
+    }
+    let Ok(raw) = String::from_utf8(raw_bytes) else {
+        return WriteOutcome::unknown(req.provider, "malformed_http_response");
+    };
     let Some((head, resp_body)) = raw.split_once("\r\n\r\n") else {
         return WriteOutcome::unknown(req.provider, "malformed_http_response");
     };
@@ -1615,7 +1628,7 @@ fn read_smtp_reply<R: BufRead>(reader: &mut R) -> Option<(u16, String)> {
 
 fn read_imap_line<R: BufRead>(reader: &mut R) -> Option<String> {
     let mut line = String::new();
-    if reader.read_line(&mut line).ok()? == 0 {
+    if read_bounded_line(reader, MAX_IMAP_LINE_BYTES, &mut line).ok()? == 0 {
         return None;
     }
     Some(line.trim_end_matches(['\r', '\n']).to_owned())
@@ -1910,6 +1923,48 @@ mod tests {
         assert_eq!(
             read_smtp_reply(&mut BufReader::new(oversized_total_smtp.as_bytes())),
             None
+        );
+    }
+
+    #[test]
+    fn w7_http_write_loopback_and_imap_line_enforce_bounds() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = sock.read(&mut req_buf);
+            let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"id\":\"");
+            let chunk = vec![b'a'; 64 * 1024];
+            for _ in 0..33 {
+                if sock.write_all(&chunk).is_err() {
+                    break;
+                }
+            }
+            let _ = sock.write_all(b"\"}");
+            let _ = sock.flush();
+        });
+
+        let outcome = execute_http_write_loopback(&LoopbackHttpWrite {
+            provider: WriteProvider::Gmail,
+            port,
+            method: "POST",
+            path: "/gmail/v1/users/me/settings/filters",
+            body: r#"{"criteria":{"from":"a@b.test"}}"#,
+            allow_empty_202_or_204: false,
+        });
+        server.join().unwrap();
+        assert_eq!(outcome.state, MutationState::Unknown);
+        assert_eq!(outcome.detail_code, "http_response_too_large");
+
+        let long_imap_line = format!("* OK {}\r\n", "x".repeat(16 * 1024));
+        assert_eq!(
+            read_imap_line(&mut BufReader::new(long_imap_line.as_bytes())),
+            None
+        );
+        assert_eq!(
+            read_imap_line(&mut BufReader::new(b"* OK Ready\r\n".as_slice())),
+            Some("* OK Ready".to_owned())
         );
     }
 }

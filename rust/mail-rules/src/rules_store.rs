@@ -74,7 +74,8 @@ pub fn open_mail_db(profile_dir: Option<&Path>) -> Result<Connection, ApiError> 
             "Local mail is still opening. Try again when the mailbox is ready.",
         ));
     }
-    for suffix in ["-wal", "-shm", "-journal"] {
+    let wal_exists = check_regular_db_file(&dir.join("mail.sqlite-wal"), true)?;
+    for suffix in ["-shm", "-journal"] {
         check_regular_db_file(&dir.join(format!("mail.sqlite{suffix}")), true)?;
     }
     let canon_dir = fs::canonicalize(dir)
@@ -91,8 +92,13 @@ pub fn open_mail_db(profile_dir: Option<&Path>) -> Result<Connection, ApiError> 
         .map_err(|_| ApiError::new("mail_db", "Mailbox database security policy failed."))?;
     conn.pragma_update(None, "trusted_schema", false)
         .map_err(|_| ApiError::new("mail_db", "Mailbox database security policy failed."))?;
-    conn.pragma_update(None, "journal_mode", "DELETE")
+    let current_mode: String = conn
+        .pragma_query_value(None, "journal_mode", |row| row.get(0))
         .map_err(|_| ApiError::new("mail_db", "Mailbox database security policy failed."))?;
+    if !current_mode.eq_ignore_ascii_case("delete") || wal_exists {
+        conn.pragma_update(None, "journal_mode", "DELETE")
+            .map_err(|_| ApiError::new("mail_db", "Mailbox database security policy failed."))?;
+    }
     Ok(conn)
 }
 
@@ -2045,5 +2051,102 @@ mod tests {
             .expect_err("self-block must reject own alias with quoted display name");
         assert_eq!(alias_err.code, "self_block");
         assert_not_self_block(&db, "other@example.com").expect("external sender allowed");
+    }
+
+    #[test]
+    fn w7_open_mail_db_skips_delete_pragma_under_shared_reader_and_converts_wal() {
+        use std::time::{Duration, Instant};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let pid = std::process::id();
+        let dir = std::env::temp_dir().join(format!("morrow-w7-rules-store-{pid}-{nanos}"));
+        let wal_dir = std::env::temp_dir().join(format!("morrow-w7-rules-store-wal-{pid}-{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(&wal_dir).unwrap();
+
+        let db_path = dir.join("mail.sqlite");
+        {
+            let setup = Connection::open(&db_path).unwrap();
+            setup.pragma_update(None, "journal_mode", "DELETE").unwrap();
+            setup
+                .execute_batch(
+                    "CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1);",
+                )
+                .unwrap();
+        }
+
+        let reader =
+            Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        reader.execute_batch("BEGIN DEFERRED;").unwrap();
+        let count: i64 = reader
+            .query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+
+        let started = Instant::now();
+        let rw = open_mail_db(Some(&dir));
+        let elapsed = started.elapsed();
+        drop(reader);
+
+        let rw = match rw {
+            Ok(conn) => conn,
+            Err(err) => {
+                let _ = fs::remove_dir_all(&dir);
+                let _ = fs::remove_dir_all(&wal_dir);
+                panic!(
+                    "open_mail_db should succeed under SHARED reader, got {}: {} (elapsed {:?})",
+                    err.code, err.message, elapsed
+                );
+            }
+        };
+        let mode: String = rw
+            .pragma_query_value(None, "journal_mode", |r| r.get(0))
+            .unwrap();
+        assert!(mode.eq_ignore_ascii_case("delete"), "got {mode}");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "open_mail_db stalled under SHARED reader: {elapsed:?}"
+        );
+        drop(rw);
+
+        // Hold a RESERVED write lock (BEGIN IMMEDIATE) on a DELETE-mode db; read-only
+        // journal_mode probe must still succeed without stalling on PRAGMA journal_mode = DELETE.
+        let writer = Connection::open(&db_path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE; INSERT INTO t VALUES (2);").unwrap();
+        let started_reserved = Instant::now();
+        let rw_reserved = open_mail_db(Some(&dir)).expect("open_mail_db should succeed under RESERVED lock");
+        let elapsed_reserved = started_reserved.elapsed();
+        drop(rw_reserved);
+        writer.execute_batch("ROLLBACK;").unwrap();
+        drop(writer);
+        assert!(
+            elapsed_reserved < Duration::from_secs(1),
+            "open_mail_db stalled under RESERVED lock: {elapsed_reserved:?}"
+        );
+
+        let wal_db_path = wal_dir.join("mail.sqlite");
+        {
+            let setup = Connection::open(&wal_db_path).unwrap();
+            setup.pragma_update(None, "journal_mode", "WAL").unwrap();
+            setup
+                .execute_batch(
+                    "CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1);",
+                )
+                .unwrap();
+        }
+        let rw_wal = open_mail_db(Some(&wal_dir)).expect("should open WAL mail.sqlite rw");
+        let mode_after: String = rw_wal
+            .pragma_query_value(None, "journal_mode", |r| r.get(0))
+            .unwrap();
+        drop(rw_wal);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&wal_dir);
+        assert!(
+            mode_after.eq_ignore_ascii_case("delete"),
+            "WAL mail.sqlite must convert back to DELETE, got {mode_after}"
+        );
     }
 }
