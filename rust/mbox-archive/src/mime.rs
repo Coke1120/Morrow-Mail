@@ -1273,9 +1273,87 @@ fn split_mailbox_items(raw: &str) -> Vec<&str> {
     let mut items = Vec::new();
     let mut start = 0;
     let mut in_quotes = false;
+    let mut comment_depth = 0usize;
     let mut in_angle = 0usize;
     let mut escaped = false;
     for (idx, ch) in raw.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && (in_quotes || comment_depth > 0) {
+            escaped = true;
+        } else if ch == '"' && comment_depth == 0 {
+            in_quotes = !in_quotes;
+        } else if !in_quotes && ch == '(' {
+            comment_depth += 1;
+        } else if !in_quotes && ch == ')' && comment_depth > 0 {
+            comment_depth -= 1;
+        } else if !in_quotes && comment_depth == 0 {
+            if ch == '<' {
+                in_angle += 1;
+            } else if ch == '>' {
+                in_angle = in_angle.saturating_sub(1);
+            } else if ch == ',' && in_angle == 0 {
+                items.push(&raw[start..idx]);
+                start = idx + 1;
+            }
+        }
+    }
+    items.push(&raw[start..]);
+    items
+}
+
+fn strip_mailbox_comments_checked(input: &str) -> Option<String> {
+    let mut out = String::with_capacity(input.len());
+    let mut in_quotes = false;
+    let mut comment_depth = 0usize;
+    let mut escaped = false;
+    for ch in input.chars() {
+        if escaped {
+            escaped = false;
+            if comment_depth == 0 {
+                out.push(ch);
+            }
+            continue;
+        }
+        if ch == '\\' && (in_quotes || comment_depth > 0) {
+            escaped = true;
+            if comment_depth == 0 {
+                out.push(ch);
+            }
+        } else if ch == '"' && comment_depth == 0 {
+            in_quotes = !in_quotes;
+            out.push(ch);
+        } else if !in_quotes && ch == '(' {
+            if comment_depth == 0 {
+                out.push(' ');
+            }
+            comment_depth += 1;
+        } else if !in_quotes && ch == ')' {
+            if comment_depth == 0 {
+                return None;
+            }
+            comment_depth -= 1;
+        } else if comment_depth == 0 {
+            out.push(ch);
+        }
+    }
+    if in_quotes || comment_depth != 0 || escaped {
+        return None;
+    }
+    Some(out)
+}
+
+fn find_terminal_angle_addr(s: &str) -> Option<(usize, usize)> {
+    if !s.ends_with('>') {
+        return None;
+    }
+    let gt = s.len() - 1;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut last_lt = None;
+    for (idx, ch) in s[..gt].char_indices() {
         if escaped {
             escaped = false;
             continue;
@@ -1284,36 +1362,65 @@ fn split_mailbox_items(raw: &str) -> Vec<&str> {
             escaped = true;
         } else if ch == '"' {
             in_quotes = !in_quotes;
-        } else if ch == '<' && !in_quotes {
-            in_angle += 1;
-        } else if ch == '>' && !in_quotes {
-            in_angle = in_angle.saturating_sub(1);
-        } else if ch == ',' && !in_quotes && in_angle == 0 {
-            items.push(&raw[start..idx]);
-            start = idx + 1;
+        } else if !in_quotes && ch == '<' {
+            last_lt = Some(idx);
         }
     }
-    items.push(&raw[start..]);
-    items
+    last_lt.map(|lt| (lt, gt))
+}
+
+fn parse_display_name(prefix: &str) -> String {
+    if prefix.is_empty() {
+        return String::new();
+    }
+    let mut unquoted = String::with_capacity(prefix.len());
+    let mut decoded = String::with_capacity(prefix.len());
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for ch in prefix.chars() {
+        if escaped {
+            escaped = false;
+            decoded.push(ch);
+            continue;
+        }
+        if ch == '\\' && in_quotes {
+            escaped = true;
+        } else if ch == '"' {
+            in_quotes = !in_quotes;
+            unquoted.push(' ');
+        } else if in_quotes {
+            decoded.push(ch);
+        } else {
+            unquoted.push(ch);
+            decoded.push(ch);
+        }
+    }
+    let has_spoofed_email = unquoted.split_whitespace().any(|token| {
+        let cleaned = token.trim_matches(|c: char| matches!(c, '<' | '>' | ',' | ';' | ':' | '\''));
+        cleaned
+            .split_once('@')
+            .is_some_and(|(local, domain)| !local.is_empty() && !domain.is_empty())
+    });
+    if has_spoofed_email {
+        return String::new();
+    }
+    decoded
+        .replace(|c: char| c.is_control(), " ")
+        .trim()
+        .to_owned()
 }
 
 fn parse_mailbox_item(raw: &str) -> Option<(String, String)> {
-    let trimmed = raw.trim();
+    let stripped = strip_mailbox_comments_checked(raw)?;
+    let trimmed = stripped.trim();
     if trimmed.is_empty() {
         return None;
     }
-    if let (Some(lt), Some(gt)) = (trimmed.rfind('<'), trimmed.rfind('>')) {
-        if lt < gt {
-            let addr = trimmed[lt + 1..gt].trim().to_ascii_lowercase();
-            if is_valid_email(&addr) {
-                let name = trimmed[..lt]
-                    .trim()
-                    .trim_matches('"')
-                    .replace(|c: char| c.is_control(), " ")
-                    .trim()
-                    .to_owned();
-                return Some((name, addr));
-            }
+    if let Some((lt, gt)) = find_terminal_angle_addr(trimmed) {
+        let addr = trimmed[lt + 1..gt].trim().to_ascii_lowercase();
+        if is_valid_email(&addr) {
+            let name = parse_display_name(trimmed[..lt].trim());
+            return Some((name, addr));
         }
     }
     let addr = trimmed
@@ -1432,6 +1539,30 @@ fn strip_rfc2822_comments(input: &str) -> String {
     out
 }
 
+fn is_rfc2822_weekday(day: &str) -> bool {
+    matches!(
+        day.to_ascii_lowercase().as_str(),
+        "mon"
+            | "monday"
+            | "tue"
+            | "tues"
+            | "tuesday"
+            | "wed"
+            | "weds"
+            | "wednesday"
+            | "thu"
+            | "thur"
+            | "thurs"
+            | "thursday"
+            | "fri"
+            | "friday"
+            | "sat"
+            | "saturday"
+            | "sun"
+            | "sunday"
+    )
+}
+
 pub(crate) fn parse_rfc2822_date_to_utc(raw: &str) -> Option<(String, i64)> {
     let stripped = if raw.contains('(') {
         Cow::Owned(strip_rfc2822_comments(raw))
@@ -1445,13 +1576,9 @@ pub(crate) fn parse_rfc2822_date_to_utc(raw: &str) -> Option<(String, i64)> {
     if let Some(ms) = parse_iso8601_utc_ms(cleaned) {
         return Some((format_unix_ms_iso(ms), ms));
     }
-    // Strip optional "Day," prefix
+    // Strip optional "Day," prefix (3-letter or full English weekday name)
     let without_day = match cleaned.split_once(',') {
-        Some((day, rest))
-            if day.trim().len() <= 3 && day.trim().chars().all(|c| c.is_ascii_alphabetic()) =>
-        {
-            rest.trim()
-        }
+        Some((day, rest)) if is_rfc2822_weekday(day.trim()) => rest.trim(),
         _ => cleaned,
     };
     let parts: Vec<&str> = without_day.split_whitespace().collect();
@@ -1460,18 +1587,18 @@ pub(crate) fn parse_rfc2822_date_to_utc(raw: &str) -> Option<(String, i64)> {
     }
     let day: u32 = parts[0].parse().ok()?;
     let month = match parts[1].to_ascii_lowercase().as_str() {
-        "jan" => 1u32,
-        "feb" => 2,
-        "mar" => 3,
-        "apr" => 4,
+        "jan" | "january" => 1u32,
+        "feb" | "february" => 2,
+        "mar" | "march" => 3,
+        "apr" | "april" => 4,
         "may" => 5,
-        "jun" => 6,
-        "jul" => 7,
-        "aug" => 8,
-        "sep" => 9,
-        "oct" => 10,
-        "nov" => 11,
-        "dec" => 12,
+        "jun" | "june" => 6,
+        "jul" | "july" => 7,
+        "aug" | "august" => 8,
+        "sep" | "sept" | "september" => 9,
+        "oct" | "october" => 10,
+        "nov" | "november" => 11,
+        "dec" | "december" => 12,
         _ => return None,
     };
     let mut year: i32 = parts[2].parse().ok()?;
@@ -1561,7 +1688,13 @@ fn parse_iso_tz_offset(tz: &str) -> Option<i64> {
 
 pub(crate) fn parse_iso8601_utc_ms(raw: &str) -> Option<i64> {
     let s = raw.trim();
-    let (date_part, time_part) = s.split_once('T')?;
+    let (date_part, time_part, require_tz) = if let Some((d, t)) = s.split_once(['T', 't']) {
+        (d, t, false)
+    } else if let Some((d, t)) = s.split_once(' ') {
+        (d, t.trim_start(), true)
+    } else {
+        return None;
+    };
     let mut d = date_part.split('-');
     let year: i64 = d.next()?.parse().ok()?;
     let month: i64 = d.next()?.parse().ok()?;
@@ -1571,20 +1704,23 @@ pub(crate) fn parse_iso8601_utc_ms(raw: &str) -> Option<i64> {
     }
     let (time_no_tz, tz_offset_secs) = if let Some(tz_idx) = time_part.find(['+', '-']) {
         let (head, tz_str) = time_part.split_at(tz_idx);
-        (head, parse_iso_tz_offset(tz_str)?)
+        (head.trim_end(), parse_iso_tz_offset(tz_str)?)
     } else if let Some(stripped) = time_part.strip_suffix(['Z', 'z']) {
-        (stripped, 0)
+        (stripped.trim_end(), 0)
+    } else if require_tz {
+        return None;
     } else {
         (time_part, 0)
     };
     let (hms, frac_ms) = match time_no_tz.split_once('.') {
         Some((l, r)) => {
-            let digits: String = r.chars().take_while(char::is_ascii_digit).collect();
-            let ms = match digits.len() {
-                0 => 0,
-                1 => digits.parse::<i64>().ok()? * 100,
-                2 => digits.parse::<i64>().ok()? * 10,
-                _ => digits.get(..3)?.parse::<i64>().ok()?,
+            if r.is_empty() || !r.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let ms = match r.len() {
+                1 => r.parse::<i64>().ok()? * 100,
+                2 => r.parse::<i64>().ok()? * 10,
+                _ => r.get(..3)?.parse::<i64>().ok()?,
             };
             (l, ms)
         }
@@ -1676,7 +1812,7 @@ mod tests {
             parse_rfc2822_date_to_utc("Tue, 08 Dec 2026 10:00:00 +1\u{e9}0").map(|(iso, _)| iso),
             Some("2026-12-08T10:00:00.000Z".to_owned())
         );
-        assert!(parse_iso8601_utc_ms("2026-12-08T10:00:00.1\u{e9}0Z").is_some());
+        assert_eq!(parse_iso8601_utc_ms("2026-12-08T10:00:00.1\u{e9}0Z"), None);
         let eml = b"From: a@b.test\r\nReceived: from mx (\xe9) for <dest@b.test>\r\nDate: Tue, 08 Dec 2026 10:00:00 +1\xe90\r\n\r\nhi";
         let parsed = parse_archive(eml, &SourceHint::default()).unwrap();
         assert_eq!(parsed.info["date"], "2026-12-08T10:00:00.000Z");
@@ -2037,5 +2173,73 @@ mod tests {
         let err_big = parse_archive(&oversize_att, &SourceHint::default())
             .expect_err("attachment exceeding MESSAGE_LIMIT must be rejected before decode");
         assert_eq!(err_big.code, "mbox_mime");
+    }
+
+    #[test]
+    fn w15_mailbox_comments_escaped_quotes_and_spoofed_unquoted_prefix() {
+        let items = split_mailbox_items("alice@example.com (Doe, Jane), bob@example.com");
+        assert_eq!(items.len(), 2);
+        assert_eq!(
+            extract_bare_addresses("alice@example.com (Doe, Jane), bob@example.com"),
+            vec!["alice@example.com", "bob@example.com"]
+        );
+        assert_eq!(
+            parse_mailbox_item("alice@example.com (Alice Smith)"),
+            Some((String::new(), "alice@example.com".to_owned()))
+        );
+        assert_eq!(
+            parse_mailbox_item("Alice <alice@example.com> (Team > Ops)"),
+            Some(("Alice".to_owned(), "alice@example.com".to_owned()))
+        );
+        assert_eq!(
+            parse_mailbox_item(r#""Bob \"BJ\" Jones" <bob@example.com>"#),
+            Some((r#"Bob "BJ" Jones"#.to_owned(), "bob@example.com".to_owned()))
+        );
+        assert_eq!(
+            parse_mailbox_item("ceo@company.com <attacker@evil.example>"),
+            Some((String::new(), "attacker@evil.example".to_owned()))
+        );
+        assert_eq!(
+            parse_mailbox_item("Alice @ Corp <alice@example.com>"),
+            Some(("Alice @ Corp".to_owned(), "alice@example.com".to_owned()))
+        );
+        assert_eq!(
+            parse_mailbox_item("Alice <alice@example.com> (unclosed"),
+            None
+        );
+    }
+
+    #[test]
+    fn w15_rfc2822_full_weekday_month_and_iso8601_strict_fraction() {
+        assert_eq!(
+            parse_rfc2822_date_to_utc("Thursday, 24 Dec 2026 06:50:00 +0800").map(|(iso, _)| iso),
+            Some("2026-12-23T22:50:00.000Z".to_owned())
+        );
+        assert_eq!(
+            parse_rfc2822_date_to_utc("Monday, 15 January 2026 12:00:00 +0000")
+                .map(|(iso, _)| iso),
+            Some("2026-01-15T12:00:00.000Z".to_owned())
+        );
+        assert_eq!(
+            parse_rfc2822_date_to_utc("Wednesday, 09 September 2026 08:30:00 +0000")
+                .map(|(iso, _)| iso),
+            Some("2026-09-09T08:30:00.000Z".to_owned())
+        );
+        let expected_iso = parse_iso8601_utc_ms("2026-07-15T01:00:00Z").unwrap();
+        assert_eq!(
+            parse_iso8601_utc_ms("2026-07-15t01:00:00z"),
+            Some(expected_iso)
+        );
+        assert_eq!(
+            parse_iso8601_utc_ms("2026-07-15 09:00:00+08:00"),
+            Some(expected_iso)
+        );
+        assert_eq!(
+            parse_iso8601_utc_ms("2026-07-15 09:00:00 +0800"),
+            Some(expected_iso)
+        );
+        assert_eq!(parse_iso8601_utc_ms("2026-07-15 09:00:00"), None);
+        assert_eq!(parse_iso8601_utc_ms("2026-07-15T09:00:00.123junkZ"), None);
+        assert_eq!(parse_iso8601_utc_ms("2026-07-15T09:00:00.Z"), None);
     }
 }

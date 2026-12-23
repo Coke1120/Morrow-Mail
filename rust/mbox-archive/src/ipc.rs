@@ -2996,6 +2996,7 @@ fn open_readonly_mail_db(profile_dir: &Path) -> Result<Option<Connection>, Handl
             | OpenFlags::SQLITE_OPEN_NOFOLLOW
             | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
+    mail_db.busy_timeout(Duration::from_millis(5_000))?;
     mail_db.pragma_update(None, "trusted_schema", "OFF")?;
     mail_db.pragma_update(None, "temp_store", "MEMORY")?;
     Ok(Some(mail_db))
@@ -3170,16 +3171,68 @@ fn compute_transfer_source_key(
     Ok(sha256_hex(&encoded))
 }
 
-fn table_has_column(conn: &Connection, table: &str, col: &str) -> Result<bool, rusqlite::Error> {
+const TABLE_COLUMN_CACHE_LIMIT: usize = 64;
+type TableColumnCacheKey = (String, i64, &'static str);
+type TableColumnCacheMap = HashMap<TableColumnCacheKey, HashSet<String>>;
+
+thread_local! {
+    static TABLE_COLUMN_CACHE: std::cell::RefCell<TableColumnCacheMap> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+fn allowlisted_table_name(table: &str) -> Option<&'static str> {
+    match table {
+        "messages" => Some("messages"),
+        _ => None,
+    }
+}
+
+fn query_table_columns(
+    conn: &Connection,
+    table: &'static str,
+) -> Result<HashSet<String>, rusqlite::Error> {
     let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
     let mut rows = stmt.query([])?;
+    let mut cols = HashSet::new();
     while let Some(row) = rows.next()? {
         let name: String = row.get(1)?;
-        if name == col {
-            return Ok(true);
+        cols.insert(name);
+    }
+    Ok(cols)
+}
+
+fn table_has_column(conn: &Connection, table: &str, col: &str) -> Result<bool, rusqlite::Error> {
+    let Some(safe_table) = allowlisted_table_name(table) else {
+        return Err(rusqlite::Error::InvalidParameterName(table.to_owned()));
+    };
+    let db_path = conn.path().filter(|p| !p.is_empty()).map(str::to_owned);
+    let cache_key = match db_path {
+        Some(path) => {
+            let schema_version: i64 =
+                conn.pragma_query_value(None, "schema_version", |row| row.get(0))?;
+            Some((path, schema_version, safe_table))
+        }
+        None => None,
+    };
+    if let Some(ref key) = cache_key {
+        if let Some(found) = TABLE_COLUMN_CACHE
+            .with(|cache| cache.borrow().get(key).map(|cols| cols.contains(col)))
+        {
+            return Ok(found);
         }
     }
-    Ok(false)
+    let cols = query_table_columns(conn, safe_table)?;
+    let found = cols.contains(col);
+    if let Some(key) = cache_key {
+        TABLE_COLUMN_CACHE.with(|cache| {
+            let mut map = cache.borrow_mut();
+            if map.len() >= TABLE_COLUMN_CACHE_LIMIT {
+                map.clear();
+            }
+            map.insert(key, cols);
+        });
+    }
+    Ok(found)
 }
 
 fn file_to_checkpoint(file: &ImportFileRecord) -> import::FileCheckpoint {
@@ -5855,5 +5908,65 @@ mod tests {
             "expected 64 MiB error message, got: {batch_msg}"
         );
         assert_eq!(fs::read_dir(&batch_dir).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn w15_open_readonly_mail_db_sets_busy_timeout_and_caches_table_columns() {
+        let profile = TempProfile::new("w15-readonly-busy-and-cache");
+        let mail_db_path = profile.dir.join("mail.sqlite");
+        {
+            let writer = Connection::open(&mail_db_path).unwrap();
+            writer
+                .execute_batch(
+                    "PRAGMA journal_mode = DELETE;
+                     CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT);",
+                )
+                .unwrap();
+        }
+
+        let ro = open_readonly_mail_db(&profile.dir).unwrap().unwrap();
+        let busy_ms: i64 = ro
+            .pragma_query_value(None, "busy_timeout", |row| row.get(0))
+            .unwrap();
+        assert_eq!(busy_ms, 5_000, "readonly mail_db must set 5000ms busy_timeout");
+
+        assert!(!table_has_column(&ro, "messages", "body_retry_blocked").unwrap());
+        assert!(table_has_column(&ro, "messages", "account_id").unwrap());
+        drop(ro);
+
+        // Mutate schema (bumps schema_version) and verify cache invalidates cleanly.
+        {
+            let writer = Connection::open(&mail_db_path).unwrap();
+            writer
+                .execute_batch("ALTER TABLE messages ADD COLUMN body_retry_blocked INTEGER DEFAULT 0;")
+                .unwrap();
+        }
+        let ro2 = open_readonly_mail_db(&profile.dir).unwrap().unwrap();
+        assert!(
+            table_has_column(&ro2, "messages", "body_retry_blocked").unwrap(),
+            "cache must invalidate when schema_version changes"
+        );
+        assert!(
+            table_has_column(&ro2, "non_allowlisted_table", "id").is_err(),
+            "non-allowlisted table must be rejected"
+        );
+        // Verify file DB populated thread-local cache and :memory: bypasses it.
+        let cached_for_file = TABLE_COLUMN_CACHE.with(|cache| {
+            let map = cache.borrow();
+            map.keys()
+                .any(|(path, _, table)| path.ends_with("mail.sqlite") && *table == "messages")
+        });
+        assert!(cached_for_file, "file-backed DB schema must be cached");
+
+        let cache_len_before_mem = TABLE_COLUMN_CACHE.with(|cache| cache.borrow().len());
+        let mem = Connection::open_in_memory().unwrap();
+        mem.execute_batch("CREATE TABLE messages (id TEXT PRIMARY KEY);")
+            .unwrap();
+        assert!(table_has_column(&mem, "messages", "id").unwrap());
+        let cache_len_after_mem = TABLE_COLUMN_CACHE.with(|cache| cache.borrow().len());
+        assert_eq!(
+            cache_len_before_mem, cache_len_after_mem,
+            ":memory: DB must skip TABLE_COLUMN_CACHE"
+        );
     }
 }
