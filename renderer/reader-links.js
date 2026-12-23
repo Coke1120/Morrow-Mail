@@ -4,12 +4,16 @@
   let mounted;
   const dialogId = "reader-links-dialog";
   const clipped = /^(hidden|clip)$/;
+  const asciiEdgeSpace = /^[ \t\r\n\f]+|[ \t\r\n\f]+$/g;
+  const idnDomainChars = /^[a-z0-9.\-\u0080-\u{10ffff}]+$/iu;
   const unsafeLinkText = /[\p{Cc}\p{Cf}\u2028\u2029]/u;
   const unsafeBodyText = /(?![\t\n\r])[\p{Cc}\p{Cf}\u2028\u2029]/u;
+  const trimAscii = value => String(value || "").replace(asciiEdgeSpace, "");
 
-  function mailtoSeed(address) {
+  function mailtoSeed(rawAddress) {
     const invalid = new Error("Invalid email link.");
-    if (address.length > 4096 || /[\s#]/u.test(address)) throw invalid;
+    const address = trimAscii(rawAddress);
+    if (!/^mailto:/i.test(address) || address.length > 4096 || /[\s#]/u.test(address)) throw invalid;
     const decode = (text, allowBodyWhitespace = false) => {
       let decoded;
       try { decoded = decodeURIComponent(text); } catch { throw invalid; }
@@ -21,17 +25,26 @@
       return decoded;
     };
     const recipients = text => text.split(",").map(part => {
-      const mailbox = decode(part);
+      const mailbox = decode(part).trim();
       const policy = window.morrowComposePolicy;
       const at = mailbox.lastIndexOf("@");
-      if (mailbox.startsWith("//") || policy.address(mailbox) !== mailbox.toLowerCase()
-        || at < 1 || !policy.domain(mailbox.slice(at + 1))) throw invalid;
-      return mailbox;
+      if (mailbox.startsWith("//") || at < 1) throw invalid;
+      const local = mailbox.slice(0, at);
+      const rawDomain = mailbox.slice(at + 1);
+      let asciiDomain = rawDomain;
+      if (/[^\x00-\x7f]/.test(rawDomain)) {
+        if (!idnDomainChars.test(rawDomain)) throw invalid;
+        try { asciiDomain = new URL("https://" + rawDomain).hostname; } catch { throw invalid; }
+      }
+      const normalized = local + "@" + asciiDomain;
+      if (!policy.domain(asciiDomain) || policy.address(normalized) !== normalized.toLowerCase()) throw invalid;
+      return normalized;
     }).join(", ");
     const target = address.slice("mailto:".length);
     const queryStart = target.indexOf("?");
     const path = queryStart < 0 ? target : target.slice(0, queryStart);
-    const params = queryStart < 0 ? [] : target.slice(queryStart + 1).split("&");
+    const query = queryStart < 0 ? "" : target.slice(queryStart + 1);
+    const params = query ? query.split("&") : [];
     const fields = { kind: "new", to: path ? recipients(path) : "" };
     const seen = new Set();
     for (const param of params) {
@@ -87,7 +100,8 @@
         if (node === root) break;
       }
       if (!visible) continue;
-      const address = link.getAttribute("href");
+      const address = trimAscii(link.getAttribute("href"));
+      if (!address) continue;
       let target;
       try { target = new URL(address); } catch { continue; }
       const label = labelOf(link).replace(/\s+/g, " ").trim();
@@ -132,7 +146,8 @@
       if (result?.ok !== true) throw new Error("Compose could not be opened.");
     }
 
-    async function openLink(link, address) {
+    async function openLink(link, rawAddress) {
+      const address = trimAscii(rawAddress);
       if (/^mailto:/i.test(address)) {
         await openEmailLink(address);
         return;
@@ -154,7 +169,7 @@
 
     async function onBodyLink(event) {
       const link = event.target.closest?.('a[href][target="_blank"]');
-      const address = link?.getAttribute("href");
+      const address = trimAscii(link?.getAttribute("href"));
       if (!address || !/^mailto:/i.test(address) || !root.contains(link) || !isCurrent()
         || event.defaultPrevented) return;
       event.preventDefault();
