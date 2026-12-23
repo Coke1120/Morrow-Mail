@@ -5911,7 +5911,10 @@ fn sync_gmail_folder(
                 sync_state.page_token.clear();
                 sync_state.initial_sync_done = false;
                 hist_expired = true;
-                save_gmail_folder_sync_state(db, &account.id, folder_id, &sync_state, now_ts);
+                save_gmail_folder_sync_state(db, &account.id, folder_id, &sync_state, now_ts)
+                    .map_err(|_| {
+                        SyncError::new("storage", "Could not save Gmail folder sync state.")
+                    })?;
                 break;
             }
             let hist_json =
@@ -6145,7 +6148,10 @@ fn sync_gmail_folder(
                     sync_state.history_id = history_id.to_owned();
                     sync_state.page_token = next_tok.clone();
                     sync_state.initial_sync_done = true;
-                    save_gmail_folder_sync_state(db, &account.id, folder_id, &sync_state, now_ts);
+                    save_gmail_folder_sync_state(db, &account.id, folder_id, &sync_state, now_ts)
+                        .map_err(|_| {
+                            SyncError::new("storage", "Could not save Gmail folder sync state.")
+                        })?;
                     hist_pages_completed += 1;
                     if next_tok.is_empty() {
                         break;
@@ -6394,7 +6400,10 @@ fn sync_gmail_folder(
                 sync_state.initial_sync_done = complete;
                 sync_state.horizon_days = horizon_days;
                 sync_state.has_stored_horizon = true;
-                save_gmail_folder_sync_state(db, &account.id, folder_id, &sync_state, now_ts);
+                save_gmail_folder_sync_state(db, &account.id, folder_id, &sync_state, now_ts)
+                    .map_err(|_| {
+                        SyncError::new("storage", "Could not save Gmail folder sync state.")
+                    })?;
                 boot_pages_completed += 1;
                 if complete {
                     break;
@@ -6404,7 +6413,10 @@ fn sync_gmail_folder(
                 sync_state.initial_sync_done = false;
                 sync_state.horizon_days = horizon_days;
                 sync_state.has_stored_horizon = true;
-                save_gmail_folder_sync_state(db, &account.id, folder_id, &sync_state, now_ts);
+                save_gmail_folder_sync_state(db, &account.id, folder_id, &sync_state, now_ts)
+                    .map_err(|_| {
+                        SyncError::new("storage", "Could not save Gmail folder sync state.")
+                    })?;
                 return Err(last_fetch_err.unwrap_or_else(|| {
                     SyncError::new(
                         "provider_unavailable",
@@ -24917,7 +24929,8 @@ mod tests {
                     has_stored_horizon: true,
                 },
                 1_000,
-            );
+            )
+            .unwrap();
 
             upsert_account_and_folders(
                 &mut db,
@@ -25638,7 +25651,8 @@ mod tests {
                     has_stored_horizon: true,
                 },
                 1000,
-            );
+            )
+            .unwrap();
         }
 
         let req_paths = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
@@ -27537,7 +27551,8 @@ mod tests {
                     has_stored_horizon: true,
                 },
                 1000,
-            );
+            )
+            .unwrap();
         }
 
         let probe_hits = Arc::new(AtomicUsize::new(0));
@@ -28975,7 +28990,8 @@ mod tests {
                 "INBOX",
                 &crate::storage::GmailFolderSyncState::default(),
                 1_765_200_110_000,
-            );
+            )
+            .unwrap();
             db.execute("DELETE FROM messages WHERE account_id = 'g-boot'", [])
                 .unwrap();
         }
@@ -31270,7 +31286,8 @@ mod tests {
                     has_stored_horizon: true,
                 },
                 1000,
-            );
+            )
+            .unwrap();
         }
 
         let history_delay_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -35118,7 +35135,8 @@ mod tests {
                     has_stored_horizon: true,
                 },
                 2_000_000_000_000,
-            );
+            )
+            .unwrap();
         }
         let r3 = list_from_network(
             &mut host,

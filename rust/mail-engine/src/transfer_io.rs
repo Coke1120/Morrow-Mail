@@ -63,14 +63,16 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs};
-use std::sync::{Arc, LazyLock};
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
 const MAX_HTTP_JSON_BYTES: usize = 2 * 1024 * 1024;
 const IMAP_TIMEOUT: Duration = Duration::from_secs(15);
+const DNS_TIMEOUT: Duration = Duration::from_secs(10);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 static TLS_CLIENT_CONFIG: LazyLock<Result<Arc<rustls::ClientConfig>, String>> =
     LazyLock::new(build_tls_client_config);
@@ -139,11 +141,112 @@ fn build_tls_connector() -> Result<tokio_rustls::TlsConnector, String> {
     Ok(tokio_rustls::TlsConnector::from(TLS_CLIENT_CONFIG.clone()?))
 }
 
-fn tokio_rt() -> Result<tokio::runtime::Runtime, String> {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|_| "Could not start network runtime.".to_owned())
+fn tokio_rt() -> Result<&'static tokio::runtime::Runtime, String> {
+    static TOKIO_RT: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
+    TOKIO_RT
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|_| "Could not start network runtime.".to_owned())
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+fn shared_http_client() -> Result<&'static reqwest::Client, String> {
+    static HTTP_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    HTTP_CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .connect_timeout(CONNECT_TIMEOUT)
+                .timeout(Duration::from_secs(30))
+                .redirect(Policy::none())
+                .build()
+                .map_err(|_| "HTTP client setup failed.".to_owned())
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+async fn resolve_mail_host_addrs(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> Result<Vec<SocketAddr>, String> {
+    let addrs: Vec<SocketAddr> =
+        tokio::time::timeout(timeout, tokio::net::lookup_host((host, port)))
+            .await
+            .map_err(|_| format!("Timed out resolving mail server {host}."))?
+            .map_err(|_| format!("Could not resolve mail server {host}."))?
+            .collect();
+    if addrs.is_empty() {
+        return Err(format!("Could not resolve mail server {host}."));
+    }
+    Ok(addrs)
+}
+
+async fn connect_tcp_addrs_async(
+    addrs: &[SocketAddr],
+    timeout: Duration,
+) -> Result<TcpStream, String> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut timed_out = false;
+    for (idx, &addr) in addrs.iter().enumerate() {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            timed_out = true;
+            break;
+        }
+        let left = (addrs.len() - idx) as u32;
+        let attempt_timeout = (remaining / left).max(Duration::from_secs(2)).min(remaining);
+        match tokio::time::timeout(attempt_timeout, TcpStream::connect(addr)).await {
+            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Err(_)) => continue,
+            Err(_) => {
+                timed_out = true;
+            }
+        }
+    }
+    if timed_out {
+        Err("Timed out connecting to mail server.".to_owned())
+    } else {
+        Err("Could not connect to mail server.".to_owned())
+    }
+}
+
+fn connect_tcp_addrs_sync(
+    addrs: &[SocketAddr],
+    timeout: Duration,
+) -> Result<std::net::TcpStream, String> {
+    let deadline = std::time::Instant::now() + timeout;
+    let mut timed_out = false;
+    for (idx, &addr) in addrs.iter().enumerate() {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            timed_out = true;
+            break;
+        }
+        let left = (addrs.len() - idx) as u32;
+        let attempt_timeout = (remaining / left).max(Duration::from_secs(2)).min(remaining);
+        match std::net::TcpStream::connect_timeout(&addr, attempt_timeout) {
+            Ok(stream) => return Ok(stream),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                timed_out = true;
+            }
+            Err(_) => continue,
+        }
+    }
+    if timed_out {
+        Err("Timed out connecting to mail server.".to_owned())
+    } else {
+        Err("Could not connect to mail server.".to_owned())
+    }
 }
 
 async fn connect_mail_stream(
@@ -152,19 +255,12 @@ async fn connect_mail_stream(
     use_tls: bool,
     has_test_port_override: bool,
 ) -> Result<Box<dyn AsyncMailStream>, String> {
-    let addr = if has_test_port_override {
-        SocketAddr::from((Ipv4Addr::LOCALHOST, port))
+    let addrs = if has_test_port_override {
+        vec![SocketAddr::from((Ipv4Addr::LOCALHOST, port))]
     } else {
-        (host, port)
-            .to_socket_addrs()
-            .ok()
-            .and_then(|mut it| it.next())
-            .ok_or_else(|| format!("Could not resolve mail server {host}."))?
+        resolve_mail_host_addrs(host, port, DNS_TIMEOUT).await?
     };
-    let tcp = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(addr))
-        .await
-        .map_err(|_| "Timed out connecting to mail server.".to_owned())?
-        .map_err(|_| "Could not connect to mail server.".to_owned())?;
+    let tcp = connect_tcp_addrs_async(&addrs, CONNECT_TIMEOUT).await?;
     let tls_override = test_tls_override().filter(|(p, _)| *p == port);
     if !use_tls || (has_test_port_override && tls_override.is_none()) {
         return Ok(Box::new(tcp));
@@ -402,14 +498,10 @@ fn fetch_gmail_raw(
         code: "local_copy",
         message: msg,
     })?;
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .redirect(Policy::none())
-        .build()
-        .map_err(|_| TransferFetchError::Failed {
-            code: "local_copy",
-            message: "HTTP client setup failed.".to_owned(),
-        })?;
+    let client = shared_http_client().map_err(|msg| TransferFetchError::Failed {
+        code: "local_copy",
+        message: msg,
+    })?;
     let mut retry = ImapLoginRetry::default();
     let mut failed_oauth_token: Option<String> = None;
     let body_txt = loop {
@@ -1132,6 +1224,7 @@ fn resolve_gmail_source_label_id(
     let labels_txt = rt.block_on(async {
         let resp = client
             .get(&labels_url)
+            .timeout(Duration::from_secs(20))
             .bearer_auth(access_token)
             .send()
             .await
@@ -1323,23 +1416,19 @@ fn remove_gmail_source_label(
             };
         }
     };
-    let client = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .redirect(Policy::none())
-        .build()
-    {
+    let client = match shared_http_client() {
         Ok(c) => c,
-        Err(_) => {
+        Err(msg) => {
             return TransferRemoveOutcome::NotRemoved {
-                detail: "Local copy saved. HTTP client setup failed.".to_owned(),
+                detail: format!("Local copy saved. {msg}"),
             };
         }
     };
 
     let source_label_id = loop {
         match resolve_gmail_source_label_id(
-            &client,
-            &rt,
+            client,
+            rt,
             &base,
             &blob.access_token,
             &req.folder_path,
@@ -1412,6 +1501,7 @@ fn remove_gmail_source_label(
         let mod_outcome = rt.block_on(async {
             let resp = match client
                 .post(&modify_url)
+                .timeout(Duration::from_secs(20))
                 .bearer_auth(&blob.access_token)
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
                 .body(modify_body.to_string())
@@ -1495,6 +1585,7 @@ fn remove_gmail_source_label(
         let res = rt.block_on(async {
             let resp = client
                 .get(&verify_url)
+                .timeout(Duration::from_secs(20))
                 .bearer_auth(&blob.access_token)
                 .send()
                 .await
@@ -2065,25 +2156,25 @@ pub fn connect_cross_mailbox_imap(
         (pw, false)
     };
 
-    let addr = if has_test_port_override || tls_for_port.is_some() {
-        SocketAddr::from((Ipv4Addr::LOCALHOST, port))
+    let addrs = if has_test_port_override || tls_for_port.is_some() {
+        vec![SocketAddr::from((Ipv4Addr::LOCALHOST, port))]
     } else {
-        (connect_host.as_str(), port)
-            .to_socket_addrs()
-            .ok()
-            .and_then(|mut it| it.next())
-            .ok_or_else(|| {
-                CrossMailboxImapError::new(
-                    "PROVIDER_ERROR",
-                    format!("Could not resolve mail server {}.", req.imap_host),
-                )
-            })?
+        let rt = tokio_rt().map_err(|msg| CrossMailboxImapError::new("PROVIDER_ERROR", msg))?;
+        rt.block_on(resolve_mail_host_addrs(
+            connect_host.as_str(),
+            port,
+            DNS_TIMEOUT,
+        ))
+        .map_err(|_| {
+            CrossMailboxImapError::new(
+                "PROVIDER_ERROR",
+                format!("Could not resolve mail server {}.", req.imap_host),
+            )
+        })?
     };
 
-    let mut tcp =
-        std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(10)).map_err(|_| {
-            CrossMailboxImapError::new("PROVIDER_ERROR", "Could not connect to mail server.")
-        })?;
+    let mut tcp = connect_tcp_addrs_sync(&addrs, CONNECT_TIMEOUT)
+        .map_err(|msg| CrossMailboxImapError::new("PROVIDER_ERROR", msg))?;
     let _ = tcp.set_read_timeout(Some(IMAP_TIMEOUT));
     let _ = tcp.set_write_timeout(Some(IMAP_TIMEOUT));
 
@@ -4879,5 +4970,59 @@ mod tests {
         stop.store(true, Ordering::SeqCst);
         api_srv.join().unwrap();
         tok_srv.join().unwrap();
+    }
+
+    #[test]
+    fn w8_transfer_io_caches_runtime_and_client_and_falls_back_across_resolved_addrs() {
+        let rt1 = tokio_rt().expect("shared tokio runtime should initialize");
+        let rt2 = tokio_rt().expect("shared tokio runtime should be cached");
+        assert!(std::ptr::eq(rt1, rt2));
+
+        let c1 = shared_http_client().expect("shared reqwest client should initialize");
+        let c2 = shared_http_client().expect("shared reqwest client should be cached");
+        assert!(std::ptr::eq(c1, c2));
+
+        let resolved = rt1
+            .block_on(resolve_mail_host_addrs("127.0.0.1", 993, DNS_TIMEOUT))
+            .expect("numeric loopback host should resolve");
+        assert_eq!(resolved, vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 993))]);
+
+        let dns_err = rt1
+            .block_on(resolve_mail_host_addrs(
+                "nonexistent.invalid",
+                993,
+                Duration::from_nanos(1),
+            ))
+            .expect_err("tiny timeout or invalid host must fail closed");
+        assert!(
+            dns_err.contains("resolve") || dns_err.contains("Timed out"),
+            "unexpected dns error: {dns_err}"
+        );
+
+        // Bind a dead port (dropped immediately) + a live loopback listener to verify multi-addr fallback.
+        let dead_addr = {
+            let dead = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            dead.local_addr().unwrap()
+        };
+        let live_listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let live_addr = live_listener.local_addr().unwrap();
+        let accept_thread = std::thread::spawn(move || {
+            let _ = live_listener.accept();
+            let _ = live_listener.accept();
+        });
+
+        let addrs = [dead_addr, live_addr];
+        let async_stream = rt1
+            .block_on(connect_tcp_addrs_async(&addrs, Duration::from_secs(3)))
+            .expect("async connect should fall back from dead addr to live addr");
+        assert_eq!(async_stream.peer_addr().unwrap(), live_addr);
+        drop(async_stream);
+
+        let sync_stream = connect_tcp_addrs_sync(&addrs, Duration::from_secs(3))
+            .expect("sync connect should fall back from dead addr to live addr");
+        assert_eq!(sync_stream.peer_addr().unwrap(), live_addr);
+        drop(sync_stream);
+
+        accept_thread.join().unwrap();
     }
 }

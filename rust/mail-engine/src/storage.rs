@@ -996,6 +996,15 @@ pub fn reconcile_imap_folder_list(
     let acols = table_columns(db, "accounts");
     let fcols = table_columns(db, "folders");
     let has_provider_id = fcols.contains("provider_id");
+    let has_messages = table_exists(db, "messages");
+    let mcols = if has_messages {
+        table_columns(db, "messages")
+    } else {
+        HashSet::new()
+    };
+    let can_prune_messages =
+        has_messages && mcols.contains("account_id") && mcols.contains("folder_path");
+    let has_draft_pending = mcols.contains("draft_pending");
     let existing_paths: Vec<String> = {
         let mut stmt = db
             .prepare_cached("SELECT path FROM folders WHERE account_id = ?1")
@@ -1033,12 +1042,29 @@ pub fn reconcile_imap_folder_list(
     }
 
     for (idx, path) in stale_paths.iter().enumerate() {
-        if let Ok(mut stmt) =
-            tx.prepare_cached("DELETE FROM folders WHERE account_id = ?1 AND path = ?2")
-        {
-            let _ = stmt.execute(params![account_id, *path]);
+        if can_prune_messages {
+            let delete_msg_sql = if has_draft_pending {
+                "DELETE FROM messages WHERE account_id = ?1 AND folder_path = ?2 AND COALESCE(draft_pending, 0) = 0"
+            } else {
+                "DELETE FROM messages WHERE account_id = ?1 AND folder_path = ?2"
+            };
+            {
+                let mut stmt = tx
+                    .prepare_cached(delete_msg_sql)
+                    .map_err(|_| fail("storage", "Could not prune stale folder messages."))?;
+                stmt.execute(params![account_id, *path])
+                    .map_err(|_| fail("storage", "Could not prune stale folder messages."))?;
+            }
             ops_in_tx += 1;
         }
+        {
+            let mut stmt = tx
+                .prepare_cached("DELETE FROM folders WHERE account_id = ?1 AND path = ?2")
+                .map_err(|_| fail("storage", "Could not prune stale folder."))?;
+            stmt.execute(params![account_id, *path])
+                .map_err(|_| fail("storage", "Could not prune stale folder."))?;
+        }
+        ops_in_tx += 1;
         let has_more = idx + 1 < stale_paths.len() || !deduped.is_empty();
         if has_more
             && should_flush_sync_micro_batch(
@@ -1407,9 +1433,9 @@ pub fn list_from_cache(
     }
     let mcols = table_columns(db, "messages");
     let has_body_expr = if mcols.contains("has_body") {
-        "has_body"
+        "messages.has_body"
     } else {
-        "COALESCE(body_complete, 1)"
+        "COALESCE(messages.body_complete, 1)"
     };
     let has_gmail_id = mcols.contains("gmail_id");
     let has_gmail_messages = has_gmail_id && table_exists(db, "gmail_messages");
@@ -1431,7 +1457,7 @@ pub fn list_from_cache(
     if has_gmail_messages {
         if is_all_mail {
             extra_where.push_str(
-                " AND (gmail_id IS NULL OR gmail_id = '' OR NOT EXISTS (
+                " AND (messages.gmail_id IS NULL OR messages.gmail_id = '' OR NOT EXISTS (
                     SELECT 1 FROM gmail_messages gm
                     WHERE gm.account_id = messages.account_id
                       AND gm.provider_id = messages.gmail_id
@@ -1446,7 +1472,7 @@ pub fn list_from_cache(
         } else if let Some(pid) = label_filter_pid {
             if pid == "TRASH" || pid == "SPAM" {
                 extra_where.push_str(
-                    " AND (gmail_id IS NULL OR gmail_id = '' OR NOT EXISTS (
+                    " AND (messages.gmail_id IS NULL OR messages.gmail_id = '' OR NOT EXISTS (
                         SELECT 1 FROM gmail_messages gm
                         WHERE gm.account_id = messages.account_id
                           AND gm.provider_id = messages.gmail_id
@@ -1460,7 +1486,7 @@ pub fn list_from_cache(
                 );
             } else {
                 extra_where.push_str(
-                    " AND (gmail_id IS NULL OR gmail_id = '' OR NOT EXISTS (
+                    " AND (messages.gmail_id IS NULL OR messages.gmail_id = '' OR NOT EXISTS (
                         SELECT 1 FROM gmail_messages gm
                         WHERE gm.account_id = messages.account_id
                           AND gm.provider_id = messages.gmail_id
@@ -1484,7 +1510,7 @@ pub fn list_from_cache(
     }
 
     let count_sql = format!(
-        "SELECT COUNT(*) FROM messages WHERE account_id = ?1 AND folder_path = ?2{extra_where}"
+        "SELECT COUNT(*) FROM messages WHERE messages.account_id = ?1 AND messages.folder_path = ?2{extra_where}"
     );
     let total: i64 = if let Some(ref pid) = filter_label_param {
         db.query_row(&count_sql, params![account_id, folder_id, pid], |r| {
@@ -1496,19 +1522,27 @@ pub fn list_from_cache(
             .unwrap_or(0)
     };
     let gmail_id_expr = if has_gmail_id {
-        "gmail_id"
+        "messages.gmail_id"
     } else {
         "NULL AS gmail_id"
     };
     let has_att_expr = if mcols.contains("has_attachments") {
-        "COALESCE(has_attachments, 0)"
+        "COALESCE(messages.has_attachments, 0)"
     } else {
         "0"
     };
     let att_json_expr = if mcols.contains("attachments_json") {
-        "COALESCE(attachments_json, '[]')"
+        "COALESCE(messages.attachments_json, '[]')"
     } else {
         "'[]'"
+    };
+    let (labels_select_expr, labels_join_clause) = if has_gmail_messages {
+        (
+            "gm_lbl.labels_json",
+            "\n         LEFT JOIN gmail_messages gm_lbl\n           ON gm_lbl.account_id = messages.account_id\n          AND gm_lbl.provider_id = messages.gmail_id\n          AND messages.gmail_id IS NOT NULL\n          AND messages.gmail_id != ''",
+        )
+    } else {
+        ("NULL AS labels_json", "")
     };
     let (limit_ph, offset_ph) = if filter_label_param.is_some() {
         ("?4", "?5")
@@ -1516,23 +1550,19 @@ pub fn list_from_cache(
         ("?3", "?4")
     };
     let sql = format!(
-        "SELECT id, account_id, folder_path, subject, from_addr, from_address, from_display_name,
-                date_iso, unread, {has_body_expr}, thread_id, snippet, list_sort_ts, {gmail_id_expr},
-                {has_att_expr}, {att_json_expr}
-         FROM messages
-         WHERE account_id = ?1 AND folder_path = ?2{extra_where}
-         ORDER BY list_sort_ts DESC, id DESC
+        "SELECT messages.id, messages.account_id, messages.folder_path, messages.subject,
+                messages.from_addr, messages.from_address, messages.from_display_name,
+                messages.date_iso, messages.unread, {has_body_expr}, messages.thread_id,
+                messages.snippet, messages.list_sort_ts, {gmail_id_expr},
+                {has_att_expr}, {att_json_expr}, {labels_select_expr}
+         FROM messages{labels_join_clause}
+         WHERE messages.account_id = ?1 AND messages.folder_path = ?2{extra_where}
+         ORDER BY messages.list_sort_ts DESC, messages.id DESC
          LIMIT {limit_ph} OFFSET {offset_ph}"
     );
     let mut emails = Vec::new();
-    let mut label_stmt = if has_gmail_messages {
-        db.prepare("SELECT labels_json FROM gmail_messages WHERE account_id = ?1 AND provider_id = ?2 LIMIT 1")
-            .ok()
-    } else {
-        None
-    };
     if let Ok(mut stmt) = db.prepare(&sql) {
-        let map_row = |row: &Row<'_>| -> rusqlite::Result<(Value, Option<String>)> {
+        let map_row = |row: &Row<'_>| -> rusqlite::Result<Value> {
             let from_raw: String = row.get::<_, Option<String>>(4)?.unwrap_or_default();
             let from_addr: Option<String> = row.get(5)?;
             let from_name: Option<String> = row.get(6)?;
@@ -1547,54 +1577,47 @@ pub fn list_from_cache(
                 .get::<_, Option<String>>(15)?
                 .unwrap_or_else(|| "[]".to_owned());
             let att_val: Value = serde_json::from_str(&att_raw).unwrap_or_else(|_| json!([]));
-            Ok((
-                json!({
-                    "id": row.get::<_, String>(0)?,
-                    "accountId": row.get::<_, String>(1)?,
-                    "folderId": row.get::<_, String>(2)?,
-                    "subject": row.get::<_, Option<String>>(3)?.unwrap_or_default(),
-                    "from": from,
-                    "date": row.get::<_, Option<String>>(7)?.unwrap_or_default(),
-                    "unread": row.get::<_, Option<i64>>(8)?.unwrap_or(0) != 0,
-                    "hasBody": row.get::<_, Option<i64>>(9)?.unwrap_or(0) != 0,
-                    "hasAttachments": has_att,
-                    "attachments": att_val,
-                    "threadId": row.get::<_, Option<String>>(10)?,
-                    "snippet": row.get::<_, Option<String>>(11)?.unwrap_or_default(),
-                    "listSortTs": row.get::<_, Option<i64>>(12)?.unwrap_or(0),
-                }),
-                gid,
-            ))
-        };
-        let mapped_rows: Vec<(Value, Option<String>)> = if let Some(ref pid) = filter_label_param {
-            stmt.query_map(params![account_id, folder_id, pid, limit, offset], map_row)
-                .ok()
-                .into_iter()
-                .flatten()
-                .filter_map(Result::ok)
-                .collect()
-        } else {
-            stmt.query_map(params![account_id, folder_id, limit, offset], map_row)
-                .ok()
-                .into_iter()
-                .flatten()
-                .filter_map(Result::ok)
-                .collect()
-        };
-        for (mut item, gid_opt) in mapped_rows {
-            if let (Some(ref mut lstmt), Some(gid)) =
-                (&mut label_stmt, gid_opt.filter(|s| !s.is_empty()))
-            {
-                if let Ok(Some(Some(raw_str))) = lstmt
-                    .query_row(params![account_id, gid], |r| r.get::<_, Option<String>>(0))
-                    .optional()
-                {
+            let labels_raw: Option<String> = row.get(16)?;
+            let mut item = json!({
+                "id": row.get::<_, String>(0)?,
+                "accountId": row.get::<_, String>(1)?,
+                "folderId": row.get::<_, String>(2)?,
+                "subject": row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                "from": from,
+                "date": row.get::<_, Option<String>>(7)?.unwrap_or_default(),
+                "unread": row.get::<_, Option<i64>>(8)?.unwrap_or(0) != 0,
+                "hasBody": row.get::<_, Option<i64>>(9)?.unwrap_or(0) != 0,
+                "hasAttachments": has_att,
+                "attachments": att_val,
+                "threadId": row.get::<_, Option<String>>(10)?,
+                "snippet": row.get::<_, Option<String>>(11)?.unwrap_or_default(),
+                "listSortTs": row.get::<_, Option<i64>>(12)?.unwrap_or(0),
+            });
+            if gid.as_deref().is_some_and(|s| !s.is_empty()) {
+                if let Some(raw_str) = labels_raw {
                     if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&raw_str) {
                         item["labelIds"] = Value::Array(arr);
                     }
                 }
             }
-            emails.push(item);
+            Ok(item)
+        };
+        if let Some(ref pid) = filter_label_param {
+            emails = stmt
+                .query_map(params![account_id, folder_id, pid, limit, offset], map_row)
+                .ok()
+                .into_iter()
+                .flatten()
+                .filter_map(Result::ok)
+                .collect();
+        } else {
+            emails = stmt
+                .query_map(params![account_id, folder_id, limit, offset], map_row)
+                .ok()
+                .into_iter()
+                .flatten()
+                .filter_map(Result::ok)
+                .collect();
         }
     }
     let has_more = offset + (emails.len() as i64) < total;
@@ -1798,19 +1821,33 @@ pub fn save_gmail_folder_sync_state(
     folder_path: &str,
     state: &GmailFolderSyncState,
     now: i64,
-) {
-    ensure_gmail_sync_table(db);
+) -> Result<(), Value> {
+    if !table_exists(db, "gmail_sync") {
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS gmail_sync (
+                account_id TEXT NOT NULL,
+                folder_path TEXT NOT NULL,
+                state_json TEXT NOT NULL,
+                updated_at INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (account_id, folder_path)
+            )",
+        )
+        .map_err(|_| fail("storage", "Could not initialize Gmail sync state table."))?;
+    }
     let cols = table_columns(db, "gmail_sync");
     if cols.contains("folder_path") && cols.contains("state_json") {
-        let encoded = serde_json::to_string(state).unwrap_or_else(|_| "{}".into());
-        let _ = db.execute(
+        let encoded = serde_json::to_string(state)
+            .map_err(|_| fail("storage", "Could not serialize Gmail sync state."))?;
+        db.execute(
             "INSERT INTO gmail_sync (account_id, folder_path, state_json, updated_at)
              VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(account_id, folder_path) DO UPDATE SET
                 state_json = excluded.state_json,
                 updated_at = excluded.updated_at",
             params![account_id, folder_path, encoded, now],
-        );
+        )
+        .map_err(|_| fail("storage", "Could not save Gmail folder sync state."))?;
+        Ok(())
     } else if cols.contains("state_json") {
         let existing: Option<String> = db
             .query_row(
@@ -1819,18 +1856,25 @@ pub fn save_gmail_folder_sync_state(
                 |r| r.get(0),
             )
             .optional()
-            .ok()
-            .flatten();
+            .map_err(|_| fail("storage", "Could not read Gmail folder sync state."))?;
         let mut map: BTreeMap<String, GmailFolderSyncState> = existing
             .as_deref()
             .and_then(|txt| serde_json::from_str(txt).ok())
             .unwrap_or_default();
         map.insert(folder_path.to_owned(), state.clone());
-        let encoded = serde_json::to_string(&map).unwrap_or_else(|_| "{}".into());
-        let _ = db.execute(
+        let encoded = serde_json::to_string(&map)
+            .map_err(|_| fail("storage", "Could not serialize Gmail sync state."))?;
+        db.execute(
             "INSERT OR REPLACE INTO gmail_sync (account_id, state_json) VALUES (?1, ?2)",
             params![account_id, encoded],
-        );
+        )
+        .map_err(|_| fail("storage", "Could not save Gmail folder sync state."))?;
+        Ok(())
+    } else {
+        Err(fail(
+            "storage",
+            "Gmail sync state table is missing required columns.",
+        ))
     }
 }
 
@@ -6110,5 +6154,158 @@ mod tests {
             )
             .unwrap();
         assert_eq!(protected_unread, 0);
+    }
+
+    #[test]
+    fn w8_reconcile_imap_folder_list_prunes_stale_folder_messages_and_keeps_pending_drafts() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, delimiter TEXT);
+             CREATE TABLE folders (
+                account_id TEXT NOT NULL,
+                path TEXT NOT NULL,
+                name TEXT NOT NULL,
+                well_known TEXT,
+                provider_id TEXT,
+                PRIMARY KEY (account_id, path)
+             );
+             CREATE TABLE messages (
+                id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL,
+                folder_path TEXT NOT NULL,
+                draft_pending INTEGER NOT NULL DEFAULT 0
+             );
+             INSERT INTO accounts (id, delimiter) VALUES ('acc-1', '/'), ('acc-2', '/');
+             INSERT INTO folders (account_id, path, name, well_known, provider_id) VALUES
+                ('acc-1', 'INBOX', 'INBOX', 'inbox', NULL),
+                ('acc-1', 'Archive/Old', 'Old', NULL, NULL),
+                ('acc-2', 'Archive/Old', 'Old', NULL, NULL);
+             INSERT INTO messages (id, account_id, folder_path, draft_pending) VALUES
+                ('m-inbox', 'acc-1', 'INBOX', 0),
+                ('m-stale-orphan', 'acc-1', 'Archive/Old', 0),
+                ('m-stale-draft', 'acc-1', 'Archive/Old', 1),
+                ('m-other-acct', 'acc-2', 'Archive/Old', 0);",
+        )
+        .unwrap();
+
+        reconcile_imap_folder_list(
+            &mut db,
+            "acc-1",
+            "/",
+            &[("INBOX".into(), "INBOX".into(), Some("inbox".into()), None)],
+        )
+        .unwrap();
+
+        let remaining: Vec<String> = {
+            let mut stmt = db
+                .prepare("SELECT id FROM messages ORDER BY id")
+                .unwrap();
+            stmt.query_map([], |r| r.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        assert_eq!(
+            remaining,
+            vec![
+                "m-inbox".to_owned(),
+                "m-other-acct".to_owned(),
+                "m-stale-draft".to_owned(),
+            ],
+            "stale folder messages with draft_pending=0 must be pruned while keeping draft_pending=1 and other folders/accounts"
+        );
+    }
+
+    #[test]
+    fn w8_list_from_cache_joins_gmail_labels_without_n1() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE folders (
+                account_id TEXT NOT NULL,
+                path TEXT NOT NULL,
+                name TEXT NOT NULL,
+                well_known TEXT,
+                provider_id TEXT,
+                PRIMARY KEY (account_id, path)
+             );
+             CREATE TABLE messages (
+                id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL,
+                folder_path TEXT NOT NULL,
+                subject TEXT,
+                from_addr TEXT,
+                from_address TEXT,
+                from_display_name TEXT,
+                date_iso TEXT,
+                unread INTEGER NOT NULL DEFAULT 0,
+                has_body INTEGER NOT NULL DEFAULT 1,
+                thread_id TEXT,
+                snippet TEXT,
+                list_sort_ts INTEGER NOT NULL DEFAULT 0,
+                gmail_id TEXT,
+                has_attachments INTEGER NOT NULL DEFAULT 0,
+                attachments_json TEXT NOT NULL DEFAULT '[]'
+             );
+             CREATE TABLE gmail_messages (
+                account_id TEXT NOT NULL,
+                provider_id TEXT NOT NULL,
+                labels_json TEXT NOT NULL,
+                PRIMARY KEY (account_id, provider_id)
+             );
+             INSERT INTO folders (account_id, path, name, well_known, provider_id)
+             VALUES ('g1', 'INBOX', 'INBOX', 'inbox', 'INBOX');
+             INSERT INTO gmail_messages (account_id, provider_id, labels_json) VALUES
+                ('g1', 'gm-1', '[\"INBOX\",\"STARRED\"]'),
+                ('g1', 'gm-trash', '[\"TRASH\"]');
+             INSERT INTO messages (id, account_id, folder_path, subject, list_sort_ts, gmail_id) VALUES
+                ('m1', 'g1', 'INBOX', 'With labels', 300, 'gm-1'),
+                ('m2', 'g1', 'INBOX', 'No gmail row', 200, 'gm-missing'),
+                ('m3', 'g1', 'INBOX', 'Empty gmail id', 100, ''),
+                ('m4', 'g1', 'INBOX', 'Trashed filtered out', 50, 'gm-trash');",
+        )
+        .unwrap();
+
+        let out = list_from_cache(&db, "g1", "INBOX", 20, 0);
+        assert_eq!(out["total"], 3);
+        let emails = out["emails"].as_array().unwrap();
+        assert_eq!(emails.len(), 3);
+        assert_eq!(emails[0]["id"], "m1");
+        assert_eq!(emails[0]["labelIds"], json!(["INBOX", "STARRED"]));
+        assert_eq!(emails[1]["id"], "m2");
+        assert!(emails[1].get("labelIds").is_none());
+        assert_eq!(emails[2]["id"], "m3");
+        assert!(emails[2].get("labelIds").is_none());
+    }
+
+    #[test]
+    fn w8_save_gmail_folder_sync_state_returns_err_on_readonly_db() {
+        let dir = std::env::temp_dir().join(format!(
+            "morrow-w8-sync-ro-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("mail.sqlite");
+        {
+            let rw = Connection::open(&db_path).unwrap();
+            ensure_gmail_sync_table(&rw);
+        }
+        let ro = Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+        let state = GmailFolderSyncState {
+            history_id: "999".to_owned(),
+            page_token: String::new(),
+            initial_sync_done: true,
+            horizon_days: Some(30),
+            has_stored_horizon: true,
+        };
+        let err = save_gmail_folder_sync_state(&ro, "g1", "INBOX", &state, 1_700_000_000)
+            .expect_err("read-only SQLite DB must surface an error instead of swallowing it");
+        assert_eq!(err["value"]["success"], false);
+        assert_eq!(err["value"]["error"]["code"], "storage");
+        drop(ro);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
