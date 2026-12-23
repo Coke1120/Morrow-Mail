@@ -1115,6 +1115,36 @@ struct CronField {
     allowed: Vec<u32>,
 }
 
+impl CronField {
+    fn first(&self) -> u32 {
+        self.allowed[0]
+    }
+
+    fn next_at_or_after(&self, value: u32) -> Option<u32> {
+        let idx = self.allowed.partition_point(|&v| v < value);
+        self.allowed.get(idx).copied()
+    }
+}
+
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
 fn parse_cron_digits(text: &str) -> Option<u32> {
     if text.is_empty() || !text.bytes().all(|ch| ch.is_ascii_digit()) {
         return None;
@@ -1191,27 +1221,124 @@ pub fn next_cron_ms(expr: &str, from_ms: u64) -> Option<u64> {
     let months = parse_cron_field(fields[3], 1, 12, false)?;
     let dow = parse_cron_field(fields[4], 0, 6, true)?;
 
-    // Start from the next whole minute after from_ms, scan up to 366 days.
+    // Start from the next whole minute after from_ms and jump forward across
+    // year/month/day/hour/minute fields. Span up to 8 years so leap-day schedules
+    // (including across non-leap century boundaries like 2096 -> 2104) resolve
+    // while impossible dates (e.g. Feb 31) fail fast in microseconds.
     let start_min = (from_ms / 60_000).checked_add(1)?;
-    let limit_min = start_min.saturating_add(366 * 24 * 60);
-    let mut minute_ts = start_min;
-    while minute_ts < limit_min {
-        let secs = i64::try_from(minute_ts.checked_mul(60)?).ok()?;
-        let days = secs.div_euclid(86_400);
-        let sod = secs.rem_euclid(86_400) as u32;
-        let (_year, month, day) = civil_from_days(days);
-        let weekday = weekday_from_days(days);
-        let hour = sod / 3600;
-        let minute = (sod % 3600) / 60;
-        if months.allowed.contains(&month)
-            && dom.allowed.contains(&day)
-            && dow.allowed.contains(&weekday)
-            && hours.allowed.contains(&hour)
-            && minutes.allowed.contains(&minute)
-        {
-            return minute_ts.checked_mul(60_000);
+    let start_secs = i64::try_from(start_min.checked_mul(60)?).ok()?;
+    let start_days = start_secs.div_euclid(86_400);
+    let start_sod = start_secs.rem_euclid(86_400) as u32;
+    let (start_year, mut month, mut day) = civil_from_days(start_days);
+    let mut year = start_year;
+    let mut hour = start_sod / 3600;
+    let mut minute = (start_sod % 3600) / 60;
+    let max_year = start_year.saturating_add(8);
+
+    while year <= max_year {
+        match months.next_at_or_after(month) {
+            Some(m) if m == month => {}
+            Some(m) => {
+                month = m;
+                day = 1;
+                hour = 0;
+                minute = 0;
+            }
+            None => {
+                year = year.checked_add(1)?;
+                month = months.first();
+                day = 1;
+                hour = 0;
+                minute = 0;
+                continue;
+            }
         }
-        minute_ts = minute_ts.checked_add(1)?;
+
+        let dim = days_in_month(year, month);
+        let mut found_day = None;
+        let mut candidate_day = day;
+        while let Some(d) = dom.next_at_or_after(candidate_day) {
+            if d > dim {
+                break;
+            }
+            let days = days_from_civil(year, month, d)?;
+            if dow.allowed.binary_search(&weekday_from_days(days)).is_ok() {
+                found_day = Some(d);
+                break;
+            }
+            candidate_day = d + 1;
+        }
+        match found_day {
+            Some(d) if d == day => {}
+            Some(d) => {
+                day = d;
+                hour = 0;
+                minute = 0;
+            }
+            None => {
+                if month == 12 {
+                    year = year.checked_add(1)?;
+                    month = months.first();
+                } else {
+                    month += 1;
+                }
+                day = 1;
+                hour = 0;
+                minute = 0;
+                continue;
+            }
+        }
+
+        match hours.next_at_or_after(hour) {
+            Some(h) if h == hour => {}
+            Some(h) => {
+                hour = h;
+                minute = 0;
+            }
+            None => {
+                day += 1;
+                hour = 0;
+                minute = 0;
+                if day > dim {
+                    if month == 12 {
+                        year = year.checked_add(1)?;
+                        month = months.first();
+                    } else {
+                        month += 1;
+                    }
+                    day = 1;
+                }
+                continue;
+            }
+        }
+
+        match minutes.next_at_or_after(minute) {
+            Some(min) => {
+                let days = days_from_civil(year, month, day)?;
+                let total_secs = days
+                    .checked_mul(86_400)?
+                    .checked_add(i64::from(hour) * 3600 + i64::from(min) * 60)?;
+                return u64::try_from(total_secs).ok()?.checked_mul(1_000);
+            }
+            None => {
+                hour += 1;
+                minute = 0;
+                if hour >= 24 {
+                    day += 1;
+                    hour = 0;
+                    if day > dim {
+                        if month == 12 {
+                            year = year.checked_add(1)?;
+                            month = months.first();
+                        } else {
+                            month += 1;
+                        }
+                        day = 1;
+                    }
+                }
+                continue;
+            }
+        }
     }
     None
 }
@@ -1400,5 +1527,38 @@ mod tests {
         assert_eq!(parse_iso_opt(Some("2026-12-15T12:你:00Z")), None);
         assert_eq!(parse_iso_opt(Some("你1-12-15T12:00:00Z")), None);
         assert_eq!(parse_iso_opt(None), None);
+    }
+
+    #[test]
+    fn w6_next_cron_ms_jump_forward_supports_leap_day_and_fast_fails_invalid_dates() {
+        use std::time::{Duration, Instant};
+
+        let from_2025 = parse_iso_opt(Some("2025-03-01T00:00:00Z")).unwrap();
+        let leap_2028 = parse_iso_opt(Some("2028-02-29T09:00:00Z")).unwrap();
+        assert_eq!(next_cron_ms("0 9 29 2 *", from_2025), Some(leap_2028));
+
+        // 2100 is not a leap year; 8-year span covers 2096-03-01 -> 2104-02-29.
+        let from_2096 = parse_iso_opt(Some("2096-03-01T00:00:00Z")).unwrap();
+        let leap_2104 = parse_iso_opt(Some("2104-02-29T09:00:00Z")).unwrap();
+        assert_eq!(next_cron_ms("0 9 29 2 *", from_2096), Some(leap_2104));
+
+        // Impossible calendar dates must return None in milliseconds (no 527k-minute scan).
+        let started = Instant::now();
+        assert_eq!(next_cron_ms("0 9 31 2 *", from_2025), None);
+        assert_eq!(next_cron_ms("0 9 31 4,6,9,11 *", from_2025), None);
+        assert!(
+            started.elapsed() < Duration::from_millis(50),
+            "impossible cron dates should fail fast, took {:?}",
+            started.elapsed()
+        );
+
+        // Preserve dom AND dow semantics (Friday the 13th in Feb 2026) and year rollover.
+        let from_2026 = parse_iso_opt(Some("2026-01-01T00:00:00Z")).unwrap();
+        let fri_13_feb_2026 = parse_iso_opt(Some("2026-02-13T09:00:00Z")).unwrap();
+        assert_eq!(next_cron_ms("0 9 13 * 5", from_2026), Some(fri_13_feb_2026));
+
+        let end_of_2026 = parse_iso_opt(Some("2026-12-31T23:58:00Z")).unwrap();
+        let start_of_2027 = parse_iso_opt(Some("2027-01-01T00:00:00Z")).unwrap();
+        assert_eq!(next_cron_ms("0 0 * * *", end_of_2026), Some(start_of_2027));
     }
 }
