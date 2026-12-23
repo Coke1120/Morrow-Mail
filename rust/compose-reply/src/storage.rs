@@ -348,13 +348,38 @@ pub fn profile_dir(host: &dyn SpokeHost) -> Result<&Path, Value> {
     })
 }
 
+fn is_reparse_point(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes() & 0x0400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+fn ensure_safe_profile_dir(profile: &Path) -> Result<(), Value> {
+    let meta = fs::symlink_metadata(profile)
+        .map_err(|_| fail("unsafe_path", "Profile directory metadata check failed."))?;
+    if !meta.is_dir() || meta.file_type().is_symlink() || is_reparse_point(&meta) {
+        return Err(fail(
+            "unsafe_path",
+            "Refusing symlink or non-directory profile path.",
+        ));
+    }
+    Ok(())
+}
+
 fn ensure_safe_regular_file_meta(
     path: &Path,
     allow_missing: bool,
 ) -> Result<Option<fs::Metadata>, Value> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_file() {
+            if meta.file_type().is_symlink() || is_reparse_point(&meta) || !meta.is_file() {
                 return Err(fail("unsafe_path", "Refusing symlink or non-regular file."));
             }
             #[cfg(unix)]
@@ -397,6 +422,7 @@ fn check_db_and_sidecars(
     db_name: &str,
     allow_missing: bool,
 ) -> Result<Option<(PathBuf, DbFileIdentity, PathBuf)>, Value> {
+    ensure_safe_profile_dir(profile)?;
     let db_path = profile.join(db_name);
     let Some(meta) = ensure_safe_regular_file_meta(&db_path, allow_missing)? else {
         return Ok(None);
@@ -513,11 +539,30 @@ pub fn open_local_ro(profile: &Path) -> Result<Connection, Value> {
 }
 
 pub fn load_settings(profile: &Path) -> Value {
-    let path = profile.join(SETTINGS_FILE);
-    let Ok(raw) = fs::read_to_string(path) else {
-        return json!({});
-    };
-    let parsed: Value = serde_json::from_str(&raw).unwrap_or_default();
+    const SETTINGS_CAP: u64 = 1024 * 1024;
+    let parsed = (|| -> Option<Value> {
+        ensure_safe_profile_dir(profile).ok()?;
+        let path = profile.join(SETTINGS_FILE);
+        ensure_safe_regular_file(&path, false).ok()?;
+        let file = private_followup_options().read(true).open(&path).ok()?;
+        let metadata = file.metadata().ok()?;
+        if !metadata.is_file() || is_reparse_point(&metadata) || metadata.len() > SETTINGS_CAP {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if metadata.nlink() != 1 {
+                return None;
+            }
+        }
+        let mut bytes = Vec::new();
+        file.take(SETTINGS_CAP + 1).read_to_end(&mut bytes).ok()?;
+        (bytes.len() as u64 <= SETTINGS_CAP)
+            .then(|| serde_json::from_slice(&bytes).ok())
+            .flatten()
+    })()
+    .unwrap_or_default();
     let brain = parsed.get("brainCompose").unwrap_or(&parsed);
     identity::normalize_settings(brain).unwrap_or_else(|_| json!({}))
 }
@@ -542,19 +587,29 @@ pub fn append_morrowj1_record(
     let frame = record
         .encode_morrowj1()
         .map_err(|err| fail(err.code, err.message))?;
+    ensure_safe_profile_dir(profile)
+        .map_err(|_| fail("journal_write", "MORROWJ1 profile path is unsafe."))?;
     let journal_path = profile.join(JOURNAL_FILE);
     ensure_safe_regular_file(&journal_path, true)
         .map_err(|_| fail("journal_write", "MORROWJ1 journal path is unsafe."))?;
-    let mut options = OpenOptions::new();
-    options.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options
+    let mut file = private_followup_options()
+        .create(true)
+        .append(true)
         .open(&journal_path)
         .map_err(|_| fail("journal_write", "Could not persist MORROWJ1 intent frame."))?;
+    let metadata = file
+        .metadata()
+        .map_err(|_| fail("journal_write", "Could not verify MORROWJ1 journal metadata."))?;
+    if !metadata.is_file() || is_reparse_point(&metadata) {
+        return Err(fail("journal_write", "MORROWJ1 journal path is unsafe."));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.nlink() != 1 {
+            return Err(fail("journal_write", "MORROWJ1 journal path is unsafe."));
+        }
+    }
     file.write_all(&frame)
         .and_then(|()| file.sync_all())
         .map_err(|_| fail("journal_write", "Could not flush MORROWJ1 intent frame."))
@@ -1569,11 +1624,15 @@ fn private_followup_options() -> OpenOptions {
 
 pub fn load_followup_settings(profile_dir: &Path) -> FollowupSettings {
     let value = (|| {
+        ensure_safe_profile_dir(profile_dir).ok()?;
         let path = profile_dir.join(FOLLOWUP_SETTINGS_FILE);
         ensure_safe_regular_file(&path, false).ok()?;
         let file = private_followup_options().read(true).open(path).ok()?;
         let metadata = file.metadata().ok()?;
-        if !metadata.is_file() || metadata.len() > FOLLOWUP_SETTINGS_CAP {
+        if !metadata.is_file()
+            || is_reparse_point(&metadata)
+            || metadata.len() > FOLLOWUP_SETTINGS_CAP
+        {
             return None;
         }
         #[cfg(unix)]
@@ -1957,6 +2016,151 @@ mod w7_rust3_storage_tests {
         assert!(drafts_cols.contains("body"));
 
         drop(conn);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod w17_rust2_storage_tests {
+    use super::*;
+
+    fn unique_test_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "morrow-w17-rust2-storage-{tag}-{}-{}",
+            std::process::id(),
+            NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn load_settings_rejects_oversized_and_unsafe_paths_while_loading_valid_file() {
+        let dir = unique_test_dir("settings-valid-and-cap");
+        let valid_json = json!({
+            "brainCompose": {
+                "ccByDomain": { "example.test": ["cc@example.test"] }
+            }
+        });
+        fs::write(dir.join(SETTINGS_FILE), valid_json.to_string()).unwrap();
+        let loaded = load_settings(&dir);
+        assert_eq!(loaded["ccByDomain"]["example.test"], json!(["cc@example.test"]));
+
+        // Oversized (> 1 MiB) settings.json must be rejected.
+        let padding = " ".repeat(1024 * 1024 + 32);
+        let huge = format!("{{\"brainCompose\":{{\"ccByDomain\":{{\"example.test\":[\"cc@example.test\"]}}}}{padding}}}");
+        fs::write(dir.join(SETTINGS_FILE), huge).unwrap();
+        assert_eq!(load_settings(&dir), json!({}));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            // Symlink settings.json must be rejected.
+            let outside = unique_test_dir("settings-outside");
+            let secret = outside.join("secret.json");
+            fs::write(&secret, valid_json.to_string()).unwrap();
+            let sym_profile = unique_test_dir("settings-symlink");
+            symlink(&secret, sym_profile.join(SETTINGS_FILE)).unwrap();
+            assert_eq!(load_settings(&sym_profile), json!({}));
+
+            // Hardlink settings.json (nlink == 2) must be rejected.
+            let hl_profile = unique_test_dir("settings-hardlink");
+            fs::hard_link(&secret, hl_profile.join(SETTINGS_FILE)).unwrap();
+            assert_eq!(load_settings(&hl_profile), json!({}));
+
+            // Symlink profile directory must be rejected by load_settings and check_db_and_sidecars.
+            let real_profile = unique_test_dir("profile-real");
+            fs::write(real_profile.join(SETTINGS_FILE), valid_json.to_string()).unwrap();
+            let link_parent = unique_test_dir("profile-link-parent");
+            let link_profile = link_parent.join("profile-link");
+            symlink(&real_profile, &link_profile).unwrap();
+            assert_eq!(load_settings(&link_profile), json!({}));
+            assert!(check_db_and_sidecars(&link_profile, MAIL_DB, true).is_err());
+
+            let _ = fs::remove_dir_all(&outside);
+            let _ = fs::remove_dir_all(&sym_profile);
+            let _ = fs::remove_dir_all(&hl_profile);
+            let _ = fs::remove_dir_all(&real_profile);
+            let _ = fs::remove_dir_all(&link_parent);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn append_morrowj1_record_enforces_safe_profile_and_rejects_symlinks_and_hardlinks() {
+        let dir = unique_test_dir("journal-ok");
+        append_morrowj1_record(
+            &dir,
+            "req-1",
+            "acc-1",
+            "send",
+            b"payload",
+            MutationState::Prepared,
+            None,
+        )
+        .expect("regular profile journal write should succeed");
+        assert!(dir.join(JOURNAL_FILE).is_file());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            // Symlink journal target must be rejected without modifying the outside file.
+            let outside = unique_test_dir("journal-outside");
+            let target = outside.join("victim.txt");
+            fs::write(&target, b"untouched").unwrap();
+            let sym_profile = unique_test_dir("journal-symlink");
+            symlink(&target, sym_profile.join(JOURNAL_FILE)).unwrap();
+            assert!(append_morrowj1_record(
+                &sym_profile,
+                "req-2",
+                "acc-1",
+                "send",
+                b"payload",
+                MutationState::Prepared,
+                None,
+            )
+            .is_err());
+            assert_eq!(fs::read(&target).unwrap(), b"untouched");
+
+            // Hardlink journal target (nlink == 2) must be rejected.
+            let hl_profile = unique_test_dir("journal-hardlink");
+            fs::hard_link(&target, hl_profile.join(JOURNAL_FILE)).unwrap();
+            assert!(append_morrowj1_record(
+                &hl_profile,
+                "req-3",
+                "acc-1",
+                "send",
+                b"payload",
+                MutationState::Prepared,
+                None,
+            )
+            .is_err());
+            assert_eq!(fs::read(&target).unwrap(), b"untouched");
+
+            // Symlink profile directory must be rejected.
+            let link_parent = unique_test_dir("journal-link-parent");
+            let link_profile = link_parent.join("profile-link");
+            symlink(&dir, &link_profile).unwrap();
+            assert!(append_morrowj1_record(
+                &link_profile,
+                "req-4",
+                "acc-1",
+                "send",
+                b"payload",
+                MutationState::Prepared,
+                None,
+            )
+            .is_err());
+
+            let _ = fs::remove_dir_all(&outside);
+            let _ = fs::remove_dir_all(&sym_profile);
+            let _ = fs::remove_dir_all(&hl_profile);
+            let _ = fs::remove_dir_all(&link_parent);
+        }
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
