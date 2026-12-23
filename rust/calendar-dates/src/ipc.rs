@@ -12,8 +12,8 @@ use serde_json::{json, Value};
 
 use crate::{
     calendar_api::{
-        build_http_client, create_event, delete_event, list_calendars, list_events_for_ids,
-        selected_calendar_ids, update_event, valid_availability_request, CalendarEndpoints,
+        create_event, delete_event, list_calendars, list_events_for_ids, selected_calendar_ids,
+        shared_http_client, update_event, valid_availability_request, CalendarEndpoints,
     },
     dates::month_window,
     oauth::{
@@ -273,7 +273,7 @@ fn handle_connect(host: &mut dyn CalendarHost, params: &Value) -> Result<Value, 
     let force = params.get("forceReauthorize") == Some(&Value::Bool(true));
     let profile_dir = host.profile_dir().map(Path::to_path_buf);
     let endpoints = host.oauth_endpoints();
-    let http = build_http_client()?;
+    let http = shared_http_client()?.clone();
 
     // Capture a live GrantSnapshot before opening the browser so concurrent account or secret
     // changes during PKCE are detected before any credentials are persisted.
@@ -617,7 +617,7 @@ where
         .filter(|g| !g.refresh_token.is_empty())
         .ok_or_else(|| ApiError::new("needs_auth", "Calendar needs a calendar grant."))?;
 
-    let http = build_http_client()?;
+    let http = shared_http_client()?.clone();
     let cal_endpoints = host.calendar_endpoints();
     let oauth_endpoints = host.oauth_endpoints();
 
@@ -765,7 +765,7 @@ mod tests {
                     cb.query_pairs_mut()
                         .append_pair("code", &code)
                         .append_pair("state", &state);
-                    let _ = block_on(reqwest::get(cb.as_str()));
+                    let _ = block_on(reqwest::get(cb));
                 });
             }
             Ok(())
@@ -1710,7 +1710,7 @@ mod tests {
             }
             (404, vec![], "{}".to_owned())
         });
-        let http = build_http_client().unwrap();
+        let http = shared_http_client().unwrap().clone();
         let endpoints = OAuthEndpoints {
             google_authorize: format!("{base}/oauth/auth"),
             google_token: format!("{base}/oauth/token"),
