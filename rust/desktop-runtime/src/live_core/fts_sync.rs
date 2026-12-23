@@ -236,6 +236,18 @@ pub(crate) fn sync_after_write<E: PlatformEffects>(
             }
             return;
         }
+        "mail:upsertDraft" if core.live_sqlite => {
+            // Defer draft FTS indexing off the autosave critical path in live_sqlite
+            // mode to avoid a second RW connection open and second fsync per save;
+            // searchLocal merges/flushes dirty_fts_ids on demand.
+            let content_ids = content_ids_for_spoke(channel, payload, reply);
+            if !content_ids.is_empty() {
+                core.mark_fts_dirty_ids(&content_ids);
+            } else {
+                mark_catch_up_pending(core);
+            }
+            return;
+        }
         _ => {}
     }
     let content_ids = content_ids_for_spoke(channel, payload, reply);
@@ -1413,5 +1425,44 @@ mod tests {
             core.has_pending_fts_resync(),
             "failed mail:listFromNetwork must mark FTS catch-up pending"
         );
+    }
+
+    #[test]
+    fn w4_rs1_live_upsert_draft_defers_fts_without_second_rw_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let mail_db_opens = Arc::new(AtomicUsize::new(0));
+        let effects = CountingMailOpenEffects {
+            secrets: MemorySandboxSecrets::default(),
+            mail_db_opens: Arc::clone(&mail_db_opens),
+        };
+        mail_schema::ensure_live_mail_db(&effects, dir.path()).unwrap();
+        let raw_core =
+            LiveCore::new_with_options(dir.path().to_owned(), effects, false, true).unwrap();
+        let core = raw_core.clone_without_scheduler();
+        drop(raw_core);
+
+        mail_db_opens.store(0, Ordering::SeqCst);
+        core.fts_catch_up_clean.store(true, Ordering::SeqCst);
+        core.fts_resync_needed.store(false, Ordering::SeqCst);
+
+        sync_after_write(
+            &core,
+            "mail:upsertDraft",
+            &json!({ "accountId": "acct-1", "emailId": "draft-1" }),
+            &json!({ "value": { "success": true, "data": { "emailId": "draft-1" } } }),
+        );
+
+        assert_eq!(
+            mail_db_opens.load(Ordering::SeqCst),
+            0,
+            "live_sqlite mail:upsertDraft must not open a second RW connection for FTS"
+        );
+        assert_eq!(
+            core.snapshot_fts_dirty_ids(),
+            vec!["draft-1".to_owned()],
+            "live_sqlite mail:upsertDraft must queue draft id in fts_dirty_ids"
+        );
+        assert!(core.has_pending_fts_resync());
+        assert!(!core.fts_catch_up_clean.load(Ordering::SeqCst));
     }
 }

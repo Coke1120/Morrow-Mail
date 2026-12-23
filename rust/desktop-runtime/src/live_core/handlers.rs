@@ -2771,24 +2771,15 @@ pub(super) fn should_cancel_skill_schedule_on_reply(
 pub(super) type SpokeDispatch = fn(&mut dyn SpokeHost, &str, &Value) -> Option<Value>;
 
 pub(super) fn spoke_is_in_place_sqlite_write(channel: &str) -> bool {
-    matches!(
-        channel,
-        "mail:markRead"
-            | "mail:markReadBatch"
-            | "mail:toggleStar"
-            | "mail:toggleStarBatch"
-            | "mail:archive"
-            | "mail:archiveBatch"
-            | "mail:threadArchive"
-            | "mail:delete"
-            | "mail:deleteBatch"
-            | "mail:threadTrash"
-            | "mail:moveToFolder"
-            | "mail:undoRemoval"
-            | "mail:snoozeThread"
-            | "mail:unsnoozeThread"
-            | "mail:listFromNetwork"
-    )
+    spoke_requires_db_cache_release(channel)
+        && !matches!(
+            channel,
+            "mail:addAccount"
+                | "mail:connectImapSmtp"
+                | "mail:removeAccount"
+                | "mail:migrateGmail"
+                | "mail:mboxDiscard"
+        )
 }
 
 pub(super) fn spoke_requires_db_cache_release(channel: &str) -> bool {
@@ -3852,7 +3843,7 @@ fn prefetch_remote_attachments_if_needed<E: PlatformEffects>(
                 .map(|s| vec![s.to_owned()])
         });
     let _fg_guard = host.core.enter_foreground_mail_activity();
-    host.core.release_cached_db_for_write();
+    host.core.release_cached_db_for_in_place_write();
     let cancel_flag = host.cancellation.clone();
     let _ = ensure_attachment_bytes_cached_cancellable(
         host,
@@ -4007,7 +3998,7 @@ fn maybe_sync_saved_draft_remote<E: PlatformEffects>(
     else {
         return;
     };
-    host.core.release_cached_db_for_write();
+    host.core.release_cached_db_for_in_place_write();
     if sync_saved_draft_remote(host, account_id, &email_id).is_ok() {
         if let Some(data_obj) = reply
             .get_mut("value")
@@ -19032,5 +19023,64 @@ mod bg_body_2_tests {
         drop(fg_guard);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w4_rs1_in_place_sqlite_write_covers_non_lifecycle_spokes() {
+        for in_place in [
+            "mail:upsertDraft",
+            "mail:scheduleSend",
+            "mail:cancelScheduled",
+            "mail:editScheduled",
+            "mail:restoreScheduled",
+            "mail:dsnRedraft",
+            "mail:saveTemplate",
+            "mail:deleteTemplate",
+            "mail:upsertSignature",
+            "mail:deleteSignature",
+            "mail:sentFollowups",
+            "mail:send",
+            "mail:setAccountLabel",
+            "mail:fetchAttachmentBytes",
+            "mail:downloadAttachment",
+            "mail:uploadAttachment",
+            "mail:downloadAttachmentsZip",
+            "mail:modifyMessageLabels",
+            "mail:moveProviderMessage",
+            "mail:saveInboxRule",
+            "mail:deleteInboxRule",
+            "mail:unsubscribe",
+            "timeline:generate",
+            "timeline:delete",
+            "timeline:download",
+        ] {
+            assert!(
+                spoke_requires_db_cache_release(in_place),
+                "{in_place} must require db cache release"
+            );
+            assert!(
+                spoke_is_in_place_sqlite_write(in_place),
+                "{in_place} must preserve fast_db_cache via in-place write path"
+            );
+        }
+
+        for lifecycle in [
+            "mail:addAccount",
+            "mail:connectImapSmtp",
+            "mail:removeAccount",
+            "mail:migrateGmail",
+            "mail:mboxDiscard",
+        ] {
+            assert!(
+                spoke_requires_db_cache_release(lifecycle),
+                "{lifecycle} must require db cache release"
+            );
+            assert!(
+                !spoke_is_in_place_sqlite_write(lifecycle),
+                "{lifecycle} must use full DB teardown"
+            );
+        }
+
+        assert!(!spoke_is_in_place_sqlite_write("mail:listLocal"));
     }
 }
