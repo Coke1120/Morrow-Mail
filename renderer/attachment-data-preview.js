@@ -34,6 +34,13 @@
     };
   }
 
+  function utcMsFromParts(year, month, day, hour = 0, minute = 0, second = 0) {
+    const date = new Date(0);
+    date.setUTCFullYear(year, month - 1, day);
+    date.setUTCHours(hour, minute, second, 0);
+    return date.getTime();
+  }
+
   function zoneOffsetMs(utcMs, timeZone) {
     const formatter = new Intl.DateTimeFormat("en-US", {
       timeZone,
@@ -50,7 +57,7 @@
       if (part.type !== "literal") parts[part.type] = Number(part.value);
     }
     const hour = parts.hour === 24 ? 0 : parts.hour;
-    const asUtc = Date.UTC(parts.year, parts.month - 1, parts.day, hour, parts.minute, parts.second);
+    const asUtc = utcMsFromParts(parts.year, parts.month, parts.day, hour, parts.minute, parts.second);
     return asUtc - utcMs;
   }
 
@@ -58,7 +65,7 @@
     if (!dt || !dt.iso || dt.dateOnly) return null;
     const parts = parseDateParts(dt.iso);
     if (!parts || !parts.hasTime) return null;
-    const wallUtc = Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour, parts.minute, parts.second);
+    const wallUtc = utcMsFromParts(parts.year, parts.month, parts.day, parts.hour, parts.minute, parts.second);
     if (dt.utc || parts.utc) return new Date(wallUtc);
     const tzid = typeof dt.tzid === "string" ? dt.tzid.trim() : "";
     if (!tzid) return null;
@@ -75,7 +82,7 @@
     const parts = parseDateParts(iso);
     if (!parts) return String(iso || "");
     try {
-      const date = new Date(Date.UTC(parts.year, parts.month - 1, parts.day));
+      const date = new Date(utcMsFromParts(parts.year, parts.month, parts.day));
       return new Intl.DateTimeFormat(locale || undefined, {
         timeZone: "UTC",
         dateStyle: "medium",
@@ -100,6 +107,12 @@
     return dt.iso.replace("T", " ").replace(/Z$/, " UTC");
   }
 
+  function timezoneLabel(dt) {
+    if (!dt) return "";
+    if (dt.utc || /Z$/.test(String(dt.iso || ""))) return "UTC";
+    return typeof dt.tzid === "string" ? dt.tzid.trim() : "";
+  }
+
   function describeTiming(event, options) {
     const start = event?.start || null;
     const end = event?.end || null;
@@ -117,8 +130,8 @@
         const startParts = parseDateParts(start.iso);
         const endParts = parseDateParts(end.iso);
         if (end.dateOnly && startParts && endParts) {
-          const startMs = Date.UTC(startParts.year, startParts.month - 1, startParts.day);
-          const endMs = Date.UTC(endParts.year, endParts.month - 1, endParts.day);
+          const startMs = utcMsFromParts(startParts.year, startParts.month, startParts.day);
+          const endMs = utcMsFromParts(endParts.year, endParts.month, endParts.day);
           if (endMs > startMs) {
             const inclusiveEndMs = endMs - 86_400_000;
             if (inclusiveEndMs > startMs) {
@@ -137,26 +150,49 @@
 
     const startInstant = resolveIcsInstant(start);
     const endInstant = end ? resolveIcsInstant(end) : null;
-    const tzLabel = start.utc ? "UTC" : (start.tzid || "");
+    const startTz = timezoneLabel(start);
+    const endTz = timezoneLabel(end);
+    const origRange = end ? `${formatWallClock(start)} – ${formatWallClock(end)}` : formatWallClock(start);
+    const localSuffix = localTz ? ` (${localTz})` : "";
 
-    if (startInstant) {
+    if (startInstant && (!end || endInstant)) {
       let primary = formatInstant(startInstant, localTz, locale);
       if (endInstant) {
         primary += ` – ${formatInstant(endInstant, localTz, locale)}`;
       }
-      const localSuffix = localTz ? ` (${localTz})` : "";
-      const origRange = end ? `${formatWallClock(start)} – ${formatWallClock(end)}` : formatWallClock(start);
-      const original = tzLabel
-        ? `Original timezone: ${tzLabel} · ${origRange}`
-        : `Original: ${origRange}`;
+      let original;
+      if (!end || endTz === startTz || !endTz) {
+        original = startTz
+          ? `Original timezone: ${startTz} · ${origRange}`
+          : `Original: ${origRange}`;
+      } else {
+        original = `Original timezones: ${startTz || "Floating"} → ${endTz || "Floating"} · ${origRange}`;
+      }
       return { primary: `${primary}${localSuffix}`, original };
     }
 
-    const fallbackRange = end ? `${formatWallClock(start)} – ${formatWallClock(end)}` : formatWallClock(start);
-    const original = tzLabel
-      ? `Original timezone: ${tzLabel} (not converted locally)`
-      : "Floating local time (no timezone specified)";
-    return { primary: fallbackRange, original };
+    if (end && Boolean(startInstant) !== Boolean(endInstant)) {
+      const startText = startInstant
+        ? `${formatInstant(startInstant, localTz, locale)}${localSuffix}`
+        : `${formatWallClock(start)} (${startTz || "floating"})`;
+      const endText = endInstant
+        ? `${formatInstant(endInstant, localTz, locale)}${localSuffix}`
+        : `${formatWallClock(end)} (${endTz || "floating"})`;
+      const original = startTz && endTz && startTz === endTz
+        ? `Original timezone: ${startTz} · ${origRange}`
+        : `Original timezones: ${startTz || "Floating"} → ${endTz || "Floating"} · ${origRange}`;
+      return { primary: `${startText} – ${endText}`, original };
+    }
+
+    let original;
+    if (end && startTz !== endTz && (startTz || endTz)) {
+      original = `Original timezones: ${startTz || "Floating"} → ${endTz || "Floating"} (not converted locally)`;
+    } else if (startTz) {
+      original = `Original timezone: ${startTz} (not converted locally)`;
+    } else {
+      original = "Floating local time (no timezone specified)";
+    }
+    return { primary: origRange, original };
   }
 
   function statusLabelAndClass(rawStatus) {
@@ -299,6 +335,10 @@
   function render(data, status, options) {
     const container = panel();
     if (!container) return;
+    if (!data || typeof data !== "object") {
+      clear();
+      return;
+    }
     if (data && data.type === "ics") {
       renderIcs(container, data, status, options);
       return;

@@ -92,6 +92,16 @@
     return table;
   }
 
+  function restoreQuoteStyles(editor) {
+    const apply = window.morrowMailSanitizer?.applyEditorStyle;
+    if (!apply || typeof editor.querySelectorAll !== "function") return;
+    for (const node of editor.querySelectorAll("[data-compose-reply-quote][data-mail-style], [data-compose-reply-quote] [data-mail-style]")) {
+      if (node.hasAttribute("style")) continue;
+      const css = node.getAttribute("data-mail-style");
+      if (css) apply(node, css);
+    }
+  }
+
   function mount({ compose, editor, toolbar, available, owner, authored, rememberRange, restoreRange, notify }) {
     const $ = id => document.getElementById(id);
     const trigger = $("compose-paste-table-open");
@@ -199,6 +209,9 @@
       }
       const target = operation;
       const markup = window.morrowMailSanitizer.serialize(createTable(target.rows).outerHTML, "editor-input");
+      const html = typeof window.morrowMailSanitizer.parkStyles === "function"
+        ? window.morrowMailSanitizer.parkStyles(markup)
+        : markup;
       const afterClose = close({ restoreFocus: false });
       const finishInsert = () => {
         if (dialog.open || !available() || target.owner !== owner() || target.html !== editor.innerHTML
@@ -207,7 +220,8 @@
           return;
         }
         restoreRange(editor, target.range);
-        if (!document.execCommand("insertHTML", false, markup)) notify("Could not insert the table.");
+        if (document.execCommand("insertHTML", false, html)) restoreQuoteStyles(editor);
+        else notify("Could not insert the table.");
       };
       if (!dialog.open) finishInsert();
       else void afterClose.then(finishInsert);
