@@ -21833,7 +21833,7 @@ function scheduleReload(preferredId, accountsChanged = false, snapshot = null, o
         : false;
       if (scheduledUpdated) loadScheduled({ invalidate: true }).catch(() => {});
       const wantMail = mail || (reloadMail && !reloadListStarted);
-      if (wantMail || loaded) reloadMail = false;
+      if (wantMail || (loaded && !reloadAgain)) reloadMail = false;
       if (wantMail && state.view === "mail") {
         if (snoozeDirty && !state.outbox) { snoozeDirty = false; await loadSnoozed(); renderReader(false, true); }
         if (!loaded) { mailListDirty = false; await loadList(); }
@@ -21848,7 +21848,7 @@ function scheduleReload(preferredId, accountsChanged = false, snapshot = null, o
             localBadgeOnly: reloadLocalBadgeOnly,
             scheduledUpdated: reloadScheduledUpdated,
           });
-        } else if (reloadMail) {
+        } else {
           scheduleReload(reloadPreferred, false, reloadSnapshot);
         }
       }

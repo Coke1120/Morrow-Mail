@@ -51,6 +51,7 @@ function fixture(t, layout = 'right', role = '') {
     globalThis.originalGuard=guard;
     guard=fn=>{const job=originalGuard(fn);jobs.push(job);return job};
     afterPaint=fn=>frames.push(fn);
+    globalThis.origLoadList=loadList;
     loadList=async()=>{state.emails=storeRows.filter(row=>row.folderId==='INBOX').map(row=>({...row}));renderList()};
     call=async(channel,params)=>{
       calls.push({channel,params});
@@ -494,4 +495,59 @@ test('UI-RD-1: setRead skips redundant second renderList when listGen and unread
   `);
   await f.run('setRead(state.emails[0], true)');
   assert.equal(f.run('__renderCount'), 2, 'setRead repaints when listGen changed during IPC wait');
+});
+
+test('UI-RD-1: mail:emailsUpdated arriving during loadAccounts->loadList after withinBurst runs a 2nd mail:listFromCache', async t => {
+  const f = fixture(t);
+  f.run(`
+    loadList = origLoadList;
+    loadSnoozed = async () => {};
+    state.view = 'mail';
+    state.allInbox = false;
+    state.accountId = 'alpha';
+    state.folderId = 'INBOX';
+    const initialAccount = { id: 'alpha', email: 'alpha@fixture.invalid',
+      folders: { primary: [{ id: 'INBOX', path: 'INBOX', name: 'Inbox', wellKnownName: 'inbox', unreadCount: 1, totalCount: 3 }], more: [] } };
+    const updatedAccount = { id: 'alpha', email: 'alpha@fixture.invalid',
+      folders: { primary: [{ id: 'INBOX', path: 'INBOX', name: 'Inbox', wellKnownName: 'inbox', unreadCount: 2, totalCount: 4 }], more: [] } };
+    state.accounts = [initialAccount];
+    mailAccountKey = accountFolderKey(initialAccount);
+    mailAllAccountsKey = JSON.stringify(state.accounts.map(accountFolderKey));
+    mailAccountStructureKey = accountFolderStructureKey(initialAccount);
+    mailAllAccountsStructureKey = JSON.stringify(state.accounts.map(accountFolderStructureKey));
+    globalThis.__timers = [];
+    window.setTimeout = (fn, ms) => { if (ms === 150) __timers.push({ fn, ms }); return __timers.length + 1; };
+    globalThis.__listFromCacheCalls = 0;
+    globalThis.__releaseFirstList = null;
+    globalThis.__firstListStarted = new Promise(resolve => { globalThis.__notifyFirstList = resolve; });
+    call = async (channel, params) => {
+      calls.push({ channel, params });
+      if (channel === 'mail:listFromCache') {
+        __listFromCacheCalls += 1;
+        if (__listFromCacheCalls === 1) {
+          __notifyFirstList();
+          await new Promise(resolve => { __releaseFirstList = resolve; });
+        }
+        return { emails: storeRows.slice(), total: storeRows.length, syncDone: true };
+      }
+      return null;
+    };
+    onAccountsUpdated({ source: 'server', accountIds: ['alpha'], accounts: [updatedAccount] });
+  `);
+  assert.equal(f.run('__timers.length'), 1, 'initial accountsUpdated schedules reload timer');
+  f.run('globalThis.__firstFlush = __timers.shift().fn()');
+  await f.run('__firstListStarted');
+  assert.equal(f.run('__listFromCacheCalls'), 1);
+  assert.equal(f.run('reloadListStarted'), true);
+  // Arrive mail:emailsUpdated after the 16ms withinBurst window while loadAccounts->loadList is still in-flight
+  f.run(`
+    reloadStartedAt = Date.now() - 50;
+    onEmailsUpdated({ accountId: 'alpha' });
+  `);
+  assert.equal(f.run('reloadAgain'), true);
+  f.run('__releaseFirstList()');
+  await f.run('__firstFlush');
+  assert.equal(f.run('__timers.length'), 1, 'trailing reload timer must be scheduled for mid-loadList emailsUpdated');
+  await f.run('__timers.shift().fn()');
+  assert.equal(f.run('__listFromCacheCalls'), 2, 'trailing flush must execute the 2nd mail:listFromCache without dropping the update');
 });
