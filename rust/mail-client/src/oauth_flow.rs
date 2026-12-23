@@ -11,6 +11,7 @@ pub const EXPIRY_MARGIN_MS: i64 = 60_000;
 pub const MIN_PKCE_VERIFIER_LEN: usize = 43;
 pub const MAX_PKCE_VERIFIER_LEN: usize = 128;
 pub const MIN_STATE_LEN: usize = 22;
+pub const MAX_LOOPBACK_HTTP_RESPONSE_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -514,10 +515,24 @@ impl LoopbackCallbackServer {
                     SafeOp::OAuthCallback,
                 ));
             }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return Err(RedactedError::new(
+                    SafeErrorCode::OauthTimeout,
+                    SafeOp::OAuthCallback,
+                ));
+            }
             match self.listener.accept() {
                 Ok((mut stream, _addr)) => {
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() {
+                        return Err(RedactedError::new(
+                            SafeErrorCode::OauthTimeout,
+                            SafeOp::OAuthCallback,
+                        ));
+                    }
                     let _ = stream.set_nonblocking(false);
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let _ = stream.set_read_timeout(Some(remaining.min(Duration::from_secs(2))));
                     let mut req_line = String::new();
                     let mut reader = BufReader::new(&stream);
                     let _ = reader.by_ref().take(8192).read_line(&mut req_line);
@@ -573,13 +588,18 @@ impl LoopbackCallbackServer {
                             SafeOp::OAuthCallback,
                         ));
                     }
-                    if std::time::Instant::now() >= deadline {
+                    let now = std::time::Instant::now();
+                    if now >= deadline {
                         return Err(RedactedError::new(
                             SafeErrorCode::OauthTimeout,
                             SafeOp::OAuthCallback,
                         ));
                     }
-                    std::thread::sleep(Duration::from_millis(10));
+                    std::thread::sleep(
+                        deadline
+                            .saturating_duration_since(now)
+                            .min(Duration::from_millis(10)),
+                    );
                 }
                 Err(_) => {
                     return Err(RedactedError::new(
@@ -704,9 +724,22 @@ pub fn loopback_http_request(
             RedactedError::new(SafeErrorCode::OauthRefreshUnavailable, SafeOp::OAuthRefresh)
                 .retryable(true)
         })?;
-    let mut raw = String::new();
-    stream.read_to_string(&mut raw).map_err(|_| {
-        RedactedError::new(SafeErrorCode::OauthRefreshUnavailable, SafeOp::OAuthRefresh)
+    let mut raw_bytes = Vec::new();
+    stream
+        .take((MAX_LOOPBACK_HTTP_RESPONSE_BYTES as u64).saturating_add(1))
+        .read_to_end(&mut raw_bytes)
+        .map_err(|_| {
+            RedactedError::new(SafeErrorCode::OauthRefreshUnavailable, SafeOp::OAuthRefresh)
+                .retryable(true)
+        })?;
+    if raw_bytes.len() > MAX_LOOPBACK_HTTP_RESPONSE_BYTES {
+        return Err(
+            RedactedError::new(SafeErrorCode::OauthRefreshResponse, SafeOp::OAuthRefresh)
+                .retryable(true),
+        );
+    }
+    let raw = String::from_utf8(raw_bytes).map_err(|_| {
+        RedactedError::new(SafeErrorCode::OauthRefreshResponse, SafeOp::OAuthRefresh)
             .retryable(true)
     })?;
     let (head, resp_body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
@@ -1558,5 +1591,97 @@ mod tests {
         assert!(started.elapsed() < Duration::from_millis(500));
         assert!(lease.acquire().is_ok());
         releaser.join().unwrap();
+    }
+
+    #[test]
+    fn wait_for_code_with_cancel_enforces_deadline_under_slow_peer_and_noise() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // 1. Slow peer that connects and sends nothing must not stretch timeout to 2s.
+        let server = LoopbackCallbackServer::bind(
+            Provider::Google,
+            Purpose::Bundle,
+            "state-slow-peer-test-1234567890".to_owned(),
+        )
+        .unwrap();
+        let port = server.port;
+        let hold = Arc::new(AtomicBool::new(true));
+        let hold_clone = Arc::clone(&hold);
+        let slow_peer = std::thread::spawn(move || {
+            let _stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).ok();
+            while hold_clone.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+
+        let started = std::time::Instant::now();
+        let err = server
+            .wait_for_code_with_cancel(Duration::from_millis(120), || false)
+            .unwrap_err();
+        hold.store(false, Ordering::SeqCst);
+        slow_peer.join().unwrap();
+
+        assert_eq!(err.code, SafeErrorCode::OauthTimeout);
+        assert!(
+            started.elapsed() < Duration::from_millis(800),
+            "slow peer bypassed deadline, took {:?}",
+            started.elapsed()
+        );
+
+        // 2. Continuous noise connections must still respect the overall deadline.
+        let server2 = LoopbackCallbackServer::bind(
+            Provider::Google,
+            Purpose::Bundle,
+            "state-noise-flood-test-12345678".to_owned(),
+        )
+        .unwrap();
+        let port2 = server2.port;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop);
+        let noise_flood = std::thread::spawn(move || {
+            while !stop_clone.load(Ordering::SeqCst) {
+                if let Ok(mut s) = TcpStream::connect((Ipv4Addr::LOCALHOST, port2)) {
+                    let _ = s.write_all(b"GET /noise HTTP/1.1\r\nHost: localhost\r\n\r\n");
+                    let _ = s.flush();
+                }
+            }
+        });
+
+        let started2 = std::time::Instant::now();
+        let err2 = server2
+            .wait_for_code_with_cancel(Duration::from_millis(120), || false)
+            .unwrap_err();
+        stop.store(true, Ordering::SeqCst);
+        noise_flood.join().unwrap();
+
+        assert_eq!(err2.code, SafeErrorCode::OauthTimeout);
+        assert!(
+            started2.elapsed() < Duration::from_millis(800),
+            "noise flood bypassed deadline, took {:?}",
+            started2.elapsed()
+        );
+    }
+
+    #[test]
+    fn loopback_http_request_rejects_oversized_response() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req_buf = [0u8; 1024];
+                let _ = stream.read(&mut req_buf);
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n");
+                let chunk = vec![b'a'; 64 * 1024];
+                for _ in 0..20 {
+                    if stream.write_all(&chunk).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let err = loopback_http_request(port, "GET", "/oversized", &[], None).unwrap_err();
+        server.join().unwrap();
+        assert_eq!(err.code, SafeErrorCode::OauthRefreshResponse);
     }
 }

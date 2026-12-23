@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -1641,18 +1641,51 @@ fn sanitize_audit_field(raw: &str) -> String {
     }
 }
 
+const MAX_AUDIT_COMPACT_READ_BYTES: u64 = (manage::MAX_AUDIT_BYTES as u64) * 2;
+
+fn select_audit_tail_lines(kept: &[String], max_bytes: usize) -> String {
+    let half_start = kept.len() / 2;
+    let slice = &kept[half_start..];
+    let mut total_bytes = 0usize;
+    let mut keep_from = slice.len();
+    for (idx, line) in slice.iter().enumerate().rev() {
+        let line_bytes = line.len().saturating_add(1);
+        if total_bytes.saturating_add(line_bytes) >= max_bytes {
+            break;
+        }
+        total_bytes += line_bytes;
+        keep_from = idx;
+    }
+    let mut out = String::with_capacity(total_bytes);
+    for line in &slice[keep_from..] {
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
 fn compact_audit_log(file: &Path) -> Result<(), String> {
     let meta = fs::symlink_metadata(file).map_err(|e| e.to_string())?;
     manage::check_regular_single_link(&meta)?;
     let mut opts = OpenOptions::new();
     opts.read(true);
     manage::apply_nofollow_flags(&mut opts);
-    let handle = opts.open(file).map_err(|e| e.to_string())?;
+    let mut handle = opts.open(file).map_err(|e| e.to_string())?;
     let fmeta = handle.metadata().map_err(|e| e.to_string())?;
     manage::check_regular_single_link(&fmeta)?;
+    let seeked = fmeta.len() > MAX_AUDIT_COMPACT_READ_BYTES;
+    if seeked {
+        handle
+            .seek(SeekFrom::Start(fmeta.len() - MAX_AUDIT_COMPACT_READ_BYTES))
+            .map_err(|e| e.to_string())?;
+    }
     let cutoff = manage::now_secs() - manage::AUDIT_MAX_AGE_SECS;
     let mut kept = Vec::new();
-    let reader = BufReader::new(handle);
+    let mut reader = BufReader::new(handle.take(MAX_AUDIT_COMPACT_READ_BYTES));
+    if seeked {
+        let mut discard = Vec::new();
+        let _ = reader.read_until(b'\n', &mut discard);
+    }
     for line in reader.lines().map_while(Result::ok) {
         if line.is_empty() || contains_secret_marker(&line) {
             continue;
@@ -1670,18 +1703,7 @@ fn compact_audit_log(file: &Path) -> Result<(), String> {
             kept.push(line);
         }
     }
-    let start = kept.len() / 2;
-    let mut out = kept[start..].join("\n");
-    if !out.is_empty() {
-        out.push('\n');
-    }
-    while out.len() >= manage::MAX_AUDIT_BYTES {
-        if let Some(idx) = out.find('\n') {
-            out.drain(..=idx);
-        } else {
-            out.clear();
-        }
-    }
+    let out = select_audit_tail_lines(&kept, manage::MAX_AUDIT_BYTES);
     manage::write_private_atomic(file, &out)
 }
 
@@ -3514,7 +3536,6 @@ mod tests {
     };
     use rusqlite::Connection;
     use std::collections::BTreeMap;
-    use std::io::Read as _;
     use std::net::TcpStream;
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
     use std::time::Duration;
@@ -5308,5 +5329,52 @@ mod tests {
                 .expect("subject with control chars must be rejected");
             assert_eq!(err.code, "INVALID_REQUEST", "subject={bad_subject:?}");
         }
+    }
+
+    #[test]
+    fn compact_audit_log_bounds_read_and_preserves_newest_lines_under_limit() {
+        // Unit-check O(n) tail slicer edge cases.
+        assert_eq!(select_audit_tail_lines(&[], 100), "");
+        assert_eq!(
+            select_audit_tail_lines(&["a".repeat(100)], 100),
+            ""
+        );
+        let small: Vec<String> = (0..6).map(|i| format!("line-{i}")).collect();
+        // half_start = 3 -> ["line-3", "line-4", "line-5"], each 7 bytes incl. '\n' (21 total)
+        assert_eq!(select_audit_tail_lines(&small, 15), "line-4\nline-5\n");
+
+        let dir = TempDir::new("compact-audit-bounds");
+        let file = dir.0.join("bot-audit.log");
+        let now = manage::now_iso();
+        {
+            let mut f = fs::File::create(&file).unwrap();
+            writeln!(
+                f,
+                r#"{{"at":"{now}","clientId":"c","op":"mail.list","req":"early-prefix-marker"}}"#
+            )
+            .unwrap();
+            // Write > 2 * MAX_AUDIT_BYTES (~9 MiB) of valid recent lines.
+            let pad = "p".repeat(120);
+            for i in 0..46_000usize {
+                writeln!(
+                    f,
+                    r#"{{"at":"{now}","clientId":"c","op":"mail.list","req":"r-{i}","pad":"{pad}"}}"#
+                )
+                .unwrap();
+            }
+            writeln!(
+                f,
+                r#"{{"at":"{now}","clientId":"c","op":"mail.list","req":"tail-marker-latest"}}"#
+            )
+            .unwrap();
+        }
+        assert!(fs::metadata(&file).unwrap().len() > MAX_AUDIT_COMPACT_READ_BYTES);
+
+        compact_audit_log(&file).unwrap();
+
+        let compacted = fs::read_to_string(&file).unwrap();
+        assert!(compacted.len() < manage::MAX_AUDIT_BYTES);
+        assert!(compacted.contains("tail-marker-latest"));
+        assert!(!compacted.contains("early-prefix-marker"));
     }
 }
