@@ -342,7 +342,11 @@ pub fn tokenize_simple_html(html: &str) -> Vec<document::HtmlEvent> {
             continue;
         }
         let Some(parsed) = parse_open_tag(html, tag_start) else {
-            break;
+            events.push(document::HtmlEvent::Text {
+                text: "<".to_owned(),
+            });
+            cursor = tag_start;
+            continue;
         };
         cursor = parsed.end_cursor;
         close_implied_tags(&parsed.tag, &mut open_tags, &mut events);
@@ -375,9 +379,13 @@ pub fn tokenize_simple_html(html: &str) -> Vec<document::HtmlEvent> {
                 close_matching_tag(&tag, &mut open_tags, &mut events);
             } else {
                 if cursor < html.len() {
-                    events.push(document::HtmlEvent::Text {
-                        text: html[cursor..].to_owned(),
-                    });
+                    let raw = &html[cursor..];
+                    let text = if matches!(tag.as_str(), "textarea" | "title") {
+                        decode_html_entities(raw)
+                    } else {
+                        raw.to_owned()
+                    };
+                    events.push(document::HtmlEvent::Text { text });
                 }
                 cursor = html.len();
             }
