@@ -16906,7 +16906,7 @@ async function setRead(email, isRead) {
   return data;
 }
 
-function beginOptimisticRemoval(messages, primaryEmail) {
+function beginOptimisticRemoval(messages, primaryEmail, epoch = null) {
   const list = Array.isArray(messages) ? messages.filter((row) => row && row.id) : [];
   const removedIds = new Set(list.map((row) => row.id));
   const visibleBefore = typeof shownEmails === "function" ? shownEmails() : [];
@@ -16949,19 +16949,29 @@ function beginOptimisticRemoval(messages, primaryEmail) {
       }
     }
   }
+  const restoreOpen = (completedIds = new Set(), acceptedIds = new Set()) => {
+    if (!clearedOpen || !prevEmail || state.email || pendingOpenId) return;
+    if (completedIds.has(prevEmail.id) || acceptedIds.has(prevEmail.id)) return;
+    state.email = prevEmail;
+    state.thread = Array.isArray(prevThread)
+      ? prevThread.filter((row) => !row || !completedIds.has(row.id))
+      : prevThread;
+    renderReader(false);
+  };
   const rollback = () => {
     for (const [id, entry] of optimistic) {
       if (optimisticRemovals.get(id) === entry) optimisticRemovals.delete(id);
     }
-    state.selectedIds = prevSelectedIds;
-    if (clearedOpen && !state.email && prevEmail) {
-      state.email = prevEmail;
-      state.thread = prevThread;
-      renderReader(false);
+    for (const message of list) {
+      const id = String(message.id);
+      const pending = pendingRemovalMessages.get(id);
+      if (pending && (epoch == null || pending.epoch === epoch)) pendingRemovalMessages.delete(id);
     }
+    state.selectedIds = prevSelectedIds;
+    restoreOpen();
     renderList();
   };
-  return { optimistic, rollback };
+  return { optimistic, rollback, restoreOpen };
 }
 
 async function deleteFromList(email) {
@@ -16969,7 +16979,7 @@ async function deleteFromList(email) {
   const answer = await askConfirm(bulkConfirmCopy("trash", 1, { scope: selectionScopeCopy([email], [email]) }));
   if (!answer || !answer.ok) return;
   const epoch = beginRemovalRequest([email], "trash");
-  const { optimistic, rollback } = beginOptimisticRemoval([email], email);
+  const { optimistic, rollback, restoreOpen } = beginOptimisticRemoval([email], email, epoch);
   let data;
   try {
     data = await call("mail:delete", removalPayload(email, false));
@@ -16977,7 +16987,7 @@ async function deleteFromList(email) {
     rollback();
     throw error;
   }
-  await finishRemoval(email, "Move to Trash", data, undefined, epoch, optimistic);
+  await finishRemoval(email, "Move to Trash", data, undefined, epoch, optimistic, restoreOpen);
 }
 
 async function replyFromList(email, kind) {
@@ -16997,7 +17007,7 @@ async function replyFromList(email, kind) {
   await presentCompose(composeSeed(opened, kind, self));
 }
 
-async function finishRemoval(email, label, data, destinationLabel, epoch, optimistic) {
+async function finishRemoval(email, label, data, destinationLabel, epoch, optimistic, restoreOpen) {
   rememberRemovalReceipt(data, epoch);
   const outcomes = receiptRows(data, { params: { emailId: email.id } });
   return finishBulkRemoval(label, {
@@ -17010,6 +17020,7 @@ async function finishRemoval(email, label, data, destinationLabel, epoch, optimi
     action: removalAction(label),
     destinationLabel,
     ...(optimistic ? { optimistic } : {}),
+    ...(restoreOpen ? { restoreOpen } : {}),
   });
 }
 
@@ -17020,18 +17031,13 @@ async function removeOpen(email, channel, label) {
   const answer = await askConfirm(bulkConfirmCopy(kind, review.rows.length, review.detail));
   if (!answer || !answer.ok) return;
   const epoch = beginRemovalRequest(review.rows, kind);
-  const { optimistic, rollback } = beginOptimisticRemoval(review.rows, email);
-  let outcome;
-  try {
-    outcome = await runBulk(review.calls, epoch);
-  } catch (error) {
-    rollback();
-    throw error;
-  }
+  const { optimistic, restoreOpen } = beginOptimisticRemoval(review.rows, email, epoch);
+  const outcome = await runBulk(review.calls, epoch);
   await finishBulkRemoval(kind === "trash" ? "Move to Trash" : "Archive", outcome, review.rows.map((row) => row.id), {
     messages: review.rows,
     action: kind === "trash" ? "trash" : "archive",
     optimistic,
+    restoreOpen,
   });
 }
 
@@ -18065,6 +18071,8 @@ async function loadList(fromNetwork, requestedOffset, options) {
 
 let mailAccountKey = "";
 let mailAllAccountsKey = "";
+let mailAccountStructureKey = "";
+let mailAllAccountsStructureKey = "";
 let loadedListMeta = null;
 let openDraftDirty = false;
 function isDraftsFolderNode(folder) {
@@ -18148,6 +18156,16 @@ async function refreshOpenDraft() {
   }
   return false;
 }
+function accountFolderStructureKey(account) {
+  return JSON.stringify([account?.id, account?.bodyEpoch, account?.authKind, account?.mailTransport, account?.needsReauth,
+    foldersOf(account).map(folder => [
+      folder.id,
+      folder.path || "",
+      folder.name,
+      folder.wellKnownName || folder.wellKnown || "",
+    ])]);
+}
+
 function accountFolderKey(account) {
   return JSON.stringify([account?.id, account?.bodyEpoch, account?.authKind, account?.mailTransport, account?.needsReauth,
     foldersOf(account).map(folder => [
@@ -18155,6 +18173,7 @@ function accountFolderKey(account) {
       folder.path || "",
       folder.name,
       folder.wellKnownName || folder.wellKnown || "",
+      folder.totalCount ?? folder.total ?? 0,
     ])]);
 }
 
@@ -18186,17 +18205,26 @@ async function loadAccounts(preferredId, supplied, options = null) {
   const account = selectedAccount();
   const key = accountFolderKey(account);
   const allKey = JSON.stringify(state.accounts.map(accountFolderKey));
+  const structureKey = accountFolderStructureKey(account);
+  const allStructureKey = JSON.stringify(state.accounts.map(accountFolderStructureKey));
   const providerChanged = mailAccountKey !== key;
   const allAccountsChanged = mailAllAccountsKey !== allKey;
+  const structureChanged = mailAccountStructureKey !== structureKey;
+  const allStructureChanged = mailAllAccountsStructureKey !== allStructureKey;
   mailAccountKey = key;
   mailAllAccountsKey = allKey;
+  mailAccountStructureKey = structureKey;
+  mailAllAccountsStructureKey = allStructureKey;
   if (state.view === "folders" && (providerChanged || !state.providerFolders)) loadProviderFolders(gen);
   if (state.view !== "mail") { mailListDirty = true; return; }
   const draftView = isDraftsMailView();
+  const listChanged = options?.localBadgeOnly
+    ? (state.allInbox ? allStructureChanged : structureChanged)
+    : (state.allInbox ? allAccountsChanged : providerChanged);
   const skipListReload = (!!supplied || !!options?.localBadgeOnly)
     && !draftView
     && !isUnreadOrFlaggedView()
-    && !(state.allInbox ? allAccountsChanged : providerChanged);
+    && !listChanged;
   if (skipListReload) {
     if (openDraftDirty || (state.email && state.email.isDraft)) await refreshOpenDraft();
     return;
@@ -19791,11 +19819,14 @@ async function finishBulkRemoval(label, outcome, ids, extra) {
   if (outcome.removalEpoch == null) startRemovalSession(text, [], !!outcome.error, []);
   const epoch = outcome.removalEpoch ?? undoEpoch;
   rememberRemovalReceipt(outcome, epoch);
+  const acceptedIds = new Set((outcome.outcomes || []).filter((row) => row.phase === "accepted").map((row) => row.id));
   if (epoch === undoEpoch) {
     if (state.email && completed.has(state.email.id)) {
       state.email = null;
       state.thread = [];
       renderReader(false);
+    } else if (extra?.restoreOpen) {
+      extra.restoreOpen(completed, acceptedIds);
     }
     state.selectedIds = state.selectedIds.filter((id) => !completed.has(id));
     if (outcome.opIds.length && (undoBusy || undoPending.size)) undoSettleQueue.push(outcome);
@@ -19806,25 +19837,25 @@ async function finishBulkRemoval(label, outcome, ids, extra) {
     else if (hasPendingRemovalUndo()) showStatus(text, !!outcome.error);
     else { clearUndo(); showStatus(text, !!outcome.error); }
   }
-  const MIN_LOCAL_REMOVAL_ROWS = 25;
   if (completed.size) {
     const beforeCount = state.emails.length;
     const remaining = state.emails.filter((row) => !row || !completed.has(row.id));
     const removedFromPage = beforeCount - remaining.length;
-    const singlePageComplete = state.listOffset === 0
-      && Number.isFinite(state.listTotal)
-      && state.listTotal <= beforeCount
-      && remaining.length > 0;
-    const enoughForViewport = remaining.length >= MIN_LOCAL_REMOVAL_ROWS || singlePageComplete;
+    const noNextPage = Number.isFinite(state.listTotal)
+      && (state.listOffset + beforeCount) >= state.listTotal;
+    const removedMultiMessageThread = state.prefs.conversation
+      && state.emails.some((row) => row && completed.has(row.id) && (row.threadCount || 1) > 1);
     const canDeductLocally = removedFromPage > 0
+      && remaining.length > 0
+      && noNextPage
       && epoch === undoEpoch
       && restoredUndoOpIds.size === 0
       && state.view === "mail"
       && !state.outbox
       && !state.query
       && !isDraftsMailView()
-      && !(state.prefs.conversation && completed.size > removedFromPage)
-      && enoughForViewport;
+      && !removedMultiMessageThread
+      && !(state.prefs.conversation && completed.size > removedFromPage);
     if (canDeductLocally) {
       state.emails = remaining;
       if (Number.isFinite(state.listTotal)) {
@@ -21665,6 +21696,8 @@ async function applySearch() {
 let reloadAccounts = false;
 let reloadPreferred = "";
 let reloadSnapshot = null;
+let reloadLocalBadgeOnly = false;
+let reloadScheduledUpdated = false;
 let mailListDirty = false;
 let reloadMail = false;
 let snoozeDirty = false;
@@ -21746,10 +21779,27 @@ let reloadRunning = false;
 let reloadAgain = false;
 let reloadListStarted = false;
 let reloadStartedAt = 0;
-function scheduleReload(preferredId, accountsChanged = false, snapshot = null) {
-  reloadAccounts ||= accountsChanged;
-  reloadMail ||= !accountsChanged;
-  if (snapshot) reloadSnapshot = snapshot;
+function isLocalBadgeOnlyAccountsUpdate(payload) {
+  return payload?.source === "local"
+    && (payload?.reason === "read" || payload?.reason === "star" || payload?.reason === "remove");
+}
+
+function shouldRefreshSentFollowupsOnAccountsUpdated(payload) {
+  return !(payload?.source === "local" && (payload?.reason === "read" || payload?.reason === "star"));
+}
+
+function scheduleReload(preferredId, accountsChanged = false, snapshot = null, options = null) {
+  if (accountsChanged) {
+    const localBadgeOnly = !!options?.localBadgeOnly;
+    if (!reloadAccounts) reloadLocalBadgeOnly = localBadgeOnly;
+    else if (!localBadgeOnly) reloadLocalBadgeOnly = false;
+    reloadAccounts = true;
+    reloadSnapshot = snapshot || null;
+    if (options?.scheduledUpdated) reloadScheduledUpdated = true;
+  } else {
+    reloadMail = true;
+    if (snapshot) reloadSnapshot = snapshot;
+  }
   if (typeof preferredId === "string" && preferredId) reloadPreferred = preferredId;
   if (reloadRunning) {
     const withinBurst = (Date.now() - reloadStartedAt) < 16;
@@ -21765,12 +21815,23 @@ function scheduleReload(preferredId, accountsChanged = false, snapshot = null) {
     reloadAgain = false;
     reloadListStarted = false;
     reloadStartedAt = Date.now();
-    const accounts = reloadAccounts, preferred = reloadPreferred, snapshot = reloadSnapshot, mail = reloadMail;
-    reloadAccounts = false; reloadPreferred = "";
+    const accounts = reloadAccounts;
+    const preferred = reloadPreferred;
+    const snapshot = reloadSnapshot;
+    const mail = reloadMail;
+    const localBadgeOnly = reloadLocalBadgeOnly;
+    const scheduledUpdated = reloadScheduledUpdated;
+    reloadAccounts = false;
+    reloadPreferred = "";
     reloadSnapshot = null;
     reloadMail = false;
+    reloadLocalBadgeOnly = false;
+    reloadScheduledUpdated = false;
     try {
-      const loaded = accounts ? await loadAccounts(preferred || undefined, snapshot) : false;
+      const loaded = accounts
+        ? await loadAccounts(preferred || undefined, snapshot, { localBadgeOnly })
+        : false;
+      if (scheduledUpdated) loadScheduled({ invalidate: true }).catch(() => {});
       const wantMail = mail || (reloadMail && !reloadListStarted);
       if (wantMail || loaded) reloadMail = false;
       if (wantMail && state.view === "mail") {
@@ -21781,71 +21842,18 @@ function scheduleReload(preferredId, accountsChanged = false, snapshot = null) {
     } catch (error) { pushDebug("sync", error.message); }
     finally {
       reloadRunning = false;
-      if (reloadAgain) scheduleReload(reloadPreferred, reloadAccounts, reloadSnapshot);
-    }
-  }, 150);
-}
-
-const ACCOUNTS_UPDATED_COALESCE_MS = 80;
-let accountsUpdateTimer = null;
-let accountsUpdateInflight = false;
-let accountsUpdateTrailing = false;
-let accountsUpdatePending = null;
-
-function isLocalBadgeOnlyAccountsUpdate(payload) {
-  return payload?.source === "local"
-    && (payload?.reason === "read" || payload?.reason === "star" || payload?.reason === "remove");
-}
-
-function shouldRefreshSentFollowupsOnAccountsUpdated(payload) {
-  return !(payload?.source === "local" && (payload?.reason === "read" || payload?.reason === "star"));
-}
-
-function scheduleAccountsUpdatedFlush() {
-  if (accountsUpdateInflight) {
-    accountsUpdateTrailing = true;
-    return;
-  }
-  if (accountsUpdateTimer) return;
-  accountsUpdateTimer = setTimeout(flushAccountsUpdated, ACCOUNTS_UPDATED_COALESCE_MS);
-}
-
-async function flushAccountsUpdated() {
-  accountsUpdateTimer = null;
-  const batch = accountsUpdatePending;
-  accountsUpdatePending = null;
-  if (!batch) return;
-  accountsUpdateInflight = true;
-  try {
-    const { preferred, accounts, scheduledUpdated, localBadgeOnly } = batch;
-    if (accounts) {
-      acceptBodyAccounts(accounts);
-      window.morrowSelectionDigest?.pruneRemovedAccounts?.(accounts.map(account => account.id));
-      rememberSelection(preferred);
-      renderAccounts();
-      syncRemove();
-      if (preferred && state.oauthPending) {
-        const view = accounts.find((account) => account.id === preferred);
-        if (view && view.email && !view.needsReauth) {
-          connectOAuthBusy = false;
-          state.oauthPending = false;
-          paintConnectPending();
-          closeDialog("connect");
-          showStatus(`Connected ${view.email}. ${view.grantWarning || "Downloading recent Inbox mail…"}`);
+      if (reloadAgain) {
+        if (reloadAccounts) {
+          scheduleReload(reloadPreferred, true, reloadSnapshot, {
+            localBadgeOnly: reloadLocalBadgeOnly,
+            scheduledUpdated: reloadScheduledUpdated,
+          });
+        } else if (reloadMail) {
+          scheduleReload(reloadPreferred, false, reloadSnapshot);
         }
       }
     }
-    await loadAccounts(preferred || undefined, accounts, { localBadgeOnly });
-    if (scheduledUpdated) loadScheduled({ invalidate: true }).catch(() => {});
-  } catch (error) {
-    pushDebug("sync", error instanceof Error ? error.message : String(error));
-  } finally {
-    accountsUpdateInflight = false;
-    if (accountsUpdateTrailing || accountsUpdatePending) {
-      accountsUpdateTrailing = false;
-      scheduleAccountsUpdatedFlush();
-    }
-  }
+  }, 150);
 }
 
 function onAccountsUpdated(payload) {
@@ -21864,21 +21872,27 @@ function onAccountsUpdated(payload) {
   }
   const preferred = preferredAccountId(payload);
   const accounts = payload && Array.isArray(payload.accounts) ? payload.accounts : null;
-  const badgeOnly = isLocalBadgeOnlyAccountsUpdate(payload);
-  if (!accountsUpdatePending) {
-    accountsUpdatePending = {
-      preferred: preferred || "",
-      accounts,
-      scheduledUpdated: !!payload?.scheduledUpdated,
-      localBadgeOnly: badgeOnly,
-    };
-  } else {
-    if (preferred) accountsUpdatePending.preferred = preferred;
-    if (accounts) accountsUpdatePending.accounts = accounts;
-    if (payload?.scheduledUpdated) accountsUpdatePending.scheduledUpdated = true;
-    if (!badgeOnly) accountsUpdatePending.localBadgeOnly = false;
+  if (accounts) {
+    acceptBodyAccounts(accounts);
+    window.morrowSelectionDigest?.pruneRemovedAccounts?.(accounts.map(account => account.id));
+    rememberSelection(preferred);
+    renderAccounts();
+    syncRemove();
+    if (preferred && state.oauthPending) {
+      const view = accounts.find((account) => account.id === preferred);
+      if (view && view.email && !view.needsReauth) {
+        connectOAuthBusy = false;
+        state.oauthPending = false;
+        paintConnectPending();
+        closeDialog("connect");
+        showStatus(`Connected ${view.email}. ${view.grantWarning || "Downloading recent Inbox mail…"}`);
+      }
+    }
   }
-  scheduleAccountsUpdatedFlush();
+  scheduleReload(preferred, true, accounts, {
+    localBadgeOnly: isLocalBadgeOnlyAccountsUpdate(payload),
+    scheduledUpdated: !!payload?.scheduledUpdated,
+  });
 }
 
 function connectPayload() {
