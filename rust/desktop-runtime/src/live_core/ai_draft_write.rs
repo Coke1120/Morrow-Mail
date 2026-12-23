@@ -950,20 +950,21 @@ where
         }
         raw_buf.extend_from_slice(&chunk);
 
-        while let Some(pos) = raw_buf.iter().position(|&b| b == b'\n') {
-            let mut line_bytes: Vec<u8> = raw_buf.drain(..=pos).collect();
-            if line_bytes.last() == Some(&b'\n') {
-                line_bytes.pop();
-            }
-            if line_bytes.last() == Some(&b'\r') {
-                line_bytes.pop();
-            }
-            let line = String::from_utf8(line_bytes)
+        let mut consumed = 0usize;
+        while let Some(rel_pos) = raw_buf[consumed..].iter().position(|&b| b == b'\n') {
+            let end = consumed + rel_pos;
+            let line_bytes = &raw_buf[consumed..end];
+            let trimmed = line_bytes.strip_suffix(b"\r").unwrap_or(line_bytes);
+            let line = std::str::from_utf8(trimmed)
                 .map_err(|_| DraftStreamError::Message(invalid_utf8_msg.to_owned()))?;
-            if on_line(&line)? {
+            consumed = end + 1;
+            if on_line(line)? {
                 stopped = true;
                 break;
             }
+        }
+        if consumed > 0 {
+            raw_buf.drain(..consumed);
         }
         if stopped {
             break;
@@ -2842,5 +2843,127 @@ mod tests {
                 panic!("expected ChatGpt backend")
             }
         }
+    }
+
+    fn run_stream_sse_lines_case(
+        chunks: Vec<Vec<u8>>,
+        max_stream_bytes: usize,
+        stop_on_line: Option<&str>,
+    ) -> Result<Vec<String>, String> {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = read_http_request(&mut stream);
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+            stream.flush().unwrap();
+            for chunk in chunks {
+                let header = format!("{:x}\r\n", chunk.len());
+                if stream.write_all(header.as_bytes()).is_err()
+                    || stream.write_all(&chunk).is_err()
+                    || stream.write_all(b"\r\n").is_err()
+                    || stream.flush().is_err()
+                {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            let _ = stream.write_all(b"0\r\n\r\n");
+            let _ = stream.flush();
+        });
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let result = rt.block_on(async {
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let mut resp = client
+                .get(format!("http://{addr}/sse"))
+                .send()
+                .await
+                .unwrap();
+            let cancelled = AtomicBool::new(false);
+            let mut lines = Vec::new();
+            super::stream_sse_lines(
+                &mut resp,
+                &cancelled,
+                max_stream_bytes,
+                Duration::from_secs(3),
+                "stream timed out",
+                "invalid utf8 stream",
+                |line| {
+                    lines.push(line.to_owned());
+                    Ok(stop_on_line == Some(line))
+                },
+            )
+            .await
+            .map_err(|err| match err {
+                super::DraftStreamError::Cancelled => "cancelled".to_owned(),
+                super::DraftStreamError::Message(msg) => msg,
+            })?;
+            Ok(lines)
+        });
+        server.join().unwrap();
+        result
+    }
+
+    #[test]
+    fn stream_sse_lines_single_chunk_multi_line_and_early_stop() {
+        let payload = b"data: one\n\ndata: two\ndata: [DONE]\ndata: ignored\n".to_vec();
+        let lines = run_stream_sse_lines_case(vec![payload], 4096, Some("data: [DONE]")).unwrap();
+        assert_eq!(lines, vec!["data: one", "", "data: two", "data: [DONE]"]);
+    }
+
+    #[test]
+    fn stream_sse_lines_cross_chunk_utf8_and_crlf() {
+        // Split 3-byte UTF-8 ('你' = E4 BD A0) and 4-byte emoji ('🚀' = F0 9F 9A 80) across chunks,
+        // and split CRLF (\r | \n) across chunk boundaries.
+        let line1 = "data: 你好🚀\r\n".as_bytes();
+        let split_utf8_a = 8; // inside '你' (after 0xE4, 0xBD)
+        let split_utf8_b = 14; // inside '🚀' (after 0xF0, 0x9F)
+        let cr_pos = line1.len() - 1; // right before '\n'
+
+        let chunks = vec![
+            line1[..split_utf8_a].to_vec(),
+            line1[split_utf8_a..split_utf8_b].to_vec(),
+            line1[split_utf8_b..cr_pos].to_vec(),
+            [&line1[cr_pos..], b"\r\ndata: second\r\r\n"].concat(),
+        ];
+        let lines = run_stream_sse_lines_case(chunks, 4096, None).unwrap();
+        assert_eq!(lines, vec!["data: 你好🚀", "", "data: second\r"]);
+    }
+
+    #[test]
+    fn stream_sse_lines_eof_residual_without_trailing_newline() {
+        let chunks = vec![b"data: first\ndata: tail-no-nl".to_vec()];
+        let lines = run_stream_sse_lines_case(chunks, 4096, None).unwrap();
+        assert_eq!(lines, vec!["data: first", "data: tail-no-nl"]);
+
+        let chunks_cr = vec![b"data: tail-cr\r".to_vec()];
+        let lines_cr = run_stream_sse_lines_case(chunks_cr, 4096, None).unwrap();
+        assert_eq!(lines_cr, vec!["data: tail-cr"]);
+    }
+
+    #[test]
+    fn stream_sse_lines_enforces_max_bytes_and_utf8_error_boundaries() {
+        // Exceeding max_stream_bytes returns the output limit error.
+        let err_limit =
+            run_stream_sse_lines_case(vec![b"data: 1234567890\n".to_vec()], 8, None).unwrap_err();
+        assert_eq!(err_limit, "AI response exceeds the output limit.");
+
+        // Invalid UTF-8 in a newline-terminated line returns invalid_utf8_msg.
+        let err_line_utf8 =
+            run_stream_sse_lines_case(vec![vec![b'a', 0xFF, b'\n']], 4096, None).unwrap_err();
+        assert_eq!(err_line_utf8, "invalid utf8 stream");
+
+        // Invalid UTF-8 in EOF residual line returns invalid_utf8_msg.
+        let err_eof_utf8 =
+            run_stream_sse_lines_case(vec![vec![b'a', 0xFF]], 4096, None).unwrap_err();
+        assert_eq!(err_eof_utf8, "invalid utf8 stream");
     }
 }
