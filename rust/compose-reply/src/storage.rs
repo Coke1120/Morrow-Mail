@@ -12,8 +12,6 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-#[cfg(test)]
-use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -35,7 +33,10 @@ static VERIFIED_DELETE_JOURNAL_DBS: OnceLock<Mutex<HashSet<DbFileIdentity>>> = O
 type TableColumnCache = HashMap<(DbFileIdentity, i64, String), Arc<HashSet<String>>>;
 static TABLE_COLUMN_CACHE: OnceLock<Mutex<TableColumnCache>> = OnceLock::new();
 #[cfg(test)]
-static TABLE_INFO_PRAGMA_EXECUTIONS: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    static TABLE_INFO_PRAGMA_EXECUTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static INJECT_TABLE_INFO_BUSY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct DbFileIdentity {
@@ -598,26 +599,34 @@ pub fn table_columns(conn: &Connection, table: &str) -> Arc<HashSet<String>> {
         }
     }
     #[cfg(test)]
-    TABLE_INFO_PRAGMA_EXECUTIONS.fetch_add(1, Ordering::Relaxed);
-    let cols: HashSet<String> = conn
-        .prepare(&format!("PRAGMA table_info({table})"))
-        .ok()
-        .and_then(|mut stmt| {
-            stmt.query_map([], |row| row.get::<_, String>(1))
-                .ok()
-                .map(|rows| rows.flatten().collect())
-        })
-        .unwrap_or_default();
-    let cols = Arc::new(cols);
-    if let Some(key) = cache_key {
-        let cache = TABLE_COLUMN_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-        let mut guard = cache.lock().unwrap_or_else(|err| err.into_inner());
-        if guard.len() >= MAX_CACHED_TABLE_SCHEMAS {
-            guard.clear();
+    TABLE_INFO_PRAGMA_EXECUTIONS.with(|count| count.set(count.get() + 1));
+    let cols_res: rusqlite::Result<HashSet<String>> = (|| {
+        #[cfg(test)]
+        if INJECT_TABLE_INFO_BUSY.with(|flag| flag.replace(false)) {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                Some("injected transient SQLITE_BUSY".to_owned()),
+            ));
         }
-        guard.insert(key, Arc::clone(&cols));
+        let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        rows.collect()
+    })();
+    match cols_res {
+        Ok(cols) => {
+            let cols = Arc::new(cols);
+            if let Some(key) = cache_key {
+                let cache = TABLE_COLUMN_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+                let mut guard = cache.lock().unwrap_or_else(|err| err.into_inner());
+                if guard.len() >= MAX_CACHED_TABLE_SCHEMAS {
+                    guard.clear();
+                }
+                guard.insert(key, Arc::clone(&cols));
+            }
+            cols
+        }
+        Err(_) => Arc::new(HashSet::new()),
     }
-    cols
 }
 
 pub fn table_has_column(conn: &Connection, table: &str, col: &str) -> bool {
@@ -1857,13 +1866,13 @@ mod w7_rust3_storage_tests {
         }
 
         let conn = open_mail_rw(&dir).unwrap();
-        let before = TABLE_INFO_PRAGMA_EXECUTIONS.load(Ordering::Relaxed);
+        let before = TABLE_INFO_PRAGMA_EXECUTIONS.with(std::cell::Cell::get);
         for _ in 0..50 {
             let sql = followup_message_select_sql(&conn, false);
             assert!(sql.contains("FROM messages"));
             assert!(!table_has_column(&conn, "messages", "snippet"));
         }
-        let after_cached = TABLE_INFO_PRAGMA_EXECUTIONS.load(Ordering::Relaxed);
+        let after_cached = TABLE_INFO_PRAGMA_EXECUTIONS.with(std::cell::Cell::get);
         assert!(
             after_cached.saturating_sub(before) <= 2,
             "expected cached PRAGMA table_info (delta <= 2), got delta {}",
@@ -1875,6 +1884,77 @@ mod w7_rust3_storage_tests {
             .unwrap();
         assert!(table_has_column(&conn, "messages", "snippet"));
         assert!(followup_message_select_sql(&conn, false).contains(", snippet"));
+
+        drop(conn);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn table_columns_transient_busy_error_does_not_poison_cache() {
+        let dir = std::env::temp_dir().join(format!(
+            "morrow-w7-rust3-table-info-busy-{}-{}",
+            std::process::id(),
+            NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join(MAIL_DB);
+        {
+            let setup = Connection::open(&db_path).unwrap();
+            setup
+                .execute_batch(
+                    "CREATE TABLE messages (
+                        id TEXT PRIMARY KEY,
+                        account_id TEXT NOT NULL,
+                        folder_path TEXT NOT NULL
+                    );
+                    CREATE TABLE drafts (
+                        id TEXT PRIMARY KEY,
+                        body TEXT NOT NULL
+                    );",
+                )
+                .unwrap();
+        }
+
+        let conn = open_mail_rw(&dir).unwrap();
+        // 1. PRAGMA schema_version succeeds (cache_key is Some), then PRAGMA table_info
+        //    encounters a transient SQLITE_BUSY error: result must be empty and NOT cached.
+        let key = table_column_cache_key(&conn, "messages").expect("expected valid cache key");
+        INJECT_TABLE_INFO_BUSY.with(|flag| flag.set(true));
+        let failed = table_columns(&conn, "messages");
+        assert!(failed.is_empty());
+        {
+            let cache = TABLE_COLUMN_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+            let guard = cache.lock().unwrap_or_else(|err| err.into_inner());
+            assert!(
+                !guard.contains_key(&key),
+                "transient PRAGMA table_info error must not poison TABLE_COLUMN_CACHE"
+            );
+        }
+
+        let before_retry = TABLE_INFO_PRAGMA_EXECUTIONS.with(std::cell::Cell::get);
+        let recovered = table_columns(&conn, "messages");
+        assert!(recovered.contains("id"));
+        assert!(recovered.contains("account_id"));
+        assert!(recovered.contains("folder_path"));
+        let after_retry = TABLE_INFO_PRAGMA_EXECUTIONS.with(std::cell::Cell::get);
+        assert_eq!(after_retry.saturating_sub(before_retry), 1);
+
+        // Subsequent lookup hits the now-populated cache without re-running PRAGMA table_info.
+        assert!(table_has_column(&conn, "messages", "account_id"));
+        let after_hit = TABLE_INFO_PRAGMA_EXECUTIONS.with(std::cell::Cell::get);
+        assert_eq!(after_hit, after_retry);
+
+        // 2. Real cross-connection EXCLUSIVE lock contention must also recover cleanly.
+        conn.busy_timeout(Duration::ZERO).unwrap();
+        let locker = Connection::open(&db_path).unwrap();
+        locker.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+        assert!(table_columns(&conn, "drafts").is_empty());
+        locker.execute_batch("ROLLBACK;").unwrap();
+        drop(locker);
+
+        let drafts_cols = table_columns(&conn, "drafts");
+        assert!(drafts_cols.contains("id"));
+        assert!(drafts_cols.contains("body"));
 
         drop(conn);
         let _ = fs::remove_dir_all(&dir);
