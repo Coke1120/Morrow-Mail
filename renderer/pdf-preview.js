@@ -450,6 +450,7 @@ async function renderPdfPages(options) {
         canvas,
         text,
         error: null,
+        retryHadFocus: false,
         renderTask: null,
         token: 0,
         painted: false,
@@ -485,6 +486,10 @@ async function renderPdfPages(options) {
       })();
       return entry.textPromise;
     };
+
+    const isFocusUnanchored = (active) => (
+      !active || active === document.body || active === document.documentElement
+    );
 
     const paint = async (entry) => {
       if (settled || entry.dropped || (signal && signal.aborted)) return;
@@ -529,11 +534,17 @@ async function renderPdfPages(options) {
       entry.painted = true;
       entry.atWidth = cssWidth;
       entry.canvas.hidden = false;
-      if (entry.error && entry.error.contains(document.activeElement)) stage.focus();
-      if (entry.error) entry.error.remove();
+      if (entry.error) {
+        const active = document.activeElement;
+        if (entry.error.contains(active) || (entry.retryHadFocus && isFocusUnanchored(active))) {
+          stage.focus();
+        }
+        entry.error.remove();
+      }
       entry.error = null;
       entry.errorTextNode = null;
       entry.retryButton = null;
+      entry.retryHadFocus = false;
       entry.errorCount = 0;
       syncAlignment();
     };
@@ -581,11 +592,18 @@ async function renderPdfPages(options) {
       entry.retryButton = retry;
       retry.addEventListener("click", () => {
         if (settled || retry.disabled) return;
+        const active = document.activeElement;
+        entry.retryHadFocus = active === retry || Boolean(entry.error && entry.error.contains(active));
         retry.disabled = true;
         setErrorStatus(entry, "Retrying page " + entry.pageNumber + "… ");
         void queuePaint(entry).finally(() => {
+          const restoreFocus = Boolean(entry.retryHadFocus);
+          entry.retryHadFocus = false;
           if (!settled && entry.error && entry.retryButton === retry) {
             retry.disabled = false;
+            if (restoreFocus && isFocusUnanchored(document.activeElement)) {
+              retry.focus();
+            }
           }
         });
       });

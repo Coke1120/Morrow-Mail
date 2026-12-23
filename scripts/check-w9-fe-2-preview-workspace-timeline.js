@@ -110,11 +110,12 @@ function checkImagePreview() {
 }
 
 async function checkPdfPreview() {
-  const dom = new JSDOM(`<!doctype html><div id="wrap"><div id="stage" tabindex="0"><div id="pages"></div></div></div>`, {
+  const dom = new JSDOM(`<!doctype html><div id="wrap"><button id="other-control" type="button">Other</button><div id="stage" tabindex="0"><div id="pages"></div></div></div>`, {
     url: "file:///synthetic/renderer/index.html",
   });
   const { window } = dom;
   window.HTMLCanvasElement.prototype.getContext = () => ({});
+  const otherControl = window.document.getElementById("other-control");
   const stage = window.document.getElementById("stage");
   const pages = window.document.getElementById("pages");
   let clientWidth = 880;
@@ -182,7 +183,7 @@ async function checkPdfPreview() {
   await sleep(160);
   assert.equal(paintCount, 2, "debounced resize should coalesce into 1 repaint");
 
-  // 2b. showSlotError Retry disables button, updates status while retrying, and updates status on 2nd failure.
+  // 2b. showSlotError Retry disables button, updates status while retrying, and preserves focus across Chromium disabled focus fixup.
   failPaint = true;
   clientWidth = 600;
   resizes[0].cb();
@@ -193,10 +194,30 @@ async function checkPdfPreview() {
   assert.ok(retry && !retry.disabled);
   const firstText = note.textContent;
 
+  // Emulate Chromium/Electron HTML focus fixup: disabling the focused button drops focus to document.body.
+  const disabledDesc = Object.getOwnPropertyDescriptor(window.HTMLButtonElement.prototype, "disabled");
+  const attachFocusFixup = (btn) => {
+    Object.defineProperty(btn, "disabled", {
+      configurable: true,
+      get() { return disabledDesc.get.call(this); },
+      set(val) {
+        if (val && window.document.activeElement === this) {
+          this.blur();
+        }
+        disabledDesc.set.call(this, val);
+      },
+    });
+  };
+  attachFocusFixup(retry);
+
+  // 2b-i. Second failure after disabled focus fixup restores focus to Retry button.
   let rejectRetry;
   holdPaint = { promise: new Promise((_res, rej) => { rejectRetry = rej; }) };
+  retry.focus();
+  assert.equal(window.document.activeElement, retry, "Retry focused before click");
   retry.click();
   assert.equal(retry.disabled, true, "Retry button must be disabled while retrying");
+  assert.equal(window.document.activeElement, window.document.body, "simulated Chromium focus fixup moves focus to body");
   assert.notEqual(note.textContent, firstText, "status text must update while retrying");
   const retryingText = note.textContent;
   await sleep(10);
@@ -204,8 +225,60 @@ async function checkPdfPreview() {
   rejectRetry(new Error("boom-2"));
   await sleep(30);
   assert.equal(retry.disabled, false, "Retry button must re-enable after 2nd failure");
+  assert.equal(window.document.activeElement, retry, "focus must return to Retry button after 2nd failure");
   assert.notEqual(note.textContent, retryingText, "status text must update on 2nd failure");
   assert.notEqual(note.textContent, firstText, "2nd failure status must provide fresh SR feedback");
+
+  // 2b-ii. If user moves focus to another control while Retry is in flight, do not steal focus on failure.
+  let rejectRetry2;
+  holdPaint = { promise: new Promise((_res, rej) => { rejectRetry2 = rej; }) };
+  retry.focus();
+  retry.click();
+  assert.equal(retry.disabled, true);
+  otherControl.focus();
+  assert.equal(window.document.activeElement, otherControl);
+  await sleep(10);
+  holdPaint = null;
+  rejectRetry2(new Error("boom-3"));
+  await sleep(30);
+  assert.equal(retry.disabled, false);
+  assert.equal(window.document.activeElement, otherControl, "must not steal focus when user moved to another control (failure)");
+
+  // 2b-iii. Successful Retry after disabled focus fixup moves focus to stage.
+  failPaint = false;
+  let resolveRetry;
+  holdPaint = { promise: new Promise((res) => { resolveRetry = res; }) };
+  retry.focus();
+  retry.click();
+  assert.equal(retry.disabled, true);
+  assert.equal(window.document.activeElement, window.document.body);
+  await sleep(10);
+  holdPaint = null;
+  resolveRetry();
+  await sleep(30);
+  assert.equal(pages.querySelector(".attachment-preview-page-error"), null, "error note removed on success");
+  assert.equal(window.document.activeElement, stage, "successful Retry must restore focus to stage even after Chromium focus fixup");
+
+  // 2b-iv. Successful Retry must not steal focus if user moved focus to another control while in flight.
+  failPaint = true;
+  clientWidth = 560;
+  resizes[0].cb();
+  await sleep(160);
+  const note2 = pages.querySelector(".attachment-preview-page-error");
+  const retry2 = note2.querySelector("button");
+  attachFocusFixup(retry2);
+  failPaint = false;
+  let resolveRetry2;
+  holdPaint = { promise: new Promise((res) => { resolveRetry2 = res; }) };
+  retry2.focus();
+  retry2.click();
+  otherControl.focus();
+  await sleep(10);
+  holdPaint = null;
+  resolveRetry2();
+  await sleep(30);
+  assert.equal(pages.querySelector(".attachment-preview-page-error"), null);
+  assert.equal(window.document.activeElement, otherControl, "must not steal focus when user moved to another control (success)");
 
   // Pending resize timer cleared on shutdown + abort listener removed.
   clientWidth = 500;
