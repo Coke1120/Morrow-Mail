@@ -112,20 +112,30 @@ struct MsgCols {
 
 impl MsgCols {
     fn detect(conn: &Connection) -> Self {
-        let has_gmail_id = has_col(conn, "messages", "gmail_id");
+        let mut cols = HashSet::new();
+        if let Ok(mut stmt) = conn.prepare_cached("PRAGMA main.table_info(messages)") {
+            if let Ok(mut rows) = stmt.query([]) {
+                while let Ok(Some(row)) = rows.next() {
+                    if let Ok(name) = row.get::<_, String>(1) {
+                        cols.insert(name.to_ascii_lowercase());
+                    }
+                }
+            }
+        }
+        let has_gmail_id = cols.contains("gmail_id");
         Self {
-            has_thread_id: has_col(conn, "messages", "thread_id"),
-            has_from_address: has_col(conn, "messages", "from_address"),
-            has_from_display_name: has_col(conn, "messages", "from_display_name"),
-            has_snippet: has_col(conn, "messages", "snippet"),
-            has_has_body: has_col(conn, "messages", "has_body"),
-            has_body_complete: has_col(conn, "messages", "body_complete"),
-            has_has_attachments: has_col(conn, "messages", "has_attachments"),
-            has_attachments_json: has_col(conn, "messages", "attachments_json"),
-            has_to_json: has_col(conn, "messages", "to_json"),
-            has_is_draft: has_col(conn, "messages", "is_draft"),
-            has_text_body: has_col(conn, "messages", "text_body"),
-            has_html_body: has_col(conn, "messages", "html_body"),
+            has_thread_id: cols.contains("thread_id"),
+            has_from_address: cols.contains("from_address"),
+            has_from_display_name: cols.contains("from_display_name"),
+            has_snippet: cols.contains("snippet"),
+            has_has_body: cols.contains("has_body"),
+            has_body_complete: cols.contains("body_complete"),
+            has_has_attachments: cols.contains("has_attachments"),
+            has_attachments_json: cols.contains("attachments_json"),
+            has_to_json: cols.contains("to_json"),
+            has_is_draft: cols.contains("is_draft"),
+            has_text_body: cols.contains("text_body"),
+            has_html_body: cols.contains("html_body"),
             has_snooze: db::has_table(conn, "snooze"),
             has_gmail_messages: has_gmail_id && db::has_table(conn, "gmail_messages"),
             has_gmail_id,
@@ -1636,5 +1646,89 @@ impl<E: PlatformEffects> HostMailOps for LiveBotMailOps<E> {
             generation,
         );
         Ok(Some(outcome))
+    }
+}
+
+#[cfg(test)]
+mod w8_rust_3_bot_tests {
+    use super::*;
+
+    #[test]
+    fn msg_cols_detect_matches_schema_columns_and_tables() {
+        let minimal = Connection::open_in_memory().unwrap();
+        minimal
+            .execute_batch(
+                "CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT, folder_path TEXT, subject TEXT, from_addr TEXT, date_iso TEXT, unread INTEGER);",
+            )
+            .unwrap();
+        let min_cols = MsgCols::detect(&minimal);
+        assert!(!min_cols.has_thread_id);
+        assert!(!min_cols.has_from_address);
+        assert!(!min_cols.has_from_display_name);
+        assert!(!min_cols.has_snippet);
+        assert!(!min_cols.has_has_body);
+        assert!(!min_cols.has_body_complete);
+        assert!(!min_cols.has_has_attachments);
+        assert!(!min_cols.has_attachments_json);
+        assert!(!min_cols.has_to_json);
+        assert!(!min_cols.has_is_draft);
+        assert!(!min_cols.has_text_body);
+        assert!(!min_cols.has_html_body);
+        assert!(!min_cols.has_snooze);
+        assert!(!min_cols.has_gmail_id);
+        assert!(!min_cols.has_gmail_messages);
+
+        let full = Connection::open_in_memory().unwrap();
+        full.execute_batch(
+            "CREATE TABLE messages (
+                id TEXT PRIMARY KEY,
+                Thread_ID TEXT,
+                from_address TEXT,
+                from_display_name TEXT,
+                snippet TEXT,
+                has_body INTEGER,
+                body_complete INTEGER,
+                has_attachments INTEGER,
+                attachments_json TEXT,
+                to_json TEXT,
+                is_draft INTEGER,
+                text_body TEXT,
+                html_body TEXT,
+                Gmail_ID TEXT
+             );
+             CREATE TABLE snooze (account_id TEXT, thread_id TEXT, until_iso TEXT);
+             CREATE TABLE gmail_messages (id TEXT);",
+        )
+        .unwrap();
+        let full_cols = MsgCols::detect(&full);
+        assert!(full_cols.has_thread_id);
+        assert!(full_cols.has_from_address);
+        assert!(full_cols.has_from_display_name);
+        assert!(full_cols.has_snippet);
+        assert!(full_cols.has_has_body);
+        assert!(full_cols.has_body_complete);
+        assert!(full_cols.has_has_attachments);
+        assert!(full_cols.has_attachments_json);
+        assert!(full_cols.has_to_json);
+        assert!(full_cols.has_is_draft);
+        assert!(full_cols.has_text_body);
+        assert!(full_cols.has_html_body);
+        assert!(full_cols.has_snooze);
+        assert!(full_cols.has_gmail_id);
+        assert!(full_cols.has_gmail_messages);
+
+        let partial = Connection::open_in_memory().unwrap();
+        partial
+            .execute_batch(
+                "CREATE TABLE messages (id TEXT PRIMARY KEY, thread_id TEXT, snippet TEXT);
+                 CREATE TABLE gmail_messages (id TEXT);",
+            )
+            .unwrap();
+        let partial_cols = MsgCols::detect(&partial);
+        assert!(partial_cols.has_thread_id);
+        assert!(partial_cols.has_snippet);
+        assert!(!partial_cols.has_gmail_id);
+        assert!(!partial_cols.has_gmail_messages);
+        assert!(!partial_cols.has_snooze);
     }
 }
