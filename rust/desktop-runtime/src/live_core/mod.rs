@@ -1992,6 +1992,15 @@ impl<E: PlatformEffects> LiveCore<E> {
     }
 
     #[cfg(test)]
+    pub(crate) fn fast_cached_mail_data_version(&self) -> Option<i64> {
+        let guard = match self.fast_db_cache.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.cached_mail_data_version()
+    }
+
+    #[cfg(test)]
     pub(crate) fn has_slow_cached_mail(&self) -> bool {
         self.slow_db_pool.has_cached_mail()
     }
@@ -3092,7 +3101,10 @@ mod settings_cache_tests {
             .unwrap();
         }
 
-        let core = LiveCore::new_with_options(dir.path().to_owned(), effects, false, true).unwrap();
+        let raw_core =
+            LiveCore::new_with_options(dir.path().to_owned(), effects, false, true).unwrap();
+        let core = raw_core.clone_without_scheduler();
+        drop(raw_core);
         let fg_guard = core.enter_foreground_mail_activity();
         let yielded = core.run_fts_catch_up_slice().unwrap();
         assert_eq!(yielded.indexed, 0);
@@ -3101,9 +3113,18 @@ mod settings_cache_tests {
         assert!(core.has_pending_fts_resync());
 
         drop(fg_guard);
-        let resumed = core.run_fts_catch_up_slice().unwrap();
-        assert_eq!(resumed.indexed, 1);
-        assert!(!resumed.remaining);
+        let mut resumed_indexed = 0usize;
+        let mut resumed_remaining = true;
+        for _ in 0..32 {
+            let report = core.run_fts_catch_up_slice().unwrap();
+            resumed_indexed += report.indexed;
+            resumed_remaining = report.remaining;
+            if !resumed_remaining {
+                break;
+            }
+        }
+        assert_eq!(resumed_indexed, 1);
+        assert!(!resumed_remaining);
         assert!(!core.has_pending_fts_resync());
     }
 }

@@ -1130,8 +1130,21 @@ mod tests {
         let raw_core = LiveCore::new_with_options(dir.path().to_owned(), effects, false, true).unwrap();
         let core = raw_core.clone_without_scheduler();
         drop(raw_core);
-        let initial = core.run_fts_catch_up_slice().unwrap();
-        assert_eq!(initial.indexed, 3);
+        let mut initial_indexed = 0usize;
+        let mut initial_remaining = true;
+        for _ in 0..32 {
+            let report = core.run_fts_catch_up_slice().unwrap();
+            initial_indexed += report.indexed;
+            initial_remaining = report.remaining;
+            if !initial_remaining {
+                break;
+            }
+        }
+        assert!(
+            !initial_remaining,
+            "initial FTS catch-up should drain within bounded slices"
+        );
+        assert_eq!(initial_indexed, 3);
         mail_db_opens.store(0, Ordering::SeqCst);
 
         // 1. Move to Trash (permanent == false) must skip FTS completely: 0 DB opens, 0 dirty IDs.
@@ -1162,8 +1175,21 @@ mod tests {
         assert!(core.has_pending_fts_resync());
 
         // Background catch-up prunes the permanently deleted message from FTS.
-        let pruned_report = core.run_fts_catch_up_slice().unwrap();
-        assert_eq!(pruned_report.pruned, 1);
+        let mut total_pruned = 0usize;
+        let mut prune_remaining = true;
+        for _ in 0..32 {
+            let report = core.run_fts_catch_up_slice().unwrap();
+            total_pruned += report.pruned;
+            prune_remaining = report.remaining;
+            if !prune_remaining {
+                break;
+            }
+        }
+        assert!(
+            !prune_remaining,
+            "dirty FTS prune should drain within bounded slices"
+        );
+        assert_eq!(total_pruned, 1);
         assert!(core.snapshot_fts_dirty_ids().is_empty());
         {
             let conn = Connection::open(dir.path().join(MAIL_DB)).unwrap();

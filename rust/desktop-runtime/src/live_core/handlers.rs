@@ -14130,6 +14130,7 @@ mod bg_body_2_tests {
         secrets: super::super::MemorySandboxSecrets,
         notifications_supported: bool,
         shown_notifications: Vec<MailNotificationRequest>,
+        mail_db_opens: Arc<AtomicUsize>,
     }
 
     impl BgTestEffects {
@@ -14138,6 +14139,7 @@ mod bg_body_2_tests {
                 secrets: super::super::MemorySandboxSecrets::default(),
                 notifications_supported: false,
                 shown_notifications: Vec::new(),
+                mail_db_opens: Arc::new(AtomicUsize::new(0)),
             }
         }
 
@@ -14146,6 +14148,7 @@ mod bg_body_2_tests {
                 secrets: super::super::MemorySandboxSecrets::default(),
                 notifications_supported: true,
                 shown_notifications: Vec::new(),
+                mail_db_opens: Arc::new(AtomicUsize::new(0)),
             }
         }
     }
@@ -14183,6 +14186,9 @@ mod bg_body_2_tests {
             directory: &Path,
             filename: &str,
         ) -> std::io::Result<std::fs::File> {
+            if filename == super::super::MAIL_DB {
+                self.mail_db_opens.fetch_add(1, Ordering::SeqCst);
+            }
             std::fs::File::open(directory.join(filename))
         }
         fn read_secret(&self, account: &str) -> Result<Option<String>, String> {
@@ -17779,6 +17785,7 @@ mod bg_body_2_tests {
     fn rt1_live_sqlite_keeps_fast_db_cache_warm_across_mark_read_and_closes_on_discard() {
         let dir = fresh_temp_dir("morrow-rt1-warm-cache");
         let effects = BgTestEffects::new();
+        let mail_db_opens = Arc::clone(&effects.mail_db_opens);
         super::super::mail_schema::ensure_live_mail_db(&effects, &dir).unwrap();
         {
             let conn = rusqlite::Connection::open(dir.join(super::super::MAIL_DB)).unwrap();
@@ -17815,6 +17822,8 @@ mod bg_body_2_tests {
         let raw_core = LiveCore::new_with_options(dir.clone(), effects, false, true).unwrap();
         let core = raw_core.clone_without_scheduler();
         drop(raw_core);
+        core.close_cached_db();
+        let opens_before_initial = mail_db_opens.load(Ordering::SeqCst);
         let initial = core.reply(
             Window::Main,
             &json!({
@@ -17825,9 +17834,14 @@ mod bg_body_2_tests {
         assert_eq!(initial["value"]["success"], true, "{initial}");
         assert_eq!(initial["value"]["data"]["emails"][0]["unread"], true);
         assert!(core.has_cached_mail());
+        assert_eq!(
+            mail_db_opens.load(Ordering::SeqCst),
+            opens_before_initial + 1,
+            "initial listFromCache should open MAIL_DB once to populate fast_db_cache"
+        );
         let epoch_before = core.db_cache_epoch.load(Ordering::SeqCst);
 
-        // Two consecutive markRead writes in live_sqlite mode must preserve fast_db_cache.
+        // First markRead initializes mailbox-state auxiliary tables (one-time schema_version bump).
         let r1 = core.reply(
             Window::Main,
             &json!({
@@ -17855,7 +17869,12 @@ mod bg_body_2_tests {
         );
         assert_eq!(after_read["value"]["data"]["emails"][0]["unread"], false);
         assert!(core.has_cached_mail());
+        let dv_steady_0 = core
+            .fast_cached_mail_data_version()
+            .expect("cached mail data_version must be present");
 
+        // Steady-state in-place markRead writes must reuse the warm fast_db_cache connection
+        // with 0 MAIL_DB reopens and advancing PRAGMA data_version.
         let r2 = core.reply(
             Window::Main,
             &json!({
@@ -17867,6 +17886,7 @@ mod bg_body_2_tests {
         assert!(core.has_cached_mail());
         assert_eq!(core.db_cache_epoch.load(Ordering::SeqCst), epoch_before);
 
+        let opens_before_after_unread = mail_db_opens.load(Ordering::SeqCst);
         let after_unread = core.reply(
             Window::Main,
             &json!({
@@ -17875,8 +17895,76 @@ mod bg_body_2_tests {
             }),
         );
         assert_eq!(after_unread["value"]["data"]["emails"][0]["unread"], true);
+        assert_eq!(
+            mail_db_opens.load(Ordering::SeqCst),
+            opens_before_after_unread,
+            "listFromCache after in-place markRead must reuse warm fast_db_cache without reopening MAIL_DB"
+        );
+        let dv_steady_1 = core
+            .fast_cached_mail_data_version()
+            .expect("cached mail data_version must remain present");
+        assert!(
+            dv_steady_1 > dv_steady_0,
+            "warm cached connection must advance PRAGMA data_version across markRead ({dv_steady_0} -> {dv_steady_1})"
+        );
 
-        // Destructive DB file operations (mail:mboxDiscard) must still close fast_db_cache.
+        let r3 = core.reply(
+            Window::Main,
+            &json!({
+                "channel": "mail:markRead",
+                "payload": { "emailId": "m-warm-1", "isRead": true }
+            }),
+        );
+        assert_eq!(r3["value"]["success"], true, "{r3}");
+        assert!(core.has_cached_mail());
+        assert_eq!(core.db_cache_epoch.load(Ordering::SeqCst), epoch_before);
+
+        let opens_before_after_read2 = mail_db_opens.load(Ordering::SeqCst);
+        let after_read2 = core.reply(
+            Window::Main,
+            &json!({
+                "channel": "mail:listFromCache",
+                "payload": { "accountId": "acct-warm", "folderId": "INBOX", "limit": 10, "offset": 0 }
+            }),
+        );
+        assert_eq!(after_read2["value"]["data"]["emails"][0]["unread"], false);
+        assert_eq!(
+            mail_db_opens.load(Ordering::SeqCst),
+            opens_before_after_read2,
+            "second steady-state listFromCache after markRead must reuse warm fast_db_cache without reopening MAIL_DB"
+        );
+        let dv_steady_2 = core
+            .fast_cached_mail_data_version()
+            .expect("cached mail data_version must remain present");
+        assert!(
+            dv_steady_2 > dv_steady_1,
+            "warm cached connection must advance PRAGMA data_version on subsequent markRead ({dv_steady_1} -> {dv_steady_2})"
+        );
+
+        // Replacing mail.db on disk with a new inode must invalidate the cached slot and reopen.
+        #[cfg(unix)]
+        {
+            let db_path = dir.join(super::super::MAIL_DB);
+            let replacement = dir.join("mail.db.replacement");
+            std::fs::copy(&db_path, &replacement).unwrap();
+            std::fs::rename(&replacement, &db_path).unwrap();
+            let opens_before_replace = mail_db_opens.load(Ordering::SeqCst);
+            let after_replace = core.reply(
+                Window::Main,
+                &json!({
+                    "channel": "mail:listFromCache",
+                    "payload": { "accountId": "acct-warm", "folderId": "INBOX", "limit": 10, "offset": 0 }
+                }),
+            );
+            assert_eq!(after_replace["value"]["success"], true, "{after_replace}");
+            assert_eq!(
+                mail_db_opens.load(Ordering::SeqCst),
+                opens_before_replace + 1,
+                "replacing mail.db with a new file identity must reopen MAIL_DB"
+            );
+        }
+
+        // Destructive DB file operations (mail:mboxDiscard) must still close fast_db_cache and reopen next read.
         let _ = core.reply(
             Window::Main,
             &json!({ "channel": "mail:mboxDiscard", "payload": {} }),
@@ -17886,6 +17974,20 @@ mod bg_body_2_tests {
             "mail:mboxDiscard must close fast_db_cache"
         );
         assert!(core.db_cache_epoch.load(Ordering::SeqCst) > epoch_before);
+        let opens_before_post_discard = mail_db_opens.load(Ordering::SeqCst);
+        let after_discard = core.reply(
+            Window::Main,
+            &json!({
+                "channel": "mail:listFromCache",
+                "payload": { "accountId": "acct-warm", "folderId": "INBOX", "limit": 10, "offset": 0 }
+            }),
+        );
+        assert_eq!(after_discard["value"]["success"], true, "{after_discard}");
+        assert_eq!(
+            mail_db_opens.load(Ordering::SeqCst),
+            opens_before_post_discard + 1,
+            "listFromCache after mail:mboxDiscard must reopen MAIL_DB"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
