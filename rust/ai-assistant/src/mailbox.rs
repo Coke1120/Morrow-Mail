@@ -136,7 +136,13 @@ fn open_validated_mail_db(profile_dir: &Path, read_write: bool) -> Option<Connec
     db.pragma_update(None, "temp_store", "MEMORY").ok()?;
     db.pragma_update(None, "trusted_schema", false).ok()?;
     if read_write {
-        let _ = db.pragma_update(None, "journal_mode", "DELETE");
+        let wal_exists = profile_dir.join(format!("{MAIL_DB}-wal")).exists();
+        let current_mode: String = db
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .unwrap_or_default();
+        if !current_mode.eq_ignore_ascii_case("delete") || wal_exists {
+            let _ = db.pragma_update(None, "journal_mode", "DELETE");
+        }
     } else {
         let _ = db.pragma_update(None, "cache_size", -16_384_i64);
     }
@@ -1695,5 +1701,68 @@ mod tests {
                 .collect();
         assert_eq!(person_ids, vec!["m-archive", "m-sent", "m-inbox"]);
         assert!(is_excluded_person_folder("Deleted Items"));
+    }
+
+    #[test]
+    fn w6_open_validated_mail_db_rw_skips_delete_pragma_under_shared_reader_and_converts_wal() {
+        use std::time::Instant;
+
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join(MAIL_DB);
+        {
+            let setup = Connection::open(&db_path).unwrap();
+            setup.pragma_update(None, "journal_mode", "DELETE").unwrap();
+            setup
+                .execute_batch(
+                    "CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1);",
+                )
+                .unwrap();
+        }
+
+        // Hold a SHARED read lock on mail.sqlite; unconditional PRAGMA journal_mode = DELETE
+        // would stall waiting for the 5s busy_timeout, whereas read-only probe returns fast.
+        let reader =
+            Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        reader.execute_batch("BEGIN DEFERRED;").unwrap();
+        let count: i64 = reader
+            .query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+
+        let started = Instant::now();
+        let rw = open_validated_mail_db(dir.path(), true).expect("should open rw mail db");
+        let elapsed = started.elapsed();
+        let mode: String = rw
+            .pragma_query_value(None, "journal_mode", |r| r.get(0))
+            .unwrap();
+        assert!(mode.eq_ignore_ascii_case("delete"), "got {mode}");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "open_validated_mail_db(rw) stalled under SHARED reader: {elapsed:?}"
+        );
+        drop(rw);
+        drop(reader);
+
+        // Verify a WAL-mode database is still converted back to DELETE when opened read-write.
+        let wal_dir = TempDir::new().unwrap();
+        let wal_db_path = wal_dir.path().join(MAIL_DB);
+        {
+            let setup = Connection::open(&wal_db_path).unwrap();
+            setup.pragma_update(None, "journal_mode", "WAL").unwrap();
+            setup
+                .execute_batch(
+                    "CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1);",
+                )
+                .unwrap();
+        }
+        let rw_wal =
+            open_validated_mail_db(wal_dir.path(), true).expect("should open WAL mail db rw");
+        let mode_after: String = rw_wal
+            .pragma_query_value(None, "journal_mode", |r| r.get(0))
+            .unwrap();
+        assert!(
+            mode_after.eq_ignore_ascii_case("delete"),
+            "WAL mail.sqlite must convert back to DELETE, got {mode_after}"
+        );
     }
 }
