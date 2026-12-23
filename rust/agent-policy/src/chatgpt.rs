@@ -39,7 +39,6 @@ const MODEL_CACHE_TTL_MS: i64 = 5 * 60 * 1000;
 const CLOCK_TOLERANCE_MS: i64 = 5_000;
 const REFRESH_WINDOW_MS: i64 = 30_000;
 
-const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const HTTP_CONTROL_TIMEOUT: Duration = Duration::from_secs(15);
 const HTTP_SSE_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 const HTTP_SSE_CHUNK_TIMEOUT: Duration = Duration::from_secs(60);
@@ -329,24 +328,15 @@ pub(crate) fn authorize_endpoints(profile_dir: &Path) -> Result<Endpoints, Strin
     }
 }
 
-fn build_client(timeout: Duration) -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(HTTP_CONNECT_TIMEOUT)
-        .timeout(timeout)
-        .build()
-        .map_err(|_| MSG_UNREACHABLE.to_owned())
+fn shared_client() -> Result<&'static reqwest::Client, String> {
+    runtime::shared_http_client().map_err(|_| MSG_UNREACHABLE.to_owned())
 }
 
 fn run_async<F, T>(fut: F) -> Result<T, String>
 where
     F: std::future::Future<Output = Result<T, String>>,
 {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| e.to_string())?;
-    rt.block_on(fut)
+    runtime::shared_http_runtime()?.block_on(fut)
 }
 
 async fn read_bounded(
@@ -413,9 +403,10 @@ pub(crate) fn ensure_discovery(
     let issuer_url = Url::parse(&endpoints.issuer).map_err(|e| e.to_string())?;
     let discovery_url = format!("{}/.well-known/openid-configuration", endpoints.issuer.trim_end_matches('/'));
     let body = run_async(async {
-        let client = build_client(HTTP_CONTROL_TIMEOUT)?;
+        let client = shared_client()?;
         let resp = client
             .get(&discovery_url)
+            .timeout(HTTP_CONTROL_TIMEOUT)
             .header(reqwest::header::ACCEPT, "application/json")
             .send()
             .await
@@ -539,9 +530,10 @@ fn fetch_jwks(
     }
     let discovery = ensure_discovery(profile_dir, endpoints)?;
     let body = run_async(async {
-        let client = build_client(HTTP_CONTROL_TIMEOUT)?;
+        let client = shared_client()?;
         let resp = client
             .get(&discovery.jwks_uri)
+            .timeout(HTTP_CONTROL_TIMEOUT)
             .header(reqwest::header::ACCEPT, "application/json")
             .send()
             .await
@@ -885,9 +877,10 @@ pub(crate) fn exchange_tokens(
     };
 
     let (status, req_ids, bytes) = run_async(async {
-        let client = build_client(HTTP_CONTROL_TIMEOUT)?;
+        let client = shared_client()?;
         let resp = client
             .post(&endpoints.token_url)
+            .timeout(HTTP_CONTROL_TIMEOUT)
             .header(
                 reqwest::header::CONTENT_TYPE,
                 "application/x-www-form-urlencoded",
@@ -1640,9 +1633,10 @@ fn fetch_model_catalog(
     lease.check(profile_dir)?;
     let url = format!("{}/models", endpoints.api_base.trim_end_matches('/'));
     let (status, req_ids, bytes) = run_async(async {
-        let client = build_client(HTTP_CONTROL_TIMEOUT)?;
+        let client = shared_client()?;
         let resp = client
             .get(&url)
+            .timeout(HTTP_CONTROL_TIMEOUT)
             .header(
                 reqwest::header::AUTHORIZATION,
                 format!("Bearer {}", lease.access_token.as_str()),
@@ -1790,15 +1784,11 @@ pub(crate) fn execute_responses(
         permit.check(false, || runtime::consent_snapshot(host_ref, profile_dir))
     };
 
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| e.to_string())?;
-
-    rt.block_on(async {
-        let client = build_client(HTTP_SSE_REQUEST_TIMEOUT)?;
+    run_async(async {
+        let client = shared_client()?;
         let mut resp = client
             .post(&url)
+            .timeout(HTTP_SSE_REQUEST_TIMEOUT)
             .header(
                 reqwest::header::AUTHORIZATION,
                 format!("Bearer {}", lease.access_token.as_str()),
@@ -1995,10 +1985,11 @@ pub(crate) fn revoke_refresh_token(
         SecretString::new(ser.finish())
     };
     run_async(async {
-        let client = build_client(HTTP_CONTROL_TIMEOUT)?;
+        let client = shared_client()?;
         for attempt in 0..2 {
             if let Ok(resp) = client
                 .post(&discovery.revocation_endpoint)
+                .timeout(HTTP_CONTROL_TIMEOUT)
                 .header(
                     reqwest::header::CONTENT_TYPE,
                     "application/x-www-form-urlencoded",
@@ -2870,5 +2861,95 @@ mod tests {
         .expect("verify_jwt should force-refresh JWKS when cached matching kid fails signature");
         assert_eq!(verified.sub, "sub-1");
         assert_eq!(server.state.lock().unwrap().jwks_fetch_count, 2);
+    }
+
+    #[test]
+    fn shared_client_and_run_async_reuse_process_runtime_and_respect_per_request_timeout() {
+        let c1 = shared_client().expect("shared client");
+        let c2 = runtime::shared_http_client().expect("runtime shared client");
+        assert!(
+            std::ptr::eq(c1, c2),
+            "chatgpt must share the process-wide OnceLock reqwest Client"
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let srv = thread::spawn(move || {
+            while !stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                if first_line.contains("/slow") {
+                    thread::sleep(Duration::from_millis(350));
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    );
+                } else if first_line.contains("/redir") {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/never\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                } else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    );
+                }
+            }
+        });
+
+        let base = format!("http://127.0.0.1:{port}");
+        let redir_status = run_async(async {
+            let client = shared_client()?;
+            let resp = client
+                .get(format!("{base}/redir"))
+                .timeout(Duration::from_secs(2))
+                .send()
+                .await
+                .map_err(|_| MSG_UNREACHABLE.to_owned())?;
+            Ok(resp.status().as_u16())
+        })
+        .unwrap();
+        assert_eq!(redir_status, 302);
+
+        let timeout_err = run_async(async {
+            let client = shared_client()?;
+            client
+                .get(format!("{base}/slow"))
+                .timeout(Duration::from_millis(120))
+                .send()
+                .await
+                .map_err(|_| MSG_UNREACHABLE.to_owned())?;
+            Ok(())
+        })
+        .expect_err("per-request timeout must trigger on slow response");
+        assert_eq!(timeout_err, MSG_UNREACHABLE);
+
+        let ok_status = run_async(async {
+            let client = shared_client()?;
+            let resp = client
+                .get(format!("{base}/ok"))
+                .timeout(Duration::from_secs(2))
+                .send()
+                .await
+                .map_err(|_| MSG_UNREACHABLE.to_owned())?;
+            Ok(resp.status().as_u16())
+        })
+        .unwrap();
+        assert_eq!(ok_status, 200);
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = srv.join();
     }
 }
