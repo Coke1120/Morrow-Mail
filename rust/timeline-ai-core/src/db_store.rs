@@ -311,8 +311,11 @@ pub fn open_timeline_db_readonly(profile_dir: &Path) -> Result<Connection, Timel
     Ok(conn)
 }
 
-pub fn open_timeline_db_unmigrated(profile_dir: &Path) -> Result<Connection, TimelineError> {
+pub(crate) fn open_timeline_db_unmigrated_with_path(
+    profile_dir: &Path,
+) -> Result<(Connection, PathBuf), TimelineError> {
     let db_path = verify_db_sidecars_and_path(profile_dir)?;
+    let wal_exists = std::fs::symlink_metadata(profile_dir.join("mail.sqlite-wal")).is_ok();
     let conn = Connection::open_with_flags(
         &db_path,
         OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -329,11 +332,22 @@ pub fn open_timeline_db_unmigrated(profile_dir: &Path) -> Result<Connection, Tim
         .map_err(|_| {
             TimelineError::new("timeline-failed", "Mailbox database configuration failed.")
         })?;
-    conn.pragma_update(None, "journal_mode", "DELETE")
+    let current_mode: String = conn
+        .pragma_query_value(None, "journal_mode", |row| row.get(0))
         .map_err(|_| {
             TimelineError::new("timeline-failed", "Mailbox database configuration failed.")
         })?;
-    Ok(conn)
+    if !current_mode.eq_ignore_ascii_case("delete") || wal_exists {
+        conn.pragma_update(None, "journal_mode", "DELETE")
+            .map_err(|_| {
+                TimelineError::new("timeline-failed", "Mailbox database configuration failed.")
+            })?;
+    }
+    Ok((conn, db_path))
+}
+
+pub fn open_timeline_db_unmigrated(profile_dir: &Path) -> Result<Connection, TimelineError> {
+    open_timeline_db_unmigrated_with_path(profile_dir).map(|(conn, _)| conn)
 }
 
 #[cfg(test)]
@@ -1091,12 +1105,16 @@ pub fn save_timeline(
         }
         Ok(())
     })();
-    if res.is_ok() {
-        let _ = conn.execute("COMMIT", []);
-    } else {
-        let _ = conn.execute("ROLLBACK", []);
+    match res {
+        Ok(()) => conn.execute("COMMIT", []).map(|_| ()).map_err(|_| {
+            let _ = conn.execute("ROLLBACK", []);
+            TimelineError::new("timeline-failed", "Failed to save timeline.")
+        }),
+        Err(err) => {
+            let _ = conn.execute("ROLLBACK", []);
+            Err(err)
+        }
     }
-    res
 }
 
 pub fn list_timelines(conn: &Connection) -> Result<Value, TimelineError> {
@@ -1144,18 +1162,35 @@ pub fn get_timeline(conn: &Connection, id: &str) -> Result<(Value, i64), Timelin
 }
 
 pub fn delete_timeline(conn: &Connection, id: &str) -> Result<(), TimelineError> {
-    if table_exists(conn, "timeline_sources") {
-        conn.execute(
-            "DELETE FROM main.timeline_sources WHERE timeline_id = ?1",
-            [id],
-        )
+    if !table_exists(conn, "timeline_sources") && !table_exists(conn, "timelines") {
+        return Ok(());
+    }
+    conn.execute("BEGIN IMMEDIATE", [])
         .map_err(|_| TimelineError::new("timeline-failed", "Timeline delete failed."))?;
-    }
-    if table_exists(conn, "timelines") {
-        conn.execute("DELETE FROM main.timelines WHERE id = ?1", [id])
+    let res = (|| -> Result<(), TimelineError> {
+        if table_exists(conn, "timeline_sources") {
+            conn.execute(
+                "DELETE FROM main.timeline_sources WHERE timeline_id = ?1",
+                [id],
+            )
             .map_err(|_| TimelineError::new("timeline-failed", "Timeline delete failed."))?;
+        }
+        if table_exists(conn, "timelines") {
+            conn.execute("DELETE FROM main.timelines WHERE id = ?1", [id])
+                .map_err(|_| TimelineError::new("timeline-failed", "Timeline delete failed."))?;
+        }
+        Ok(())
+    })();
+    match res {
+        Ok(()) => conn.execute("COMMIT", []).map(|_| ()).map_err(|_| {
+            let _ = conn.execute("ROLLBACK", []);
+            TimelineError::new("timeline-failed", "Timeline delete failed.")
+        }),
+        Err(err) => {
+            let _ = conn.execute("ROLLBACK", []);
+            Err(err)
+        }
     }
-    Ok(())
 }
 
 pub fn source_records(
@@ -2092,6 +2127,201 @@ mod tests {
             assert_eq!(res, &results[0]);
         }
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn make_valid_timeline_doc(id: &str) -> Value {
+        json!({
+            "$schema": "urn:morrow-mail:timeline:1.0.0",
+            "schema_version": "1.0.0",
+            "timeline_id": id,
+            "title": "W8 Atomicity Test",
+            "generated_at": "2026-12-23T00:00:00Z",
+            "display_timezone": "UTC",
+            "source_threads": [
+                {
+                    "thread_id": "thr-1",
+                    "selected_message_count": 1
+                }
+            ],
+            "coverage": {
+                "selected_message_count": 1,
+                "included_message_count": 1,
+                "omitted_message_count": 0,
+                "selection_truncated": false
+            },
+            "events": [
+                {
+                    "event_id": "evt-1",
+                    "source_thread_id": "thr-1",
+                    "source_message_id": "msg-1",
+                    "occurred_at": "2026-12-23T00:00:00Z",
+                    "date_source": "header",
+                    "from": { "name": "Alice", "email": "alice@example.invalid" },
+                    "to": [],
+                    "cc": [],
+                    "summary": "Initial message",
+                    "attachments": [],
+                    "open_actions": [],
+                    "unclear": []
+                }
+            ]
+        })
+    }
+
+    #[test]
+    fn w8_delete_timeline_rolls_back_sources_when_timelines_delete_fails() {
+        let dir = std::env::temp_dir().join(format!(
+            "morrow-w8-delete-atomicity-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("mail.sqlite");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            migrate(&conn).unwrap();
+        }
+        let conn = open_timeline_db_unmigrated(&dir).unwrap();
+        let doc = make_valid_timeline_doc("tl-w8-atomic-del");
+        let records = vec![
+            ("acct-1".to_string(), "msg-1".to_string(), "thr-1".to_string(), "fp-1".to_string()),
+            ("acct-1".to_string(), "msg-2".to_string(), "thr-1".to_string(), "fp-2".to_string()),
+        ];
+        save_timeline(&conn, &doc, &records, "digest-1", "v1", &json!({})).unwrap();
+        assert_eq!(source_records(&conn, "tl-w8-atomic-del").unwrap().len(), 2);
+
+        conn.execute_batch(
+            "CREATE TRIGGER fail_timelines_delete
+             BEFORE DELETE ON timelines
+             BEGIN
+                 SELECT RAISE(ABORT, 'simulated timelines delete failure');
+             END;",
+        )
+        .unwrap();
+
+        let err = delete_timeline(&conn, "tl-w8-atomic-del")
+            .expect_err("delete_timeline must fail when timelines delete aborts");
+        assert_eq!(err.code, "timeline-failed");
+        assert!(conn.is_autocommit(), "connection must not remain in open transaction");
+        assert_eq!(
+            source_records(&conn, "tl-w8-atomic-del").unwrap().len(),
+            2,
+            "timeline_sources must be rolled back atomically when timelines delete fails"
+        );
+        assert!(get_timeline(&conn, "tl-w8-atomic-del").is_ok());
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w8_save_timeline_propagates_commit_error_and_rolls_back() {
+        let dir = std::env::temp_dir().join(format!(
+            "morrow-w8-save-commit-err-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("mail.sqlite");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            migrate(&conn).unwrap();
+        }
+        let conn = open_timeline_db_unmigrated(&dir).unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE fk_parent (id INTEGER PRIMARY KEY);
+             CREATE TABLE fk_child (
+                 parent_id INTEGER NOT NULL REFERENCES fk_parent(id) DEFERRABLE INITIALLY DEFERRED
+             );
+             CREATE TRIGGER fail_commit_on_save
+             AFTER INSERT ON timelines
+             BEGIN
+                 INSERT INTO fk_child(parent_id) VALUES (999999);
+             END;",
+        )
+        .unwrap();
+
+        let doc = make_valid_timeline_doc("tl-w8-commit-fail");
+        let records = vec![(
+            "acct-1".to_string(),
+            "msg-1".to_string(),
+            "thr-1".to_string(),
+            "fp-1".to_string(),
+        )];
+        let err = save_timeline(&conn, &doc, &records, "digest-1", "v1", &json!({}))
+            .expect_err("save_timeline must propagate COMMIT failure");
+        assert_eq!(err.code, "timeline-failed");
+        assert!(conn.is_autocommit(), "failed COMMIT must roll back transaction");
+        assert!(get_timeline(&conn, "tl-w8-commit-fail").is_err());
+        assert!(source_records(&conn, "tl-w8-commit-fail").unwrap().is_empty());
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w8_open_timeline_db_unmigrated_skips_delete_pragma_under_shared_reader() {
+        let dir = std::env::temp_dir().join(format!(
+            "morrow-w8-delete-pragma-probe-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("mail.sqlite");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.pragma_update(None, "journal_mode", "DELETE").unwrap();
+            migrate(&conn).unwrap();
+        }
+
+        // Hold a SHARED read lock on the DELETE-mode DB.
+        let reader = open_timeline_db_readonly(&dir).unwrap();
+        reader.execute_batch("BEGIN DEFERRED;").unwrap();
+        let _cnt: i64 = reader
+            .query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))
+            .unwrap();
+
+        let start = std::time::Instant::now();
+        let opened = open_timeline_db_unmigrated(&dir)
+            .expect("open_timeline_db_unmigrated must not stall under SHARED reader when already DELETE");
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "open_timeline_db_unmigrated stalled for {:?}",
+            start.elapsed()
+        );
+        drop(opened);
+        reader.execute_batch("COMMIT;").unwrap();
+        drop(reader);
+
+        // Also verify under an active BEGIN IMMEDIATE (RESERVED) writer on a DELETE-mode DB.
+        let writer_lock = open_timeline_db_unmigrated(&dir).unwrap();
+        writer_lock.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        let start_w = std::time::Instant::now();
+        let opened_under_writer = open_timeline_db_unmigrated(&dir)
+            .expect("open_timeline_db_unmigrated must not stall under RESERVED writer when already DELETE");
+        assert!(
+            start_w.elapsed() < std::time::Duration::from_secs(2),
+            "open_timeline_db_unmigrated stalled under writer for {:?}",
+            start_w.elapsed()
+        );
+        drop(opened_under_writer);
+        writer_lock.execute_batch("ROLLBACK;").unwrap();
+        drop(writer_lock);
+
+        // WAL-mode DB must still be converted back to DELETE when no reader holds a lock.
+        {
+            let writer = Connection::open(&db_path).unwrap();
+            writer.pragma_update(None, "journal_mode", "WAL").unwrap();
+        }
+        let converted = open_timeline_db_unmigrated(&dir).unwrap();
+        let mode: String = converted
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode.to_ascii_lowercase(), "delete");
+
+        drop(converted);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
