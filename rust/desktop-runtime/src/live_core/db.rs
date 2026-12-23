@@ -7284,7 +7284,7 @@ fn handle_search_inner(
                 &[],
                 req.filter_attachments,
                 attachment_kind,
-                100,
+                limit as i64,
             )?;
             merge_fallback_search_ids(
                 &tx,
@@ -8513,6 +8513,12 @@ fn resolve_epoch_ms_date_bounds(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_WARM_ATTACHMENT_AFTER_FETCH_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        std::cell::RefCell::new(None);
+}
+
 fn warm_attachment_meta_cache(
     tx: &rusqlite::Transaction<'_>,
     cols: SummaryColumns,
@@ -8559,6 +8565,7 @@ fn warm_attachment_meta_cache(
         }
         guard.gen = guard.gen.wrapping_add(1).max(1);
         cur_gen = guard.gen;
+        guard.warm_data_version = None;
         guard.uncacheable_ids.clear();
         guard.overflowed = false;
 
@@ -8635,9 +8642,19 @@ fn warm_attachment_meta_cache(
         }
     }
 
+    #[cfg(test)]
+    TEST_WARM_ATTACHMENT_AFTER_FETCH_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() {
+            hook();
+        }
+    });
+
     let Ok(mut guard) = cache_arc.lock() else {
         return Ok(false);
     };
+    if guard.gen != cur_gen {
+        return Ok(!guard.overflowed && guard.warm_data_version == Some(data_version));
+    }
     for (id, entry, cacheable) in parsed_new {
         if cacheable {
             guard.entries.insert(id.into_boxed_str(), entry);
@@ -12619,5 +12636,260 @@ mod sidecar_transient_tests {
         .unwrap_err();
         assert_eq!(live_err["error"]["code"], "mail_sidecar");
         assert!(!live_transient, ".live sidecar must never be transient");
+    }
+}
+
+#[cfg(test)]
+mod w8_rust_3_tests {
+    use super::*;
+
+    fn seed_basic_mail_db() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        register_sqlite_functions(&conn).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT NOT NULL, username TEXT NOT NULL, profile TEXT NOT NULL,
+                imap_host TEXT NOT NULL, imap_port INTEGER NOT NULL, imap_tls INTEGER NOT NULL,
+                smtp_host TEXT NOT NULL, smtp_port INTEGER NOT NULL, smtp_tls INTEGER NOT NULL,
+                delimiter TEXT NOT NULL DEFAULT '/', auth_error TEXT, created_at INTEGER NOT NULL,
+                display_name TEXT, label TEXT, send_as_json TEXT, mail_transport TEXT NOT NULL DEFAULT 'imap',
+                auth_kind TEXT NOT NULL DEFAULT 'password', gmail_generation INTEGER);
+             CREATE TABLE folders (account_id TEXT NOT NULL, path TEXT NOT NULL, name TEXT NOT NULL, well_known TEXT,
+                uid_validity INTEGER, unread INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0,
+                synced_at INTEGER, provider_id TEXT, PRIMARY KEY (account_id, path));
+             CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+                uid INTEGER NOT NULL, uid_validity INTEGER NOT NULL, thread_id TEXT NOT NULL,
+                rfc_message_id TEXT, in_reply_to TEXT, subject TEXT NOT NULL DEFAULT '',
+                snippet TEXT NOT NULL DEFAULT '', from_addr TEXT NOT NULL DEFAULT '',
+                from_address TEXT, from_display_name TEXT, to_json TEXT NOT NULL DEFAULT '[]',
+                cc_json TEXT NOT NULL DEFAULT '[]', bcc_json TEXT NOT NULL DEFAULT '[]',
+                date_iso TEXT NOT NULL, date_source TEXT, list_sort_ts INTEGER NOT NULL,
+                unread INTEGER NOT NULL DEFAULT 0, starred INTEGER NOT NULL DEFAULT 0,
+                is_draft INTEGER NOT NULL DEFAULT 0, draft_pending INTEGER NOT NULL DEFAULT 0,
+                has_attachments INTEGER NOT NULL DEFAULT 0, html_body TEXT, text_body TEXT,
+                attachments_json TEXT NOT NULL DEFAULT '[]', body_complete INTEGER NOT NULL DEFAULT 1,
+                body_warning TEXT, recipient_headers_json TEXT, dsn_redraft_json TEXT,
+                disposition_json TEXT, gmail_id TEXT);
+             INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, created_at)
+             VALUES ('a1', 'me@example.invalid', 'me@example.invalid', 'custom', 'imap', 993, 1, 'smtp', 587, 1, 1);
+             INSERT INTO folders (account_id, path, name, well_known, total)
+             VALUES ('a1', 'INBOX', 'Inbox', 'inbox', 0);",
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn warm_attachment_meta_cache_stale_generation_does_not_wipe_newer_entries() {
+        struct HookReset;
+        impl Drop for HookReset {
+            fn drop(&mut self) {
+                TEST_WARM_ATTACHMENT_AFTER_FETCH_HOOK.with(|slot| {
+                    *slot.borrow_mut() = None;
+                });
+            }
+        }
+        let _reset = HookReset;
+
+        let conn = seed_basic_mail_db();
+        conn.execute(
+            "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, date_iso, list_sort_ts, has_attachments, attachments_json)
+             VALUES ('m1', 'a1', 'INBOX', 1, 1, 't1', 'Doc 1', 'body', 'a@b.invalid', '2026-12-01T10:00:00Z', 1000, 1, '[{\"filename\":\"alpha.pdf\"}]')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, date_iso, list_sort_ts, has_attachments, attachments_json)
+             VALUES ('m3', 'a1', 'INBOX', 3, 1, 't3', 'Doc 3', 'body', 'a@b.invalid', '2026-12-01T10:02:00Z', 1002, 1, '[{\"filename\":\"gamma.pdf\"}]')",
+            [],
+        )
+        .unwrap();
+
+        let cols = SummaryColumns::detect(&conn);
+        let cache_arc = Arc::new(Mutex::new(AttachmentMetaCache::default()));
+        let hook_cache = Arc::clone(&cache_arc);
+
+        TEST_WARM_ATTACHMENT_AFTER_FETCH_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                let mut guard = hook_cache.lock().unwrap();
+                guard.gen = guard.gen.wrapping_add(1).max(1);
+                let newer_gen = guard.gen;
+                let acct_idx = guard.intern_account("a1").unwrap();
+                let folder_idx = guard.intern_folder("INBOX").unwrap();
+                let (mut newer_entry, _) =
+                    parse_attachment_meta(Some("[{\"filename\":\"beta.pdf\"}]"), false);
+                newer_entry.account_idx = acct_idx;
+                newer_entry.folder_idx = folder_idx;
+                newer_entry.list_sort_ts = 2000;
+                newer_entry.gen = newer_gen;
+                guard.entries.insert("m2".into(), newer_entry);
+                // Simulate m1 deleted and m3 moved to uncacheable_ids in the newer generation.
+                guard.uncacheable_ids.push("m3".into());
+                guard.warm_data_version = Some(2);
+            }));
+        });
+
+        let tx = conn.unchecked_transaction().unwrap();
+        let warm_ok = warm_attachment_meta_cache(&tx, cols, &cache_arc, 1).unwrap();
+        tx.commit().unwrap();
+
+        let guard = cache_arc.lock().unwrap();
+        assert!(
+            guard.entries.contains_key("m2"),
+            "stale warm generation must not wipe newer generation entries"
+        );
+        assert_eq!(
+            guard.warm_data_version,
+            Some(2),
+            "stale warm generation must not overwrite newer warm_data_version"
+        );
+        assert!(
+            !guard.entries.contains_key("m1"),
+            "stale warm generation must not write back deleted entry into newer generation cache"
+        );
+        assert!(
+            !guard.entries.contains_key("m3"),
+            "stale warm generation must not resurrect uncacheable entry into guard.entries"
+        );
+        assert!(
+            guard.uncacheable_ids.iter().any(|id| id.as_ref() == "m3"),
+            "newer generation uncacheable_ids must remain intact"
+        );
+        assert!(
+            !warm_ok,
+            "stale warm for older data_version should report false when cache is at a different warm_data_version"
+        );
+    }
+
+    #[test]
+    fn warm_attachment_meta_cache_phase1_clears_warm_data_version_for_old_dv() {
+        struct HookReset;
+        impl Drop for HookReset {
+            fn drop(&mut self) {
+                TEST_WARM_ATTACHMENT_AFTER_FETCH_HOOK.with(|slot| {
+                    *slot.borrow_mut() = None;
+                });
+            }
+        }
+        let _reset = HookReset;
+
+        let conn = seed_basic_mail_db();
+        conn.execute(
+            "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, date_iso, list_sort_ts, has_attachments, attachments_json)
+             VALUES ('m1', 'a1', 'INBOX', 1, 1, 't1', 'Doc 1', 'body', 'a@b.invalid', '2026-12-01T10:00:00Z', 1000, 1, '[{\"filename\":\"alpha.pdf\"}]')",
+            [],
+        )
+        .unwrap();
+
+        let cols = SummaryColumns::detect(&conn);
+        let cache_arc = Arc::new(Mutex::new(AttachmentMetaCache::default()));
+
+        // First warm succeeds for data_version = 1.
+        {
+            let tx = conn.unchecked_transaction().unwrap();
+            assert!(warm_attachment_meta_cache(&tx, cols, &cache_arc, 1).unwrap());
+            tx.commit().unwrap();
+        }
+        assert_eq!(cache_arc.lock().unwrap().warm_data_version, Some(1));
+
+        // Add a new attachment row so the next warm (data_version = 2) enters Phase 2.
+        conn.execute(
+            "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, date_iso, list_sort_ts, has_attachments, attachments_json)
+             VALUES ('m2', 'a1', 'INBOX', 2, 1, 't2', 'Doc 2', 'body', 'a@b.invalid', '2026-12-01T10:01:00Z', 1001, 1, '[{\"filename\":\"beta.pdf\"}]')",
+            [],
+        )
+        .unwrap();
+
+        let hook_cache = Arc::clone(&cache_arc);
+        let saw_none_dv = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_none_dv_hook = Arc::clone(&saw_none_dv);
+        let old_dv_returned_ok_true = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let old_dv_hook = Arc::clone(&old_dv_returned_ok_true);
+
+        TEST_WARM_ATTACHMENT_AFTER_FETCH_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                let in_progress_dv = hook_cache.lock().unwrap().warm_data_version;
+                if in_progress_dv.is_none() {
+                    saw_none_dv_hook.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+
+                // Concurrent caller with old data_version = 1 must not hit the fast path and
+                // falsely return Ok(true) while data_version = 2 is warming.
+                let thread_cache = Arc::clone(&hook_cache);
+                let res = std::thread::spawn(move || {
+                    let probe_conn = Connection::open_in_memory().unwrap();
+                    let probe_tx = probe_conn.unchecked_transaction().unwrap();
+                    warm_attachment_meta_cache(&probe_tx, cols, &thread_cache, 1)
+                })
+                .join()
+                .unwrap();
+                old_dv_hook.store(
+                    matches!(res, Ok(true)),
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+            }));
+        });
+
+        let tx = conn.unchecked_transaction().unwrap();
+        let _ = warm_attachment_meta_cache(&tx, cols, &cache_arc, 2).unwrap();
+        tx.commit().unwrap();
+
+        assert!(
+            saw_none_dv.load(std::sync::atomic::Ordering::SeqCst),
+            "Phase 1 must clear warm_data_version to None while a new generation is in progress"
+        );
+        assert!(
+            !old_dv_returned_ok_true.load(std::sync::atomic::Ordering::SeqCst),
+            "concurrent call with old data_version must not falsely return Ok(true) during in-progress warm"
+        );
+    }
+
+    #[test]
+    fn timeline_cjk_like_fallback_returns_more_than_100_rows() {
+        let conn = seed_basic_mail_db();
+        conn.execute_batch(
+            "CREATE TABLE message_fts (term TEXT NOT NULL, message_id TEXT NOT NULL, field TEXT NOT NULL, PRIMARY KEY (term, message_id, field));
+             CREATE TABLE message_fts_doc (message_id TEXT PRIMARY KEY, subject_folded TEXT NOT NULL DEFAULT '', sender_folded TEXT NOT NULL DEFAULT '', body_folded TEXT NOT NULL DEFAULT '');",
+        )
+        .unwrap();
+
+        let mut ins_msg = conn
+            .prepare(
+                "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, date_iso, list_sort_ts)
+                 VALUES (?1, 'a1', 'INBOX', ?2, 1, ?1, ?3, '', 'sender@example.invalid', '2026-12-01T10:00:00Z', ?4)",
+            )
+            .unwrap();
+        let mut ins_doc = conn
+            .prepare("INSERT INTO message_fts_doc (message_id, subject_folded) VALUES (?1, ?2)")
+            .unwrap();
+
+        for i in 1..=120_i64 {
+            let id = format!("m{i:03}");
+            let subject = format!("重要發票通知 #{i}");
+            ins_msg.execute(params![&id, i, &subject, 1000 + i]).unwrap();
+            ins_doc.execute(params![&id, &subject]).unwrap();
+        }
+        drop(ins_msg);
+        drop(ins_doc);
+        // Legacy FTS row without CJK suffix terms triggers the CJK LIKE fallback path.
+        conn.execute(
+            "INSERT INTO message_fts (term, message_id, field) VALUES ('重要發票通知', 'm001', 'subject')",
+            [],
+        )
+        .unwrap();
+
+        let res = handle_search_with_db(
+            &conn,
+            &json!({
+                "query": "發票",
+                "timeline": true
+            }),
+        )
+        .unwrap();
+        let rows = res.as_array().unwrap();
+        assert_eq!(
+            rows.len(),
+            120,
+            "timeline CJK LIKE fallback must not truncate at 100 rows"
+        );
     }
 }
