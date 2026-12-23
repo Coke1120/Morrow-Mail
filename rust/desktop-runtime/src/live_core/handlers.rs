@@ -1057,13 +1057,21 @@ fn reply_main<E: PlatformEffects>(
                 };
                 return core.wrap_result(res);
             }
-            let pending_fts = core.has_pending_fts_resync();
-            let dirty_fts_ids = core.snapshot_fts_dirty_ids();
             let res = core.with_cancellable_mail_db(
                 QueryLane::Search,
                 gen,
                 || json!([]),
                 |cached| {
+                    let pending_fts = core.has_pending_fts_resync();
+                    let dirty_fts_ids = core.snapshot_fts_dirty_ids();
+                    let fts_clean = core.live_sqlite
+                        && core.active_spokes.load(Ordering::SeqCst) == 0
+                        && core.fts_catch_up_clean.load(Ordering::SeqCst)
+                        && !pending_fts
+                        && dirty_fts_ids.is_empty();
+                    if fts_clean && cached.has_fts_doc {
+                        cached.fts_doc_complete = Some(true);
+                    }
                     db::handle_search_with_cache_and_dirty(
                         cached,
                         pending_fts,
@@ -2187,7 +2195,7 @@ fn run_async_foreground_open_upgrade<E: PlatformEffects>(
     }
 
     let _active_guard = ActiveSpokeGuard::enter(&core.active_spokes);
-    core.release_cached_db_for_write();
+    core.release_cached_db_for_in_place_write();
     if let Ok(fresh_resp) = core.with_slow_mail_db(|cached| {
         db::handle_open_email_with_db(&cached.conn, &payload, allow_thread)
     }) {
@@ -2225,7 +2233,7 @@ fn run_async_foreground_open_upgrade<E: PlatformEffects>(
         let _ = session.broadcast("mail:bodySyncStatus", start_snap);
     });
 
-    core.release_cached_db_for_write();
+    core.release_cached_db_for_in_place_write();
     let mut host = CoreSpokeHost::new(&core, window_key);
     let fetch_res = morrow_mail_engine::transport::fetch_full_email_body(
         &mut host,
@@ -2264,7 +2272,7 @@ fn run_async_foreground_open_upgrade<E: PlatformEffects>(
 
     match fetch_res {
         Ok(()) => {
-            core.release_cached_db_for_write();
+            core.release_cached_db_for_in_place_write();
             let ids = vec![email_id.clone()];
             index_completed_bodies_fts(&core, &ids);
             if let Ok(resp) = core.with_slow_mail_db(|cached| {
@@ -2294,7 +2302,7 @@ fn run_async_foreground_open_upgrade<E: PlatformEffects>(
                     .as_str()
                     .unwrap_or("Full message download failed.")
                     .to_owned();
-                core.release_cached_db_for_write();
+                core.release_cached_db_for_in_place_write();
                 let has_body = core
                     .with_slow_mail_db(|cached| {
                         db::handle_open_email_with_db(&cached.conn, &payload, allow_thread)
@@ -2552,7 +2560,7 @@ fn handle_open_email_live<E: PlatformEffects>(
     }
 
     let _active_guard = ActiveSpokeGuard::enter(&core.active_spokes);
-    core.release_cached_db_for_write();
+    core.release_cached_db_for_in_place_write();
     let recheck_res = core.with_slow_mail_db(|cached| {
         db::handle_open_email_with_db(&cached.conn, payload, allow_thread)
     });
@@ -2597,7 +2605,7 @@ fn handle_open_email_live<E: PlatformEffects>(
         let _ = session.broadcast("mail:bodySyncStatus", start_snap);
     });
 
-    core.release_cached_db_for_write();
+    core.release_cached_db_for_in_place_write();
     let mut host = CoreSpokeHost::new(core, window_key);
     let fetch_res = morrow_mail_engine::transport::fetch_full_email_body(
         &mut host,
@@ -2636,7 +2644,7 @@ fn handle_open_email_live<E: PlatformEffects>(
 
     match fetch_res {
         Ok(()) => {
-            core.release_cached_db_for_write();
+            core.release_cached_db_for_in_place_write();
             let ids = vec![email_id.clone()];
             index_completed_bodies_fts(core, &ids);
             let updated_res = core.with_slow_mail_db(|cached| {
@@ -2670,7 +2678,7 @@ fn handle_open_email_live<E: PlatformEffects>(
                 .to_owned();
             let err_code = err["value"]["error"]["code"].as_str().unwrap_or("");
             if err_code != "email-gone" && !retry {
-                core.release_cached_db_for_write();
+                core.release_cached_db_for_in_place_write();
                 if let Ok(fresh_resp) = core.with_slow_mail_db(|cached| {
                     db::handle_open_email_with_db(&cached.conn, payload, allow_thread)
                 }) {
@@ -3094,6 +3102,9 @@ fn dispatch_spoke_with_shell_save_auth<E: PlatformEffects>(
             core.release_cached_db_for_write();
         }
     }
+    if fts_sync::spoke_may_mutate_fts_content(channel, payload) {
+        core.fts_catch_up_clean.store(false, Ordering::SeqCst);
+    }
     let mut host = CoreSpokeHost::new(core, window_key);
     host.timeline_export_shell_authorized =
         shell_save_authorized && window == Window::Reader && channel == "timeline:export";
@@ -3313,6 +3324,9 @@ fn dispatch_spoke_with_shell_save_auth<E: PlatformEffects>(
             core.release_cached_db_for_write();
         }
     }
+    if fts_sync::spoke_may_mutate_fts_content(channel, payload) {
+        core.fts_catch_up_clean.store(false, Ordering::SeqCst);
+    }
     if let Some(ref reply_val) = reply {
         fts_sync::sync_after_write(core, channel, payload, reply_val);
         if reply_val["value"]["success"] == true {
@@ -3484,12 +3498,22 @@ fn handle_preview_attachment_data_live<E: PlatformEffects>(
 
 fn handle_search_sender_live<E: PlatformEffects>(core: &LiveCore<E>, payload: &Value) -> Value {
     let gen = core.begin_cancellable_query(QueryLane::SearchSender);
-    let pending_fts = core.has_pending_fts_resync();
     let res = core.with_cancellable_mail_db(
         QueryLane::SearchSender,
         gen,
         || json!({ "rows": [], "accounts": [], "resume": Value::Null, "interrupted": true }),
-        |cached| db::handle_search_sender_with_cache_and_dirty(cached, pending_fts, payload),
+        |cached| {
+            let pending_fts = core.has_pending_fts_resync();
+            let fts_clean = core.live_sqlite
+                && core.active_spokes.load(Ordering::SeqCst) == 0
+                && core.fts_catch_up_clean.load(Ordering::SeqCst)
+                && !pending_fts
+                && core.fts_dirty_ids_empty();
+            if fts_clean && cached.has_fts_doc {
+                cached.fts_doc_complete = Some(true);
+            }
+            db::handle_search_sender_with_cache_and_dirty(cached, pending_fts, payload)
+        },
     );
     core.wrap_result(res)
 }
@@ -7406,7 +7430,7 @@ fn read_syncable_accounts_and_folders<E: PlatformEffects>(
 fn read_syncable_accounts_and_folders_checked<E: PlatformEffects>(
     core: &LiveCore<E>,
 ) -> Option<Vec<SyncableAccountInfo>> {
-    let raw_accounts = core.with_slow_optional_mail_db(|cached_opt| {
+    let raw_accounts = core.with_optional_mail_db(|cached_opt| {
             let Some(cached) = cached_opt else {
                 if core.live_sqlite && core.directory.join(super::MAIL_DB).exists() {
                     return None;
@@ -8035,6 +8059,285 @@ fn run_background_body_fill_batch<E: PlatformEffects, F: Fn() -> bool>(
 
 const BG_SYNC_DB_RETRY_MS: u64 = 500;
 
+fn bg_sync_stopped<E: PlatformEffects>(core: &LiveCore<E>) -> bool {
+    core.bg_sync_wake
+        .state
+        .lock()
+        .map(|g| g.stop)
+        .unwrap_or(true)
+}
+
+fn bg_should_yield_global<E: PlatformEffects>(core: &LiveCore<E>) -> bool {
+    bg_sync_stopped(core)
+        || !morrow_mail_engine::transport::is_online()
+        || core.admit_unless_quiescent().is_err()
+        || core.foreground_mail_activity.load(Ordering::SeqCst) > 0
+        || core.sync_coordinator.has_user_waiting("*")
+}
+
+fn bg_should_yield_for_account<E: PlatformEffects>(
+    core: &LiveCore<E>,
+    account_id: &str,
+    bg_gen: u64,
+) -> bool {
+    bg_should_yield_global(core)
+        || core.sync_coordinator.has_user_waiting(account_id)
+        || is_bg_account_cancelled(core, account_id, bg_gen)
+}
+
+fn persist_bg_folder_poll_progress<E: PlatformEffects>(
+    core: &LiveCore<E>,
+    acct: &SyncableAccountInfo,
+    bg_gen: u64,
+    initial_cursor: usize,
+    order_len: usize,
+    visited: usize,
+) {
+    let after_folder_ms = now_epoch_ms();
+    let next_cursor = if acct.folders.is_empty() {
+        0
+    } else if visited >= order_len {
+        (initial_cursor + 1) % acct.folders.len()
+    } else {
+        (initial_cursor + visited) % acct.folders.len()
+    };
+    let still_exists =
+        !is_bg_account_cancelled(core, &acct.id, bg_gen) && mail_account_exists(core, &acct.id);
+    core.with_state(|state| {
+        if !still_exists || is_bg_account_cancelled(core, &acct.id, bg_gen) {
+            purge_removed_account_sync_state(state, &acct.id);
+            return;
+        }
+        let entry = state.bg_accounts.entry(acct.id.clone()).or_default();
+        entry.last_poll_at_ms = after_folder_ms;
+        entry.folder_cursor = next_cursor;
+    });
+}
+
+fn compute_bg_account_next_wake<E: PlatformEffects>(
+    core: &LiveCore<E>,
+    account_id: &str,
+    bg_gen: u64,
+    folder_due: bool,
+    had_error: bool,
+) -> Option<u64> {
+    let still_exists_after =
+        !is_bg_account_cancelled(core, account_id, bg_gen) && mail_account_exists(core, account_id);
+    let finished_ms = now_epoch_ms();
+    core.with_state(|state| {
+        if !still_exists_after || is_bg_account_cancelled(core, account_id, bg_gen) {
+            purge_removed_account_sync_state(state, account_id);
+            return None;
+        }
+        let entry = state.bg_accounts.entry(account_id.to_owned()).or_default();
+        if entry.needs_auth {
+            None
+        } else if entry.paused_until_ms > finished_ms {
+            Some(entry.paused_until_ms)
+        } else if folder_due && had_error && entry.backoff_until_ms > finished_ms {
+            Some(entry.backoff_until_ms)
+        } else {
+            let mut wake = entry
+                .last_poll_at_ms
+                .saturating_add(morrow_mail_engine::idle::SAFETY_POLL_MS);
+            if !entry.body_caught_up {
+                wake = wake.min(entry.next_body_fill_at_ms.max(finished_ms));
+            }
+            Some(wake)
+        }
+    })
+}
+
+fn prepare_bg_folder_order<E: PlatformEffects>(
+    core: &LiveCore<E>,
+    acct: &SyncableAccountInfo,
+    bg: &super::BgAccountSyncState,
+    bg_gen: u64,
+    open_folder: Option<&str>,
+    prioritize_inbox_when_no_open: bool,
+) -> Vec<String> {
+    let mut order = morrow_mail_engine::idle::select_background_folder_order(
+        &acct.folders,
+        bg.folder_cursor,
+        open_folder,
+    );
+    if bg.idle_requested_inbox || (prioritize_inbox_when_no_open && open_folder.is_none()) {
+        if let Some(pos) = order.iter().position(|f| f.eq_ignore_ascii_case("INBOX")) {
+            if pos > 0 {
+                let inbox = order.remove(pos);
+                order.insert(0, inbox);
+            }
+        }
+    }
+    if bg.idle_requested_inbox {
+        core.with_state(|state| {
+            if !is_bg_account_cancelled(core, &acct.id, bg_gen) {
+                if let Some(entry) = state.bg_accounts.get_mut(&acct.id) {
+                    entry.idle_requested_inbox = false;
+                }
+            }
+        });
+    }
+    order
+}
+
+fn run_bg_primary_folder_and_warmup<E: PlatformEffects>(
+    core: &LiveCore<E>,
+    acct: &SyncableAccountInfo,
+    bg_gen: u64,
+    open_folder: Option<&str>,
+    folder: &str,
+    tick_budget: Duration,
+    tick_start: std::time::Instant,
+) -> (bool, bool) {
+    let should_yield = || bg_should_yield_for_account(core, &acct.id, bg_gen);
+    if should_yield() || !mail_account_exists(core, &acct.id) {
+        return (false, false);
+    }
+    let elapsed = tick_start.elapsed();
+    let remaining_ms = tick_budget.saturating_sub(elapsed).as_millis().max(1) as u64;
+    let payload = json!({
+        "accountId": acct.id,
+        "folderId": folder,
+        "limit": 100,
+        "offset": 0,
+        "background": true,
+        "syncDeadlineMs": remaining_ms,
+    });
+    let reply = execute_sync_scope(core, &acct.id, folder, &payload, true);
+    let failed = reply["value"]["success"] != true
+        || reply["value"]["data"]["sync"]["state"].as_str() == Some("error")
+        || reply["value"]["data"]["sync"]["state"].as_str() == Some("paused");
+    if failed {
+        return (true, true);
+    }
+    let is_primary_folder =
+        folder.eq_ignore_ascii_case("INBOX") || open_folder.is_some_and(|of| of == folder);
+    if is_primary_folder && !should_yield() {
+        let warmup_folder = open_folder.or(Some(folder));
+        let warmup_now_ms = now_epoch_ms();
+        let can_warmup = !is_bg_account_cancelled(core, &acct.id, bg_gen)
+            && mail_account_exists(core, &acct.id)
+            && core.with_state(|state| {
+                let entry = state.bg_accounts.entry(acct.id.clone()).or_default();
+                !entry.needs_auth
+                    && entry.paused_until_ms <= warmup_now_ms
+                    && entry.backoff_until_ms <= warmup_now_ms
+                    && !entry.body_caught_up
+                    && warmup_now_ms >= entry.next_body_fill_at_ms
+            });
+        if can_warmup && !should_yield() {
+            run_background_body_fill_batch(
+                core,
+                &acct.id,
+                warmup_folder,
+                &should_yield,
+                bg_gen,
+                BG_FIRST_SCREEN_WARMUP_BATCH_MAX,
+            );
+            let after_warmup_ms = now_epoch_ms();
+            let stop_after_warmup = is_bg_account_cancelled(core, &acct.id, bg_gen)
+                || !mail_account_exists(core, &acct.id)
+                || core.with_state(|state| {
+                    state.bg_accounts.get(&acct.id).is_some_and(|entry| {
+                        entry.needs_auth
+                            || entry.paused_until_ms > after_warmup_ms
+                            || entry.backoff_until_ms > after_warmup_ms
+                    })
+                });
+            if stop_after_warmup {
+                return (true, true);
+            }
+        }
+    }
+    (true, false)
+}
+
+fn run_bg_secondary_folders<E: PlatformEffects>(
+    core: &LiveCore<E>,
+    acct: &SyncableAccountInfo,
+    bg_gen: u64,
+    folders: &[String],
+    tick_budget: Duration,
+    tick_start: std::time::Instant,
+    visited: &mut usize,
+) -> bool {
+    let should_yield = || bg_should_yield_for_account(core, &acct.id, bg_gen);
+    for folder in folders {
+        if should_yield() || !mail_account_exists(core, &acct.id) {
+            break;
+        }
+        let elapsed = tick_start.elapsed();
+        if *visited > 0 && elapsed >= tick_budget {
+            break;
+        }
+        let remaining_ms = tick_budget.saturating_sub(elapsed).as_millis().max(1) as u64;
+        let payload = json!({
+            "accountId": acct.id,
+            "folderId": folder,
+            "limit": 100,
+            "offset": 0,
+            "background": true,
+            "syncDeadlineMs": remaining_ms,
+        });
+        let reply = execute_sync_scope(core, &acct.id, folder, &payload, true);
+        *visited += 1;
+        let failed = reply["value"]["success"] != true
+            || reply["value"]["data"]["sync"]["state"].as_str() == Some("error")
+            || reply["value"]["data"]["sync"]["state"].as_str() == Some("paused");
+        if failed {
+            return true;
+        }
+    }
+    false
+}
+
+fn run_bg_body_fill_if_due<E: PlatformEffects>(
+    core: &LiveCore<E>,
+    acct: &SyncableAccountInfo,
+    bg_gen: u64,
+    open_folder: Option<&str>,
+) {
+    let should_yield = || bg_should_yield_for_account(core, &acct.id, bg_gen);
+    let body_check_ms = now_epoch_ms();
+    let can_run_body_fill = core.with_state(|state| {
+        if is_bg_account_cancelled(core, &acct.id, bg_gen) {
+            state.bg_accounts.remove(&acct.id);
+            return false;
+        }
+        let entry = state.bg_accounts.entry(acct.id.clone()).or_default();
+        !entry.needs_auth
+            && entry.paused_until_ms <= body_check_ms
+            && entry.backoff_until_ms <= body_check_ms
+            && !entry.body_caught_up
+            && body_check_ms >= entry.next_body_fill_at_ms
+    });
+    if can_run_body_fill && !should_yield() {
+        run_background_body_fill_batch(
+            core,
+            &acct.id,
+            open_folder,
+            &should_yield,
+            bg_gen,
+            BG_BODY_BATCH_MAX,
+        );
+    }
+}
+
+struct DueBgAccountPlan {
+    acct: SyncableAccountInfo,
+    bg_gen: u64,
+    bg: super::BgAccountSyncState,
+    folder_due: bool,
+    order: Vec<String>,
+    phase1_done: bool,
+    phase1_elapsed: Duration,
+    visited: usize,
+    had_error: bool,
+    removed: bool,
+    deferred: bool,
+}
+
 pub(crate) fn run_background_sync_tick<E: PlatformEffects>(core: &LiveCore<E>) -> Option<u64> {
     if !morrow_mail_engine::transport::is_online() {
         return None;
@@ -8063,39 +8366,21 @@ pub(crate) fn run_background_sync_tick<E: PlatformEffects>(core: &LiveCore<E>) -
     };
     let active_scope = core.with_state(|state| state.active_scope.clone());
     let mut next_wake_ms: Option<u64> = None;
+    let tick_budget = Duration::from_millis(morrow_mail_engine::idle::TICK_BUDGET_MS);
 
+    let mut due_plans = Vec::new();
     for acct in accounts {
         let bg_gen = bg_account_generation(core, &acct.id);
-        let should_yield = || {
-            let stopped_inner = core
-                .bg_sync_wake
-                .state
-                .lock()
-                .map(|g| g.stop)
-                .unwrap_or(true);
-            stopped_inner
-                || !morrow_mail_engine::transport::is_online()
-                || core.admit_unless_quiescent().is_err()
-                || core.foreground_mail_activity.load(Ordering::SeqCst) > 0
-                || core.sync_coordinator.has_user_waiting(&acct.id)
-                || core.sync_coordinator.has_user_waiting("*")
-                || is_bg_account_cancelled(core, &acct.id, bg_gen)
-        };
-        let stopped = core
-            .bg_sync_wake
-            .state
-            .lock()
-            .map(|g| g.stop)
-            .unwrap_or(true);
-        if stopped || !morrow_mail_engine::transport::is_online() {
+        if bg_sync_stopped(core) || !morrow_mail_engine::transport::is_online() {
             break;
         }
         if is_bg_account_cancelled(core, &acct.id, bg_gen) || !mail_account_exists(core, &acct.id) {
             purge_removed_account_sync_memory(core, &acct.id);
             continue;
         }
-        let bg_snapshot = core.with_state(|state| state.bg_accounts.get(&acct.id).cloned());
-        let bg = bg_snapshot.unwrap_or_default();
+        let bg = core
+            .with_state(|state| state.bg_accounts.get(&acct.id).cloned())
+            .unwrap_or_default();
         if acct.needs_auth || bg.needs_auth {
             continue;
         }
@@ -8129,198 +8414,298 @@ pub(crate) fn run_background_sync_tick<E: PlatformEffects>(core: &LiveCore<E>) -
             next_wake_ms = Some(next_wake_ms.map_or(wake_at, |cur| cur.min(wake_at)));
             continue;
         }
-        if !folder_due && should_yield() {
+        if !folder_due && bg_should_yield_for_account(core, &acct.id, bg_gen) {
             let soon = now_ms.saturating_add(batch_delay_ms);
             next_wake_ms = Some(next_wake_ms.map_or(soon, |cur| cur.min(soon)));
             continue;
         }
+        due_plans.push(DueBgAccountPlan {
+            acct,
+            bg_gen,
+            bg,
+            folder_due,
+            order: Vec::new(),
+            phase1_done: false,
+            phase1_elapsed: Duration::ZERO,
+            visited: 0,
+            had_error: false,
+            removed: false,
+            deferred: false,
+        });
+    }
 
-        let Some(_permit) = core.sync_coordinator.try_acquire_background(&acct.id) else {
+    let folder_due_count = due_plans.iter().filter(|plan| plan.folder_due).count();
+    if folder_due_count >= 2 {
+        // Phase 1: prioritize each due account's primary folder (open_folder / INBOX)
+        // plus first-screen warmup before spending remaining tick budget on secondary
+        // folders of the first account.
+        for plan in &mut due_plans {
+            if !plan.folder_due {
+                continue;
+            }
+            if bg_sync_stopped(core) || !morrow_mail_engine::transport::is_online() {
+                break;
+            }
+            if bg_should_yield_global(core) {
+                let soon = now_epoch_ms().saturating_add(batch_delay_ms);
+                next_wake_ms = Some(next_wake_ms.map_or(soon, |cur| cur.min(soon)));
+                break;
+            }
+            if is_bg_account_cancelled(core, &plan.acct.id, plan.bg_gen)
+                || !mail_account_exists(core, &plan.acct.id)
+            {
+                purge_removed_account_sync_memory(core, &plan.acct.id);
+                plan.removed = true;
+                continue;
+            }
+            if core.sync_coordinator.has_user_waiting(&plan.acct.id) {
+                let soon = now_epoch_ms().saturating_add(batch_delay_ms);
+                next_wake_ms = Some(next_wake_ms.map_or(soon, |cur| cur.min(soon)));
+                plan.deferred = true;
+                continue;
+            }
+            let Some(_permit) = core.sync_coordinator.try_acquire_background(&plan.acct.id) else {
+                let soon = now_epoch_ms().saturating_add(5_000);
+                next_wake_ms = Some(next_wake_ms.map_or(soon, |cur| cur.min(soon)));
+                plan.deferred = true;
+                continue;
+            };
+            if is_bg_account_cancelled(core, &plan.acct.id, plan.bg_gen)
+                || !mail_account_exists(core, &plan.acct.id)
+            {
+                purge_removed_account_sync_memory(core, &plan.acct.id);
+                plan.removed = true;
+                continue;
+            }
+            let open_folder = active_scope
+                .as_ref()
+                .filter(|(aid, _)| aid == &plan.acct.id)
+                .map(|(_, fid)| fid.as_str());
+            plan.order = prepare_bg_folder_order(
+                core,
+                &plan.acct,
+                &plan.bg,
+                plan.bg_gen,
+                open_folder,
+                true,
+            );
+            let phase1_start = std::time::Instant::now();
+            if let Some(primary_folder) = plan.order.first() {
+                let (ran, failed) = run_bg_primary_folder_and_warmup(
+                    core,
+                    &plan.acct,
+                    plan.bg_gen,
+                    open_folder,
+                    primary_folder,
+                    tick_budget,
+                    phase1_start,
+                );
+                if ran {
+                    plan.visited = 1;
+                }
+                plan.had_error = failed;
+            }
+            plan.phase1_elapsed = phase1_start.elapsed();
+            if plan.visited > 0 {
+                plan.phase1_done = true;
+                persist_bg_folder_poll_progress(
+                    core,
+                    &plan.acct,
+                    plan.bg_gen,
+                    plan.bg.folder_cursor,
+                    plan.order.len(),
+                    plan.visited,
+                );
+            } else if plan.order.is_empty() {
+                plan.phase1_done = true;
+            } else {
+                let soon = now_epoch_ms().saturating_add(batch_delay_ms);
+                next_wake_ms = Some(next_wake_ms.map_or(soon, |cur| cur.min(soon)));
+                plan.deferred = true;
+            }
+        }
+
+        // Phase 2: walk remaining secondary folders within each account's own remaining
+        // tick budget, run remaining body fill, and compute next wake timestamps.
+        for plan in &mut due_plans {
+            if bg_sync_stopped(core) || !morrow_mail_engine::transport::is_online() {
+                break;
+            }
+            if plan.removed || plan.deferred || (plan.folder_due && !plan.phase1_done) {
+                continue;
+            }
+            if bg_should_yield_global(core) {
+                let soon = now_epoch_ms().saturating_add(batch_delay_ms);
+                next_wake_ms = Some(next_wake_ms.map_or(soon, |cur| cur.min(soon)));
+                break;
+            }
+            if is_bg_account_cancelled(core, &plan.acct.id, plan.bg_gen)
+                || !mail_account_exists(core, &plan.acct.id)
+            {
+                purge_removed_account_sync_memory(core, &plan.acct.id);
+                continue;
+            }
+            if core.sync_coordinator.has_user_waiting(&plan.acct.id) {
+                let soon = now_epoch_ms().saturating_add(batch_delay_ms);
+                next_wake_ms = Some(next_wake_ms.map_or(soon, |cur| cur.min(soon)));
+                continue;
+            }
+            let Some(_permit) = core.sync_coordinator.try_acquire_background(&plan.acct.id) else {
+                let soon = now_epoch_ms().saturating_add(5_000);
+                next_wake_ms = Some(next_wake_ms.map_or(soon, |cur| cur.min(soon)));
+                continue;
+            };
+            if is_bg_account_cancelled(core, &plan.acct.id, plan.bg_gen)
+                || !mail_account_exists(core, &plan.acct.id)
+            {
+                purge_removed_account_sync_memory(core, &plan.acct.id);
+                continue;
+            }
+            let open_folder = active_scope
+                .as_ref()
+                .filter(|(aid, _)| aid == &plan.acct.id)
+                .map(|(_, fid)| fid.as_str());
+            if plan.folder_due && !plan.had_error && plan.order.len() > 1 {
+                let secondary_budget = tick_budget.saturating_sub(plan.phase1_elapsed);
+                let secondary_start = std::time::Instant::now();
+                let prev_visited = plan.visited;
+                let failed = run_bg_secondary_folders(
+                    core,
+                    &plan.acct,
+                    plan.bg_gen,
+                    &plan.order[1..],
+                    secondary_budget,
+                    secondary_start,
+                    &mut plan.visited,
+                );
+                if failed {
+                    plan.had_error = true;
+                }
+                if plan.visited != prev_visited {
+                    persist_bg_folder_poll_progress(
+                        core,
+                        &plan.acct,
+                        plan.bg_gen,
+                        plan.bg.folder_cursor,
+                        plan.order.len(),
+                        plan.visited,
+                    );
+                }
+            }
+            if is_bg_account_cancelled(core, &plan.acct.id, plan.bg_gen)
+                || !mail_account_exists(core, &plan.acct.id)
+            {
+                purge_removed_account_sync_memory(core, &plan.acct.id);
+                continue;
+            }
+            if !plan.had_error {
+                run_bg_body_fill_if_due(core, &plan.acct, plan.bg_gen, open_folder);
+            }
+            if let Some(ts) = compute_bg_account_next_wake(
+                core,
+                &plan.acct.id,
+                plan.bg_gen,
+                plan.folder_due,
+                plan.had_error,
+            ) {
+                next_wake_ms = Some(next_wake_ms.map_or(ts, |cur| cur.min(ts)));
+            }
+        }
+        return next_wake_ms;
+    }
+
+    for plan in due_plans {
+        if bg_sync_stopped(core) || !morrow_mail_engine::transport::is_online() {
+            break;
+        }
+        let Some(_permit) = core.sync_coordinator.try_acquire_background(&plan.acct.id) else {
             let soon = now_ms.saturating_add(5_000);
             next_wake_ms = Some(next_wake_ms.map_or(soon, |cur| cur.min(soon)));
             continue;
         };
-        if is_bg_account_cancelled(core, &acct.id, bg_gen) || !mail_account_exists(core, &acct.id) {
-            purge_removed_account_sync_memory(core, &acct.id);
+        if is_bg_account_cancelled(core, &plan.acct.id, plan.bg_gen)
+            || !mail_account_exists(core, &plan.acct.id)
+        {
+            purge_removed_account_sync_memory(core, &plan.acct.id);
             continue;
         }
 
         let open_folder = active_scope
             .as_ref()
-            .filter(|(aid, _)| aid == &acct.id)
+            .filter(|(aid, _)| aid == &plan.acct.id)
             .map(|(_, fid)| fid.as_str());
         let mut had_error = false;
-        if folder_due {
-            let mut order = morrow_mail_engine::idle::select_background_folder_order(
-                &acct.folders,
-                bg.folder_cursor,
+        if plan.folder_due {
+            let order = prepare_bg_folder_order(
+                core,
+                &plan.acct,
+                &plan.bg,
+                plan.bg_gen,
                 open_folder,
+                false,
             );
-            if bg.idle_requested_inbox {
-                if let Some(pos) = order.iter().position(|f| f.eq_ignore_ascii_case("INBOX")) {
-                    if pos > 0 {
-                        let inbox = order.remove(pos);
-                        order.insert(0, inbox);
-                    }
-                }
-                core.with_state(|state| {
-                    if !is_bg_account_cancelled(core, &acct.id, bg_gen) {
-                        if let Some(entry) = state.bg_accounts.get_mut(&acct.id) {
-                            entry.idle_requested_inbox = false;
-                        }
-                    }
-                });
-            }
-
             let tick_start = std::time::Instant::now();
-            let tick_budget = Duration::from_millis(morrow_mail_engine::idle::TICK_BUDGET_MS);
             let mut visited = 0usize;
-            for folder in &order {
-                if should_yield() || !mail_account_exists(core, &acct.id) {
-                    break;
+            if let Some(primary_folder) = order.first() {
+                let (ran, failed) = run_bg_primary_folder_and_warmup(
+                    core,
+                    &plan.acct,
+                    plan.bg_gen,
+                    open_folder,
+                    primary_folder,
+                    tick_budget,
+                    tick_start,
+                );
+                if ran {
+                    visited = 1;
                 }
-                let elapsed = tick_start.elapsed();
-                if visited > 0 && elapsed >= tick_budget {
-                    break;
-                }
-                let remaining_ms = tick_budget.saturating_sub(elapsed).as_millis().max(1) as u64;
-                let payload = json!({
-                    "accountId": acct.id,
-                    "folderId": folder,
-                    "limit": 100,
-                    "offset": 0,
-                    "background": true,
-                    "syncDeadlineMs": remaining_ms,
-                });
-                let reply = execute_sync_scope(core, &acct.id, folder, &payload, true);
-                visited += 1;
-                let failed = reply["value"]["success"] != true
-                    || reply["value"]["data"]["sync"]["state"].as_str() == Some("error")
-                    || reply["value"]["data"]["sync"]["state"].as_str() == Some("paused");
-                if failed {
-                    had_error = true;
-                    break;
-                }
-                let is_primary_folder = folder.eq_ignore_ascii_case("INBOX")
-                    || open_folder.is_some_and(|of| of == folder);
-                if visited == 1 && is_primary_folder && !should_yield() {
-                    let warmup_folder = open_folder.or(Some(folder.as_str()));
-                    let warmup_now_ms = now_epoch_ms();
-                    let can_warmup = !is_bg_account_cancelled(core, &acct.id, bg_gen)
-                        && mail_account_exists(core, &acct.id)
-                        && core.with_state(|state| {
-                            let entry = state.bg_accounts.entry(acct.id.clone()).or_default();
-                            !entry.needs_auth
-                                && entry.paused_until_ms <= warmup_now_ms
-                                && entry.backoff_until_ms <= warmup_now_ms
-                                && !entry.body_caught_up
-                                && warmup_now_ms >= entry.next_body_fill_at_ms
-                        });
-                    if can_warmup && !should_yield() {
-                        run_background_body_fill_batch(
-                            core,
-                            &acct.id,
-                            warmup_folder,
-                            &should_yield,
-                            bg_gen,
-                            BG_FIRST_SCREEN_WARMUP_BATCH_MAX,
-                        );
-                        let after_warmup_ms = now_epoch_ms();
-                        let stop_after_warmup = is_bg_account_cancelled(core, &acct.id, bg_gen)
-                            || !mail_account_exists(core, &acct.id)
-                            || core.with_state(|state| {
-                                state.bg_accounts.get(&acct.id).is_some_and(|entry| {
-                                    entry.needs_auth
-                                        || entry.paused_until_ms > after_warmup_ms
-                                        || entry.backoff_until_ms > after_warmup_ms
-                                })
-                            });
-                        if stop_after_warmup {
-                            had_error = true;
-                            break;
-                        }
-                    }
-                }
+                had_error = failed;
             }
-
-            let after_folder_ms = now_epoch_ms();
-            let next_cursor = if acct.folders.is_empty() {
-                0
-            } else if visited >= order.len() {
-                (bg.folder_cursor + 1) % acct.folders.len()
-            } else {
-                (bg.folder_cursor + visited) % acct.folders.len()
-            };
-            let still_exists = !is_bg_account_cancelled(core, &acct.id, bg_gen)
-                && mail_account_exists(core, &acct.id);
-            core.with_state(|state| {
-                if !still_exists || is_bg_account_cancelled(core, &acct.id, bg_gen) {
-                    purge_removed_account_sync_state(state, &acct.id);
-                    return;
-                }
-                let entry = state.bg_accounts.entry(acct.id.clone()).or_default();
-                entry.last_poll_at_ms = after_folder_ms;
-                entry.folder_cursor = next_cursor;
-            });
+            if visited > 0 && !had_error && order.len() > 1 {
+                had_error = run_bg_secondary_folders(
+                    core,
+                    &plan.acct,
+                    plan.bg_gen,
+                    &order[1..],
+                    tick_budget,
+                    tick_start,
+                    &mut visited,
+                );
+            }
+            if visited > 0 {
+                persist_bg_folder_poll_progress(
+                    core,
+                    &plan.acct,
+                    plan.bg_gen,
+                    plan.bg.folder_cursor,
+                    order.len(),
+                    visited,
+                );
+            } else if !order.is_empty() {
+                let soon = now_epoch_ms().saturating_add(batch_delay_ms);
+                next_wake_ms = Some(next_wake_ms.map_or(soon, |cur| cur.min(soon)));
+                continue;
+            }
         }
 
-        if is_bg_account_cancelled(core, &acct.id, bg_gen) || !mail_account_exists(core, &acct.id) {
-            purge_removed_account_sync_memory(core, &acct.id);
+        if is_bg_account_cancelled(core, &plan.acct.id, plan.bg_gen)
+            || !mail_account_exists(core, &plan.acct.id)
+        {
+            purge_removed_account_sync_memory(core, &plan.acct.id);
             continue;
         }
 
         if !had_error {
-            let body_check_ms = now_epoch_ms();
-            let can_run_body_fill = core.with_state(|state| {
-                if is_bg_account_cancelled(core, &acct.id, bg_gen) {
-                    state.bg_accounts.remove(&acct.id);
-                    return false;
-                }
-                let entry = state.bg_accounts.entry(acct.id.clone()).or_default();
-                !entry.needs_auth
-                    && entry.paused_until_ms <= body_check_ms
-                    && entry.backoff_until_ms <= body_check_ms
-                    && !entry.body_caught_up
-                    && body_check_ms >= entry.next_body_fill_at_ms
-            });
-            if can_run_body_fill && !should_yield() {
-                run_background_body_fill_batch(
-                    core,
-                    &acct.id,
-                    open_folder,
-                    &should_yield,
-                    bg_gen,
-                    BG_BODY_BATCH_MAX,
-                );
-            }
+            run_bg_body_fill_if_due(core, &plan.acct, plan.bg_gen, open_folder);
         }
 
-        let still_exists_after = !is_bg_account_cancelled(core, &acct.id, bg_gen)
-            && mail_account_exists(core, &acct.id);
-        let finished_ms = now_epoch_ms();
-        let next_at = core.with_state(|state| {
-            if !still_exists_after || is_bg_account_cancelled(core, &acct.id, bg_gen) {
-                purge_removed_account_sync_state(state, &acct.id);
-                return None;
-            }
-            let entry = state.bg_accounts.entry(acct.id.clone()).or_default();
-            if entry.needs_auth {
-                None
-            } else if entry.paused_until_ms > finished_ms {
-                Some(entry.paused_until_ms)
-            } else if folder_due && had_error && entry.backoff_until_ms > finished_ms {
-                Some(entry.backoff_until_ms)
-            } else {
-                let mut wake = entry
-                    .last_poll_at_ms
-                    .saturating_add(morrow_mail_engine::idle::SAFETY_POLL_MS);
-                if !entry.body_caught_up {
-                    wake = wake.min(entry.next_body_fill_at_ms.max(finished_ms));
-                }
-                Some(wake)
-            }
-        });
-        if let Some(ts) = next_at {
+        if let Some(ts) = compute_bg_account_next_wake(
+            core,
+            &plan.acct.id,
+            plan.bg_gen,
+            plan.folder_due,
+            had_error,
+        ) {
             next_wake_ms = Some(next_wake_ms.map_or(ts, |cur| cur.min(ts)));
         }
     }
@@ -8422,6 +8807,27 @@ fn run_background_fts_catch_up<E: PlatformEffects>(core: &LiveCore<E>) -> Option
     }
 }
 
+const SLOW_DB_POOL_RECLAIM_BACKOFF_MS: u64 = 5_000;
+
+fn reclaim_idle_slow_db_pool_and_next_wake<E: PlatformEffects>(
+    core: &LiveCore<E>,
+    now_ms: u64,
+) -> Option<u64> {
+    if core.active_spokes.load(Ordering::SeqCst) == 0 {
+        core.slow_db_pool
+            .try_close_idle_older_than_at(now_ms, super::SLOW_DB_POOL_IDLE_TTL_MS);
+    }
+    core.slow_db_pool
+        .next_idle_reclaim_at(super::SLOW_DB_POOL_IDLE_TTL_MS)
+        .map(|ts| {
+            if ts <= now_ms {
+                now_ms.saturating_add(SLOW_DB_POOL_RECLAIM_BACKOFF_MS)
+            } else {
+                ts
+            }
+        })
+}
+
 pub(crate) fn background_sync_loop<E: PlatformEffects>(core: LiveCore<E>) {
     if !wait_for_startup_ready_or_timeout(&core) {
         return;
@@ -8447,8 +8853,17 @@ pub(crate) fn background_sync_loop<E: PlatformEffects>(core: LiveCore<E>) {
             reminders_next_ts = process_due_reminder_notifications(&core).map(|deadline| deadline.min(poll));
         }
         let sync_next_ts = run_background_sync_tick(&core);
-        let next_ts = [fts_next_ts, reminders_next_ts, sync_next_ts]
-            .into_iter().flatten().min();
+        let slow_pool_reclaim_ts =
+            reclaim_idle_slow_db_pool_and_next_wake(&core, now_epoch_ms());
+        let next_ts = [
+            fts_next_ts,
+            reminders_next_ts,
+            sync_next_ts,
+            slow_pool_reclaim_ts,
+        ]
+        .into_iter()
+        .flatten()
+        .min();
 
         let mut guard = match core.bg_sync_wake.state.lock() {
             Ok(guard) => guard,
@@ -17988,6 +18403,634 @@ mod bg_body_2_tests {
             opens_before_post_discard + 1,
             "listFromCache after mail:mboxDiscard must reopen MAIL_DB"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w3_live_sqlite_foreground_open_preserves_fast_db_cache() {
+        let dir = fresh_temp_dir("morrow-w3-fg-open-cache");
+        let mut effects = BgTestEffects::new();
+        effects.write_secret("acct-fg-open", "pw").unwrap();
+        let mail_db_opens = Arc::clone(&effects.mail_db_opens);
+        super::super::mail_schema::ensure_live_mail_db(&effects, &dir).unwrap();
+
+        let now_ms = i64::try_from(now_epoch_ms()).unwrap();
+        {
+            let db = Connection::open(dir.join(super::super::MAIL_DB)).unwrap();
+            db.execute(
+                "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, delimiter, auth_kind, mail_transport)
+                 VALUES ('acct-fg-open', 'fg@ex.test', 'fg@ex.test', 'custom', '127.0.0.1', 993, 0, '127.0.0.1', 587, 0, '/', 'password', 'imap')",
+                [],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO folders (account_id, path, name, well_known, uid_validity) VALUES ('acct-fg-open', 'INBOX', 'INBOX', 'inbox', 77)",
+                [],
+            )
+            .unwrap();
+            insert_msg(
+                &db,
+                "m-fg-warmup",
+                "acct-fg-open",
+                "INBOX",
+                10,
+                now_ms - 1000,
+                (0, 0, 0),
+            );
+            insert_msg(
+                &db,
+                "m-fg-uncached",
+                "acct-fg-open",
+                "INBOX",
+                11,
+                now_ms,
+                (0, 0, 0),
+            );
+        }
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let _guard = LoopbackGuard::set(&json!({ "imapPort": port }));
+
+        let server_stop = Arc::new(AtomicBool::new(false));
+        let server_stop_srv = Arc::clone(&server_stop);
+        let _ = listener.set_nonblocking(true);
+        let server = std::thread::spawn(move || {
+            let mut conns = Vec::new();
+            while !server_stop_srv.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut s, _)) => {
+                        conns.push(std::thread::spawn(move || {
+                            let _ = s.set_nonblocking(false);
+                            let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+                            let _ = s.write_all(b"* OK [CAPABILITY IMAP4rev1] ready\r\n");
+                            let _ = s.flush();
+                            let mut r = std::io::BufReader::new(s.try_clone().unwrap());
+                            let mut line = String::new();
+                            while r.read_line(&mut line).unwrap_or(0) > 0 {
+                                let t = line.trim();
+                                let mut sp = t.splitn(2, ' ');
+                                let tag = sp.next().unwrap_or("");
+                                let rest = sp.next().unwrap_or("");
+                                let upper = rest.to_ascii_uppercase();
+                                if upper.starts_with("LOGIN ") {
+                                    let _ = s.write_all(format!("{tag} OK LOGIN\r\n").as_bytes());
+                                } else if upper.starts_with("SELECT ")
+                                    || upper.starts_with("EXAMINE ")
+                                {
+                                    let _ = s.write_all(
+                                        format!("* 2 EXISTS\r\n* OK [UIDVALIDITY 77] ok\r\n{tag} OK SELECT\r\n")
+                                            .as_bytes(),
+                                    );
+                                } else if upper.starts_with("UID FETCH ") {
+                                    let uid: i64 = upper
+                                        .strip_prefix("UID FETCH ")
+                                        .and_then(|rest| rest.split_whitespace().next())
+                                        .and_then(|tok| tok.parse().ok())
+                                        .unwrap_or(11);
+                                    let raw = format!(
+                                        "From: fg@ex.test\r\nSubject: Hello {uid}\r\n\r\nDownloaded foreground body {uid}."
+                                    );
+                                    send_imap_fetch_response(&mut s, tag, uid, raw.as_bytes());
+                                } else if upper == "LOGOUT" {
+                                    let _ = s.write_all(
+                                        format!("* BYE\r\n{tag} OK LOGOUT\r\n").as_bytes(),
+                                    );
+                                    let _ = s.flush();
+                                    break;
+                                } else {
+                                    let _ = s.write_all(format!("{tag} OK\r\n").as_bytes());
+                                }
+                                let _ = s.flush();
+                                line.clear();
+                            }
+                        }));
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for h in conns {
+                let _ = h.join();
+            }
+        });
+
+        let raw_core = LiveCore::new_with_options(dir.clone(), effects, false, true).unwrap();
+        let core = raw_core.clone_without_scheduler();
+        drop(raw_core);
+
+        // First open completes any one-time schema initialization inside mail-engine storage.
+        let first_open = core.reply(
+            Window::Main,
+            &json!({
+                "channel": "mail:openEmail",
+                "payload": { "accountId": "acct-fg-open", "emailId": "m-fg-warmup", "full": true }
+            }),
+        );
+        assert_eq!(first_open["value"]["success"], true, "{first_open}");
+
+        // Warm fast_db_cache via listFromCache.
+        let warm = core.reply(
+            Window::Main,
+            &json!({
+                "channel": "mail:listFromCache",
+                "payload": { "accountId": "acct-fg-open", "folderId": "INBOX", "limit": 10, "offset": 0 }
+            }),
+        );
+        assert_eq!(warm["value"]["success"], true, "{warm}");
+        assert!(core.has_cached_mail());
+        let epoch_before = core.db_cache_epoch.load(Ordering::SeqCst);
+
+        // Steady-state foreground open downloads uncached body in live_sqlite mode without closing fast_db_cache.
+        let opened = core.reply(
+            Window::Main,
+            &json!({
+                "channel": "mail:openEmail",
+                "payload": { "accountId": "acct-fg-open", "emailId": "m-fg-uncached", "full": true }
+            }),
+        );
+        assert_eq!(opened["value"]["success"], true, "{opened}");
+        assert_eq!(opened["value"]["data"]["email"]["bodyComplete"], true);
+        assert!(
+            core.has_cached_mail(),
+            "live_sqlite foreground open must keep fast_db_cache warm"
+        );
+        assert_eq!(
+            core.db_cache_epoch.load(Ordering::SeqCst),
+            epoch_before,
+            "live_sqlite foreground open must not bump db_cache_epoch"
+        );
+
+        let opens_before_list = mail_db_opens.load(Ordering::SeqCst);
+        let after_list = core.reply(
+            Window::Main,
+            &json!({
+                "channel": "mail:listFromCache",
+                "payload": { "accountId": "acct-fg-open", "folderId": "INBOX", "limit": 10, "offset": 0 }
+            }),
+        );
+        assert_eq!(after_list["value"]["success"], true, "{after_list}");
+        assert_eq!(
+            mail_db_opens.load(Ordering::SeqCst),
+            opens_before_list,
+            "listFromCache immediately after live_sqlite foreground open must hit warm fast_db_cache with 0 reopens"
+        );
+
+        server_stop.store(true, Ordering::SeqCst);
+        let _ = server.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w3_search_prepopulates_fts_doc_complete_when_clean() {
+        let dir = fresh_temp_dir("morrow-w3-fts-clean-prepop");
+        let effects = BgTestEffects::new();
+        super::super::mail_schema::ensure_live_mail_db(&effects, &dir).unwrap();
+        {
+            let db = Connection::open(dir.join(super::super::MAIL_DB)).unwrap();
+            db.execute(
+                "INSERT INTO accounts (id, email, label, profile) VALUES ('acct-fts', 'fts@ex.test', 'FTS', 'custom')",
+                [],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO messages (id, account_id, folder_path, subject, from_addr, date_iso, list_sort_ts, text_body, unread)
+                 VALUES ('m-fts-1', 'acct-fts', 'INBOX', 'Quarterly Budget', 'cfo@ex.test', '2026-12-23T00:00:00Z', 1798000000000, 'budget approval details', 1)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let raw_core = LiveCore::new_with_options(dir.clone(), effects, false, true).unwrap();
+        let core = raw_core.clone_without_scheduler();
+        drop(raw_core);
+
+        let report = core.run_fts_catch_up_slice().unwrap();
+        assert_eq!(report.indexed, 1);
+        assert!(!report.remaining);
+        assert!(core.fts_catch_up_clean.load(Ordering::SeqCst));
+
+        // Bump PRAGMA data_version via an unrelated in-place write (markRead).
+        let mark = core.reply(
+            Window::Main,
+            &json!({
+                "channel": "mail:markRead",
+                "payload": { "emailId": "m-fts-1", "isRead": true }
+            }),
+        );
+        assert_eq!(mark["value"]["success"], true, "{mark}");
+
+        let search = core.reply(
+            Window::Main,
+            &json!({
+                "channel": "mail:searchLocal",
+                "payload": { "query": "Quarterly", "limit": 20 }
+            }),
+        );
+        assert_eq!(search["value"]["success"], true, "{search}");
+        assert_eq!(search["value"]["data"].as_array().map(Vec::len), Some(1));
+
+        let sender = core.reply(
+            Window::Main,
+            &json!({
+                "channel": "mail:searchSender",
+                "payload": { "address": "cfo@ex.test", "limit": 20 }
+            }),
+        );
+        assert_eq!(sender["value"]["success"], true, "{sender}");
+        assert_eq!(
+            sender["value"]["data"]["rows"].as_array().map(Vec::len),
+            Some(1)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w3_multi_account_bg_sync_prioritizes_all_inboxes_before_secondary_folders() {
+        let dir = fresh_temp_dir("morrow-w3-multi-acct-inbox");
+        let mut effects = BgTestEffects::new();
+        effects.write_secret("acct-1", "pw1").unwrap();
+        effects.write_secret("acct-2", "pw2").unwrap();
+        super::super::mail_schema::ensure_live_mail_db(&effects, &dir).unwrap();
+
+        {
+            let db = Connection::open(dir.join(super::super::MAIL_DB)).unwrap();
+            for (id, email) in [("acct-1", "one@ex.test"), ("acct-2", "two@ex.test")] {
+                db.execute(
+                    "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, delimiter, auth_kind, mail_transport)
+                     VALUES (?1, ?2, ?2, 'custom', '127.0.0.1', 993, 0, '127.0.0.1', 587, 0, '/', 'password', 'imap')",
+                    params![id, email],
+                )
+                .unwrap();
+                for (path, wk) in [("INBOX", Some("inbox")), ("Archive", Some("archive"))] {
+                    db.execute(
+                        "INSERT INTO folders (account_id, path, name, well_known, uid_validity) VALUES (?1, ?2, ?2, ?3, 77)",
+                        params![id, path, wk],
+                    )
+                    .unwrap();
+                }
+            }
+        }
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let _guard = LoopbackGuard::set(&json!({ "imapPort": port }));
+
+        let selected_order: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let selected_order_srv = Arc::clone(&selected_order);
+        let server_stop = Arc::new(AtomicBool::new(false));
+        let server_stop_srv = Arc::clone(&server_stop);
+        let _ = listener.set_nonblocking(true);
+
+        let server = std::thread::spawn(move || {
+            let mut conns = Vec::new();
+            while !server_stop_srv.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut s, _)) => {
+                        let order = Arc::clone(&selected_order_srv);
+                        conns.push(std::thread::spawn(move || {
+                            let _ = s.set_nonblocking(false);
+                            let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+                            let _ = s.write_all(b"* OK [CAPABILITY IMAP4rev1] ready\r\n");
+                            let _ = s.flush();
+                            let mut r = std::io::BufReader::new(s.try_clone().unwrap());
+                            let mut line = String::new();
+                            let mut user = String::new();
+                            while r.read_line(&mut line).unwrap_or(0) > 0 {
+                                let t = line.trim();
+                                let mut sp = t.splitn(2, ' ');
+                                let tag = sp.next().unwrap_or("");
+                                let rest = sp.next().unwrap_or("");
+                                let upper = rest.to_ascii_uppercase();
+                                if upper.starts_with("LOGIN ") {
+                                    user = rest
+                                        .split_whitespace()
+                                        .nth(1)
+                                        .unwrap_or("")
+                                        .trim_matches('"')
+                                        .to_owned();
+                                    let _ = s.write_all(format!("{tag} OK LOGIN\r\n").as_bytes());
+                                } else if upper.starts_with("SELECT ")
+                                    || upper.starts_with("EXAMINE ")
+                                {
+                                    let folder = rest
+                                        .splitn(2, ' ')
+                                        .nth(1)
+                                        .unwrap_or("")
+                                        .trim_matches('"')
+                                        .to_owned();
+                                    order.lock().unwrap().push((user.clone(), folder));
+                                    let _ = s.write_all(
+                                        format!(
+                                            "* 0 EXISTS\r\n* OK [UIDVALIDITY 77] ok\r\n{tag} OK SELECT\r\n"
+                                        )
+                                        .as_bytes(),
+                                    );
+                                } else if upper.starts_with("UID SEARCH ") {
+                                    let _ = s.write_all(
+                                        format!("* SEARCH\r\n{tag} OK SEARCH\r\n").as_bytes(),
+                                    );
+                                } else if upper == "LOGOUT" {
+                                    let _ = s.write_all(
+                                        format!("* BYE\r\n{tag} OK LOGOUT\r\n").as_bytes(),
+                                    );
+                                    let _ = s.flush();
+                                    break;
+                                } else {
+                                    let _ = s.write_all(format!("{tag} OK\r\n").as_bytes());
+                                }
+                                let _ = s.flush();
+                                line.clear();
+                            }
+                        }));
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for h in conns {
+                let _ = h.join();
+            }
+        });
+
+        let core = LiveCore::new_with_options(dir.clone(), effects, false, true).unwrap();
+
+        let _ = run_background_sync_tick(&core);
+
+        server_stop.store(true, Ordering::SeqCst);
+        let _ = server.join();
+
+        let visits = selected_order.lock().unwrap().clone();
+        assert!(
+            visits.len() >= 4,
+            "expected INBOX + Archive for both accounts, got {visits:?}"
+        );
+        let inbox1 = visits
+            .iter()
+            .position(|(u, f)| u == "one@ex.test" && f.eq_ignore_ascii_case("INBOX"))
+            .expect("acct-1 INBOX must be polled");
+        let inbox2 = visits
+            .iter()
+            .position(|(u, f)| u == "two@ex.test" && f.eq_ignore_ascii_case("INBOX"))
+            .expect("acct-2 INBOX must be polled");
+        let archive1 = visits
+            .iter()
+            .position(|(u, f)| u == "one@ex.test" && f.eq_ignore_ascii_case("Archive"))
+            .expect("acct-1 Archive must be polled in phase 2");
+        assert!(
+            inbox1 < archive1 && inbox2 < archive1,
+            "both accounts' INBOX must be polled before acct-1 Archive; order was {visits:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w3_p1_1_read_syncable_skips_slow_pool_and_active_spokes_reclaim_backs_off() {
+        let dir = fresh_temp_dir("morrow-w3-p1-1-slow-pool");
+        let effects = BgTestEffects::new();
+        super::super::mail_schema::ensure_live_mail_db(&effects, &dir).unwrap();
+        let raw_core = LiveCore::new_with_options(dir.clone(), effects, false, true).unwrap();
+        let core = raw_core.clone_without_scheduler();
+        drop(raw_core);
+        core.slow_db_pool.try_close_idle();
+
+        // read_syncable_accounts_and_folders_checked uses fast_db_cache, not slow_db_pool.
+        let accounts = read_syncable_accounts_and_folders_checked(&core).unwrap();
+        assert!(accounts.is_empty());
+        assert!(
+            !core.has_slow_cached_mail(),
+            "read_syncable_accounts_and_folders_checked must not warm slow_db_pool"
+        );
+        assert_eq!(
+            core.slow_db_pool
+                .next_idle_reclaim_at(super::super::SLOW_DB_POOL_IDLE_TTL_MS),
+            None
+        );
+
+        // Warm slow_db_pool and verify read_syncable_accounts_and_folders_checked does not bump TTL.
+        core.with_slow_mail_db(|cached| {
+            let _: i64 = cached.conn.query_row("SELECT 1", [], |r| r.get(0)).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        let reclaim_at = core
+            .slow_db_pool
+            .next_idle_reclaim_at(super::super::SLOW_DB_POOL_IDLE_TTL_MS)
+            .expect("warm slow slot should schedule reclaim");
+        std::thread::sleep(Duration::from_millis(5));
+        let _ = read_syncable_accounts_and_folders_checked(&core);
+        assert_eq!(
+            core.slow_db_pool
+                .next_idle_reclaim_at(super::super::SLOW_DB_POOL_IDLE_TTL_MS),
+            Some(reclaim_at),
+            "read_syncable_accounts_and_folders_checked must not refresh slow_db_pool last_used_ms"
+        );
+
+        // When active_spokes > 0 past TTL, reclaim is deferred with future backoff (never <= now_ms).
+        let now_past_ttl = reclaim_at.saturating_add(100);
+        let active_guard = ActiveSpokeGuard::enter(&core.active_spokes);
+        let deferred_wake = reclaim_idle_slow_db_pool_and_next_wake(&core, now_past_ttl);
+        assert!(
+            core.has_slow_cached_mail(),
+            "active_spokes > 0 must defer closing slow_db_pool slots"
+        );
+        assert_eq!(
+            deferred_wake,
+            Some(now_past_ttl.saturating_add(SLOW_DB_POOL_RECLAIM_BACKOFF_MS)),
+            "deferred reclaim must clamp wake to future backoff instead of spinning at <= now"
+        );
+        drop(active_guard);
+
+        // Once active_spokes == 0, expired slow slot closes cleanly and stops scheduling wakes.
+        let after_wake = reclaim_idle_slow_db_pool_and_next_wake(&core, now_past_ttl);
+        assert!(!core.has_slow_cached_mail());
+        assert_eq!(after_wake, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w3_p1_2_search_guards_fts_doc_complete_during_active_spoke_and_pre_clears_mutating_spoke() {
+        let dir = fresh_temp_dir("morrow-w3-p1-2-fts-toctou");
+        let effects = BgTestEffects::new();
+        super::super::mail_schema::ensure_live_mail_db(&effects, &dir).unwrap();
+        {
+            let db = Connection::open(dir.join(super::super::MAIL_DB)).unwrap();
+            db.execute(
+                "INSERT INTO accounts (id, email, label, profile) VALUES ('acct-fts', 'fts@ex.test', 'FTS', 'custom')",
+                [],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO messages (id, account_id, folder_path, subject, from_addr, date_iso, list_sort_ts, text_body, unread)
+                 VALUES ('m-1', 'acct-fts', 'INBOX', 'Initial Indexed Mail', 'init@ex.test', '2026-12-23T00:00:00Z', 1798000000000, 'initial body', 1)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let raw_core = LiveCore::new_with_options(dir.clone(), effects, false, true).unwrap();
+        let core = raw_core.clone_without_scheduler();
+        drop(raw_core);
+
+        let report = core.run_fts_catch_up_slice().unwrap();
+        assert_eq!(report.indexed, 1);
+        assert!(!report.remaining);
+        assert!(core.fts_catch_up_clean.load(Ordering::SeqCst));
+
+        // Simulate an in-flight writer committing a new unindexed message while active_spokes > 0.
+        let active_guard = ActiveSpokeGuard::enter(&core.active_spokes);
+        {
+            let db = Connection::open(dir.join(super::super::MAIL_DB)).unwrap();
+            db.execute(
+                "INSERT INTO messages (id, account_id, folder_path, subject, from_addr, date_iso, list_sort_ts, text_body, unread)
+                 VALUES ('m-2', 'acct-fts', 'INBOX', 'Fresh Unindexed Arrival', 'fresh@ex.test', '2026-12-23T00:01:00Z', 1798000060000, 'fresh unindexed body', 1)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let search = core.reply(
+            Window::Main,
+            &json!({
+                "channel": "mail:searchLocal",
+                "payload": { "query": "Fresh Unindexed", "limit": 20 }
+            }),
+        );
+        assert_eq!(search["value"]["success"], true, "{search}");
+        assert_eq!(
+            search["value"]["data"].as_array().map(Vec::len),
+            Some(1),
+            "searchLocal must not poison fts_doc_complete or miss unindexed rows while active_spokes > 0"
+        );
+        let cached_complete = core
+            .with_slow_mail_db(|cached| Ok(cached.fts_doc_complete))
+            .unwrap();
+        assert_eq!(
+            cached_complete,
+            Some(false),
+            "cached.fts_doc_complete must reflect incomplete FTS during active spoke"
+        );
+
+        let sender = core.reply(
+            Window::Main,
+            &json!({
+                "channel": "mail:searchSender",
+                "payload": { "address": "fresh@ex.test", "limit": 20 }
+            }),
+        );
+        assert_eq!(sender["value"]["success"], true, "{sender}");
+        assert_eq!(
+            sender["value"]["data"]["rows"].as_array().map(Vec::len),
+            Some(1),
+            "searchSender must not poison fts_doc_complete or miss unindexed rows while active_spokes > 0"
+        );
+        drop(active_guard);
+
+        // Once catch-up finishes and active_spokes == 0, searchLocal populates fts_doc_complete = Some(true).
+        let report2 = core.run_fts_catch_up_slice().unwrap();
+        assert_eq!(report2.indexed, 1);
+        assert!(!report2.remaining);
+        assert!(core.fts_catch_up_clean.load(Ordering::SeqCst));
+
+        let search_clean = core.reply(
+            Window::Main,
+            &json!({
+                "channel": "mail:searchLocal",
+                "payload": { "query": "Fresh Unindexed", "limit": 20 }
+            }),
+        );
+        assert_eq!(search_clean["value"]["success"], true, "{search_clean}");
+        assert_eq!(
+            search_clean["value"]["data"].as_array().map(Vec::len),
+            Some(1)
+        );
+        let cached_complete_after = core
+            .with_slow_mail_db(|cached| Ok(cached.fts_doc_complete))
+            .unwrap();
+        assert_eq!(cached_complete_after, Some(true));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w3_p1_3_yielded_multi_and_single_account_bg_sync_defers_without_spinning_or_clobbering_poll() {
+        let dir = fresh_temp_dir("morrow-w3-p1-3-yield-defer");
+        let mut effects = BgTestEffects::new();
+        effects.write_secret("acct-1", "pw1").unwrap();
+        effects.write_secret("acct-2", "pw2").unwrap();
+        super::super::mail_schema::ensure_live_mail_db(&effects, &dir).unwrap();
+        {
+            let db = Connection::open(dir.join(super::super::MAIL_DB)).unwrap();
+            for (id, email) in [("acct-1", "one@ex.test"), ("acct-2", "two@ex.test")] {
+                db.execute(
+                    "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, delimiter, auth_kind, mail_transport)
+                     VALUES (?1, ?2, ?2, 'custom', '127.0.0.1', 993, 0, '127.0.0.1', 587, 0, '/', 'password', 'imap')",
+                    params![id, email],
+                )
+                .unwrap();
+                for (path, wk) in [("INBOX", Some("inbox")), ("Archive", Some("archive"))] {
+                    db.execute(
+                        "INSERT INTO folders (account_id, path, name, well_known, uid_validity) VALUES (?1, ?2, ?2, ?3, 77)",
+                        params![id, path, wk],
+                    )
+                    .unwrap();
+                }
+            }
+        }
+
+        let core = LiveCore::new_with_options(dir.clone(), effects, false, true).unwrap();
+
+        // Multi-account path: global foreground yield must return future wake and never clobber last_poll_at_ms.
+        let fg_guard = core.enter_foreground_mail_activity();
+        let before_multi = now_epoch_ms();
+        let wake_multi = run_background_sync_tick(&core);
+        let wake_multi_ts = wake_multi.expect("yielded multi-account tick must schedule future retry");
+        assert!(
+            wake_multi_ts > before_multi,
+            "yielded multi-account tick must not return past wake timestamp (got {wake_multi_ts} <= {before_multi})"
+        );
+        core.with_state(|state| {
+            for id in ["acct-1", "acct-2"] {
+                let bg = state.bg_accounts.get(id).cloned().unwrap_or_default();
+                assert_eq!(bg.last_poll_at_ms, 0, "{id} last_poll_at_ms must not be stamped on visited==0");
+                assert_eq!(bg.folder_cursor, 0, "{id} folder_cursor must not advance on visited==0");
+            }
+        });
+
+        // Single-account path: visited == 0 yield must also return future wake and keep last_poll_at_ms == 0.
+        {
+            let db = Connection::open(dir.join(super::super::MAIL_DB)).unwrap();
+            db.execute("DELETE FROM accounts WHERE id = 'acct-2'", [])
+                .unwrap();
+        }
+        core.release_cached_db_for_write();
+        let before_single = now_epoch_ms();
+        let wake_single = run_background_sync_tick(&core);
+        let wake_single_ts =
+            wake_single.expect("yielded single-account tick must schedule future retry");
+        assert!(
+            wake_single_ts > before_single,
+            "yielded single-account tick must not return past wake timestamp (got {wake_single_ts} <= {before_single})"
+        );
+        core.with_state(|state| {
+            let bg = state.bg_accounts.get("acct-1").cloned().unwrap_or_default();
+            assert_eq!(
+                bg.last_poll_at_ms, 0,
+                "single-account last_poll_at_ms must not be stamped on visited==0"
+            );
+            assert_eq!(
+                bg.folder_cursor, 0,
+                "single-account folder_cursor must not advance on visited==0"
+            );
+        });
+        drop(fg_guard);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
