@@ -602,8 +602,8 @@ impl AttachmentMetaCache {
         if !self.entries.contains_key(id) && self.entries.len() >= ATTACHMENT_META_CACHE_MAX_ENTRIES
         {
             self.entries.clear();
-            self.warm_data_version = None;
         }
+        self.warm_data_version = None;
         self.entries.insert(id.into(), entry);
     }
 
@@ -8600,7 +8600,7 @@ fn warm_attachment_meta_cache(
             };
 
             if let Some(entry) = guard.entries.get_mut(id.as_str()) {
-                if !entry.volatile {
+                if !entry.volatile && !is_draft {
                     entry.account_idx = account_idx;
                     entry.folder_idx = folder_idx;
                     entry.list_sort_ts = list_sort_ts;
@@ -8690,6 +8690,7 @@ fn attachment_filename_search_ids(
                     let Ok(guard) = cache_arc.lock() else {
                         return Ok(Vec::new());
                     };
+                    let mut mem_possible = true;
                     let want_account = match options.account.filter(|v| !v.is_empty()) {
                         Some(acct) => match guard.find_account(acct) {
                             Some(idx) => Some(idx),
@@ -8697,7 +8698,8 @@ fn attachment_filename_search_ids(
                                 if guard.uncacheable_ids.is_empty() {
                                     return Ok(Vec::new());
                                 }
-                                Some(u16::MAX)
+                                mem_possible = false;
+                                None
                             }
                         },
                         None => None,
@@ -8709,15 +8711,19 @@ fn attachment_filename_search_ids(
                                 if guard.uncacheable_ids.is_empty() {
                                     return Ok(Vec::new());
                                 }
-                                Some(u16::MAX)
+                                mem_possible = false;
+                                None
                             }
                         },
                         None => None,
                     };
                     let has_date_filter = date_from_ms.is_some() || date_before_ms.is_some();
                     let mut hits: Vec<(i64, String)> = Vec::new();
-                    if want_account != Some(u16::MAX) && want_folder != Some(u16::MAX) {
+                    if mem_possible {
                         for (id, entry) in &guard.entries {
+                            if entry.gen != guard.gen || guard.gen == 0 {
+                                continue;
+                            }
                             if let Some(acct_idx) = want_account {
                                 if entry.account_idx != acct_idx {
                                     continue;
@@ -8841,10 +8847,72 @@ fn attachment_filename_search_ids(
                     return Ok(matched_mem.into_iter().map(|(_, id)| id).collect());
                 }
 
-                // Needs filter_to_me or non-date sort: query SQLite ONLY for matched IDs.
+                // Needs filter_to_me or non-date sort: query SQLite ONLY for matched IDs
+                // in <= 400-ID chunks with per-chunk LIMIT and merge-sort in Rust so
+                // large match sets never exceed SQLite's SQL variable limit.
+                if limit_usize == 0 {
+                    return Ok(Vec::new());
+                }
                 let (sort_key, collation) = sort_key_sql(cols, options);
                 let direction = if ascending { "ASC" } else { "DESC" };
-                let mut surviving: Vec<String> = Vec::new();
+                let is_date_sort = matches!(options.sort, None | Some(SortField::Date));
+                if is_date_sort {
+                    let mut surviving: Vec<(i64, String)> = Vec::new();
+                    for chunk in matched_mem.chunks(400) {
+                        let mut bindings: Vec<morrow_sqlite_fts::Value> =
+                            Vec::with_capacity(chunk.len() + 1);
+                        let mut phs = Vec::with_capacity(chunk.len());
+                        for (_, id) in chunk {
+                            bindings.push(id.clone().into());
+                            phs.push(format!("?{}", bindings.len()));
+                        }
+                        let mut filters =
+                            vec![format!("m.id COLLATE BINARY IN ({})", phs.join(", "))];
+                        if options.filter_to_me {
+                            filters.push(
+                                "EXISTS (SELECT 1 FROM main.accounts own WHERE own.id = m.account_id AND morrow_to_me(m.to_json, own.email) = 1)"
+                                    .to_owned(),
+                            );
+                        }
+                        bindings.push(limit.into());
+                        let p_limit = format!("?{}", bindings.len());
+                        let sql = format!(
+                            "SELECT m.id, {sort_key} FROM main.messages m WHERE {} ORDER BY {sort_key}{collation} {direction}, m.id COLLATE BINARY {direction} LIMIT {p_limit}",
+                            filters.join(" AND ")
+                        );
+                        let mut stmt = tx.prepare(&sql).map_err(|err| {
+                            map_db_err(err, "search_index", "Attachment filename search failed.")
+                        })?;
+                        let rows = stmt
+                            .query_map(params_from_iter(&bindings), |row| {
+                                Ok((row.get::<_, i64>(1)?, row.get::<_, String>(0)?))
+                            })
+                            .map_err(|err| {
+                                map_db_err(
+                                    err,
+                                    "search_index",
+                                    "Attachment filename search failed.",
+                                )
+                            })?;
+                        for row in rows {
+                            surviving.push(row.map_err(|err| {
+                                map_db_err(
+                                    err,
+                                    "search_index",
+                                    "Attachment filename search failed.",
+                                )
+                            })?);
+                        }
+                    }
+                    surviving.sort_by(|a, b| {
+                        let cmp = a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1));
+                        if ascending { cmp } else { cmp.reverse() }
+                    });
+                    surviving.truncate(limit_usize);
+                    return Ok(surviving.into_iter().map(|(_, id)| id).collect());
+                }
+
+                let mut surviving: Vec<(String, String)> = Vec::new();
                 for chunk in matched_mem.chunks(400) {
                     let mut bindings: Vec<morrow_sqlite_fts::Value> =
                         Vec::with_capacity(chunk.len() + 1);
@@ -8860,15 +8928,24 @@ fn attachment_filename_search_ids(
                                 .to_owned(),
                         );
                     }
+                    bindings.push(limit.into());
+                    let p_limit = format!("?{}", bindings.len());
                     let sql = format!(
-                        "SELECT m.id FROM main.messages m WHERE {} ORDER BY {sort_key}{collation} {direction}, m.id COLLATE BINARY {direction}",
+                        "SELECT m.id, {sort_key} FROM main.messages m WHERE {} ORDER BY {sort_key}{collation} {direction}, m.id COLLATE BINARY {direction} LIMIT {p_limit}",
                         filters.join(" AND ")
                     );
                     let mut stmt = tx.prepare(&sql).map_err(|err| {
                         map_db_err(err, "search_index", "Attachment filename search failed.")
                     })?;
                     let rows = stmt
-                        .query_map(params_from_iter(&bindings), |row| row.get::<_, String>(0))
+                        .query_map(params_from_iter(&bindings), |row| {
+                            let id = row.get::<_, String>(0)?;
+                            let key = row
+                                .get::<_, Option<String>>(1)?
+                                .unwrap_or_default()
+                                .to_ascii_lowercase();
+                            Ok((key, id))
+                        })
                         .map_err(|err| {
                             map_db_err(err, "search_index", "Attachment filename search failed.")
                         })?;
@@ -8878,37 +8955,12 @@ fn attachment_filename_search_ids(
                         })?);
                     }
                 }
-                if matched_mem.len() > 400 && surviving.len() > 1 {
-                    // Re-sort across chunks if > 400 attachment matches.
-                    let mut bindings: Vec<morrow_sqlite_fts::Value> =
-                        Vec::with_capacity(surviving.len() + 1);
-                    let mut phs = Vec::with_capacity(surviving.len());
-                    for id in &surviving {
-                        bindings.push(id.clone().into());
-                        phs.push(format!("?{}", bindings.len()));
-                    }
-                    bindings.push(limit.into());
-                    let p_limit = format!("?{}", bindings.len());
-                    let sql = format!(
-                        "SELECT m.id FROM main.messages m WHERE m.id COLLATE BINARY IN ({}) ORDER BY {sort_key}{collation} {direction}, m.id COLLATE BINARY {direction} LIMIT {p_limit}",
-                        phs.join(", ")
-                    );
-                    let mut stmt = tx.prepare(&sql).map_err(|err| {
-                        map_db_err(err, "search_index", "Attachment filename search failed.")
-                    })?;
-                    let rows = stmt
-                        .query_map(params_from_iter(&bindings), |row| row.get::<_, String>(0))
-                        .map_err(|err| {
-                            map_db_err(err, "search_index", "Attachment filename search failed.")
-                        })?
-                        .collect::<rusqlite::Result<Vec<_>>>()
-                        .map_err(|err| {
-                            map_db_err(err, "search_index", "Attachment filename search failed.")
-                        })?;
-                    return Ok(rows);
-                }
+                surviving.sort_by(|a, b| {
+                    let cmp = a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1));
+                    if ascending { cmp } else { cmp.reverse() }
+                });
                 surviving.truncate(limit_usize);
-                return Ok(surviving);
+                return Ok(surviving.into_iter().map(|(_, id)| id).collect());
             }
         }
     }
