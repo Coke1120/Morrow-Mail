@@ -167,14 +167,16 @@ pub(super) fn replay(storage: &mut Storage, file: &mut File, repair_tail: bool) 
         if json_length == 0 || json_length > length || length > MAX_REPLAY_FRAME_BYTES {
             return Err(invalid("invalid mail journal length").into());
         }
-        let end = offset + HEADER_SIZE as u64 + u64::from(length);
+        let Some(end) = offset.checked_add(HEADER_SIZE as u64 + u64::from(length)) else {
+            return Err(invalid("mail journal frame length overflow").into());
+        };
         if end > size {
             break;
         }
 
-        let mut payload = Vec::new();
-        file.take(u64::from(length)).read_to_end(&mut payload)?;
-        if payload.len() != length as usize || Sha256::digest(&payload)[..] != header[48..] {
+        let mut payload = vec![0u8; length as usize];
+        file.read_exact(&mut payload)?;
+        if Sha256::digest(&payload)[..] != header[48..] {
             return Err(invalid("mail journal payload checksum mismatch").into());
         }
         let (json, blobs) = payload.split_at(json_length as usize);
