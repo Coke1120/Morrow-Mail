@@ -346,24 +346,127 @@ fn is_loopback_host(host: &str) -> bool {
             .is_ok_and(|ip| ip.is_loopback())
 }
 
+const TCP_CONNECT_DEADLINE: Duration = Duration::from_secs(10);
+const MAIL_WRITE_CHUNK_BYTES: usize = 64 * 1024;
+const MAIL_WRITE_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
+const MAIL_WRITE_TOTAL_TIMEOUT: Duration = Duration::from_secs(180);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WriteTimeoutError {
+    Timeout,
+    Io,
+}
+
+async fn write_all_flush_timeout<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    data: &[u8],
+) -> Result<(), WriteTimeoutError> {
+    write_all_flush_timeout_with_limits(
+        writer,
+        data,
+        MAIL_WRITE_IDLE_TIMEOUT,
+        MAIL_WRITE_TOTAL_TIMEOUT,
+    )
+    .await
+}
+
+async fn write_all_flush_timeout_with_limits<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    data: &[u8],
+    idle_timeout: Duration,
+    total_timeout: Duration,
+) -> Result<(), WriteTimeoutError> {
+    let overall_deadline = tokio::time::Instant::now() + total_timeout;
+    let mut offset = 0usize;
+    while offset < data.len() {
+        let Some(left) = overall_deadline.checked_duration_since(tokio::time::Instant::now())
+        else {
+            return Err(WriteTimeoutError::Timeout);
+        };
+        if left.is_zero() {
+            return Err(WriteTimeoutError::Timeout);
+        }
+        let step_timeout = idle_timeout.min(left);
+        let end = (offset + MAIL_WRITE_CHUNK_BYTES).min(data.len());
+        let n = tokio::time::timeout(step_timeout, writer.write(&data[offset..end]))
+            .await
+            .map_err(|_| WriteTimeoutError::Timeout)?
+            .map_err(|_| WriteTimeoutError::Io)?;
+        if n == 0 {
+            return Err(WriteTimeoutError::Io);
+        }
+        offset += n;
+    }
+    let Some(left) = overall_deadline.checked_duration_since(tokio::time::Instant::now()) else {
+        return Err(WriteTimeoutError::Timeout);
+    };
+    if left.is_zero() {
+        return Err(WriteTimeoutError::Timeout);
+    }
+    let flush_timeout = idle_timeout.min(left);
+    tokio::time::timeout(flush_timeout, writer.flush())
+        .await
+        .map_err(|_| WriteTimeoutError::Timeout)?
+        .map_err(|_| WriteTimeoutError::Io)?;
+    Ok(())
+}
+
+async fn connect_tcp_addrs_with_deadline(
+    addrs: &[SocketAddr],
+    deadline: tokio::time::Instant,
+) -> Result<TcpStream, String> {
+    let mut any_timeout = false;
+    for (idx, &addr) in addrs.iter().enumerate() {
+        let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now()) else {
+            return Err("Timed out connecting to mail server.".to_owned());
+        };
+        if remaining.is_zero() {
+            return Err("Timed out connecting to mail server.".to_owned());
+        }
+        let remaining_addrs = addrs.len() - idx;
+        let attempt_timeout = if remaining_addrs <= 1 {
+            remaining
+        } else {
+            (remaining / remaining_addrs as u32)
+                .max(Duration::from_millis(500))
+                .min(remaining)
+        };
+        match tokio::time::timeout(attempt_timeout, TcpStream::connect(addr)).await {
+            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Err(_)) => {}
+            Err(_) => {
+                any_timeout = true;
+            }
+        }
+    }
+    if any_timeout || tokio::time::Instant::now() >= deadline {
+        Err("Timed out connecting to mail server.".to_owned())
+    } else {
+        Err("Could not connect to mail server.".to_owned())
+    }
+}
+
 async fn open_tcp_stream(
     host: &str,
     effective_port: u16,
     has_test_port_override: bool,
 ) -> Result<TcpStream, String> {
-    let addr = if has_test_port_override {
-        SocketAddr::from((Ipv4Addr::LOCALHOST, effective_port))
+    let deadline = tokio::time::Instant::now() + TCP_CONNECT_DEADLINE;
+    let addrs = if has_test_port_override {
+        vec![SocketAddr::from((Ipv4Addr::LOCALHOST, effective_port))]
     } else {
-        (host, effective_port)
-            .to_socket_addrs()
-            .ok()
-            .and_then(|mut it| it.next())
-            .ok_or_else(|| format!("Could not resolve mail server {host}."))?
+        let resolved: Vec<SocketAddr> =
+            tokio::time::timeout_at(deadline, tokio::net::lookup_host((host, effective_port)))
+                .await
+                .map_err(|_| "Timed out connecting to mail server.".to_owned())?
+                .map_err(|_| format!("Could not resolve mail server {host}."))?
+                .collect();
+        if resolved.is_empty() {
+            return Err(format!("Could not resolve mail server {host}."));
+        }
+        resolved
     };
-    tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(addr))
-        .await
-        .map_err(|_| "Timed out connecting to mail server.".to_owned())?
-        .map_err(|_| "Could not connect to mail server.".to_owned())
+    connect_tcp_addrs_with_deadline(&addrs, deadline).await
 }
 
 async fn upgrade_tls_stream(
@@ -7509,20 +7612,66 @@ fn parse_fetch_segment_attrs(msg: &mut ImapFetchedRaw, seg: &str) {
     }
 }
 
+const IMAP_LITERAL_CHUNK_BYTES: usize = 64 * 1024;
+const IMAP_LITERAL_INITIAL_CAPACITY_CAP: usize = 256 * 1024;
+const IMAP_LITERAL_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+const IMAP_LITERAL_TOTAL_TIMEOUT: Duration = Duration::from_secs(180);
+
 async fn read_imap_literal_bytes<R: AsyncBufReadExt + Unpin>(
     reader: &mut R,
     lit_len: usize,
     total_bytes: &mut usize,
     max_response_bytes: usize,
 ) -> Result<Vec<u8>, String> {
+    read_imap_literal_bytes_with_timeouts(
+        reader,
+        lit_len,
+        total_bytes,
+        max_response_bytes,
+        IMAP_LITERAL_IDLE_TIMEOUT,
+        IMAP_LITERAL_TOTAL_TIMEOUT,
+    )
+    .await
+}
+
+async fn read_imap_literal_bytes_with_timeouts<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+    lit_len: usize,
+    total_bytes: &mut usize,
+    max_response_bytes: usize,
+    idle_timeout: Duration,
+    total_timeout: Duration,
+) -> Result<Vec<u8>, String> {
     if total_bytes.saturating_add(lit_len) > max_response_bytes {
         return Err("IMAP sync response exceeded size limit.".to_owned());
     }
-    let mut raw = vec![0u8; lit_len];
-    tokio::time::timeout(Duration::from_secs(15), reader.read_exact(&mut raw))
-        .await
-        .map_err(|_| "IMAP message download timed out.".to_owned())?
-        .map_err(|_| "IMAP message download was truncated.".to_owned())?;
+    let mut raw = Vec::with_capacity(lit_len.min(IMAP_LITERAL_INITIAL_CAPACITY_CAP));
+    if lit_len == 0 {
+        return Ok(raw);
+    }
+    let overall_deadline = tokio::time::Instant::now() + total_timeout;
+    let mut chunk = vec![0u8; lit_len.min(IMAP_LITERAL_CHUNK_BYTES)];
+    let mut remaining = lit_len;
+    while remaining > 0 {
+        let Some(left) = overall_deadline.checked_duration_since(tokio::time::Instant::now())
+        else {
+            return Err("IMAP message download timed out.".to_owned());
+        };
+        if left.is_zero() {
+            return Err("IMAP message download timed out.".to_owned());
+        }
+        let step_timeout = idle_timeout.min(left);
+        let to_read = remaining.min(chunk.len());
+        let n = tokio::time::timeout(step_timeout, reader.read(&mut chunk[..to_read]))
+            .await
+            .map_err(|_| "IMAP message download timed out.".to_owned())?
+            .map_err(|_| "IMAP message download was truncated.".to_owned())?;
+        if n == 0 {
+            return Err("IMAP message download was truncated.".to_owned());
+        }
+        raw.extend_from_slice(&chunk[..n]);
+        remaining -= n;
+    }
     *total_bytes = total_bytes.saturating_add(lit_len);
     Ok(raw)
 }
@@ -15268,12 +15417,14 @@ pub fn sync_saved_draft_remote(
                 escaped_folder,
                 raw_bytes.len()
             );
-            wr.write_all(header.as_bytes())
+            write_all_flush_timeout(&mut wr, header.as_bytes())
                 .await
-                .map_err(|_| AppendErr::Other("IMAP APPEND header write failed".into()))?;
-            wr.flush()
-                .await
-                .map_err(|_| AppendErr::Other("IMAP APPEND header flush failed".into()))?;
+                .map_err(|err| {
+                    AppendErr::Other(match err {
+                        WriteTimeoutError::Timeout => "IMAP APPEND header write timed out".into(),
+                        WriteTimeoutError::Io => "IMAP APPEND header write failed".into(),
+                    })
+                })?;
             let mut cont_buf = Vec::new();
             let got = read_bounded_line_bytes_timeout(
                 &mut reader,
@@ -15296,15 +15447,22 @@ pub fn sync_saved_draft_remote(
                     "IMAP server rejected APPEND continuation".into(),
                 ));
             }
-            wr.write_all(raw_bytes)
+            write_all_flush_timeout(&mut wr, raw_bytes)
                 .await
-                .map_err(|_| AppendErr::Other("IMAP APPEND body write failed".into()))?;
-            wr.write_all(b"\r\n")
+                .map_err(|err| {
+                    AppendErr::Other(match err {
+                        WriteTimeoutError::Timeout => "IMAP APPEND body write timed out".into(),
+                        WriteTimeoutError::Io => "IMAP APPEND body write failed".into(),
+                    })
+                })?;
+            write_all_flush_timeout(&mut wr, b"\r\n")
                 .await
-                .map_err(|_| AppendErr::Other("IMAP APPEND crlf failed".into()))?;
-            wr.flush()
-                .await
-                .map_err(|_| AppendErr::Other("IMAP APPEND body flush failed".into()))?;
+                .map_err(|err| {
+                    AppendErr::Other(match err {
+                        WriteTimeoutError::Timeout => "IMAP APPEND crlf timed out".into(),
+                        WriteTimeoutError::Io => "IMAP APPEND crlf failed".into(),
+                    })
+                })?;
             let (ok, tagged, lines) = read_imap_tagged_bounded(&mut reader, &append_tag)
                 .await
                 .map_err(AppendErr::Other)?;
@@ -16268,19 +16426,19 @@ pub fn move_imap_folder(host: &mut dyn SpokeHost, payload: &Value) -> Value {
 }
 
 fn dot_stuff_smtp_body(raw: &str) -> String {
-    let normalized = raw.replace("\r\n", "\n");
-    normalized
-        .split('\n')
-        .map(|line| {
-            let line = line.strip_suffix('\r').unwrap_or(line);
-            if line.starts_with('.') {
-                format!(".{line}")
-            } else {
-                line.to_owned()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\r\n")
+    let mut out =
+        String::with_capacity(raw.len().saturating_add(raw.len() / 32).saturating_add(16));
+    for (idx, part) in raw.split('\n').enumerate() {
+        if idx > 0 {
+            out.push_str("\r\n");
+        }
+        let line = part.strip_suffix('\r').unwrap_or(part);
+        if line.starts_with('.') {
+            out.push('.');
+        }
+        out.push_str(line);
+    }
+    out
 }
 
 const MAX_OUTGOING_ATTACHMENTS: usize = 25;
@@ -17553,9 +17711,12 @@ fn send_via_smtp(
                 });
             }
 
-            let stuffed = dot_stuff_smtp_body(raw_rfc5322.trim_end_matches("\r\n"));
-            let wire = format!("{stuffed}\r\n.\r\n");
-            if wr.write_all(wire.as_bytes()).await.is_err() || wr.flush().await.is_err() {
+            let mut wire = dot_stuff_smtp_body(raw_rfc5322.trim_end_matches("\r\n"));
+            wire.push_str("\r\n.\r\n");
+            if write_all_flush_timeout(&mut wr, wire.as_bytes())
+                .await
+                .is_err()
+            {
                 return SmtpAttempt::Done(SendOutcome::Unknown {
                     message: "The mail server disconnected before confirming delivery.".to_owned(),
                 });
@@ -38807,5 +38968,173 @@ mod tests {
                 panic!("unexpected InvalidBase64 for quoted-printable");
             }
         }
+    }
+
+    #[test]
+    fn open_tcp_stream_falls_back_to_ipv4_when_localhost_ipv6_unreachable() {
+        let rt = tokio_rt().expect("tokio runtime");
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bind ipv4 loopback");
+            let port = listener.local_addr().expect("local addr").port();
+            let accept_task = tokio::spawn(async move {
+                let _ = listener.accept().await;
+            });
+
+            let stream = open_tcp_stream("localhost", port, false)
+                .await
+                .expect("open_tcp_stream should fall back to reachable IPv4 address");
+            assert_eq!(
+                stream.peer_addr().expect("peer addr"),
+                SocketAddr::from((Ipv4Addr::LOCALHOST, port))
+            );
+            drop(stream);
+            let _ = accept_task.await;
+        });
+    }
+
+    #[test]
+    fn dot_stuff_smtp_body_preserves_rfc5321_edge_cases() {
+        assert_eq!(dot_stuff_smtp_body(""), "");
+        assert_eq!(dot_stuff_smtp_body("."), "..");
+        assert_eq!(dot_stuff_smtp_body(".leading"), "..leading");
+        assert_eq!(dot_stuff_smtp_body("a\r\n.b"), "a\r\n..b");
+        assert_eq!(dot_stuff_smtp_body("a\r\n.\r\nb"), "a\r\n..\r\nb");
+        assert_eq!(dot_stuff_smtp_body("\r\n."), "\r\n..");
+        assert_eq!(dot_stuff_smtp_body("a\n.b\nc"), "a\r\n..b\r\nc");
+        assert_eq!(dot_stuff_smtp_body("line1\n"), "line1\r\n");
+        assert_eq!(dot_stuff_smtp_body("line1\r\n"), "line1\r\n");
+        assert_eq!(dot_stuff_smtp_body("line1\n\n"), "line1\r\n\r\n");
+        assert_eq!(dot_stuff_smtp_body("line1\r\n\r\n."), "line1\r\n\r\n..");
+        assert_eq!(dot_stuff_smtp_body("..already\r\nnormal"), "...already\r\nnormal");
+    }
+
+    #[test]
+    fn connect_tcp_addrs_with_deadline_falls_back_from_unreachable_ipv6_to_ipv4() {
+        let rt = tokio_rt().expect("tokio runtime");
+        rt.block_on(async {
+            let v4_listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bind ipv4 loopback");
+            let v4_addr = v4_listener.local_addr().expect("v4 local addr");
+            let accept_task = tokio::spawn(async move {
+                let _ = v4_listener.accept().await;
+            });
+
+            // Pick an unreachable IPv6 loopback address (ephemeral port immediately closed,
+            // or port 1 if IPv6 loopback bind is unavailable on the host).
+            let unreachable_v6 = match tokio::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, 0)).await {
+                Ok(l) => l.local_addr().expect("v6 local addr"),
+                Err(_) => SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 1)),
+            };
+
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            let stream = connect_tcp_addrs_with_deadline(&[unreachable_v6, v4_addr], deadline)
+                .await
+                .expect("should fall back from unreachable IPv6 to reachable IPv4");
+            assert_eq!(stream.peer_addr().expect("peer addr"), v4_addr);
+            drop(stream);
+            let _ = accept_task.await;
+        });
+    }
+
+    #[test]
+    fn read_imap_literal_bytes_allows_slow_continuous_stream_exceeding_idle_timeout() {
+        let rt = tokio_rt().expect("tokio runtime");
+        rt.block_on(async {
+            let (mut writer, reader_stream) = tokio::io::duplex(4096);
+            let chunk = vec![b'x'; 16 * 1024];
+            let expected_len = chunk.len() * 5;
+            let writer_task = tokio::spawn(async move {
+                for _ in 0..5 {
+                    tokio::time::sleep(Duration::from_millis(45)).await;
+                    writer.write_all(&chunk).await.expect("write chunk");
+                }
+            });
+
+            let mut reader = BufReader::new(reader_stream);
+            let mut total_bytes = 0usize;
+            // Total transfer (~225ms) exceeds per-chunk idle_timeout (120ms),
+            // but each chunk arrives well within 120ms and total < 2000ms.
+            let got = read_imap_literal_bytes_with_timeouts(
+                &mut reader,
+                expected_len,
+                &mut total_bytes,
+                expected_len + 1024,
+                Duration::from_millis(120),
+                Duration::from_millis(2000),
+            )
+            .await
+            .expect("continuous slow stream should not falsely time out");
+            writer_task.await.expect("writer task");
+            assert_eq!(got.len(), expected_len);
+            assert_eq!(total_bytes, expected_len);
+            assert!(got.iter().all(|&b| b == b'x'));
+        });
+    }
+
+    #[test]
+    fn read_imap_literal_bytes_times_out_when_stream_stalls() {
+        let rt = tokio_rt().expect("tokio runtime");
+        rt.block_on(async {
+            let (_writer, reader_stream) = tokio::io::duplex(4096);
+            let mut reader = BufReader::new(reader_stream);
+            let mut total_bytes = 0usize;
+            let err = read_imap_literal_bytes_with_timeouts(
+                &mut reader,
+                1024,
+                &mut total_bytes,
+                4096,
+                Duration::from_millis(80),
+                Duration::from_millis(500),
+            )
+            .await
+            .expect_err("stalled literal stream must time out");
+            assert!(
+                err.contains("timed out"),
+                "expected timeout error, got: {err}"
+            );
+            assert_eq!(total_bytes, 0);
+        });
+    }
+
+    #[test]
+    fn write_all_flush_timeout_errors_when_loopback_peer_stops_reading() {
+        let rt = tokio_rt().expect("tokio runtime");
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bind loopback");
+            let addr = listener.local_addr().expect("local addr");
+            let (hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
+            let server_task = tokio::spawn(async move {
+                let (_sock, _) = listener.accept().await.expect("accept");
+                // Deliberately never read from _sock until test finishes.
+                let _ = hold_rx.await;
+            });
+
+            let mut client = TcpStream::connect(addr).await.expect("connect loopback");
+            // 16 MiB exceeds loopback TCP send+receive buffers so write stalls when peer stops reading.
+            let payload = vec![b'A'; 16 * 1024 * 1024];
+            let started = Instant::now();
+            let err = write_all_flush_timeout_with_limits(
+                &mut client,
+                &payload,
+                Duration::from_millis(120),
+                Duration::from_millis(500),
+            )
+            .await
+            .expect_err("write must time out when peer stops reading");
+            assert_eq!(err, WriteTimeoutError::Timeout);
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "write timeout took too long: {:?}",
+                started.elapsed()
+            );
+
+            let _ = hold_tx.send(());
+            let _ = server_task.await;
+        });
     }
 }
