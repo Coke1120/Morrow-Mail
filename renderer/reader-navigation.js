@@ -4,6 +4,7 @@
   const sameSource = (a, b) => !!a && !!b && a.accountId === b.accountId && String(a.id) === String(b.id);
 
   function conversation(email, rows) {
+    if (!email || !email.threadId) return email ? [email] : [];
     const members = (rows || []).filter(row => row.accountId === email.accountId
       && row.threadId === email.threadId && !row.isDraft && !sameSource(row, email));
     return [...members, email];
