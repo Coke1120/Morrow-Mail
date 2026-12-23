@@ -9524,6 +9524,591 @@ pub(crate) fn handle_search_sender_with_cache_and_dirty(
     )
 }
 
+struct AccountFolderRoles {
+    sent_paths: Vec<String>,
+    sent_set: HashSet<String>,
+    excluded_paths: HashSet<String>,
+    explicit_paths: HashSet<String>,
+}
+
+impl AccountFolderRoles {
+    fn folder_last_segment(raw: &str) -> &str {
+        let trimmed = raw.trim();
+        trimmed.rsplit(['/', '.', '\\']).next().unwrap_or(trimmed)
+    }
+
+    fn is_sent_role_key(key: &str) -> bool {
+        matches!(key, "sent" | "sentitems" | "sentmail" | "sentmessages")
+    }
+
+    fn is_excluded_role_key(key: &str) -> bool {
+        matches!(
+            key,
+            "draft"
+                | "drafts"
+                | "trash"
+                | "deleteditems"
+                | "deletedmessages"
+                | "bin"
+                | "outbox"
+                | "scheduled"
+                | "spam"
+                | "junk"
+                | "junkemail"
+        )
+    }
+
+    fn load(tx: &Connection, account_id: &str) -> Result<Self, Value> {
+        let mut roles = Self {
+            sent_paths: Vec::new(),
+            sent_set: HashSet::new(),
+            excluded_paths: HashSet::new(),
+            explicit_paths: HashSet::new(),
+        };
+        if !has_table(tx, "folders") {
+            return Ok(roles);
+        }
+        let has_wk = has_column(tx, "folders", "well_known");
+        let has_pid = has_column(tx, "folders", "provider_id");
+        let wk_expr = if has_wk { "well_known" } else { "NULL" };
+        let pid_expr = if has_pid { "provider_id" } else { "NULL" };
+        let sql = format!(
+            "SELECT path, {wk_expr}, {pid_expr}
+             FROM main.folders
+             WHERE account_id COLLATE BINARY = ?1
+             ORDER BY path COLLATE BINARY ASC"
+        );
+        let mut stmt = tx
+            .prepare_cached(&sql)
+            .map_err(|err| map_db_err(err, "mail_db", "Sender history folder lookup failed."))?;
+        let mut rows = stmt
+            .query([account_id])
+            .map_err(|err| map_db_err(err, "mail_db", "Sender history folder lookup failed."))?;
+        while let Some(row) = rows
+            .next()
+            .map_err(|err| map_db_err(err, "mail_db", "Sender history folder lookup failed."))?
+        {
+            let path: String = row.get(0).unwrap_or_default();
+            if path.is_empty() {
+                continue;
+            }
+            let wk: Option<String> = row.get(1).unwrap_or(None);
+            let pid: Option<String> = row.get(2).unwrap_or(None);
+            if let Some(wk_val) = wk.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                roles.explicit_paths.insert(path.clone());
+                let key = normalize_well_known_key(wk_val);
+                if Self::is_sent_role_key(&key) {
+                    if roles.sent_set.insert(path.clone()) {
+                        roles.sent_paths.push(path);
+                    }
+                } else if Self::is_excluded_role_key(&key) {
+                    roles.excluded_paths.insert(path);
+                }
+                continue;
+            }
+            let pid_key = pid
+                .as_deref()
+                .map(Self::folder_last_segment)
+                .map(normalize_well_known_key)
+                .filter(|k| !k.is_empty());
+            let path_key = normalize_well_known_key(Self::folder_last_segment(&path));
+            let key = pid_key.as_deref().unwrap_or(path_key.as_str());
+            if Self::is_sent_role_key(key) || Self::is_sent_role_key(&path_key) {
+                if roles.sent_set.insert(path.clone()) {
+                    roles.sent_paths.push(path);
+                }
+            } else if Self::is_excluded_role_key(key) || Self::is_excluded_role_key(&path_key) {
+                roles.excluded_paths.insert(path);
+            }
+        }
+        Ok(roles)
+    }
+
+    fn is_sent_path(&self, path: &str) -> bool {
+        if self.sent_set.contains(path) {
+            return true;
+        }
+        if self.explicit_paths.contains(path) {
+            return false;
+        }
+        let key = normalize_well_known_key(Self::folder_last_segment(path));
+        Self::is_sent_role_key(&key)
+    }
+
+    fn is_excluded_path(&self, path: &str) -> bool {
+        let trimmed = path.trim();
+        if trimmed == "__search__" || trimmed.starts_with("__morrow_") {
+            return true;
+        }
+        if self.excluded_paths.contains(path) {
+            return true;
+        }
+        if self.explicit_paths.contains(path) {
+            return false;
+        }
+        let key = normalize_well_known_key(Self::folder_last_segment(trimmed));
+        Self::is_excluded_role_key(&key)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct GmailLabelFlags {
+    is_sent: bool,
+    is_excluded: bool,
+}
+
+fn lookup_gmail_label_flags(
+    tx: &Connection,
+    has_gmail_messages: bool,
+    account_id: &str,
+    gmail_id: Option<&str>,
+) -> Result<GmailLabelFlags, Value> {
+    if !has_gmail_messages {
+        return Ok(GmailLabelFlags::default());
+    }
+    let Some(gid) = gmail_id.filter(|s| !s.is_empty()) else {
+        return Ok(GmailLabelFlags::default());
+    };
+    let mut stmt = tx
+        .prepare_cached(
+            "SELECT labels_json FROM main.gmail_messages WHERE account_id COLLATE BINARY = ?1 AND provider_id COLLATE BINARY = ?2 LIMIT 1",
+        )
+        .map_err(|err| map_db_err(err, "mail_db", "Sender history label lookup failed."))?;
+    let raw: Option<String> = stmt
+        .query_row(params![account_id, gid], |row| row.get(0))
+        .optional()
+        .map_err(|err| map_db_err(err, "mail_db", "Sender history label lookup failed."))?
+        .flatten();
+    let Some(labels_json) = raw else {
+        return Ok(GmailLabelFlags::default());
+    };
+    let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&labels_json) else {
+        return Ok(GmailLabelFlags::default());
+    };
+    let mut flags = GmailLabelFlags::default();
+    for item in items {
+        if let Some(label) = item.as_str() {
+            match label {
+                "SENT" => flags.is_sent = true,
+                "DRAFT" | "TRASH" | "SPAM" => flags.is_excluded = true,
+                _ => {}
+            }
+        }
+    }
+    Ok(flags)
+}
+
+struct MailboxLatestCandidate {
+    id: String,
+    sort_ts: i64,
+    rfc: Option<String>,
+}
+
+fn update_newer_candidate(best: &mut Option<MailboxLatestCandidate>, cand: MailboxLatestCandidate) {
+    let replace = match best {
+        None => true,
+        Some(cur) => (cand.sort_ts, cand.id.as_str()) > (cur.sort_ts, cur.id.as_str()),
+    };
+    if replace {
+        *best = Some(cand);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn find_latest_incoming_for_account(
+    tx: &Connection,
+    cols: SummaryColumns,
+    has_gmail_messages: bool,
+    account_id: &str,
+    target_bare: &str,
+    roles: &AccountFolderRoles,
+    use_fts: bool,
+    fts_zero_hits: bool,
+    probed: &[(u64, String)],
+) -> Result<Option<MailboxLatestCandidate>, Value> {
+    if target_bare.is_empty() {
+        return Ok(None);
+    }
+    let is_draft_guard = if cols.has_is_draft {
+        " AND COALESCE(m.is_draft, 0) = 0"
+    } else {
+        ""
+    };
+    let draft_pending_guard = if cols.has_draft_pending {
+        " AND COALESCE(m.draft_pending, 0) = 0"
+    } else {
+        ""
+    };
+    let rfc_col = if cols.has_rfc_message_id {
+        "m.rfc_message_id"
+    } else {
+        "NULL"
+    };
+    let gmail_col = if has_gmail_messages {
+        "m.gmail_id"
+    } else {
+        "NULL"
+    };
+
+    if use_fts {
+        if fts_zero_hits || probed.is_empty() {
+            return Ok(None);
+        }
+        let mut bindings: Vec<morrow_sqlite_fts::Value> = Vec::with_capacity(probed.len() + 1);
+        let mut sql =
+            "WITH s0 AS MATERIALIZED (SELECT message_id FROM main.message_fts WHERE term = ?1 AND field = 'sender')"
+                .to_string();
+        bindings.push(probed[0].1.clone().into());
+        for (idx, (_, tok)) in probed.iter().enumerate().skip(1) {
+            let p = idx + 1;
+            let prev = idx - 1;
+            let _ = write!(
+                sql,
+                ", s{idx} AS MATERIALIZED (SELECT f.message_id FROM s{prev} p CROSS JOIN main.message_fts f ON f.message_id = p.message_id AND f.term = ?{p} AND f.field = 'sender')"
+            );
+            bindings.push(tok.clone().into());
+        }
+        let last_cte = probed.len() - 1;
+        let p_acct = bindings.len() + 1;
+        bindings.push(account_id.to_owned().into());
+        let _ = write!(
+            sql,
+            " SELECT m.id, m.folder_path, m.from_addr, m.list_sort_ts, {rfc_col}, {gmail_col}
+              FROM s{last_cte} t
+              CROSS JOIN main.messages m ON m.id COLLATE BINARY = t.message_id
+              WHERE m.account_id COLLATE BINARY = ?{p_acct}{is_draft_guard}{draft_pending_guard}
+              ORDER BY m.list_sort_ts DESC, m.id COLLATE BINARY DESC"
+        );
+        let mut stmt = tx
+            .prepare_cached(&sql)
+            .map_err(|err| map_db_err(err, "mail_db", "Sender history incoming lookup failed."))?;
+        let mut rows = stmt
+            .query(params_from_iter(&bindings))
+            .map_err(|err| map_db_err(err, "mail_db", "Sender history incoming lookup failed."))?;
+        while let Some(r) = rows
+            .next()
+            .map_err(|err| map_db_err(err, "mail_db", "Sender history incoming lookup failed."))?
+        {
+            let id: String = r.get(0).unwrap_or_default();
+            let folder_path: String = r
+                .get::<_, Option<String>>(1)
+                .unwrap_or(None)
+                .unwrap_or_default();
+            if roles.is_sent_path(&folder_path) || roles.is_excluded_path(&folder_path) {
+                continue;
+            }
+            let from_addr: String = r
+                .get::<_, Option<String>>(2)
+                .unwrap_or(None)
+                .unwrap_or_default();
+            let parsed = bare_address(&from_addr);
+            let addr_ok = if !parsed.is_empty() {
+                parsed == target_bare
+            } else if cols.has_from_address {
+                tx.prepare_cached(
+                    "SELECT from_address FROM main.messages WHERE id COLLATE BINARY = ?1",
+                )
+                .ok()
+                .and_then(|mut s| {
+                    s.query_row([&id], |row| row.get::<_, Option<String>>(0))
+                        .ok()
+                        .flatten()
+                })
+                .is_some_and(|fa| bare_address(&fa) == target_bare)
+            } else {
+                false
+            };
+            if !addr_ok {
+                continue;
+            }
+            let gmail_id: Option<String> = r.get(5).unwrap_or(None);
+            let flags =
+                lookup_gmail_label_flags(tx, has_gmail_messages, account_id, gmail_id.as_deref())?;
+            if flags.is_sent || flags.is_excluded {
+                continue;
+            }
+            let sort_ts: i64 = r.get(3).unwrap_or(0);
+            let rfc: Option<String> = r.get(4).unwrap_or(None);
+            return Ok(Some(MailboxLatestCandidate { id, sort_ts, rfc }));
+        }
+        return Ok(None);
+    }
+
+    let from_address_expr = if cols.has_from_address {
+        "m.from_address"
+    } else {
+        "NULL"
+    };
+    let sql = format!(
+        "SELECT m.id, m.folder_path, m.list_sort_ts, {rfc_col}, {gmail_col}
+         FROM main.messages m
+         WHERE m.account_id COLLATE BINARY = ?1{is_draft_guard}{draft_pending_guard}
+           AND morrow_has_sender(m.from_addr, {from_address_expr}, ?2) = 1
+         ORDER BY m.list_sort_ts DESC, m.id COLLATE BINARY DESC"
+    );
+    let mut stmt = tx
+        .prepare_cached(&sql)
+        .map_err(|err| map_db_err(err, "mail_db", "Sender history incoming lookup failed."))?;
+    let mut rows = stmt
+        .query(params![account_id, target_bare])
+        .map_err(|err| map_db_err(err, "mail_db", "Sender history incoming lookup failed."))?;
+    while let Some(r) = rows
+        .next()
+        .map_err(|err| map_db_err(err, "mail_db", "Sender history incoming lookup failed."))?
+    {
+        let folder_path: String = r
+            .get::<_, Option<String>>(1)
+            .unwrap_or(None)
+            .unwrap_or_default();
+        if roles.is_sent_path(&folder_path) || roles.is_excluded_path(&folder_path) {
+            continue;
+        }
+        let gmail_id: Option<String> = r.get(4).unwrap_or(None);
+        let flags =
+            lookup_gmail_label_flags(tx, has_gmail_messages, account_id, gmail_id.as_deref())?;
+        if flags.is_sent || flags.is_excluded {
+            continue;
+        }
+        let id: String = r.get(0).unwrap_or_default();
+        let sort_ts: i64 = r.get(2).unwrap_or(0);
+        let rfc: Option<String> = r.get(3).unwrap_or(None);
+        return Ok(Some(MailboxLatestCandidate { id, sort_ts, rfc }));
+    }
+    Ok(None)
+}
+
+fn build_recipient_match_clause(
+    cols: SummaryColumns,
+    alias: &str,
+    target_param: &str,
+) -> Option<String> {
+    let mut preds = Vec::with_capacity(3);
+    if cols.has_to_json {
+        preds.push(format!(
+            "morrow_has_recipient({alias}to_json, {target_param}) = 1"
+        ));
+    }
+    if cols.has_cc_json {
+        preds.push(format!(
+            "morrow_has_recipient({alias}cc_json, {target_param}) = 1"
+        ));
+    }
+    if cols.has_bcc_json {
+        preds.push(format!(
+            "morrow_has_recipient({alias}bcc_json, {target_param}) = 1"
+        ));
+    }
+    if preds.is_empty() {
+        None
+    } else {
+        Some(format!("({})", preds.join(" OR ")))
+    }
+}
+
+fn find_latest_sent_for_account(
+    tx: &Connection,
+    cols: SummaryColumns,
+    has_gmail_messages: bool,
+    account_id: &str,
+    target_bare: &str,
+    roles: &AccountFolderRoles,
+) -> Result<Option<MailboxLatestCandidate>, Value> {
+    if target_bare.is_empty() {
+        return Ok(None);
+    }
+    let Some(recip_p3) = build_recipient_match_clause(cols, "m.", "?3") else {
+        return Ok(None);
+    };
+    let Some(recip_p2) = build_recipient_match_clause(cols, "m.", "?2") else {
+        return Ok(None);
+    };
+    let is_draft_guard = if cols.has_is_draft {
+        " AND COALESCE(m.is_draft, 0) = 0"
+    } else {
+        ""
+    };
+    let draft_pending_guard = if cols.has_draft_pending {
+        " AND COALESCE(m.draft_pending, 0) = 0"
+    } else {
+        ""
+    };
+    let rfc_col = if cols.has_rfc_message_id {
+        "m.rfc_message_id"
+    } else {
+        "NULL"
+    };
+    let gmail_col = if has_gmail_messages {
+        "m.gmail_id"
+    } else {
+        "NULL"
+    };
+
+    let mut best: Option<MailboxLatestCandidate> = None;
+
+    if !roles.sent_paths.is_empty() {
+        let sql = format!(
+            "SELECT m.id, m.list_sort_ts, {rfc_col}, {gmail_col}
+             FROM main.messages m
+             WHERE m.account_id COLLATE BINARY = ?1
+               AND m.folder_path COLLATE BINARY = ?2{is_draft_guard}{draft_pending_guard}
+               AND {recip_p3}
+             ORDER BY m.list_sort_ts DESC, m.id COLLATE BINARY DESC"
+        );
+        let mut stmt = tx
+            .prepare_cached(&sql)
+            .map_err(|err| map_db_err(err, "mail_db", "Sender history sent lookup failed."))?;
+        for sent_path in &roles.sent_paths {
+            let mut rows = stmt
+                .query(params![account_id, sent_path, target_bare])
+                .map_err(|err| map_db_err(err, "mail_db", "Sender history sent lookup failed."))?;
+            while let Some(r) = rows
+                .next()
+                .map_err(|err| map_db_err(err, "mail_db", "Sender history sent lookup failed."))?
+            {
+                let gmail_id: Option<String> = r.get(3).unwrap_or(None);
+                let flags = lookup_gmail_label_flags(
+                    tx,
+                    has_gmail_messages,
+                    account_id,
+                    gmail_id.as_deref(),
+                )?;
+                if flags.is_excluded {
+                    continue;
+                }
+                let id: String = r.get(0).unwrap_or_default();
+                let sort_ts: i64 = r.get(1).unwrap_or(0);
+                let rfc: Option<String> = r.get(2).unwrap_or(None);
+                update_newer_candidate(&mut best, MailboxLatestCandidate { id, sort_ts, rfc });
+                break;
+            }
+        }
+    } else {
+        let sql = format!(
+            "SELECT m.id, m.folder_path, m.list_sort_ts, {rfc_col}, {gmail_col}
+             FROM main.messages m
+             WHERE m.account_id COLLATE BINARY = ?1
+               AND lower(m.folder_path) IN ('sent', 'sent items', 'sent mail', 'sent messages'){is_draft_guard}{draft_pending_guard}
+               AND {recip_p2}
+             ORDER BY m.list_sort_ts DESC, m.id COLLATE BINARY DESC"
+        );
+        let mut stmt = tx
+            .prepare_cached(&sql)
+            .map_err(|err| map_db_err(err, "mail_db", "Sender history sent lookup failed."))?;
+        let mut rows = stmt
+            .query(params![account_id, target_bare])
+            .map_err(|err| map_db_err(err, "mail_db", "Sender history sent lookup failed."))?;
+        while let Some(r) = rows
+            .next()
+            .map_err(|err| map_db_err(err, "mail_db", "Sender history sent lookup failed."))?
+        {
+            let folder_path: String = r
+                .get::<_, Option<String>>(1)
+                .unwrap_or(None)
+                .unwrap_or_default();
+            if roles.is_excluded_path(&folder_path) {
+                continue;
+            }
+            let gmail_id: Option<String> = r.get(4).unwrap_or(None);
+            let flags =
+                lookup_gmail_label_flags(tx, has_gmail_messages, account_id, gmail_id.as_deref())?;
+            if flags.is_excluded {
+                continue;
+            }
+            let id: String = r.get(0).unwrap_or_default();
+            let sort_ts: i64 = r.get(2).unwrap_or(0);
+            let rfc: Option<String> = r.get(3).unwrap_or(None);
+            update_newer_candidate(&mut best, MailboxLatestCandidate { id, sort_ts, rfc });
+            break;
+        }
+    }
+
+    if has_gmail_messages {
+        let has_acct_gmail: bool = tx
+            .prepare_cached(
+                "SELECT EXISTS (SELECT 1 FROM main.gmail_messages WHERE account_id COLLATE BINARY = ?1)",
+            )
+            .and_then(|mut s| s.query_row([account_id], |row| row.get(0)))
+            .unwrap_or(false);
+        if has_acct_gmail {
+            let sql = format!(
+                "SELECT m.id, m.folder_path, m.list_sort_ts, {rfc_col}
+                 FROM main.gmail_messages gm
+                 JOIN main.messages m
+                   ON m.account_id COLLATE BINARY = gm.account_id
+                  AND m.gmail_id COLLATE BINARY = gm.provider_id
+                 WHERE gm.account_id COLLATE BINARY = ?1
+                   AND instr(gm.labels_json, 'SENT') > 0
+                   AND json_valid(gm.labels_json)
+                   AND json_type(gm.labels_json) = 'array'
+                   AND EXISTS (SELECT 1 FROM json_each(gm.labels_json) jl WHERE jl.value = 'SENT')
+                   AND NOT EXISTS (SELECT 1 FROM json_each(gm.labels_json) jl WHERE jl.value IN ('DRAFT', 'TRASH', 'SPAM'))
+                   AND m.folder_path COLLATE BINARY != '__search__'
+                   AND m.folder_path NOT LIKE '__morrow_%'{is_draft_guard}{draft_pending_guard}
+                   AND {recip_p2}
+                 ORDER BY m.list_sort_ts DESC, m.id COLLATE BINARY DESC"
+            );
+            let mut stmt = tx
+                .prepare_cached(&sql)
+                .map_err(|err| map_db_err(err, "mail_db", "Sender history sent lookup failed."))?;
+            let mut rows = stmt
+                .query(params![account_id, target_bare])
+                .map_err(|err| map_db_err(err, "mail_db", "Sender history sent lookup failed."))?;
+            while let Some(r) = rows
+                .next()
+                .map_err(|err| map_db_err(err, "mail_db", "Sender history sent lookup failed."))?
+            {
+                let folder_path: String = r
+                    .get::<_, Option<String>>(1)
+                    .unwrap_or(None)
+                    .unwrap_or_default();
+                if roles.is_excluded_path(&folder_path) {
+                    continue;
+                }
+                let id: String = r.get(0).unwrap_or_default();
+                let sort_ts: i64 = r.get(2).unwrap_or(0);
+                let rfc: Option<String> = r.get(3).unwrap_or(None);
+                update_newer_candidate(&mut best, MailboxLatestCandidate { id, sort_ts, rfc });
+                break;
+            }
+        }
+    }
+
+    Ok(best)
+}
+
+fn project_mailbox_latest_row(
+    tx: &Connection,
+    row_sql: &str,
+    cand: Option<MailboxLatestCandidate>,
+    current_id: &str,
+    current_rfc: &str,
+) -> Result<Option<Value>, Value> {
+    let Some(cand) = cand else {
+        return Ok(None);
+    };
+    let mut row_stmt = tx
+        .prepare_cached(row_sql)
+        .map_err(|err| map_db_err(err, "mail_db", "Sender history projection failed."))?;
+    match row_stmt.query_row([&cand.id], map_summary_row) {
+        Ok(mut item) => {
+            let msg_id = cand.rfc.unwrap_or_default();
+            let is_current = (!current_id.is_empty() && cand.id == current_id)
+                || (!current_rfc.is_empty() && normalize_rfc_id(&msg_id) == current_rfc);
+            item["messageId"] = json!(msg_id);
+            item["current"] = json!(is_current);
+            let mut batch = vec![item];
+            attach_action_generations(tx, &mut batch)?;
+            Ok(batch.into_iter().next())
+        }
+        Err(err) if recipient_index::is_interrupted(&err) => Err(map_db_err(
+            err,
+            "mail_db",
+            "Sender history projection failed.",
+        )),
+        Err(_) => Ok(None),
+    }
+}
+
 fn handle_search_sender_inner(
     db: &Connection,
     cols: SummaryColumns,
@@ -9550,6 +10135,18 @@ fn handle_search_sender_inner(
     });
     let current_id = payload["currentId"].as_str().unwrap_or_default();
     let current_rfc = normalize_rfc_id(payload["currentMessageId"].as_str().unwrap_or_default());
+    let selected_account_id = payload
+        .get("selectedAccountId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            payload
+                .get("preferAccountId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
 
     let tx = db
         .unchecked_transaction()
@@ -9566,27 +10163,28 @@ fn handle_search_sender_inner(
 
     let mut matched: Vec<Candidate> = Vec::new();
     let fetch_limit = (limit + 1) as i64;
+    let mut probed: Vec<(u64, String)> = Vec::new();
+    let mut fts_zero_hits = false;
 
     if use_fts {
-        let mut probed: Vec<(u64, String)> = Vec::with_capacity(fts_tokens.len());
+        probed.reserve(fts_tokens.len());
         let mut probe_stmt = tx
             .prepare_cached(
                 "SELECT COUNT(*) FROM (SELECT 1 FROM main.message_fts WHERE term = ?1 AND field = 'sender' LIMIT 2049)",
             )
             .map_err(|err| map_db_err(err, "mail_db", "Sender history query failed."))?;
-        let mut zero_hits = false;
         for tok in fts_tokens.into_iter().take(16) {
             let cnt: u64 = probe_stmt
                 .query_row([&tok], |row| row.get::<_, i64>(0).map(|n| n as u64))
                 .map_err(|err| map_db_err(err, "mail_db", "Sender history query failed."))?;
             if cnt == 0 {
-                zero_hits = true;
+                fts_zero_hits = true;
                 break;
             }
             probed.push((cnt, tok));
         }
 
-        if !zero_hits && !probed.is_empty() {
+        if !fts_zero_hits && !probed.is_empty() {
             probed.sort_by_key(|(cnt, _)| *cnt);
             let mut bindings: Vec<morrow_sqlite_fts::Value> = Vec::new();
             let mut sql =
@@ -9797,12 +10395,62 @@ fn handle_search_sender_inner(
         })
         .unwrap_or_default();
 
+    let mailbox_latest = if let Some(acct_id) = selected_account_id.filter(|id| {
+        accounts
+            .iter()
+            .any(|acct| acct["accountId"].as_str() == Some(*id))
+    }) {
+        if target_bare.is_empty() {
+            Some(json!({
+                "accountId": acct_id,
+                "scope": "downloaded",
+                "incoming": Value::Null,
+                "sent": Value::Null,
+            }))
+        } else {
+            let has_gmail_messages = cols.has_gmail_id && has_table(&tx, "gmail_messages");
+            let roles = AccountFolderRoles::load(&tx, acct_id)?;
+            let incoming_cand = find_latest_incoming_for_account(
+                &tx,
+                cols,
+                has_gmail_messages,
+                acct_id,
+                &target_bare,
+                &roles,
+                use_fts,
+                fts_zero_hits,
+                &probed,
+            )?;
+            let sent_cand = find_latest_sent_for_account(
+                &tx,
+                cols,
+                has_gmail_messages,
+                acct_id,
+                &target_bare,
+                &roles,
+            )?;
+            let incoming_row =
+                project_mailbox_latest_row(&tx, &row_sql, incoming_cand, current_id, &current_rfc)?;
+            let sent_row =
+                project_mailbox_latest_row(&tx, &row_sql, sent_cand, current_id, &current_rfc)?;
+            Some(json!({
+                "accountId": acct_id,
+                "scope": "downloaded",
+                "incoming": incoming_row.unwrap_or(Value::Null),
+                "sent": sent_row.unwrap_or(Value::Null),
+            }))
+        }
+    } else {
+        None
+    };
+
     drop(tx);
     Ok(json!({
         "rows": rows,
         "accounts": accounts,
         "resume": next_resume.unwrap_or(Value::Null),
         "exhausted": !has_more,
+        "mailboxLatest": mailbox_latest.unwrap_or(Value::Null),
     }))
 }
 
