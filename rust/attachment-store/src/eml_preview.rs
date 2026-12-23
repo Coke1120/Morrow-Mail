@@ -125,6 +125,8 @@ struct PreviewCollector {
     files: Vec<String>,
     truncated: bool,
     parts_visited: usize,
+    #[cfg(test)]
+    decoded_body_parts: usize,
 }
 
 fn fallback_attachment_name(ct: &str) -> String {
@@ -227,15 +229,24 @@ fn collect_part(
     }
 
     if ct == "text/html" || ct == "text/plain" {
+        if (ct == "text/html" && !out.html.is_empty())
+            || (ct == "text/plain" && !out.text.is_empty())
+        {
+            return Ok(());
+        }
+        #[cfg(test)]
+        {
+            out.decoded_body_parts += 1;
+        }
         let cte = headers
             .get("content-transfer-encoding")
             .map(|s| s.trim().to_ascii_lowercase())
             .unwrap_or_default();
         let decoded = decode_transfer_encoding(body, &cte);
         let text = decode_charset(&decoded, ct_params.get("charset").map(String::as_str));
-        if ct == "text/html" && out.html.is_empty() {
+        if ct == "text/html" {
             out.html = text;
-        } else if ct == "text/plain" && out.text.is_empty() {
+        } else {
             out.text = text;
         }
     }
@@ -822,7 +833,7 @@ fn parse_tz_offset(tz: &str) -> Option<i64> {
     }
 }
 
-fn days_in_month(year: i64, month: u32) -> Option<u32> {
+pub(crate) fn days_in_month(year: i64, month: u32) -> Option<u32> {
     let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
     Some(match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
@@ -838,7 +849,7 @@ fn days_in_month(year: i64, month: u32) -> Option<u32> {
     })
 }
 
-fn days_from_civil(y: i64, m: u32, d: u32) -> Option<i64> {
+pub(crate) fn days_from_civil(y: i64, m: u32, d: u32) -> Option<i64> {
     if !(1..=12).contains(&m) || d == 0 || d > days_in_month(y, m)? {
         return None;
     }
@@ -853,7 +864,7 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> Option<i64> {
         .checked_sub(719_468)
 }
 
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
+pub(crate) fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = z - era * 146_097;
@@ -1445,5 +1456,55 @@ Body";
             parse_rfc2822_date_to_iso("Mon, (note) 20 Dec 2026 12:00:00 +0800 (HKT)"),
             Some("2026-12-20T04:00:00.000Z".to_owned())
         );
+    }
+
+    #[test]
+    fn w13_collect_part_skips_decoding_duplicate_body_parts() {
+        let eml = concat!(
+            "From: a@b.test\r\n",
+            "Subject: Duplicate bodies\r\n",
+            "Content-Type: multipart/mixed; boundary=\"dup\"\r\n\r\n",
+            "--dup\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n\r\n",
+            "First plain\r\n",
+            "--dup\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n",
+            "Content-Transfer-Encoding: base64\r\n\r\n",
+            "U2Vjb25kIHBsYWlu\r\n",
+            "--dup\r\n",
+            "Content-Type: text/html; charset=utf-8\r\n\r\n",
+            "<p>First html</p>\r\n",
+            "--dup\r\n",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            "Content-Transfer-Encoding: quoted-printable\r\n\r\n",
+            "<p>Second=20html</p>\r\n",
+            "--dup--\r\n"
+        );
+        let (head_bytes, full_body) = split_header_body(eml.as_bytes()).unwrap();
+        let top_headers = parse_headers(&decode_header_bytes(head_bytes));
+        let mut collector = PreviewCollector::default();
+        collect_part(&top_headers, full_body, 0, "text/plain", &mut collector).unwrap();
+        assert_eq!(collector.text, "First plain");
+        assert_eq!(collector.html, "<p>First html</p>");
+        assert_eq!(
+            collector.decoded_body_parts, 2,
+            "duplicate text/plain and text/html parts must skip transfer/charset decode"
+        );
+
+        // Empty first part still falls back to second non-empty part
+        let empty_first = concat!(
+            "From: a@b.test\r\n",
+            "Subject: Empty first\r\n",
+            "Content-Type: multipart/mixed; boundary=\"ef\"\r\n\r\n",
+            "--ef\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n\r\n",
+            "\r\n",
+            "--ef\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n\r\n",
+            "Fallback plain\r\n",
+            "--ef--\r\n"
+        );
+        let parsed_fallback = parse(empty_first.as_bytes()).unwrap();
+        assert_eq!(parsed_fallback["textBody"], "Fallback plain");
     }
 }
