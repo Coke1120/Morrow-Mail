@@ -856,3 +856,78 @@ test('SF-4 sidebar fast-path syncs rowCache current/unread across filter cycles 
   assert.equal(restoredInbox.querySelector('.count').hidden, false);
   assert.equal(restoredInbox.querySelector('.count').textContent, '2');
 });
+
+test('loadList guards interrupted mail:listFromCache envelopes without painting 0 matches or clearing selection', async t => {
+  const f = fixture(t);
+  await f.run('loadList(false,0)');
+  f.run("state.selectedIds=['m1','m2']; state.selectionAnchor='m1'; renderList()");
+
+  // 1. Single interrupted envelope on the active listGen retries once and lands the real filtered page.
+  f.run(`globalThis.realAnswer = answer; globalThis.interruptedLeft = 1; calls.length = 0;
+    answer = (channel, p) => {
+      if (channel === 'mail:listFromCache' && interruptedLeft > 0) {
+        interruptedLeft -= 1;
+        return { emails: [], total: 0, interrupted: true };
+      }
+      return realAnswer(channel, p);
+    };`);
+  f.input('needle');
+  await f.flush();
+  assert.equal(f.run("calls.filter(c => c.channel === 'mail:listFromCache').length"), 2);
+  assert.equal(f.run('state.listTotal'), 250);
+  assert.equal(f.run('state.emails[0].id'), 'm400');
+  assert.deepEqual(f.json('state.selectedIds'), ['m1', 'm2']);
+  assert.equal(f.document.querySelector('#message-list .empty'), null);
+
+  // 2. Repeated interrupted envelopes stop after 1 retry and keep existing rows/total/selection intact.
+  f.run(`calls.length = 0;
+    answer = (channel, p) => channel === 'mail:listFromCache'
+      ? { emails: [], total: 0, interrupted: true }
+      : realAnswer(channel, p);`);
+  const repeated = await f.run('loadList(false,0)');
+  assert.equal(repeated, null);
+  assert.equal(f.run("calls.filter(c => c.channel === 'mail:listFromCache').length"), 2);
+  assert.equal(f.run('state.loadedListFilter'), 'needle');
+  assert.equal(f.run('state.listFilterError'), false);
+  assert.notEqual(f.document.getElementById('list-coverage').textContent, 'Filtering downloaded mail…');
+  assert.equal(f.run('state.listTotal'), 250);
+  assert.equal(f.run('state.emails[0].id'), 'm400');
+  assert.deepEqual(f.json('state.selectedIds'), ['m1', 'm2']);
+  assert.equal(f.document.querySelector('#message-list .empty'), null);
+
+  // 3. Filter change encountering repeated interrupted restores pre-written filter state and updates #list-coverage.
+  f.run('calls.length = 0;');
+  f.input('other');
+  await f.flush();
+  assert.equal(f.run("calls.filter(c => c.channel === 'mail:listFromCache').length"), 2);
+  assert.equal(f.run('state.loadedListFilter'), 'needle');
+  assert.equal(f.run("downloadedListRequest('other', 100, undefined, false, false, true).params.knownTotal"), undefined);
+  assert.equal(f.run('state.listFilterError'), true);
+  assert.notEqual(f.document.getElementById('list-coverage').textContent, 'Filtering downloaded mail…');
+  assert.equal(f.run('state.listTotal'), 250);
+  assert.equal(f.run('state.emails[0].id'), 'm400');
+  assert.deepEqual(f.json('state.selectedIds'), ['m1', 'm2']);
+  assert.equal(f.document.querySelector('#message-list .empty'), null);
+
+  // 4. A superseded listGen returning interrupted exits null immediately without issuing a retry.
+  f.document.getElementById('list-filter').value = 'needle';
+  f.run(`calls.length = 0; deferCalls = true; globalThis.firstDone = false;
+    answer = (channel, p) => {
+      if (channel === 'mail:listFromCache' && !firstDone) {
+        firstDone = true;
+        return { emails: [], total: 0, interrupted: true };
+      }
+      return realAnswer(channel, p);
+    };
+    globalThis.staleLoad = loadList(false,0);
+    globalThis.freshLoad = loadList(false,0);`);
+  assert.equal(f.run('pending.length'), 2);
+  f.run('pending.shift()()');
+  assert.equal(await f.run('staleLoad'), null);
+  assert.equal(f.run("calls.filter(c => c.channel === 'mail:listFromCache').length"), 2);
+  f.run('pending.shift()()');
+  await f.run('freshLoad');
+  assert.equal(f.run('state.listTotal'), 250);
+  assert.equal(f.run('state.emails[0].id'), 'm400');
+  assert.deepEqual(f.json('state.selectedIds'), ['m1', 'm2']);
+});
