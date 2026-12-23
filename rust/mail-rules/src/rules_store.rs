@@ -4,16 +4,119 @@ use crate::net::{api_json, AccountRow, ApiError, TestLoopbackEndpoints};
 use morrow_ipc_dispatcher::spoke::SpokeHost;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde_json::{json, Value};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_LOCAL_RULES: i64 = 100;
 const MAX_REMOTE_RULES: usize = 200;
 const MAX_GMAIL_RULE_LABELS: usize = 1;
+const MAX_CACHED_TABLE_SCHEMAS: usize = 64;
 static RULE_NONCE: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct DbFileIdentity {
+    path: PathBuf,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(windows)]
+    creation_time: u64,
+}
+
+impl DbFileIdentity {
+    fn from_path_and_meta(path: PathBuf, meta: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            Self {
+                path,
+                dev: meta.dev(),
+                ino: meta.ino(),
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt as _;
+            Self {
+                path,
+                creation_time: meta.creation_time(),
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = meta;
+            Self { path }
+        }
+    }
+}
+
+type TableColumnCache = HashMap<(DbFileIdentity, i64, &'static str), Arc<HashSet<String>>>;
+
+thread_local! {
+    static TABLE_COLUMN_CACHE: RefCell<TableColumnCache> = RefCell::new(HashMap::new());
+}
+
+#[cfg(test)]
+thread_local! {
+    static TABLE_INFO_PRAGMA_EXECUTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn table_column_cache_key(
+    db: &Connection,
+    table: &'static str,
+) -> Option<(DbFileIdentity, i64, &'static str)> {
+    let path = db.path().filter(|p| !p.is_empty())?;
+    let meta = fs::metadata(path).ok()?;
+    let schema_version: i64 = db
+        .pragma_query_value(None, "schema_version", |row| row.get(0))
+        .ok()?;
+    Some((
+        DbFileIdentity::from_path_and_meta(PathBuf::from(path), &meta),
+        schema_version,
+        table,
+    ))
+}
+
+fn table_columns(db: &Connection, table: &'static str) -> Arc<HashSet<String>> {
+    if !matches!(table, "accounts" | "folders") {
+        return Arc::new(HashSet::new());
+    }
+    let cache_key = table_column_cache_key(db, table);
+    if let Some(ref key) = cache_key {
+        if let Some(cols) = TABLE_COLUMN_CACHE.with(|cache| cache.borrow().get(key).cloned()) {
+            return cols;
+        }
+    }
+    #[cfg(test)]
+    TABLE_INFO_PRAGMA_EXECUTIONS.with(|count| count.set(count.get() + 1));
+    let cols_res: rusqlite::Result<HashSet<String>> = (|| {
+        let mut stmt = db.prepare(&format!("PRAGMA table_info({table})"))?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        rows.collect()
+    })();
+    match cols_res {
+        Ok(cols) => {
+            let cols = Arc::new(cols);
+            if let Some(key) = cache_key {
+                TABLE_COLUMN_CACHE.with(|cache| {
+                    let mut map = cache.borrow_mut();
+                    if map.len() >= MAX_CACHED_TABLE_SCHEMAS {
+                        map.clear();
+                    }
+                    map.insert(key, Arc::clone(&cols));
+                });
+            }
+            cols
+        }
+        Err(_) => Arc::new(HashSet::new()),
+    }
+}
 
 fn is_unsafe_path_meta(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
@@ -106,12 +209,7 @@ pub fn account_by_id(db: &Connection, id: &str) -> Option<AccountRow> {
     if id.is_empty() {
         return None;
     }
-    let mut stmt = db.prepare("PRAGMA table_info(accounts)").ok()?;
-    let cols: HashSet<String> = stmt
-        .query_map([], |row| row.get::<_, String>(1))
-        .ok()?
-        .filter_map(Result::ok)
-        .collect();
+    let cols = table_columns(db, "accounts");
     if cols.is_empty() {
         return None;
     }
@@ -203,17 +301,10 @@ pub struct FolderRow {
 }
 
 pub fn folders_for(db: &Connection, account_id: &str) -> Vec<FolderRow> {
-    let mut stmt = match db.prepare("PRAGMA table_info(folders)") {
-        Ok(s) => s,
-        Err(_) => return Vec::new(),
-    };
-    let cols: HashSet<String> = stmt
-        .query_map([], |row| row.get::<_, String>(1))
-        .ok()
-        .into_iter()
-        .flatten()
-        .filter_map(Result::ok)
-        .collect();
+    let cols = table_columns(db, "folders");
+    if cols.is_empty() {
+        return Vec::new();
+    }
     let uid_cursor_expr = if cols.contains("uid_cursor") {
         "COALESCE(uid_cursor, 0)"
     } else {
@@ -609,6 +700,60 @@ fn strip_quoted_display_segments(prefix: &str) -> Option<String> {
     Some(out)
 }
 
+fn strip_trailing_rfc5322_comments(input: &str) -> Option<&str> {
+    let mut s = input.trim_end();
+    if !s.ends_with(')') {
+        return Some(s);
+    }
+    let mut chars = s.char_indices();
+    let mut in_quotes = false;
+    let mut comment_depth: usize = 0;
+    let mut comment_start: usize = 0;
+    let mut top_level_comments: Vec<(usize, usize)> = Vec::new();
+
+    while let Some((idx, ch)) = chars.next() {
+        if comment_depth > 0 {
+            if ch == '\\' {
+                chars.next()?;
+            } else if ch == '(' {
+                comment_depth += 1;
+            } else if ch == ')' {
+                comment_depth -= 1;
+                if comment_depth == 0 {
+                    top_level_comments.push((comment_start, idx + ch.len_utf8()));
+                }
+            }
+        } else if in_quotes {
+            if ch == '\\' {
+                chars.next()?;
+            } else if ch == '"' {
+                in_quotes = false;
+            }
+        } else {
+            match ch {
+                '"' => in_quotes = true,
+                '(' => {
+                    comment_depth = 1;
+                    comment_start = idx;
+                }
+                ')' => return None,
+                _ => {}
+            }
+        }
+    }
+    if in_quotes || comment_depth != 0 {
+        return None;
+    }
+    for &(start, end) in top_level_comments.iter().rev() {
+        if end == s.len() {
+            s = s[..start].trim_end();
+        } else {
+            break;
+        }
+    }
+    Some(s)
+}
+
 /// Strictly normalizes a single bare email address (`local@domain.tld`) for `block_sender` rules.
 pub fn normalize_block_sender_email(raw: &str) -> Result<String, ApiError> {
     let invalid = || ApiError::new("invalid", "Enter a single valid email address to block.");
@@ -622,6 +767,10 @@ pub fn normalize_block_sender_email(raw: &str) -> Result<String, ApiError> {
             .chars()
             .any(|c| matches!(c, '\0'..='\u{1f}' | '\u{7f}'))
     {
+        return Err(invalid());
+    }
+    let trimmed = strip_trailing_rfc5322_comments(trimmed).ok_or_else(invalid)?;
+    if trimmed.is_empty() {
         return Err(invalid());
     }
     let candidate = if trimmed.contains('<') || trimmed.contains('>') {
@@ -735,16 +884,7 @@ fn collect_alias_emails(value: &Value, out: &mut HashSet<String>) {
 
 pub fn own_account_emails(db: &Connection) -> HashSet<String> {
     let mut own = HashSet::new();
-    let Ok(mut col_stmt) = db.prepare("PRAGMA table_info(accounts)") else {
-        return own;
-    };
-    let cols: HashSet<String> = col_stmt
-        .query_map([], |row| row.get::<_, String>(1))
-        .ok()
-        .into_iter()
-        .flatten()
-        .filter_map(Result::ok)
-        .collect();
+    let cols = table_columns(db, "accounts");
     if cols.is_empty() || !cols.contains("email") {
         return own;
     }
@@ -2014,6 +2154,142 @@ mod tests {
                 .expect_err(&format!("expected rejection for {invalid:?}"));
             assert_eq!(err.code, "invalid");
         }
+    }
+
+    #[test]
+    fn w14_normalize_block_sender_email_handles_rfc5322_trailing_comments() {
+        for (raw, expected) in [
+            ("scammer@evil.example (Promo)", "scammer@evil.example"),
+            (r#""Promo" <Scammer@Evil.Example> (Mailer)"#, "scammer@evil.example"),
+            (
+                r#"scammer@evil.example (outer (inner) \) \\) (second)"#,
+                "scammer@evil.example",
+            ),
+            (
+                r#""Promo (Dept)" <scammer@evil.example> (促銷)"#,
+                "scammer@evil.example",
+            ),
+        ] {
+            assert_eq!(
+                normalize_block_sender_email(raw)
+                    .unwrap_or_else(|e| panic!("expected valid for {raw:?}, got {e:?}")),
+                expected
+            );
+        }
+
+        for invalid in [
+            "scammer@evil.example (unbalanced",
+            "scammer@evil.example (outer (inner)",
+            "scammer@evil.example (comment))",
+            r#"scammer@evil.example (dangling \)"#,
+            "ceo@example.com <scammer@evil.example> (Promo)",
+            "<ceo@example.com>, <scammer@evil.example> (Promo)",
+            r#""unterminated <scammer@evil.example> (Promo)"#,
+            "(only comment)",
+        ] {
+            let err = normalize_block_sender_email(invalid)
+                .expect_err(&format!("expected rejection for {invalid:?}"));
+            assert_eq!(err.code, "invalid");
+        }
+    }
+
+    #[test]
+    fn w14_table_info_cache_reuses_per_schema_version_and_skips_memory_and_errors() {
+        use std::time::Duration;
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let pid = std::process::id();
+        let dir = std::env::temp_dir().join(format!("morrow-w14-table-info-cache-{pid}-{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("mail.sqlite");
+        {
+            let setup = Connection::open(&db_path).unwrap();
+            setup.pragma_update(None, "journal_mode", "DELETE").unwrap();
+            setup
+                .execute_batch(
+                    "CREATE TABLE accounts (
+                        id TEXT PRIMARY KEY,
+                        email TEXT NOT NULL
+                    );
+                    CREATE TABLE folders (
+                        account_id TEXT NOT NULL,
+                        path TEXT NOT NULL,
+                        name TEXT,
+                        well_known TEXT
+                    );
+                    INSERT INTO accounts (id, email) VALUES ('acc-1', 'user@example.com');
+                    INSERT INTO folders (account_id, path, name, well_known) VALUES ('acc-1', 'INBOX', 'Inbox', 'inbox');",
+                )
+                .unwrap();
+        }
+
+        let db = open_mail_db(Some(&dir)).expect("open_mail_db");
+        let before = TABLE_INFO_PRAGMA_EXECUTIONS.with(std::cell::Cell::get);
+        assert!(account_by_id(&db, "acc-1").is_some());
+        assert!(own_account_emails(&db).contains("user@example.com"));
+        assert!(account_by_id(&db, "acc-1").is_some());
+        let after_accounts = TABLE_INFO_PRAGMA_EXECUTIONS.with(std::cell::Cell::get);
+        assert_eq!(
+            after_accounts.saturating_sub(before),
+            1,
+            "PRAGMA table_info(accounts) should execute once and hit cache"
+        );
+
+        let initial_folders = folders_for(&db, "acc-1");
+        assert_eq!(initial_folders.len(), 1);
+        assert_eq!(initial_folders[0].uid_cursor, 0);
+        assert_eq!(folders_for(&db, "acc-1").len(), 1);
+        let after_folders = TABLE_INFO_PRAGMA_EXECUTIONS.with(std::cell::Cell::get);
+        assert_eq!(
+            after_folders.saturating_sub(after_accounts),
+            1,
+            "PRAGMA table_info(folders) should execute once and hit cache"
+        );
+
+        // Schema change bumps schema_version and invalidates cached columns.
+        db.execute_batch(
+            "ALTER TABLE folders ADD COLUMN uid_cursor INTEGER DEFAULT 0;
+             UPDATE folders SET uid_cursor = 77 WHERE account_id = 'acc-1';",
+        )
+        .unwrap();
+        let updated_folders = folders_for(&db, "acc-1");
+        assert_eq!(updated_folders.len(), 1);
+        assert_eq!(updated_folders[0].uid_cursor, 77);
+        let after_alter = TABLE_INFO_PRAGMA_EXECUTIONS.with(std::cell::Cell::get);
+        assert_eq!(after_alter.saturating_sub(after_folders), 1);
+
+        // :memory: DBs must bypass cache.
+        let mem = Connection::open_in_memory().unwrap();
+        mem.execute_batch("CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT);")
+            .unwrap();
+        let before_mem = TABLE_INFO_PRAGMA_EXECUTIONS.with(std::cell::Cell::get);
+        let _ = own_account_emails(&mem);
+        let _ = own_account_emails(&mem);
+        let after_mem = TABLE_INFO_PRAGMA_EXECUTIONS.with(std::cell::Cell::get);
+        assert_eq!(after_mem.saturating_sub(before_mem), 2);
+
+        // Transient SQLITE_BUSY under EXCLUSIVE lock must not poison cache.
+        let db2 = open_mail_db(Some(&dir)).expect("open_mail_db second");
+        db2.busy_timeout(Duration::ZERO).unwrap();
+        // Bump schema_version via another DDL so cache misses for accounts.
+        db.execute_batch("ALTER TABLE accounts ADD COLUMN username TEXT;")
+            .unwrap();
+        let locker = Connection::open(&db_path).unwrap();
+        locker.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+        assert!(account_by_id(&db2, "acc-1").is_none());
+        locker.execute_batch("ROLLBACK;").unwrap();
+        drop(locker);
+        assert!(
+            account_by_id(&db2, "acc-1").is_some(),
+            "cache must recover after transient lock failure"
+        );
+
+        drop(db2);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
