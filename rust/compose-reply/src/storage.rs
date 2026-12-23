@@ -8,12 +8,12 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row};
 use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const ATTACHMENT_CAP: u64 = 25 * 1024 * 1024;
@@ -26,9 +26,17 @@ const JOURNAL_FILE: &str = "mail-writes.morrowj1";
 const SQLITE_BUSY_TIMEOUT_MS: u64 = 5_000;
 const PREPARED_STATEMENT_CACHE_CAPACITY: usize = 32;
 const MAX_VERIFIED_JOURNAL_DBS: usize = 64;
+const MAX_CACHED_TABLE_SCHEMAS: usize = 128;
 
 static NONCE: AtomicU64 = AtomicU64::new(1);
 static VERIFIED_DELETE_JOURNAL_DBS: OnceLock<Mutex<HashSet<DbFileIdentity>>> = OnceLock::new();
+type TableColumnCache = HashMap<(DbFileIdentity, i64, String), Arc<HashSet<String>>>;
+static TABLE_COLUMN_CACHE: OnceLock<Mutex<TableColumnCache>> = OnceLock::new();
+#[cfg(test)]
+thread_local! {
+    static TABLE_INFO_PRAGMA_EXECUTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static INJECT_TABLE_INFO_BUSY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct DbFileIdentity {
@@ -217,17 +225,73 @@ pub fn parse_timestamp_ms(value: &Value) -> Option<i64> {
     parse_iso_utc_ms(s)
 }
 
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+fn days_in_month(year: i64, month: u32) -> Option<u32> {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => Some(31),
+        4 | 6 | 9 | 11 => Some(30),
+        2 => Some(if is_leap_year(year) { 29 } else { 28 }),
+        _ => None,
+    }
+}
+
+fn parse_two_ascii_digits(bytes: &[u8]) -> Option<i64> {
+    match bytes {
+        [a, b] if a.is_ascii_digit() && b.is_ascii_digit() => {
+            Some(i64::from(a - b'0') * 10 + i64::from(b - b'0'))
+        }
+        _ => None,
+    }
+}
+
 fn parse_iso_utc_ms(s: &str) -> Option<i64> {
-    let s = s.strip_suffix('Z').or_else(|| s.strip_suffix('z'))?;
-    let (date, time) = s.split_once('T').or_else(|| s.split_once('t'))?;
+    let (date, time_and_tz) = s.split_once('T').or_else(|| s.split_once('t'))?;
+    let (time, offset_ms) = if let Some(rest) = time_and_tz
+        .strip_suffix('Z')
+        .or_else(|| time_and_tz.strip_suffix('z'))
+    {
+        (rest, 0i64)
+    } else {
+        let tz_pos = time_and_tz.rfind(['+', '-'])?;
+        let (rest, tz) = time_and_tz.split_at(tz_pos);
+        let tz_bytes = tz.as_bytes();
+        if tz_bytes.len() != 6 || tz_bytes[3] != b':' {
+            return None;
+        }
+        let sign = if tz_bytes[0] == b'+' { 1i64 } else { -1i64 };
+        let tz_hour = parse_two_ascii_digits(&tz_bytes[1..3])?;
+        let tz_min = parse_two_ascii_digits(&tz_bytes[4..6])?;
+        if tz_hour > 23 || tz_min > 59 {
+            return None;
+        }
+        (rest, sign * (tz_hour * 3_600_000 + tz_min * 60_000))
+    };
+
     let mut dp = date.split('-');
     let year: i64 = dp.next()?.parse().ok()?;
     let month: u32 = dp.next()?.parse().ok()?;
     let day: u32 = dp.next()?.parse().ok()?;
-    if dp.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    let max_day = days_in_month(year, month)?;
+    if dp.next().is_some() || !(1..=max_day).contains(&day) {
         return None;
     }
-    let (hms, frac) = time.split_once('.').unwrap_or((time, "0"));
+
+    let (hms, ms) = if let Some((hms_part, frac)) = time.split_once('.') {
+        if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let bytes = frac.as_bytes();
+        let d0 = i64::from(bytes[0] - b'0');
+        let d1 = bytes.get(1).map_or(0, |&b| i64::from(b - b'0'));
+        let d2 = bytes.get(2).map_or(0, |&b| i64::from(b - b'0'));
+        (hms_part, d0 * 100 + d1 * 10 + d2)
+    } else {
+        (time, 0)
+    };
+
     let mut tp = hms.split(':');
     let hour: i64 = tp.next()?.parse().ok()?;
     let min: i64 = tp.next()?.parse().ok()?;
@@ -239,18 +303,16 @@ fn parse_iso_utc_ms(s: &str) -> Option<i64> {
     {
         return None;
     }
-    let mut ms_str = frac.chars().take(3).collect::<String>();
-    while ms_str.len() < 3 {
-        ms_str.push('0');
-    }
-    let ms: i64 = ms_str.parse().ok()?;
     let days = days_from_civil(year, month, day)?;
     let time_ms = hour * 3_600_000 + min * 60_000 + sec * 1000 + ms;
-    days.checked_mul(86_400_000)?.checked_add(time_ms)
+    days.checked_mul(86_400_000)?
+        .checked_add(time_ms)?
+        .checked_sub(offset_ms)
 }
 
 fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    let max_day = days_in_month(year, month)?;
+    if !(1..=max_day).contains(&day) {
         return None;
     }
     let m = i64::from(month);
@@ -507,17 +569,68 @@ pub fn table_exists(conn: &Connection, table: &str) -> bool {
     .unwrap_or(false)
 }
 
+fn table_column_cache_key(conn: &Connection, table: &str) -> Option<(DbFileIdentity, i64, String)> {
+    let path = conn.path().filter(|p| !p.is_empty())?;
+    let meta = fs::metadata(path).ok()?;
+    let schema_version: i64 = conn
+        .pragma_query_value(None, "schema_version", |row| row.get(0))
+        .ok()?;
+    Some((
+        DbFileIdentity::from_path_and_meta(PathBuf::from(path), &meta),
+        schema_version,
+        table.to_owned(),
+    ))
+}
+
+pub fn table_columns(conn: &Connection, table: &str) -> Arc<HashSet<String>> {
+    if table.is_empty()
+        || !table
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return Arc::new(HashSet::new());
+    }
+    let cache_key = table_column_cache_key(conn, table);
+    if let Some(ref key) = cache_key {
+        let cache = TABLE_COLUMN_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let guard = cache.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(cols) = guard.get(key) {
+            return Arc::clone(cols);
+        }
+    }
+    #[cfg(test)]
+    TABLE_INFO_PRAGMA_EXECUTIONS.with(|count| count.set(count.get() + 1));
+    let cols_res: rusqlite::Result<HashSet<String>> = (|| {
+        #[cfg(test)]
+        if INJECT_TABLE_INFO_BUSY.with(|flag| flag.replace(false)) {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                Some("injected transient SQLITE_BUSY".to_owned()),
+            ));
+        }
+        let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        rows.collect()
+    })();
+    match cols_res {
+        Ok(cols) => {
+            let cols = Arc::new(cols);
+            if let Some(key) = cache_key {
+                let cache = TABLE_COLUMN_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+                let mut guard = cache.lock().unwrap_or_else(|err| err.into_inner());
+                if guard.len() >= MAX_CACHED_TABLE_SCHEMAS {
+                    guard.clear();
+                }
+                guard.insert(key, Arc::clone(&cols));
+            }
+            cols
+        }
+        Err(_) => Arc::new(HashSet::new()),
+    }
+}
+
 pub fn table_has_column(conn: &Connection, table: &str, col: &str) -> bool {
-    let Ok(mut stmt) = conn.prepare(&format!("PRAGMA table_info({table})")) else {
-        return false;
-    };
-    let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(1)) else {
-        return false;
-    };
-    rows.flatten()
-        .collect::<Vec<_>>()
-        .into_iter()
-        .any(|name| name == col)
+    table_columns(conn, table).contains(col)
 }
 
 #[derive(Debug, Clone)]
@@ -557,13 +670,14 @@ impl AccountRow {
 }
 
 fn account_select_sql(conn: &Connection) -> String {
-    let has_email = table_has_column(conn, "accounts", "email");
-    let has_transport = table_has_column(conn, "accounts", "mail_transport");
-    let has_display = table_has_column(conn, "accounts", "display_name");
-    let has_send_as = table_has_column(conn, "accounts", "send_as_json");
-    let has_auth_error = table_has_column(conn, "accounts", "auth_error");
-    let has_label = table_has_column(conn, "accounts", "label");
-    let has_created_at = table_has_column(conn, "accounts", "created_at");
+    let cols = table_columns(conn, "accounts");
+    let has_email = cols.contains("email");
+    let has_transport = cols.contains("mail_transport");
+    let has_display = cols.contains("display_name");
+    let has_send_as = cols.contains("send_as_json");
+    let has_auth_error = cols.contains("auth_error");
+    let has_label = cols.contains("label");
+    let has_created_at = cols.contains("created_at");
     format!(
         "SELECT id, {email}, {display}, {send_as}, {auth_error}, {transport}, {label}, {created_at}
          FROM accounts",
@@ -705,6 +819,14 @@ pub(crate) fn followup_message_select_sql(conn: &Connection, include_text: bool)
 }
 
 fn message_projection(conn: &Connection, bodies: &str) -> String {
+    let cols = table_columns(conn, "messages");
+    let col = |name: &'static str, fallback: &'static str| {
+        if cols.contains(name) {
+            name
+        } else {
+            fallback
+        }
+    };
     format!(
         "SELECT id, account_id, folder_path, uid, uid_validity, thread_id, rfc_message_id, in_reply_to,
                 subject, from_addr, {from_address}, {from_display_name},
@@ -713,19 +835,19 @@ fn message_projection(conn: &Connection, bodies: &str) -> String {
                 {body_warning}, {recipient_headers_json}, {dsn_redraft_json}, {disposition_json}, {gmail_id},
                 {list_sort_ts}, {forwarded}, {draft_pending}, {list_unsubscribe_json}, {snippet}
          FROM messages",
-        from_address = col_or_null(conn, "from_address", "NULL"),
-        from_display_name = col_or_null(conn, "from_display_name", "NULL"),
-        date_source = col_or_null(conn, "date_source", "NULL"),
-        body_warning = col_or_null(conn, "body_warning", "NULL"),
-        recipient_headers_json = col_or_null(conn, "recipient_headers_json", "NULL"),
-        dsn_redraft_json = col_or_null(conn, "dsn_redraft_json", "NULL"),
-        disposition_json = col_or_null(conn, "disposition_json", "NULL"),
-        gmail_id = col_or_null(conn, "gmail_id", "NULL"),
-        list_sort_ts = col_or_null(conn, "list_sort_ts", "0"),
-        forwarded = col_or_null(conn, "forwarded", "0"),
-        draft_pending = col_or_null(conn, "draft_pending", "0"),
-        list_unsubscribe_json = col_or_null(conn, "list_unsubscribe_json", "NULL"),
-        snippet = col_or_null(conn, "snippet", "''"),
+        from_address = col("from_address", "NULL"),
+        from_display_name = col("from_display_name", "NULL"),
+        date_source = col("date_source", "NULL"),
+        body_warning = col("body_warning", "NULL"),
+        recipient_headers_json = col("recipient_headers_json", "NULL"),
+        dsn_redraft_json = col("dsn_redraft_json", "NULL"),
+        disposition_json = col("disposition_json", "NULL"),
+        gmail_id = col("gmail_id", "NULL"),
+        list_sort_ts = col("list_sort_ts", "0"),
+        forwarded = col("forwarded", "0"),
+        draft_pending = col("draft_pending", "0"),
+        list_unsubscribe_json = col("list_unsubscribe_json", "NULL"),
+        snippet = col("snippet", "''"),
     )
 }
 
@@ -1195,6 +1317,7 @@ pub fn insert_message_row(conn: &Connection, rec: &Value) -> Result<(), Value> {
         text_val_or(&rec["attachmentsJson"], "[]"),
         int_val(i64::from(rec["bodyComplete"].as_bool().unwrap_or(true))),
     ];
+    let existing_cols = table_columns(conn, "messages");
     for (col, key, default) in [
         ("from_address", "from", None),
         ("from_display_name", "fromDisplayName", None),
@@ -1207,7 +1330,7 @@ pub fn insert_message_row(conn: &Connection, rec: &Value) -> Result<(), Value> {
         ("dsn_redraft_json", "dsnRedraftJson", None),
         ("disposition_json", "dispositionJson", None),
     ] {
-        if table_has_column(conn, "messages", col) {
+        if existing_cols.contains(col) {
             cols.push(col);
             if col == "draft_pending" {
                 vals.push(int_val(i64::from(rec[key].as_bool().unwrap_or(false))));
@@ -1661,6 +1784,179 @@ mod w4_rs1_storage_tests {
         );
         drop(tpl_conn);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod w7_rust3_storage_tests {
+    use super::*;
+
+    #[test]
+    fn parse_iso_utc_ms_supports_offsets_calendar_days_and_ascii_fraction() {
+        let base_utc = parse_iso_utc_ms("2026-01-01T00:00:00Z").expect("valid UTC");
+        assert_eq!(
+            parse_iso_utc_ms("2026-01-01T08:00:00+08:00"),
+            Some(base_utc)
+        );
+        assert_eq!(
+            parse_iso_utc_ms("2025-12-31T19:00:00-05:00"),
+            Some(base_utc)
+        );
+        assert_eq!(
+            parse_iso_utc_ms("2026-01-01T00:00:00+00:00"),
+            Some(base_utc)
+        );
+        assert_eq!(
+            parse_iso_utc_ms("2026-01-01T00:00:00-00:00"),
+            Some(base_utc)
+        );
+        assert_eq!(parse_iso_utc_ms("2026-01-01T00:00:00+24:00"), None);
+        assert_eq!(parse_iso_utc_ms("2026-01-01T00:00:00+08:60"), None);
+        assert_eq!(parse_iso_utc_ms("2026-01-01T00:00:00+0800"), None);
+        assert_eq!(parse_iso_utc_ms("2026-01-01T00:00:00"), None);
+
+        // Leap-year and per-month day validation
+        assert!(parse_iso_utc_ms("2024-02-29T00:00:00Z").is_some());
+        assert!(parse_iso_utc_ms("2000-02-29T00:00:00Z").is_some());
+        assert_eq!(parse_iso_utc_ms("2025-02-29T00:00:00Z"), None);
+        assert_eq!(parse_iso_utc_ms("1900-02-29T00:00:00Z"), None);
+        assert_eq!(parse_iso_utc_ms("2026-02-30T00:00:00Z"), None);
+        assert_eq!(parse_iso_utc_ms("2026-04-31T00:00:00Z"), None);
+        assert_eq!(parse_iso_utc_ms("2026-06-31T00:00:00Z"), None);
+
+        // Fractional seconds must be non-empty ASCII digits
+        assert_eq!(
+            parse_iso_utc_ms("2026-01-01T00:00:00.1Z"),
+            Some(base_utc + 100)
+        );
+        assert_eq!(
+            parse_iso_utc_ms("2026-01-01T00:00:00.12Z"),
+            Some(base_utc + 120)
+        );
+        assert_eq!(
+            parse_iso_utc_ms("2026-01-01T00:00:00.123456Z"),
+            Some(base_utc + 123)
+        );
+        assert_eq!(parse_iso_utc_ms("2026-01-01T00:00:00.Z"), None);
+        assert_eq!(parse_iso_utc_ms("2026-01-01T00:00:00.123abcZ"), None);
+        assert_eq!(parse_iso_utc_ms("2026-01-01T00:00:00.+12Z"), None);
+    }
+
+    #[test]
+    fn table_columns_caches_per_schema_version_and_invalidates_on_alter_table() {
+        let dir = std::env::temp_dir().join(format!(
+            "morrow-w7-rust3-table-info-{}-{}",
+            std::process::id(),
+            NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join(MAIL_DB);
+        {
+            let setup = Connection::open(&db_path).unwrap();
+            setup
+                .execute_batch(
+                    "CREATE TABLE messages (
+                        id TEXT PRIMARY KEY,
+                        account_id TEXT NOT NULL,
+                        folder_path TEXT NOT NULL
+                    );",
+                )
+                .unwrap();
+        }
+
+        let conn = open_mail_rw(&dir).unwrap();
+        let before = TABLE_INFO_PRAGMA_EXECUTIONS.with(std::cell::Cell::get);
+        for _ in 0..50 {
+            let sql = followup_message_select_sql(&conn, false);
+            assert!(sql.contains("FROM messages"));
+            assert!(!table_has_column(&conn, "messages", "snippet"));
+        }
+        let after_cached = TABLE_INFO_PRAGMA_EXECUTIONS.with(std::cell::Cell::get);
+        assert!(
+            after_cached.saturating_sub(before) <= 2,
+            "expected cached PRAGMA table_info (delta <= 2), got delta {}",
+            after_cached.saturating_sub(before)
+        );
+
+        // ALTER TABLE increments schema_version and invalidates the cache immediately.
+        conn.execute_batch("ALTER TABLE messages ADD COLUMN snippet TEXT;")
+            .unwrap();
+        assert!(table_has_column(&conn, "messages", "snippet"));
+        assert!(followup_message_select_sql(&conn, false).contains(", snippet"));
+
+        drop(conn);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn table_columns_transient_busy_error_does_not_poison_cache() {
+        let dir = std::env::temp_dir().join(format!(
+            "morrow-w7-rust3-table-info-busy-{}-{}",
+            std::process::id(),
+            NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join(MAIL_DB);
+        {
+            let setup = Connection::open(&db_path).unwrap();
+            setup
+                .execute_batch(
+                    "CREATE TABLE messages (
+                        id TEXT PRIMARY KEY,
+                        account_id TEXT NOT NULL,
+                        folder_path TEXT NOT NULL
+                    );
+                    CREATE TABLE drafts (
+                        id TEXT PRIMARY KEY,
+                        body TEXT NOT NULL
+                    );",
+                )
+                .unwrap();
+        }
+
+        let conn = open_mail_rw(&dir).unwrap();
+        // 1. PRAGMA schema_version succeeds (cache_key is Some), then PRAGMA table_info
+        //    encounters a transient SQLITE_BUSY error: result must be empty and NOT cached.
+        let key = table_column_cache_key(&conn, "messages").expect("expected valid cache key");
+        INJECT_TABLE_INFO_BUSY.with(|flag| flag.set(true));
+        let failed = table_columns(&conn, "messages");
+        assert!(failed.is_empty());
+        {
+            let cache = TABLE_COLUMN_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+            let guard = cache.lock().unwrap_or_else(|err| err.into_inner());
+            assert!(
+                !guard.contains_key(&key),
+                "transient PRAGMA table_info error must not poison TABLE_COLUMN_CACHE"
+            );
+        }
+
+        let before_retry = TABLE_INFO_PRAGMA_EXECUTIONS.with(std::cell::Cell::get);
+        let recovered = table_columns(&conn, "messages");
+        assert!(recovered.contains("id"));
+        assert!(recovered.contains("account_id"));
+        assert!(recovered.contains("folder_path"));
+        let after_retry = TABLE_INFO_PRAGMA_EXECUTIONS.with(std::cell::Cell::get);
+        assert_eq!(after_retry.saturating_sub(before_retry), 1);
+
+        // Subsequent lookup hits the now-populated cache without re-running PRAGMA table_info.
+        assert!(table_has_column(&conn, "messages", "account_id"));
+        let after_hit = TABLE_INFO_PRAGMA_EXECUTIONS.with(std::cell::Cell::get);
+        assert_eq!(after_hit, after_retry);
+
+        // 2. Real cross-connection EXCLUSIVE lock contention must also recover cleanly.
+        conn.busy_timeout(Duration::ZERO).unwrap();
+        let locker = Connection::open(&db_path).unwrap();
+        locker.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+        assert!(table_columns(&conn, "drafts").is_empty());
+        locker.execute_batch("ROLLBACK;").unwrap();
+        drop(locker);
+
+        let drafts_cols = table_columns(&conn, "drafts");
+        assert!(drafts_cols.contains("id"));
+        assert!(drafts_cols.contains("body"));
+
+        drop(conn);
         let _ = fs::remove_dir_all(&dir);
     }
 }
