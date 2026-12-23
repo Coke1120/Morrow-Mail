@@ -17779,8 +17779,24 @@ async function loadList(fromNetwork, requestedOffset, options) {
   if (localFilterSearchOrigin && localFilterSearchOrigin.folderId !== localFilterSearchFolder()?.id) endLocalFilterSearch();
   noteUnreadScope();
   const scope = currentMailListScope();
+  const prevLoadedListFilter = state.loadedListFilter;
+  const prevListScope = state.listScope;
+  const prevListOffset = state.listOffset;
+  const prevListCursors = state.listCursors;
   const scopeChanged = state.listScope !== scope;
   const filterChanged = state.loadedListFilter !== listFilter;
+  let interruptedBailout = false;
+  const bailInterrupted = () => {
+    if (gen === listGen) {
+      state.loadedListFilter = prevLoadedListFilter;
+      state.listScope = prevListScope;
+      state.listOffset = prevListOffset;
+      state.listCursors = prevListCursors;
+      if (filterChanged) state.listFilterError = true;
+      interruptedBailout = true;
+    }
+    return null;
+  };
   const currentSortKey = JSON.stringify(state.listSort || null);
   const unfilteredView = !listFilter && !state.hasFilesOnly && !state.toMeOnly && !state.recipientFilter && !state.senderFilter;
   state.loadedListFilter = listFilter;
@@ -17862,10 +17878,21 @@ async function loadList(fromNetwork, requestedOffset, options) {
     const request = downloadedListRequest(listFilter, offset, pageCursor, fromNetwork, cacheOnly, useKnownTotal);
     let data = resolvedPage || await call(request.channel, request.params);
     if (gen !== listGen) return null;
+    if (data?.interrupted === true) {
+      if (resolvedPage) return bailInterrupted();
+      data = await call(request.channel, request.params);
+      if (gen !== listGen) return null;
+      if (data?.interrupted === true) return bailInterrupted();
+    }
     if (offset > 0 && request.params.knownTotal !== undefined && !data?.emails?.length) {
       const recount = downloadedListRequest(listFilter, offset, undefined, false, cacheOnly || !!resolvedPage, false);
       data = await call(recount.channel, recount.params);
       if (gen !== listGen) return null;
+      if (data?.interrupted === true) {
+        data = await call(recount.channel, recount.params);
+        if (gen !== listGen) return null;
+        if (data?.interrupted === true) return bailInterrupted();
+      }
     }
     // Deleting the last page or provider changes can shrink the cached list.
     if (offset > 0 && Number.isFinite(data?.total) && offset >= data.total) {
@@ -17873,6 +17900,11 @@ async function loadList(fromNetwork, requestedOffset, options) {
       const again = downloadedListRequest(listFilter, offset, undefined, false, cacheOnly || !!resolvedPage, false);
       data = await call(again.channel, again.params);
       if (gen !== listGen) return null;
+      if (data?.interrupted === true) {
+        data = await call(again.channel, again.params);
+        if (gen !== listGen) return null;
+        if (data?.interrupted === true) return bailInterrupted();
+      }
     }
     state.listOffset = offset;
     if (data?.cursorReset) state.listCursors = [];
@@ -17939,7 +17971,11 @@ async function loadList(fromNetwork, requestedOffset, options) {
     }
     throw error;
   } finally {
-    if (gen === listGen) { state.listLoading = false; paintListPaging(); }
+    if (gen === listGen) {
+      state.listLoading = false;
+      paintListPaging();
+      if (interruptedBailout) paintSearchCoverage(shownEmails());
+    }
   }
 }
 
