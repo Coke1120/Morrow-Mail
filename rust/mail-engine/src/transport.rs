@@ -3782,11 +3782,17 @@ impl InlineCidCollector {
     }
 }
 
-fn decode_mime_part_raw_bytes_bounded(
+enum BoundedMimeDecodeResult {
+    Decoded(Vec<u8>),
+    Oversize,
+    InvalidBase64,
+}
+
+fn decode_mime_part_raw_bytes_classified(
     raw_body: &[u8],
     cte: &str,
     max_decoded_bytes: usize,
-) -> Option<Vec<u8>> {
+) -> BoundedMimeDecodeResult {
     if cte.eq_ignore_ascii_case("base64") {
         let max_b64 = (max_decoded_bytes / 3 + 2).saturating_mul(4);
         let compact: Vec<u8> = raw_body
@@ -3795,22 +3801,61 @@ fn decode_mime_part_raw_bytes_bounded(
             .filter(|b| !b.is_ascii_whitespace())
             .take(max_b64 + 1)
             .collect();
-        if compact.is_empty() || compact.len() > max_b64 {
-            return None;
+        if compact.is_empty() {
+            return BoundedMimeDecodeResult::Decoded(Vec::new());
         }
-        let decoded = BASE64_STD.decode(&compact).ok()?;
-        (decoded.len() <= max_decoded_bytes).then_some(decoded)
+        if compact.len() > max_b64 {
+            return BoundedMimeDecodeResult::Oversize;
+        }
+        let decoded = match BASE64_STD.decode(&compact).or_else(|_| {
+            let trimmed = compact
+                .strip_suffix(b"==")
+                .or_else(|| compact.strip_suffix(b"="))
+                .unwrap_or(&compact);
+            base64::engine::general_purpose::STANDARD_NO_PAD.decode(trimmed)
+        }) {
+            Ok(d) => d,
+            Err(_) => return BoundedMimeDecodeResult::InvalidBase64,
+        };
+        if decoded.len() > max_decoded_bytes {
+            BoundedMimeDecodeResult::Oversize
+        } else {
+            BoundedMimeDecodeResult::Decoded(decoded)
+        }
     } else if cte.eq_ignore_ascii_case("quoted-printable") {
         let max_qp = max_decoded_bytes
             .saturating_mul(2)
             .max(MAX_INLINE_CID_TOTAL_BYTES);
         if raw_body.len() > max_qp {
-            return None;
+            return BoundedMimeDecodeResult::Oversize;
         }
         let decoded = decode_quoted_printable(raw_body);
-        (decoded.len() <= max_decoded_bytes).then_some(decoded)
+        if decoded.len() > max_decoded_bytes {
+            BoundedMimeDecodeResult::Oversize
+        } else {
+            BoundedMimeDecodeResult::Decoded(decoded)
+        }
+    } else if raw_body.len() > max_decoded_bytes {
+        BoundedMimeDecodeResult::Oversize
     } else {
-        (raw_body.len() <= max_decoded_bytes).then(|| raw_body.to_vec())
+        BoundedMimeDecodeResult::Decoded(raw_body.to_vec())
+    }
+}
+
+fn decode_mime_part_raw_bytes_bounded(
+    raw_body: &[u8],
+    cte: &str,
+    max_decoded_bytes: usize,
+) -> Option<Vec<u8>> {
+    match decode_mime_part_raw_bytes_classified(raw_body, cte, max_decoded_bytes) {
+        BoundedMimeDecodeResult::Decoded(decoded) => {
+            if cte.eq_ignore_ascii_case("base64") && decoded.is_empty() {
+                None
+            } else {
+                Some(decoded)
+            }
+        }
+        BoundedMimeDecodeResult::Oversize | BoundedMimeDecodeResult::InvalidBase64 => None,
     }
 }
 
@@ -5027,18 +5072,39 @@ fn fetch_gmail_json_with_auth_retry_bounded_opt_db(
             if st == 404 {
                 return Ok((404u16, None));
             }
+            if st == 413 {
+                return Err((
+                    st,
+                    SyncError::new("source-limit", format!("{op_label} failed (HTTP 413).")),
+                ));
+            }
             if !resp.status().is_success() {
                 return Err((
                     st,
                     SyncError::sync(format!("{op_label} failed (HTTP {st}).")),
                 ));
             }
-            let txt = read_bounded_text(resp, max_body_bytes).await.map_err(|_| {
-                (
-                    0u16,
-                    SyncError::sync(format!("{op_label} response exceeded size limit.")),
-                )
-            })?;
+            let txt = read_bounded_text(resp, max_body_bytes)
+                .await
+                .map_err(|err| {
+                    if err == "Response exceeded maximum size." {
+                        (
+                            0u16,
+                            SyncError::new(
+                                "source-limit",
+                                format!("{op_label} response exceeded size limit."),
+                            ),
+                        )
+                    } else {
+                        (
+                            0u16,
+                            SyncError::new(
+                                "provider_unavailable",
+                                format!("{op_label} failed reading response body."),
+                            ),
+                        )
+                    }
+                })?;
             let parsed = serde_json::from_str::<Value>(&txt).map_err(|_| {
                 (
                     0u16,
@@ -6849,7 +6915,7 @@ struct ImapFetchedRaw {
     sections: HashMap<String, Vec<u8>>,
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 enum FetchLiteralKind {
     Header,
     Text,
@@ -6864,6 +6930,7 @@ struct FetchSegmentAttrs {
     flags: Option<Vec<String>>,
     internal_date_ms: Option<i64>,
     rfc822_size: Option<usize>,
+    inline_sections: Vec<(FetchLiteralKind, Option<Vec<u8>>)>,
 }
 
 fn strip_imap_fetch_prefix(seg: &str) -> &str {
@@ -7141,6 +7208,30 @@ fn scan_fetch_top_level_attrs(seg: &str) -> FetchSegmentAttrs {
                             break;
                         }
                     }
+                } else {
+                    let upper_key = key.to_ascii_uppercase();
+                    if let Some(kind) = classify_fetch_body_section_token(&upper_key) {
+                        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                            i += 1;
+                        }
+                        if bytes.get(i) == Some(&b'"') {
+                            if let Some((quoted, after_val)) = scan_imap_quoted(s, i) {
+                                i = after_val;
+                                attrs.inline_sections.push((kind, Some(quoted.into_bytes())));
+                            } else {
+                                break;
+                            }
+                        } else if i < bytes.len()
+                            && !bytes[i].is_ascii_whitespace()
+                            && !matches!(bytes[i], b'(' | b')' | b'{' | b'"')
+                        {
+                            let (val_tok, after_val) = scan_imap_atom(s, i);
+                            if val_tok.eq_ignore_ascii_case("NIL") {
+                                i = after_val;
+                                attrs.inline_sections.push((kind, None));
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -7309,6 +7400,26 @@ fn parse_fetch_bodystructure(line: &str) -> Option<String> {
     Some(line[start..=start + end].to_owned())
 }
 
+fn classify_fetch_body_section_token(upper_token: &str) -> Option<FetchLiteralKind> {
+    if let Some(sec) = extract_trailing_body_section(upper_token) {
+        return Some(if sec.is_empty() {
+            FetchLiteralKind::Full
+        } else if sec == "HEADER" || sec.starts_with("HEADER.") {
+            FetchLiteralKind::Header
+        } else if sec == "TEXT" {
+            FetchLiteralKind::Text
+        } else {
+            FetchLiteralKind::Section(sec.to_owned())
+        });
+    }
+    match upper_token {
+        "RFC822" => Some(FetchLiteralKind::Full),
+        "RFC822.HEADER" => Some(FetchLiteralKind::Header),
+        "RFC822.TEXT" => Some(FetchLiteralKind::Text),
+        _ => None,
+    }
+}
+
 fn parse_fetch_literal_header(line: &str) -> Option<(usize, FetchLiteralKind)> {
     let (open, len) = extract_trailing_imap_literal(line)?;
     let upper_prefix = line[..open].trim_end().to_ascii_uppercase();
@@ -7355,6 +7466,26 @@ fn parse_fetch_segment_attrs(msg: &mut ImapFetchedRaw, seg: &str) {
     if msg.rfc822_size == 0 {
         if let Some(sz) = parsed.rfc822_size {
             msg.rfc822_size = sz;
+        }
+    }
+    for (kind, val_opt) in parsed.inline_sections {
+        match (kind, val_opt) {
+            (FetchLiteralKind::Header, Some(raw)) => msg.header_bytes = raw,
+            (FetchLiteralKind::Header, None) => msg.header_bytes.clear(),
+            (FetchLiteralKind::Text, Some(raw)) => msg.body_bytes = raw,
+            (FetchLiteralKind::Text, None) => msg.body_bytes.clear(),
+            (FetchLiteralKind::Full, Some(raw)) => {
+                msg.full_bytes = raw;
+                msg.fetched_full = true;
+            }
+            (FetchLiteralKind::Full, None) => {}
+            (FetchLiteralKind::Section(sec), Some(raw)) => {
+                msg.sections.insert(sec, raw);
+            }
+            (FetchLiteralKind::Section(sec), None) => {
+                msg.sections.insert(sec, Vec::new());
+            }
+            (FetchLiteralKind::Other, _) => {}
         }
     }
 }
@@ -8051,8 +8182,7 @@ const MAX_SELECTIVE_CID_WIRE_BYTES: usize = 3 * 1024 * 1024;
 const SELECTIVE_ORDINARY_ATT_WIRE_THRESHOLD: usize = 256 * 1024;
 const MAX_SELECTIVE_TEXT_PARTS: usize = 16;
 const GMAIL_STRUCTURE_PROBE_MAX_BYTES: usize = 512 * 1024;
-const GMAIL_STRUCTURE_PROBE_FIELDS: &str =
-    "id,threadId,labelIds,snippet,payload(partId,mimeType,filename,headers,body(attachmentId,size),parts)";
+const GMAIL_STRUCTURE_PROBE_FIELDS: &str = GMAIL_SYNC_DETAIL_FIELDS;
 
 fn max_wire_bytes_for_body_cap(cap: usize, cte: &str) -> usize {
     if cte.eq_ignore_ascii_case("base64") {
@@ -11230,6 +11360,7 @@ fn process_gmail_full_detail(
         html_body.clear();
         oversize_text_body = true;
     }
+    let had_pending_external_text = !text_ext.pending_text.is_empty();
     for pt in text_ext.pending_text {
         if (pt.is_html && !html_body.is_empty()) || (!pt.is_html && !text_body.is_empty()) {
             continue;
@@ -11278,20 +11409,23 @@ fn process_gmail_full_detail(
                     }
                 }
                 Ok((_, None)) => {}
-                Err(se)
-                    if matches!(
-                        se.code,
-                        "rate-limit" | "rate_limited" | "needs_auth" | "scope_missing"
-                    ) =>
-                {
-                    return Err(se);
-                }
                 Err(se) if se.code == "source-limit" => {
                     oversize_text_body = true;
                 }
-                Err(_) => {}
+                Err(se) => {
+                    return Err(se);
+                }
             }
         }
+    }
+    if had_pending_external_text
+        && !oversize_text_body
+        && text_body.is_empty()
+        && html_body.is_empty()
+    {
+        return Err(SyncError::sync(
+            "Gmail external text body returned no data.",
+        ));
     }
     if !html_body.is_empty() && !inline_cid.pending_gmail.is_empty() {
         let pending = std::mem::take(&mut inline_cid.pending_gmail);
@@ -11512,8 +11646,14 @@ fn fetch_and_process_gmail_body(
 
 enum ImapSelectiveOutcome {
     UseLegacyFull,
-    Completed(FetchedBodyResult),
-    SourceLimited(Option<SourceLimitedPartial>),
+    Completed {
+        fetched: FetchedBodyResult,
+        stream_broken: bool,
+    },
+    SourceLimited {
+        partial: Option<SourceLimitedPartial>,
+        stream_broken: bool,
+    },
     FallbackLegacyOrFail { reason: String },
     ConnectionError(String),
 }
@@ -11538,8 +11678,8 @@ async fn execute_imap_selective_body_fetch(
             let has_attachments = !attachments.is_empty();
             let attachments_json = has_attachments
                 .then(|| serde_json::to_string(&attachments).unwrap_or_else(|_| "[]".to_owned()));
-            return ImapSelectiveOutcome::SourceLimited(has_attachments.then_some(
-                SourceLimitedPartial {
+            return ImapSelectiveOutcome::SourceLimited {
+                partial: has_attachments.then_some(SourceLimitedPartial {
                     text_body: None,
                     html_body: None,
                     has_attachments,
@@ -11548,8 +11688,9 @@ async fn execute_imap_selective_body_fetch(
                     in_reply_to: None,
                     recipient_headers_json: None,
                     list_unsubscribe_json: None,
-                },
-            ));
+                }),
+                stream_broken: false,
+            };
         }
         SelectivePlanDecision::Selective(plan) => plan,
     };
@@ -11606,8 +11747,8 @@ async fn execute_imap_selective_body_fetch(
                 let attachments_json = has_attachments.then(|| {
                     serde_json::to_string(&plan.attachments).unwrap_or_else(|_| "[]".to_owned())
                 });
-                return ImapSelectiveOutcome::SourceLimited(has_attachments.then_some(
-                    SourceLimitedPartial {
+                return ImapSelectiveOutcome::SourceLimited {
+                    partial: has_attachments.then_some(SourceLimitedPartial {
                         text_body: None,
                         html_body: None,
                         has_attachments,
@@ -11616,8 +11757,9 @@ async fn execute_imap_selective_body_fetch(
                         in_reply_to: None,
                         recipient_headers_json: None,
                         list_unsubscribe_json: None,
-                    },
-                ));
+                    }),
+                    stream_broken: true,
+                };
             }
             return ImapSelectiveOutcome::ConnectionError(m);
         }
@@ -11680,8 +11822,18 @@ async fn execute_imap_selective_body_fetch(
                     .then(|| root_charset.clone())
             })
             .unwrap_or_else(|| part.charset.clone());
-        let Some(decoded_raw) = decode_mime_part_raw_bytes_bounded(raw_bytes, cte, cap) else {
-            return Some(Err(()));
+        if raw_bytes.is_empty() || raw_bytes.iter().all(|b| b.is_ascii_whitespace()) {
+            return Some(Ok(String::new()));
+        }
+        let decoded_raw = match decode_mime_part_raw_bytes_classified(raw_bytes, cte, cap) {
+            BoundedMimeDecodeResult::Decoded(bytes) => bytes,
+            BoundedMimeDecodeResult::Oversize => return Some(Err(())),
+            BoundedMimeDecodeResult::InvalidBase64 => {
+                if raw_bytes.len() > cap {
+                    return Some(Err(()));
+                }
+                raw_bytes.to_vec()
+            }
         };
         let text = decode_charset_bytes(&decoded_raw, &charset_owned);
         if text.len() > cap {
@@ -11739,6 +11891,7 @@ async fn execute_imap_selective_body_fetch(
     // Step 2b: batch-fetch only referenced inline raster CID images (<= 1 MiB each, <= 2 MiB total, <= 64).
     let mut attachments = plan.attachments;
     let mut cid_attachments_filtered = false;
+    let mut cid_stream_broken = false;
     if !html_body.is_empty() && !plan.cid_candidates.is_empty() {
         let mut selected_cids: Vec<&BsSelectiveCidCandidate> = Vec::new();
         let mut selected_cid_bytes = 0usize;
@@ -11785,14 +11938,15 @@ async fn execute_imap_selective_body_fetch(
             let cid_tag = format!("A{:03}", *tag_num);
             *tag_num += 1;
             let cid_cmd = format!("{cid_tag} UID FETCH {uid} ({})\r\n", cid_tokens.join(" "));
-            if wr.write_all(cid_cmd.as_bytes()).await.is_ok() && wr.flush().await.is_ok() {
-                if let Ok((true, cid_items)) = read_imap_fetch_items_bounded(
-                    reader,
-                    &cid_tag,
-                    MAX_SELECTIVE_CID_WIRE_BYTES,
-                )
+            if wr.write_all(cid_cmd.as_bytes()).await.is_err() || wr.flush().await.is_err() {
+                return ImapSelectiveOutcome::ConnectionError(
+                    "IMAP selective inline image UID FETCH failed.".to_owned(),
+                );
+            }
+            match read_imap_fetch_items_bounded(reader, &cid_tag, MAX_SELECTIVE_CID_WIRE_BYTES)
                 .await
-                {
+            {
+                Ok((true, cid_items)) => {
                     if let Some(cid_item) = cid_items.into_iter().find(|i| i.uid == uid) {
                         let mut collector = InlineCidCollector::default();
                         for cand in &selected_cids {
@@ -11845,6 +11999,13 @@ async fn execute_imap_selective_body_fetch(
                         }
                     }
                 }
+                Ok((false, _)) => {}
+                Err(m) if m.contains("exceeded size limit") => {
+                    cid_stream_broken = true;
+                }
+                Err(m) => {
+                    return ImapSelectiveOutcome::ConnectionError(m);
+                }
             }
         }
     }
@@ -11856,30 +12017,36 @@ async fn execute_imap_selective_body_fetch(
     let attachments_json = serde_json::to_string(&attachments).unwrap_or_else(|_| "[]".to_owned());
 
     if any_oversize {
-        return ImapSelectiveOutcome::SourceLimited(Some(SourceLimitedPartial {
-            text_body: (!text_body.is_empty()).then_some(text_body),
-            html_body: (!html_body.is_empty()).then_some(html_body),
-            has_attachments,
-            attachments_json: has_attachments.then_some(attachments_json),
-            cc_json: Some(cc_json),
-            in_reply_to,
-            recipient_headers_json: Some(recipient_headers_json),
-            list_unsubscribe_json,
-        }));
+        return ImapSelectiveOutcome::SourceLimited {
+            partial: Some(SourceLimitedPartial {
+                text_body: (!text_body.is_empty()).then_some(text_body),
+                html_body: (!html_body.is_empty()).then_some(html_body),
+                has_attachments,
+                attachments_json: has_attachments.then_some(attachments_json),
+                cc_json: Some(cc_json),
+                in_reply_to,
+                recipient_headers_json: Some(recipient_headers_json),
+                list_unsubscribe_json,
+            }),
+            stream_broken: cid_stream_broken,
+        };
     }
 
-    ImapSelectiveOutcome::Completed(FetchedBodyResult {
-        text_body,
-        html_body: (!html_body.is_empty()).then_some(html_body),
-        has_attachments,
-        attachments_json,
-        cid_attachments_filtered,
-        cc_json,
-        in_reply_to,
-        recipient_headers_json,
-        list_unsubscribe_json,
-        decoded_attachments: Vec::new(),
-    })
+    ImapSelectiveOutcome::Completed {
+        fetched: FetchedBodyResult {
+            text_body,
+            html_body: (!html_body.is_empty()).then_some(html_body),
+            has_attachments,
+            attachments_json,
+            cid_attachments_filtered,
+            cc_json,
+            in_reply_to,
+            recipient_headers_json,
+            list_unsubscribe_json,
+            decoded_attachments: Vec::new(),
+        },
+        stream_broken: cid_stream_broken,
+    }
 }
 
 fn sleep_with_yield(spacing_ms: u64, should_yield: &mut impl FnMut() -> bool) -> bool {
@@ -12225,12 +12392,22 @@ pub fn fetch_full_email_body(
                         .await
                         {
                             ImapSelectiveOutcome::UseLegacyFull => {}
-                            ImapSelectiveOutcome::Completed(fetched) => {
-                                send_imap_logout_best_effort(&mut wr, &mut tag_num).await;
+                            ImapSelectiveOutcome::Completed {
+                                fetched,
+                                stream_broken,
+                            } => {
+                                if !stream_broken {
+                                    send_imap_logout_best_effort(&mut wr, &mut tag_num).await;
+                                }
                                 return Ok(FullBodyImapOk::Selective(fetched));
                             }
-                            ImapSelectiveOutcome::SourceLimited(partial) => {
-                                send_imap_logout_best_effort(&mut wr, &mut tag_num).await;
+                            ImapSelectiveOutcome::SourceLimited {
+                                partial,
+                                stream_broken,
+                            } => {
+                                if !stream_broken {
+                                    send_imap_logout_best_effort(&mut wr, &mut tag_num).await;
+                                }
                                 return Err(FullBodyImapErr::SourceLimited(partial));
                             }
                             ImapSelectiveOutcome::FallbackLegacyOrFail { reason } => {
@@ -13127,7 +13304,10 @@ where
                 ));
                 match selective_res {
                     ImapSelectiveOutcome::UseLegacyFull => {}
-                    ImapSelectiveOutcome::Completed(fetched) => {
+                    ImapSelectiveOutcome::Completed {
+                        fetched,
+                        stream_broken,
+                    } => {
                         did_body_fetch = true;
                         writes.push((outcomes.len(), BackgroundBodyWrite::Completed(fetched)));
                         outcomes.push(BodyBatchItemOutcome {
@@ -13138,9 +13318,16 @@ where
                             gmail_id: target.gmail_id.clone(),
                             status: BodyBatchStatus::Completed,
                         });
+                        if stream_broken {
+                            connection_broken = true;
+                            break;
+                        }
                         continue;
                     }
-                    ImapSelectiveOutcome::SourceLimited(partial) => {
+                    ImapSelectiveOutcome::SourceLimited {
+                        partial,
+                        stream_broken,
+                    } => {
                         writes.push((outcomes.len(), BackgroundBodyWrite::SourceLimited(partial)));
                         outcomes.push(BodyBatchItemOutcome {
                             email_id: target.email_id.clone(),
@@ -13150,6 +13337,10 @@ where
                             gmail_id: target.gmail_id.clone(),
                             status: BodyBatchStatus::SourceLimited,
                         });
+                        if stream_broken {
+                            connection_broken = true;
+                            break;
+                        }
                         continue;
                     }
                     ImapSelectiveOutcome::FallbackLegacyOrFail { reason } => {
@@ -37236,6 +37427,8 @@ mod tests {
         let gmail_port = gmail_listener.local_addr().unwrap().port();
         gmail_listener.set_nonblocking(true).unwrap();
         let stop_gmail = stop.clone();
+        let probe_fields_seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let probe_fields_srv = probe_fields_seen.clone();
         let gmail_srv = std::thread::spawn(move || {
             while !stop_gmail.load(Ordering::SeqCst) {
                 let Ok((mut s, _)) = gmail_listener.accept() else {
@@ -37255,81 +37448,185 @@ mod tests {
                     }
                 }
                 let target = req_line.split_whitespace().nth(1).unwrap_or("");
-                let body = if target.contains("/messages/gm-ext-1/attachments/att-html-body") {
-                    json!({ "size": ext_html_len, "data": ext_html_b64url }).to_string()
+                let (status_line, body) = if target
+                    .contains("/messages/gm-ext-1/attachments/att-html-body")
+                {
+                    (
+                        "HTTP/1.1 200 OK",
+                        json!({ "size": ext_html_len, "data": ext_html_b64url }).to_string(),
+                    )
                 } else if target.contains("/messages/gm-ovf-2/attachments/att-ovf-html") {
-                    json!({ "size": ovf_html.len(), "data": ovf_html_b64url }).to_string()
+                    (
+                        "HTTP/1.1 200 OK",
+                        json!({ "size": ovf_html.len(), "data": ovf_html_b64url }).to_string(),
+                    )
+                } else if target.contains("/messages/gm-ext-over-3/attachments/att-over-html") {
+                    // > 4.2 MiB wire payload triggers read_bounded_text source-limit
+                    (
+                        "HTTP/1.1 200 OK",
+                        json!({ "size": huge_blob.len(), "data": huge_blob }).to_string(),
+                    )
+                } else if target.contains("/messages/gm-ext-500-4/attachments/att-500-html") {
+                    (
+                        "HTTP/1.1 500 Internal Server Error",
+                        json!({ "error": { "code": 500, "message": "backend error" } }).to_string(),
+                    )
+                } else if target.contains("/messages/gm-ext-nodata-5/attachments/att-nodata-html")
+                {
+                    (
+                        "HTTP/1.1 404 Not Found",
+                        json!({ "error": { "code": 404, "message": "not found" } }).to_string(),
+                    )
                 } else if target.contains("/messages/gm-ext-1") {
-                    json!({
-                        "id": "gm-ext-1",
-                        "threadId": "t-ext",
-                        "labelIds": ["INBOX"],
-                        "snippet": "External",
-                        "payload": {
-                            "mimeType": "multipart/mixed",
-                            "headers": [
-                                { "name": "Subject", "value": "External HTML" },
-                                { "name": "From", "value": "sender@ex.test" }
-                            ],
-                            "parts": [
-                                {
-                                    "partId": "0",
-                                    "mimeType": "text/html",
-                                    "filename": "",
-                                    "headers": [{ "name": "Content-Type", "value": "text/html; charset=UTF-8" }],
-                                    "body": { "attachmentId": "att-html-body", "size": ext_html_len }
-                                },
-                                {
-                                    "partId": "1",
-                                    "mimeType": "application/pdf",
-                                    "filename": "big.pdf",
-                                    "headers": [{ "name": "Content-Disposition", "value": "attachment; filename=\"big.pdf\"" }],
-                                    "body": { "attachmentId": "att-big-pdf", "size": 6_291_456 }
-                                }
-                            ]
-                        }
-                    })
-                    .to_string()
+                    (
+                        "HTTP/1.1 200 OK",
+                        json!({
+                            "id": "gm-ext-1",
+                            "threadId": "t-ext",
+                            "labelIds": ["INBOX"],
+                            "snippet": "External",
+                            "payload": {
+                                "mimeType": "multipart/mixed",
+                                "headers": [
+                                    { "name": "Subject", "value": "External HTML" },
+                                    { "name": "From", "value": "sender@ex.test" }
+                                ],
+                                "parts": [
+                                    {
+                                        "partId": "0",
+                                        "mimeType": "text/html",
+                                        "filename": "",
+                                        "headers": [{ "name": "Content-Type", "value": "text/html; charset=UTF-8" }],
+                                        "body": { "attachmentId": "att-html-body", "size": ext_html_len }
+                                    },
+                                    {
+                                        "partId": "1",
+                                        "mimeType": "application/pdf",
+                                        "filename": "big.pdf",
+                                        "headers": [{ "name": "Content-Disposition", "value": "attachment; filename=\"big.pdf\"" }],
+                                        "body": { "attachmentId": "att-big-pdf", "size": 6_291_456 }
+                                    }
+                                ]
+                            }
+                        })
+                        .to_string(),
+                    )
+                } else if target.contains("/messages/gm-ext-over-3") {
+                    (
+                        "HTTP/1.1 200 OK",
+                        json!({
+                            "id": "gm-ext-over-3",
+                            "threadId": "t-over",
+                            "labelIds": ["INBOX"],
+                            "snippet": "External Oversize",
+                            "payload": {
+                                "mimeType": "text/html",
+                                "filename": "",
+                                "headers": [
+                                    { "name": "Subject", "value": "External Oversize" },
+                                    { "name": "From", "value": "sender@ex.test" }
+                                ],
+                                "body": { "attachmentId": "att-over-html", "size": 1024 }
+                            }
+                        })
+                        .to_string(),
+                    )
+                } else if target.contains("/messages/gm-ext-500-4") {
+                    (
+                        "HTTP/1.1 200 OK",
+                        json!({
+                            "id": "gm-ext-500-4",
+                            "threadId": "t-500",
+                            "labelIds": ["INBOX"],
+                            "snippet": "External 500",
+                            "payload": {
+                                "mimeType": "text/html",
+                                "filename": "",
+                                "headers": [
+                                    { "name": "Subject", "value": "External 500" },
+                                    { "name": "From", "value": "sender@ex.test" }
+                                ],
+                                "body": { "attachmentId": "att-500-html", "size": 1024 }
+                            }
+                        })
+                        .to_string(),
+                    )
+                } else if target.contains("/messages/gm-ext-nodata-5") {
+                    (
+                        "HTTP/1.1 200 OK",
+                        json!({
+                            "id": "gm-ext-nodata-5",
+                            "threadId": "t-nodata",
+                            "labelIds": ["INBOX"],
+                            "snippet": "External NoData",
+                            "payload": {
+                                "mimeType": "text/html",
+                                "filename": "",
+                                "headers": [
+                                    { "name": "Subject", "value": "External NoData" },
+                                    { "name": "From", "value": "sender@ex.test" }
+                                ],
+                                "body": { "attachmentId": "att-nodata-html", "size": 1024 }
+                            }
+                        })
+                        .to_string(),
+                    )
                 } else if target.contains("/messages/gm-ovf-2") && target.contains("fields=") {
-                    json!({
-                        "id": "gm-ovf-2",
-                        "threadId": "t-ovf",
-                        "labelIds": ["INBOX"],
-                        "snippet": "Overflow",
-                        "payload": {
-                            "mimeType": "multipart/mixed",
-                            "headers": [
-                                { "name": "Subject", "value": "Overflow Fallback" },
-                                { "name": "From", "value": "sender@ex.test" }
-                            ],
-                            "parts": [
-                                {
-                                    "partId": "0",
-                                    "mimeType": "text/html",
-                                    "filename": "",
-                                    "headers": [{ "name": "Content-Type", "value": "text/html; charset=UTF-8" }],
-                                    "body": { "attachmentId": "att-ovf-html", "size": ovf_html.len() }
-                                },
-                                {
-                                    "partId": "1",
-                                    "mimeType": "application/pdf",
-                                    "filename": "doc.pdf",
-                                    "headers": [{ "name": "Content-Disposition", "value": "attachment; filename=\"doc.pdf\"" }],
-                                    "body": { "attachmentId": "att-doc-pdf", "size": 6_291_456 }
-                                }
-                            ]
+                    if let Ok(parsed_url) = Url::parse(&format!("http://127.0.0.1{target}")) {
+                        if let Some((_, fields_val)) =
+                            parsed_url.query_pairs().find(|(k, _)| k == "fields")
+                        {
+                            probe_fields_srv
+                                .lock()
+                                .unwrap()
+                                .push(fields_val.into_owned());
                         }
-                    })
-                    .to_string()
+                    }
+                    (
+                        "HTTP/1.1 200 OK",
+                        json!({
+                            "id": "gm-ovf-2",
+                            "threadId": "t-ovf",
+                            "labelIds": ["INBOX"],
+                            "snippet": "Overflow",
+                            "payload": {
+                                "mimeType": "multipart/mixed",
+                                "headers": [
+                                    { "name": "Subject", "value": "Overflow Fallback" },
+                                    { "name": "From", "value": "sender@ex.test" }
+                                ],
+                                "parts": [
+                                    {
+                                        "partId": "0",
+                                        "mimeType": "text/html",
+                                        "filename": "",
+                                        "headers": [{ "name": "Content-Type", "value": "text/html; charset=UTF-8" }],
+                                        "body": { "attachmentId": "att-ovf-html", "size": ovf_html.len() }
+                                    },
+                                    {
+                                        "partId": "1",
+                                        "mimeType": "application/pdf",
+                                        "filename": "doc.pdf",
+                                        "headers": [{ "name": "Content-Disposition", "value": "attachment; filename=\"doc.pdf\"" }],
+                                        "body": { "attachmentId": "att-doc-pdf", "size": 6_291_456 }
+                                    }
+                                ]
+                            }
+                        })
+                        .to_string(),
+                    )
                 } else if target.contains("/messages/gm-ovf-2") {
                     // > 4.56 MiB wire JSON triggers local read_bounded_text overflow
-                    json!({ "id": "gm-ovf-2", "blob": huge_blob }).to_string()
+                    (
+                        "HTTP/1.1 200 OK",
+                        json!({ "id": "gm-ovf-2", "blob": huge_blob }).to_string(),
+                    )
                 } else {
-                    json!({}).to_string()
+                    ("HTTP/1.1 200 OK", json!({}).to_string())
                 };
                 let _ = s.write_all(
                     format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     )
                     .as_bytes(),
@@ -37396,7 +37693,13 @@ mod tests {
                 true,
             )
             .unwrap();
-            for gid in ["gm-ext-1", "gm-ovf-2"] {
+            for gid in [
+                "gm-ext-1",
+                "gm-ovf-2",
+                "gm-ext-over-3",
+                "gm-ext-500-4",
+                "gm-ext-nodata-5",
+            ] {
                 db.execute(
                     "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, gmail_id, thread_id, subject, snippet, from_addr, date_iso, list_sort_ts, unread, starred, body_complete, has_attachments, attachments_json)
                      VALUES (?1, 'gm-m4', 'INBOX', 0, 0, ?2, ?2, 'Gmail', '', 'sender@ex.test', '2026-12-23T00:00:00.000Z', 1765600000500, 1, 0, 0, 0, '[]')",
@@ -37467,6 +37770,52 @@ mod tests {
         )
         .unwrap();
 
+        // P1-1: verify structure probe fields does not end with bare ",parts)"
+        {
+            let seen = probe_fields_seen.lock().unwrap();
+            assert_eq!(seen.len(), 1, "expected exactly 1 Gmail structure probe");
+            assert!(
+                !seen[0].contains(",parts)"),
+                "Gmail structure probe fields must not contain bare ',parts)': {}",
+                seen[0]
+            );
+            assert!(
+                seen[0].contains("parts(partId,mimeType,filename,headers,body(size,attachmentId)"),
+                "Gmail structure probe fields must use data-free nested parts projection: {}",
+                seen[0]
+            );
+        }
+
+        // P1-2: Gmail externalized text/html wire oversize -> source-limit (body_complete=0, body_retry_blocked=1)
+        let e_gm_over = fetch_full_email_body(
+            &mut host,
+            "gm-m4",
+            "gm-m4:gm-ext-over-3",
+            MAX_ON_DEMAND_BODY_BYTES,
+        )
+        .unwrap_err();
+        assert_eq!(e_gm_over["value"]["error"]["code"], "source-limit");
+
+        // P1-2: Gmail externalized text/html HTTP 500 -> provider_unavailable (must NOT mark body_complete=1)
+        let e_gm_500 = fetch_full_email_body(
+            &mut host,
+            "gm-m4",
+            "gm-m4:gm-ext-500-4",
+            MAX_ON_DEMAND_BODY_BYTES,
+        )
+        .unwrap_err();
+        assert_eq!(e_gm_500["value"]["error"]["code"], "provider_unavailable");
+
+        // P1-2: Gmail externalized text/html 404/no-data with no inline body -> error (must NOT mark body_complete=1)
+        let e_gm_nodata = fetch_full_email_body(
+            &mut host,
+            "gm-m4",
+            "gm-m4:gm-ext-nodata-5",
+            MAX_ON_DEMAND_BODY_BYTES,
+        )
+        .unwrap_err();
+        assert_eq!(e_gm_nodata["value"]["error"]["code"], "sync");
+
         let db = open_mail_db(Some(&dir)).unwrap();
         let (c401, b401): (i64, i64) = db
             .query_row(
@@ -37515,11 +37864,373 @@ mod tests {
         let aovf_v: Vec<Value> = serde_json::from_str(&aovf).unwrap();
         assert_eq!(aovf_v.len(), 1);
         assert_eq!(aovf_v[0]["filename"], "doc.pdf");
+
+        let (c_over, b_over): (i64, i64) = db
+            .query_row(
+                "SELECT body_complete, body_retry_blocked FROM messages WHERE id = 'gm-m4:gm-ext-over-3'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((c_over, b_over), (0, 1));
+
+        for gid in ["gm-ext-500-4", "gm-ext-nodata-5"] {
+            let (c, b): (i64, i64) = db
+                .query_row(
+                    "SELECT body_complete, body_retry_blocked FROM messages WHERE id = ?1",
+                    params![format!("gm-m4:{gid}")],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(
+                (c, b),
+                (0, 0),
+                "{gid} must stay body_complete=0 and retryable on external text fetch error"
+            );
+        }
         drop(db);
 
         stop.store(true, Ordering::SeqCst);
         let _ = imap_srv.join();
         let _ = gmail_srv.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn body3m1_m5_imap_batch_stream_desync_and_inline_quoted_nil_base64_regressions() {
+        use std::io::{BufRead, BufReader as StdBufReader, Write};
+
+        // 1. Unit check: read_imap_fetch_items_bounded parses inline quoted-string & NIL BODY[sec]
+        //    and preserves BODY[] fetched_full semantics.
+        let rt = tokio_rt().unwrap();
+        let raw_fetch = concat!(
+            "* 1 FETCH (UID 10 BODY[HEADER] \"From: a@ex.test\" BODY[1] \"See \\\"attached\\\" \\\\ ok.\" BODY[1.1] \"\" BODY[1.2] NIL BODY[] NIL)\r\n",
+            "* 2 FETCH (UID 11 BODY[] \"From: b@ex.test\")\r\n",
+            "A001 OK FETCH completed\r\n"
+        );
+        let mut cursor = tokio::io::BufReader::new(raw_fetch.as_bytes());
+        let (ok_flag, parsed_items) = rt
+            .block_on(read_imap_fetch_items_bounded(
+                &mut cursor,
+                "A001",
+                MAX_IMAP_RESPONSE_BYTES,
+            ))
+            .unwrap();
+        assert!(ok_flag);
+        assert_eq!(parsed_items.len(), 2);
+        assert_eq!(parsed_items[0].uid, 10);
+        assert_eq!(parsed_items[0].header_bytes, b"From: a@ex.test");
+        assert_eq!(
+            parsed_items[0].sections.get("1").map(Vec::as_slice),
+            Some(b"See \"attached\" \\ ok.".as_slice())
+        );
+        assert_eq!(
+            parsed_items[0].sections.get("1.1").map(Vec::as_slice),
+            Some(b"".as_slice())
+        );
+        assert_eq!(
+            parsed_items[0].sections.get("1.2").map(Vec::as_slice),
+            Some(b"".as_slice())
+        );
+        assert!(
+            !parsed_items[0].fetched_full,
+            "BODY[] NIL must not set fetched_full"
+        );
+        assert_eq!(parsed_items[1].uid, 11);
+        assert!(parsed_items[1].fetched_full);
+        assert_eq!(parsed_items[1].full_bytes, b"From: b@ex.test");
+
+        // 2. End-to-end IMAP regressions:
+        //    - UID 501: empty base64 + unpadded base64 ("SGVsbG8" -> "Hello") + inline quoted/NIL sections -> Completed (not source-limit)
+        //    - UID 502 & 503 (batch): UID 502 Step 2a hits wire size limit -> SourceLimited + connection_broken (UID 503 NOT fetched on desynced stream)
+        //    - UID 504 & 505 (batch): UID 504 Step 2b CID drops connection -> TransientError (NOT Completed) + break
+        //    - UID 506 & 507 (batch): UID 506 Step 2b CID hits wire size limit -> Completed + connection_broken (UID 507 NOT fetched on desynced stream)
+        let dir = std::env::temp_dir().join(format!("morrow-body3m1-m5-{}", random_hex(6)));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let bs_501 = concat!(
+            "(",
+            "(\"TEXT\" \"PLAIN\" (\"CHARSET\" \"UTF-8\") NIL NIL \"BASE64\" 12 1 NIL NIL NIL NIL)",
+            "(\"TEXT\" \"PLAIN\" (\"CHARSET\" \"UTF-8\") NIL NIL \"BASE64\" 8 1 NIL NIL NIL NIL)",
+            "(\"TEXT\" \"HTML\" (\"CHARSET\" \"UTF-8\") NIL NIL \"7BIT\" 20 1 NIL NIL NIL NIL)",
+            "(\"APPLICATION\" \"PDF\" (\"NAME\" \"big.pdf\") NIL NIL \"BASE64\" 6000000 NIL (\"ATTACHMENT\" (\"FILENAME\" \"big.pdf\")) NIL NIL)",
+            " \"MIXED\" (\"BOUNDARY\" \"m5\") NIL NIL NIL)"
+        );
+        let bs_step2a_over = concat!(
+            "(",
+            "(\"TEXT\" \"PLAIN\" (\"CHARSET\" \"UTF-8\") NIL NIL \"8BIT\" 1024 10 NIL NIL NIL NIL)",
+            "(\"APPLICATION\" \"PDF\" (\"NAME\" \"big.pdf\") NIL NIL \"BASE64\" 6000000 NIL (\"ATTACHMENT\" (\"FILENAME\" \"big.pdf\")) NIL NIL)",
+            " \"MIXED\" (\"BOUNDARY\" \"m5\") NIL NIL NIL)"
+        );
+        let bs_cid = concat!(
+            "((",
+            "(\"TEXT\" \"HTML\" (\"CHARSET\" \"UTF-8\") NIL NIL \"8BIT\" 64 1 NIL NIL NIL NIL)",
+            "(\"IMAGE\" \"PNG\" (\"NAME\" \"a.png\") \"<img1>\" NIL \"BASE64\" 4096 NIL (\"INLINE\" (\"FILENAME\" \"a.png\")) NIL NIL)",
+            " \"RELATED\" (\"BOUNDARY\" \"rel\") NIL NIL NIL)",
+            "(\"APPLICATION\" \"PDF\" (\"NAME\" \"big.pdf\") NIL NIL \"BASE64\" 6000000 NIL (\"ATTACHMENT\" (\"FILENAME\" \"big.pdf\")) NIL NIL)",
+            " \"MIXED\" (\"BOUNDARY\" \"m5\") NIL NIL NIL)"
+        );
+
+        let hdr_bytes = b"From: Test <t@ex.test>\r\nSubject: M5\r\n\r\n";
+        let html_cid = b"<p>Hi <img src=\"cid:img1\"></p>";
+        let uid503_fetched = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let uid503_srv = uid503_fetched.clone();
+        let uid507_fetched = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let uid507_srv = uid507_fetched.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = stop.clone();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let imap_port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+
+        let srv = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let _ = s.write_all(b"* OK [CAPABILITY IMAP4rev1] ready\r\n");
+                let _ = s.flush();
+                let mut rdr = StdBufReader::new(s.try_clone().unwrap());
+                loop {
+                    let mut line = String::new();
+                    if rdr.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let tr = line.trim_end_matches(['\r', '\n']);
+                    let mut parts = tr.splitn(2, ' ');
+                    let tag = parts.next().unwrap_or("A001");
+                    let rest = parts.next().unwrap_or("");
+                    let upper = rest.to_ascii_uppercase();
+                    if upper.starts_with("LOGIN") {
+                        let _ = s.write_all(format!("{tag} OK LOGIN\r\n").as_bytes());
+                    } else if upper.starts_with("SELECT") {
+                        let _ = s.write_all(
+                            format!(
+                                "* 7 EXISTS\r\n* OK [UIDVALIDITY 85] ok\r\n{tag} OK SELECT\r\n"
+                            )
+                            .as_bytes(),
+                        );
+                    } else if upper.starts_with("UID FETCH") {
+                        let uid_tok = rest.split_whitespace().nth(2).unwrap_or("");
+                        if upper.contains("RFC822.SIZE)") {
+                            for u in uid_tok.split(',') {
+                                let uid: i64 = u.parse().unwrap_or(0);
+                                let bs = match uid {
+                                    501 => bs_501,
+                                    504..=507 => bs_cid,
+                                    _ => bs_step2a_over,
+                                };
+                                let _ = s.write_all(
+                                    format!(
+                                        "* 1 FETCH (UID {uid} FLAGS (\\Seen) BODYSTRUCTURE {bs} RFC822.SIZE 6100000)\r\n"
+                                    )
+                                    .as_bytes(),
+                                );
+                            }
+                            let _ = s.write_all(format!("{tag} OK FETCH\r\n").as_bytes());
+                        } else if upper.contains("BODY.PEEK[HEADER]") {
+                            let uid: i64 = uid_tok.parse().unwrap_or(0);
+                            if uid == 503 {
+                                uid503_srv.fetch_add(1, Ordering::SeqCst);
+                            } else if uid == 507 {
+                                uid507_srv.fetch_add(1, Ordering::SeqCst);
+                            }
+                            if uid == 501 {
+                                // Empty quoted base64 + unpadded base64 ("SGVsbG8" -> "Hello") + NIL HTML
+                                let _ = s.write_all(
+                                    format!(
+                                        "* 1 FETCH (UID 501 BODY[HEADER] {{{}}}\r\n",
+                                        hdr_bytes.len()
+                                    )
+                                    .as_bytes(),
+                                );
+                                let _ = s.write_all(hdr_bytes);
+                                let _ = s.write_all(
+                                    b" BODY[1] \"\" BODY[2] \"SGVsbG8\" BODY[3] NIL)\r\n",
+                                );
+                                let _ = s.write_all(format!("{tag} OK FETCH\r\n").as_bytes());
+                            } else if uid == 502 {
+                                // Advertise > MAX_SELECTIVE_TEXT_WIRE_BYTES literal to trigger Step 2a size limit mid-stream
+                                let _ = s.write_all(
+                                    b"* 1 FETCH (UID 502 BODY[1] {5500000}\r\nGARBAGE_UNREAD",
+                                );
+                                let _ = s.flush();
+                                break;
+                            } else if uid == 504 || uid == 506 {
+                                let _ = s.write_all(
+                                    format!(
+                                        "* 1 FETCH (UID {uid} BODY[HEADER] {{{}}}\r\n",
+                                        hdr_bytes.len()
+                                    )
+                                    .as_bytes(),
+                                );
+                                let _ = s.write_all(hdr_bytes);
+                                let _ = s.write_all(
+                                    format!(" BODY[1.1] {{{}}}\r\n", html_cid.len()).as_bytes(),
+                                );
+                                let _ = s.write_all(html_cid);
+                                let _ = s.write_all(format!(")\r\n{tag} OK FETCH\r\n").as_bytes());
+                            } else {
+                                let _ = s.write_all(format!("{tag} OK FETCH\r\n").as_bytes());
+                            }
+                        } else if upper.contains("BODY.PEEK[1.2]") {
+                            let uid: i64 = uid_tok.parse().unwrap_or(0);
+                            if uid == 504 {
+                                // Drop TCP connection immediately during Step 2b CID fetch
+                                break;
+                            } else if uid == 506 {
+                                // Advertise > MAX_SELECTIVE_CID_WIRE_BYTES literal during Step 2b CID fetch
+                                let _ = s.write_all(
+                                    b"* 1 FETCH (UID 506 BODY[1.2] {4000000}\r\nGARBAGE_CID",
+                                );
+                                let _ = s.flush();
+                                break;
+                            }
+                        }
+                    } else if upper == "LOGOUT" {
+                        let _ = s.write_all(format!("* BYE\r\n{tag} OK LOGOUT\r\n").as_bytes());
+                        let _ = s.flush();
+                        break;
+                    }
+                    let _ = s.flush();
+                }
+            }
+        });
+
+        {
+            let mut db = init_test_mail_db(&dir);
+            ensure_folder_sync_columns(&db);
+            upsert_account_and_folders(
+                &mut db,
+                false,
+                &UpsertAccountInput {
+                    id: "im-m5",
+                    email: "m5@ex.test",
+                    username: "m5@ex.test",
+                    profile: "custom",
+                    imap_host: "127.0.0.1",
+                    imap_port: 143,
+                    imap_tls: false,
+                    smtp_host: "",
+                    smtp_port: 0,
+                    smtp_tls: false,
+                    delimiter: "/",
+                    auth_kind: "password",
+                    mail_transport: "imap",
+                    display_name: Some("M5"),
+                    created_at: 1_765_600_000_000,
+                },
+                None,
+                false,
+            )
+            .unwrap();
+            for uid in 501i64..=507i64 {
+                db.execute(
+                    "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, date_iso, list_sort_ts, unread, starred, body_complete, has_attachments, attachments_json)
+                     VALUES (?1, 'im-m5', 'INBOX', ?2, 85, ?3, 'M5', '', 't@ex.test', '2026-12-23T00:00:00.000Z', ?4, 1, 0, 0, 0, '[]')",
+                    params![format!("im-m5:imap:85:{uid}"), uid, format!("t-{uid}"), 1_765_600_000_000 + uid],
+                )
+                .unwrap();
+            }
+        }
+
+        let mut host = LocalTestHost {
+            dir: dir.clone(),
+            secrets: HashMap::from([("im-m5".to_owned(), "pw".to_owned())]),
+            events: Vec::new(),
+        };
+        let cfg = json!({ "imapPort": imap_port }).to_string();
+        let _env = EnvVarGuard::set("MORROW_MAIL_TEST_LOOPBACK_JSON", Some(&cfg));
+        set_online(true);
+
+        // P1-4: UID 501 (empty base64 + unpadded base64 + NIL HTML) completes with "Hello"
+        fetch_full_email_body(
+            &mut host,
+            "im-m5",
+            "im-m5:imap:85:501",
+            MAX_ON_DEMAND_BODY_BYTES,
+        )
+        .unwrap();
+        {
+            let db = open_mail_db(Some(&dir)).unwrap();
+            let (c501, b501, t501): (i64, i64, String) = db
+                .query_row(
+                    "SELECT body_complete, body_retry_blocked, text_body FROM messages WHERE id = 'im-m5:imap:85:501'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!((c501, b501), (1, 0));
+            assert_eq!(t501, "Hello");
+        }
+
+        // P1-3a: Step 2a wire size limit -> UID 502 SourceLimited + batch breaks (UID 503 NOT fetched on desynced stream)
+        let batch_a = fetch_full_email_bodies_batch(
+            &mut host,
+            "im-m5",
+            &[
+                "im-m5:imap:85:502".to_owned(),
+                "im-m5:imap:85:503".to_owned(),
+            ],
+            BodyFetchOptions::default(),
+            || false,
+        )
+        .unwrap();
+        assert_eq!(batch_a.len(), 1, "batch must break after Step 2a stream desync");
+        assert!(matches!(batch_a[0].status, BodyBatchStatus::SourceLimited));
+        assert_eq!(uid503_fetched.load(Ordering::SeqCst), 0);
+
+        // P1-3b: Step 2b CID connection drop -> UID 504 TransientError (NOT Completed) + batch breaks
+        let batch_b = fetch_full_email_bodies_batch(
+            &mut host,
+            "im-m5",
+            &[
+                "im-m5:imap:85:504".to_owned(),
+                "im-m5:imap:85:505".to_owned(),
+            ],
+            BodyFetchOptions::default(),
+            || false,
+        )
+        .unwrap();
+        assert_eq!(batch_b.len(), 1, "batch must break after Step 2b I/O drop");
+        assert!(
+            matches!(batch_b[0].status, BodyBatchStatus::TransientError(_)),
+            "Step 2b I/O error must return TransientError, not Completed"
+        );
+        {
+            let db = open_mail_db(Some(&dir)).unwrap();
+            let c504: i64 = db
+                .query_row(
+                    "SELECT body_complete FROM messages WHERE id = 'im-m5:imap:85:504'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(c504, 0, "UID 504 must not be marked body_complete=1 after Step 2b drop");
+        }
+
+        // P1-3b: Step 2b CID wire size limit -> UID 506 Completed + batch breaks (UID 507 NOT fetched on desynced stream)
+        let batch_c = fetch_full_email_bodies_batch(
+            &mut host,
+            "im-m5",
+            &[
+                "im-m5:imap:85:506".to_owned(),
+                "im-m5:imap:85:507".to_owned(),
+            ],
+            BodyFetchOptions::default(),
+            || false,
+        )
+        .unwrap();
+        assert_eq!(batch_c.len(), 1, "batch must break after Step 2b CID wire oversize");
+        assert!(matches!(batch_c[0].status, BodyBatchStatus::Completed));
+        assert_eq!(uid507_fetched.load(Ordering::SeqCst), 0);
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = srv.join();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
