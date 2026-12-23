@@ -3824,8 +3824,9 @@ fn decode_mime_part_raw_bytes_classified(
         }
     } else if cte.eq_ignore_ascii_case("quoted-printable") {
         let max_qp = max_decoded_bytes
-            .saturating_mul(2)
-            .max(MAX_INLINE_CID_TOTAL_BYTES);
+            .saturating_mul(3)
+            .saturating_add(65_536)
+            .clamp(MAX_INLINE_CID_TOTAL_BYTES, MAX_ATTACHMENT_RAW_RESPONSE_BYTES);
         if raw_body.len() > max_qp {
             return BoundedMimeDecodeResult::Oversize;
         }
@@ -5317,7 +5318,13 @@ fn fetch_gmail_message_detail_with_retry_opt_db_ext(
             }
             let txt = read_bounded_text(resp, max_body_bytes)
                 .await
-                .map_err(|_| (413u16, false, true))?;
+                .map_err(|err| {
+                    if err == "Response exceeded maximum size." {
+                        (413u16, false, true)
+                    } else {
+                        (0u16, true, false)
+                    }
+                })?;
             let parsed = serde_json::from_str::<Value>(&txt).map_err(|_| (0u16, false, false))?;
             Ok(Some(parsed))
         });
@@ -8178,6 +8185,7 @@ fn parse_bs_node(bytes: &[u8], pos: &mut usize, depth: usize) -> Option<BsVal> {
 }
 
 const MAX_SELECTIVE_TEXT_WIRE_BYTES: usize = 4 * 1024 * 1024 + 512 * 1024;
+const MAX_QP_WIRE_HARD_CAP_BYTES: usize = 10 * 1024 * 1024;
 const MAX_SELECTIVE_CID_WIRE_BYTES: usize = 3 * 1024 * 1024;
 const SELECTIVE_ORDINARY_ATT_WIRE_THRESHOLD: usize = 256 * 1024;
 const MAX_SELECTIVE_TEXT_PARTS: usize = 16;
@@ -8191,7 +8199,9 @@ fn max_wire_bytes_for_body_cap(cap: usize, cte: &str) -> usize {
             .saturating_add((cap / 54).saturating_mul(2))
             .saturating_add(4096)
     } else if cte.eq_ignore_ascii_case("quoted-printable") {
-        cap.saturating_add(cap / 3).saturating_add(65_536)
+        cap.saturating_mul(3)
+            .saturating_add(65_536)
+            .min(MAX_QP_WIRE_HARD_CAP_BYTES)
     } else {
         cap
     }
@@ -11430,6 +11440,9 @@ fn process_gmail_full_detail(
     if !html_body.is_empty() && !inline_cid.pending_gmail.is_empty() {
         let pending = std::mem::take(&mut inline_cid.pending_gmail);
         for (cid_key, norm_mime, att_id) in pending {
+            if session.is_cancelled() {
+                return Err(SyncError::new("cancelled", "cancelled"));
+            }
             if inline_cid.total_bytes >= MAX_INLINE_CID_TOTAL_BYTES {
                 break;
             }
@@ -11467,7 +11480,11 @@ fn process_gmail_full_detail(
                     Err(se)
                         if matches!(
                             se.code,
-                            "rate-limit" | "rate_limited" | "needs_auth" | "scope_missing"
+                            "rate-limit"
+                                | "rate_limited"
+                                | "needs_auth"
+                                | "scope_missing"
+                                | "cancelled"
                         ) =>
                     {
                         return Err(se);
@@ -11632,7 +11649,12 @@ fn fetch_and_process_gmail_body(
                 Err((probe_se, _))
                     if matches!(
                         probe_se.code,
-                        "rate-limit" | "rate_limited" | "needs_auth" | "scope_missing"
+                        "rate-limit"
+                            | "rate_limited"
+                            | "needs_auth"
+                            | "scope_missing"
+                            | "cancelled"
+                            | "provider_unavailable"
                     ) =>
                 {
                     Err(probe_se)
@@ -38232,5 +38254,540 @@ mod tests {
         stop.store(true, Ordering::SeqCst);
         let _ = srv.join();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w5_rust_1_gmail_mid_stream_read_error_retries_and_returns_provider_unavailable() {
+        use std::io::{Read, Write};
+        let dir = std::env::temp_dir().join(format!(
+            "morrow-w5-rust-1-bug1-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let reset_always_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reset_always_srv = reset_always_hits.clone();
+        let reset_once_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reset_once_srv = reset_once_hits.clone();
+        let oversize_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let oversize_srv = oversize_hits.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = stop.clone();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+
+        let srv = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                if first_line.contains("/messages/gm-reset-always") {
+                    reset_always_srv.fetch_add(1, Ordering::SeqCst);
+                    // Advertise 4096 bytes but drop socket mid-stream so read_bounded_text hits read error
+                    let _ = s.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n{\"id\":\"gm-reset-always\"",
+                    );
+                    let _ = s.flush();
+                } else if first_line.contains("/messages/gm-reset-once") {
+                    let hit = reset_once_srv.fetch_add(1, Ordering::SeqCst);
+                    if hit == 0 {
+                        let _ = s.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n{\"id\":\"gm-reset-once\"",
+                        );
+                        let _ = s.flush();
+                    } else {
+                        let body = r#"{"id":"gm-reset-once","snippet":"ok"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = s.write_all(resp.as_bytes());
+                        let _ = s.flush();
+                    }
+                } else if first_line.contains("/messages/gm-real-oversize") {
+                    oversize_srv.fetch_add(1, Ordering::SeqCst);
+                    let _ = s.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 9999999\r\nConnection: close\r\n\r\n",
+                    );
+                    let _ = s.flush();
+                }
+            }
+        });
+
+        let account = {
+            let mut db = init_test_mail_db(&dir);
+            ensure_folder_sync_columns(&db);
+            upsert_account_and_folders(
+                &mut db,
+                false,
+                &UpsertAccountInput {
+                    id: "gm-w5-1",
+                    email: "w51@ex.test",
+                    username: "w51@ex.test",
+                    profile: "gmail",
+                    imap_host: "imap.gmail.com",
+                    imap_port: 993,
+                    imap_tls: true,
+                    smtp_host: "",
+                    smtp_port: 0,
+                    smtp_tls: false,
+                    delimiter: "/",
+                    auth_kind: "oauth2",
+                    mail_transport: "gmail_api",
+                    display_name: Some("W51"),
+                    created_at: 1_765_600_000_000,
+                },
+                None,
+                true,
+            )
+            .unwrap();
+            crate::storage::list_accounts(&db)
+                .into_iter()
+                .find(|a| a.id == "gm-w5-1")
+                .unwrap()
+        };
+
+        let mut blob = StoredGrantBlob {
+            provider: "google".to_owned(),
+            purpose: "imap".to_owned(),
+            refresh_token: "rt".to_owned(),
+            access_token: "at".to_owned(),
+            expires_at: 9_999_999_999,
+            expires_at_ms: 9_999_999_999_000,
+            granted_scopes: "https://www.googleapis.com/auth/gmail.modify".to_owned(),
+            requested_scopes: "https://www.googleapis.com/auth/gmail.modify".to_owned(),
+            google_client_id: Some("cid-g.apps.googleusercontent.com".to_owned()),
+        };
+        let mut host = LocalTestHost {
+            dir: dir.clone(),
+            secrets: HashMap::new(),
+            events: Vec::new(),
+        };
+        let overrides = TestLoopbackEndpoints::default();
+        let session = HttpSession::new(Duration::from_secs(5), Policy::none(), false).unwrap();
+        let base = format!("http://127.0.0.1:{port}/gmail/v1/users/me");
+        let mut refreshed_401 = false;
+
+        // 1) Persistent mid-stream read error must retry (3 total attempts) and return provider_unavailable (local_overflow=false)
+        let (err_always, local_ovf_always) = fetch_gmail_message_detail_with_retry_opt_db_ext(
+            &mut host,
+            None,
+            &account,
+            "gm-w5-1",
+            &mut blob,
+            &overrides,
+            &session,
+            &mut refreshed_401,
+            &base,
+            "gm-reset-always",
+            "full",
+            None,
+            65_536,
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err_always.code, "provider_unavailable",
+            "mid-stream read error must not be misclassified as source-limit"
+        );
+        assert!(
+            !local_ovf_always,
+            "mid-stream read error must not set local_overflow=true"
+        );
+        assert_eq!(
+            reset_always_hits.load(Ordering::SeqCst),
+            3,
+            "mid-stream read error must be retried up to 2 times (3 attempts)"
+        );
+
+        // 2) Transient mid-stream read error on attempt 1 must recover on retry
+        let recovered = fetch_gmail_message_detail_with_retry_opt_db_ext(
+            &mut host,
+            None,
+            &account,
+            "gm-w5-1",
+            &mut blob,
+            &overrides,
+            &session,
+            &mut refreshed_401,
+            &base,
+            "gm-reset-once",
+            "full",
+            None,
+            65_536,
+            true,
+        )
+        .unwrap()
+        .expect("should recover on second attempt");
+        assert_eq!(recovered["id"], "gm-reset-once");
+        assert_eq!(reset_once_hits.load(Ordering::SeqCst), 2);
+
+        // 3) True size overflow must still return source-limit with local_overflow=true and no retries
+        let (err_ovf, local_ovf) = fetch_gmail_message_detail_with_retry_opt_db_ext(
+            &mut host,
+            None,
+            &account,
+            "gm-w5-1",
+            &mut blob,
+            &overrides,
+            &session,
+            &mut refreshed_401,
+            &base,
+            "gm-real-oversize",
+            "full",
+            None,
+            65_536,
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(err_ovf.code, "source-limit");
+        assert!(local_ovf);
+        assert_eq!(oversize_hits.load(Ordering::SeqCst), 1);
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = srv.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w5_rust_1_gmail_structure_probe_and_cid_propagate_cancelled_and_provider_unavailable() {
+        use std::io::{Read, Write};
+        let dir = std::env::temp_dir().join(format!(
+            "morrow-w5-rust-1-bug2-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let probe_cancel = Arc::new(AtomicBool::new(false));
+        let probe_cancel_srv = probe_cancel.clone();
+        let cid_cancel = Arc::new(AtomicBool::new(false));
+        let cid_cancel_srv = cid_cancel.clone();
+        let cid2_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cid2_srv = cid2_hits.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = stop.clone();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+
+        let srv = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                if first_line.contains("/messages/gm-probe-500") {
+                    if first_line.contains("fields=") {
+                        let _ = s.write_all(
+                            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    } else {
+                        let _ = s.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 9999999\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                    let _ = s.flush();
+                } else if first_line.contains("/messages/gm-probe-cancel") {
+                    if first_line.contains("fields=") {
+                        probe_cancel_srv.store(true, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(80));
+                        let _ = s.write_all(
+                            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    } else {
+                        let _ = s.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 9999999\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                    let _ = s.flush();
+                } else if first_line.contains("/attachments/att-cid-1") {
+                    cid_cancel_srv.store(true, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(80));
+                    let _ = s.write_all(
+                        b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    let _ = s.flush();
+                } else if first_line.contains("/attachments/att-cid-2") {
+                    cid2_srv.fetch_add(1, Ordering::SeqCst);
+                    let body = r#"{"data":"iVBORw0KGgo="}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                    let _ = s.flush();
+                }
+            }
+        });
+
+        let account = {
+            let mut db = init_test_mail_db(&dir);
+            ensure_folder_sync_columns(&db);
+            upsert_account_and_folders(
+                &mut db,
+                false,
+                &UpsertAccountInput {
+                    id: "gm-w5-2",
+                    email: "w52@ex.test",
+                    username: "w52@ex.test",
+                    profile: "gmail",
+                    imap_host: "imap.gmail.com",
+                    imap_port: 993,
+                    imap_tls: true,
+                    smtp_host: "",
+                    smtp_port: 0,
+                    smtp_tls: false,
+                    delimiter: "/",
+                    auth_kind: "oauth2",
+                    mail_transport: "gmail_api",
+                    display_name: Some("W52"),
+                    created_at: 1_765_600_000_000,
+                },
+                None,
+                true,
+            )
+            .unwrap();
+            crate::storage::list_accounts(&db)
+                .into_iter()
+                .find(|a| a.id == "gm-w5-2")
+                .unwrap()
+        };
+
+        let mut blob = StoredGrantBlob {
+            provider: "google".to_owned(),
+            purpose: "imap".to_owned(),
+            refresh_token: "rt".to_owned(),
+            access_token: "at".to_owned(),
+            expires_at: 9_999_999_999,
+            expires_at_ms: 9_999_999_999_000,
+            granted_scopes: "https://www.googleapis.com/auth/gmail.modify".to_owned(),
+            requested_scopes: "https://www.googleapis.com/auth/gmail.modify".to_owned(),
+            google_client_id: Some("cid-g.apps.googleusercontent.com".to_owned()),
+        };
+        let mut host = LocalTestHost {
+            dir: dir.clone(),
+            secrets: HashMap::new(),
+            events: Vec::new(),
+        };
+        let overrides = TestLoopbackEndpoints::default();
+        let base = format!("http://127.0.0.1:{port}/gmail/v1/users/me");
+        let mut refreshed_401 = false;
+
+        // 1) Structure probe hitting HTTP 500 -> provider_unavailable must propagate (NOT SourceLimited)
+        let session_500 = HttpSession::new(Duration::from_secs(5), Policy::none(), false).unwrap();
+        let err_500 = match fetch_and_process_gmail_body(
+            &mut host,
+            &account,
+            "gm-w5-2",
+            &mut blob,
+            &overrides,
+            &session_500,
+            &mut refreshed_401,
+            &base,
+            "gm-probe-500",
+            MAX_ON_DEMAND_BODY_BYTES,
+            65_536,
+            true,
+            false,
+        ) {
+            Err(se) => se,
+            Ok(_) => panic!("structure probe provider_unavailable must propagate as Err"),
+        };
+        assert_eq!(err_500.code, "provider_unavailable");
+
+        // 2) Structure probe cancelled -> cancelled must propagate (NOT SourceLimited)
+        let session_probe_cancel = HttpSession::new(Duration::from_secs(5), Policy::none(), false)
+            .unwrap()
+            .with_cancel(Some(probe_cancel.clone()));
+        let err_probe_cancel = match fetch_and_process_gmail_body(
+            &mut host,
+            &account,
+            "gm-w5-2",
+            &mut blob,
+            &overrides,
+            &session_probe_cancel,
+            &mut refreshed_401,
+            &base,
+            "gm-probe-cancel",
+            MAX_ON_DEMAND_BODY_BYTES,
+            65_536,
+            true,
+            false,
+        ) {
+            Err(se) => se,
+            Ok(_) => panic!("structure probe cancellation must propagate as Err"),
+        };
+        assert_eq!(err_probe_cancel.code, "cancelled");
+
+        // 3) CID fetch loop cancelled -> must abort immediately and propagate cancelled without fetching cid-2
+        let session_cid_cancel = HttpSession::new(Duration::from_secs(5), Policy::none(), false)
+            .unwrap()
+            .with_cancel(Some(cid_cancel.clone()));
+        let html_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(b"<p><img src=\"cid:c1\"><img src=\"cid:c2\"></p>");
+        let detail_with_cids = json!({
+            "id": "gm-cid-cancel",
+            "payload": {
+                "mimeType": "multipart/related",
+                "headers": [],
+                "parts": [
+                    {
+                        "partId": "0",
+                        "mimeType": "text/html",
+                        "body": { "size": 46, "data": html_b64 }
+                    },
+                    {
+                        "partId": "1",
+                        "mimeType": "image/png",
+                        "filename": "c1.png",
+                        "headers": [{ "name": "Content-ID", "value": "<c1>" }],
+                        "body": { "size": 100, "attachmentId": "att-cid-1" }
+                    },
+                    {
+                        "partId": "2",
+                        "mimeType": "image/png",
+                        "filename": "c2.png",
+                        "headers": [{ "name": "Content-ID", "value": "<c2>" }],
+                        "body": { "size": 100, "attachmentId": "att-cid-2" }
+                    }
+                ]
+            }
+        });
+        let err_cid_cancel = match process_gmail_full_detail(
+            &mut host,
+            &account,
+            "gm-w5-2",
+            &mut blob,
+            &overrides,
+            &session_cid_cancel,
+            &mut refreshed_401,
+            &base,
+            "gm-cid-cancel",
+            &detail_with_cids,
+            MAX_ON_DEMAND_BODY_BYTES,
+            false,
+            false,
+        ) {
+            Err(se) => se,
+            Ok(_) => panic!("CID fetch loop cancellation must propagate as Err"),
+        };
+        assert_eq!(err_cid_cancel.code, "cancelled");
+        assert_eq!(
+            cid2_hits.load(Ordering::SeqCst),
+            0,
+            "CID fetch loop must stop before fetching second CID after cancellation"
+        );
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = srv.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w5_rust_1_quoted_printable_cjk_3x_wire_cap_and_decode() {
+        // 1) max_wire_bytes_for_body_cap must cover 3x CJK UTF-8 quoted-printable expansion with a sane OOM ceiling
+        let qp_cap_3m = max_wire_bytes_for_body_cap(MAX_ON_DEMAND_BODY_BYTES, "quoted-printable");
+        assert!(
+            qp_cap_3m >= 4_600_000,
+            "quoted-printable wire cap for 3 MiB body must accommodate ~1.5 MiB CJK (~4.5 MiB wire), got {qp_cap_3m}"
+        );
+        let qp_cap_huge = max_wire_bytes_for_body_cap(usize::MAX / 2, "quoted-printable");
+        assert!(
+            qp_cap_huge <= 12 * 1024 * 1024,
+            "quoted-printable wire cap must enforce an OOM ceiling, got {qp_cap_huge}"
+        );
+
+        // 2) Selective planning must NOT reject a ~1.5 MiB CJK quoted-printable HTML part (~4.6 MB wire) as AllTextOversize
+        let bs_cjk_qp = concat!(
+            "(",
+            "(\"TEXT\" \"HTML\" (\"CHARSET\" \"UTF-8\") NIL NIL \"QUOTED-PRINTABLE\" 4600000 60000 NIL NIL NIL NIL)",
+            "(\"APPLICATION\" \"PDF\" (\"NAME\" \"doc.pdf\") NIL NIL \"BASE64\" 6000000 NIL (\"ATTACHMENT\" (\"FILENAME\" \"doc.pdf\")) NIL NIL)",
+            " \"MIXED\" (\"BOUNDARY\" \"m-cjk\") NIL NIL NIL)"
+        );
+        let decision = plan_bodystructure_selective_fetch(
+            bs_cjk_qp,
+            10_700_000,
+            MAX_ON_DEMAND_BODY_BYTES,
+        )
+        .expect("valid bodystructure");
+        match decision {
+            SelectivePlanDecision::Selective(plan) => {
+                assert_eq!(plan.html_parts.len(), 1);
+                assert!(!plan.any_oversize_text);
+            }
+            SelectivePlanDecision::AllTextOversize { .. } => {
+                panic!("~1.5 MiB CJK quoted-printable HTML (~4.6 MB wire) was falsely rejected as AllTextOversize");
+            }
+            SelectivePlanDecision::UseLegacyFull => {
+                panic!("expected Selective plan for message with 6 MB attachment");
+            }
+        }
+
+        // 3) decode_mime_part_raw_bytes_classified must decode 1.5 MiB CJK quoted-printable (4.5 MiB wire = 3x) within cap=1.5 MiB
+        let decoded_cap = 1_536 * 1024; // 1.5 MiB
+        let raw_cjk_bytes = 1_500_000usize; // 500_000 CJK chars * 3 UTF-8 bytes
+        // Each non-ASCII byte 0xE4 encodes to "=E4" (3 wire bytes) -> 4,500,000 wire bytes
+        let qp_wire = b"=E4=B8=AD".repeat(raw_cjk_bytes / 3);
+        assert_eq!(qp_wire.len(), raw_cjk_bytes * 3);
+        match decode_mime_part_raw_bytes_classified(&qp_wire, "quoted-printable", decoded_cap) {
+            BoundedMimeDecodeResult::Decoded(decoded) => {
+                assert_eq!(decoded.len(), raw_cjk_bytes);
+            }
+            BoundedMimeDecodeResult::Oversize => {
+                panic!("1.5 MiB CJK quoted-printable (3x wire) was falsely rejected as Oversize");
+            }
+            BoundedMimeDecodeResult::InvalidBase64 => {
+                panic!("unexpected InvalidBase64 for quoted-printable");
+            }
+        }
+    }
+
+    #[test]
+    fn decode_mime_part_raw_bytes_classified_allows_large_qp_attachment_above_body_hard_cap() {
+        // 12 MiB wire (> MAX_QP_WIRE_HARD_CAP_BYTES = 10 MiB, <= MAX_ATTACHMENT_RAW_RESPONSE_BYTES = 35 MiB)
+        // encoding 4 MiB decoded bytes (<= MAX_ATTACHMENT_BYTES_CACHE = 25 MiB).
+        let decoded_len = 4 * 1024 * 1024;
+        let qp_wire = b"=41".repeat(decoded_len);
+        assert!(qp_wire.len() > MAX_QP_WIRE_HARD_CAP_BYTES);
+        assert!(qp_wire.len() <= MAX_ATTACHMENT_RAW_RESPONSE_BYTES);
+
+        match decode_mime_part_raw_bytes_classified(
+            &qp_wire,
+            "quoted-printable",
+            MAX_ATTACHMENT_BYTES_CACHE,
+        ) {
+            BoundedMimeDecodeResult::Decoded(decoded) => {
+                assert_eq!(decoded.len(), decoded_len);
+                assert!(decoded.iter().all(|&b| b == b'A'));
+            }
+            BoundedMimeDecodeResult::Oversize => {
+                panic!("12 MiB wire QP attachment (4 MiB decoded) was falsely rejected as Oversize");
+            }
+            BoundedMimeDecodeResult::InvalidBase64 => {
+                panic!("unexpected InvalidBase64 for quoted-printable");
+            }
+        }
     }
 }
