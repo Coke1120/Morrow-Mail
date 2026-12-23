@@ -196,18 +196,22 @@
       }
     }
 
-    function moveChip(fromField, index, toField, { focusMoved = false } = {}) {
+    function moveChip(fromField, index, toField, { focusMoved = false, expectedEmail = "" } = {}) {
       const scope = callbacks.owner();
       if (!scope || fromField === toField || isLocked(fromField) || isLocked(toField)) return false;
       syncFieldIfStale(fromField);
       syncFieldIfStale(toField);
       const sourceChips = fieldState[fromField].chips;
-      const chip = sourceChips[index];
+      let resolvedIndex = index;
+      if (expectedEmail && sourceChips[resolvedIndex]?.email !== expectedEmail) {
+        resolvedIndex = sourceChips.findIndex(item => item.email === expectedEmail);
+      }
+      const chip = sourceChips[resolvedIndex];
       if (!chip) return false;
 
       const prevFrom = inputs[fromField].value;
       const prevTo = inputs[toField].value;
-      sourceChips.splice(index, 1);
+      sourceChips.splice(resolvedIndex, 1);
 
       const destChips = fieldState[toField].chips;
       const existingIdx = destChips.findIndex(item => item.email === chip.email);
@@ -403,10 +407,13 @@
       if (!entry || !p || !s) return false;
       const text = entry.value;
       if (!text.includes(",") && !text.includes(";")) return false;
+      const caret = entry.selectionStart ?? text.length;
+      const selEnd = entry.selectionEnd ?? caret;
       const extracted = [];
       let lastEnd = -1;
       for (const range of s.recipientRanges(text, { trailingComments: true })) {
         if (range.end >= text.length) break;
+        if (caret <= range.end || selEnd <= range.end) break;
         const raw = text.slice(range.start, range.end).trim();
         if (!raw) {
           lastEnd = range.end;
@@ -423,7 +430,6 @@
       const rawTail = text.slice(tailStart);
       const trimmedTail = rawTail.trimStart();
       const leadTrim = rawTail.length - trimmedTail.length;
-      const caret = entry.selectionStart ?? text.length;
       const nextCaret = caret >= tailStart + leadTrim ? caret - (tailStart + leadTrim) : 0;
 
       internalEntryWrite = true;
@@ -625,7 +631,7 @@
         event.preventDefault();
         event.stopPropagation();
         activeDrag = null;
-        moveChip(drag.fromField, drag.index, field, { focusMoved: true });
+        moveChip(drag.fromField, drag.index, field, { focusMoved: true, expectedEmail: drag.email });
       });
     }
 
@@ -660,7 +666,7 @@
         event.preventDefault();
         event.stopPropagation();
         activeDrag = null;
-        moveChip(drag.fromField, drag.index, field, { focusMoved: true });
+        moveChip(drag.fromField, drag.index, field, { focusMoved: true, expectedEmail: drag.email });
       });
     }
 
