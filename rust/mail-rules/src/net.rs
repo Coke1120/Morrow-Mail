@@ -6,9 +6,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::Path;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -17,6 +17,56 @@ const EXPIRY_MARGIN_MS: i64 = 60_000;
 const MICROSOFT_CLIENT_ID: &str = "2ca9ca19-add5-4807-bfa1-c2a7ac3cc6bf";
 const MAX_HTTP_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_OAUTH_JSON_BYTES: usize = 65_536;
+
+fn shared_tls_config() -> Result<Arc<rustls::ClientConfig>, ApiError> {
+    static TLS_CONFIG: OnceLock<Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();
+    TLS_CONFIG
+        .get_or_init(|| {
+            let roots = rustls::RootCertStore {
+                roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+            };
+            #[allow(deprecated)]
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let config = rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .map_err(|e| e.to_string())?
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            Ok(Arc::new(config))
+        })
+        .as_ref()
+        .map(Arc::clone)
+        .map_err(|_| ApiError::new("provider", "TLS configuration failed."))
+}
+
+fn shared_tokio_runtime() -> Result<&'static tokio::runtime::Runtime, ApiError> {
+    static HTTP_RUNTIME: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
+    HTTP_RUNTIME
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .map_err(|_| ApiError::new("provider", "Async runtime error."))
+}
+
+async fn resolve_host_with_timeout(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> Result<SocketAddr, ApiError> {
+    let mut addrs = tokio::time::timeout(timeout, tokio::net::lookup_host((host, port)))
+        .await
+        .map_err(|_| ApiError::new("provider", "Provider DNS lookup timed out.").retryable(true))?
+        .map_err(|_| {
+            ApiError::new("provider", "Could not resolve provider host.").retryable(true)
+        })?;
+    addrs
+        .next()
+        .ok_or_else(|| ApiError::new("provider", "Could not resolve provider host.").retryable(true))
+}
 
 fn read_bounded_oauth_file(path: &Path) -> Result<String, ApiError> {
     let lmeta = std::fs::symlink_metadata(path).map_err(|_| {
@@ -663,31 +713,13 @@ pub fn http_request(
     let path = format!("/{raw_path}");
     let req = build_http1_request(method, host, &path, headers, body, true)?;
 
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|_| ApiError::new("provider", "Async runtime error."))?;
+    let tls_config = shared_tls_config()?;
+    let rt = shared_tokio_runtime()?;
     rt.block_on(async {
-        let roots = rustls::RootCertStore {
-            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-        };
-        #[allow(deprecated)]
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|_| ApiError::new("provider", "TLS configuration failed."))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-        let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+        let connector = tokio_rustls::TlsConnector::from(tls_config);
         let server_name = rustls::pki_types::ServerName::try_from(host.to_owned())
             .map_err(|_| ApiError::new("invalid", "Invalid provider host."))?;
-        let addr = (host, port)
-            .to_socket_addrs()
-            .ok()
-            .and_then(|mut it| it.next())
-            .ok_or_else(|| {
-                ApiError::new("provider", "Could not resolve provider host.").retryable(true)
-            })?;
+        let addr = resolve_host_with_timeout(host, port, HTTP_TIMEOUT).await?;
         let tcp = tokio::time::timeout(HTTP_TIMEOUT, tokio::net::TcpStream::connect(addr))
             .await
             .map_err(|_| ApiError::new("provider", "Provider connection timed out.").retryable(true))?
@@ -1528,5 +1560,31 @@ pub(crate) mod tests {
         assert_eq!(parsed.graph_port, None);
         assert_eq!(TestLoopbackEndpoints::parse_raw(Some("{bad")).gmail_port, None);
         assert_eq!(TestLoopbackEndpoints::parse_raw(None).sieve_port, None);
+    }
+
+    #[test]
+    fn w7_net_caches_tls_config_and_runtime_and_bounds_dns_lookup() {
+        let cfg1 = shared_tls_config().expect("tls config should initialize");
+        let cfg2 = shared_tls_config().expect("tls config should be cached");
+        assert!(Arc::ptr_eq(&cfg1, &cfg2));
+
+        let rt1 = shared_tokio_runtime().expect("tokio runtime should initialize");
+        let rt2 = shared_tokio_runtime().expect("tokio runtime should be cached");
+        assert!(std::ptr::eq(rt1, rt2));
+
+        let resolved = rt1
+            .block_on(resolve_host_with_timeout("127.0.0.1", 443, HTTP_TIMEOUT))
+            .expect("numeric loopback host should resolve");
+        assert_eq!(resolved, SocketAddr::from((Ipv4Addr::LOCALHOST, 443)));
+
+        let err = rt1
+            .block_on(resolve_host_with_timeout(
+                "nonexistent.invalid",
+                443,
+                Duration::from_nanos(1),
+            ))
+            .expect_err("zero/tiny timeout or invalid host must fail closed");
+        assert_eq!(err.code, "provider");
+        assert!(err.retryable);
     }
 }
