@@ -185,7 +185,7 @@ function createFixture(invokeImpl) {
     ui.run(`state.email = state.emails[10]; renderList();`);
     assert.equal(scrollCalls, 1, "scrollIntoView must run when active index > 0");
 
-    // 4. Cold-boot parallel mail:listAccounts contract + <150ms accountsUpdated stale-snapshot guard
+    // 4. Cold-boot parallel mail:listAccounts contract + real boot() accountsUpdated race regression
     const appSrc = fs.readFileSync(path.join(root, "renderer/app.js"), "utf8");
     const bootBody = appSrc.slice(appSrc.indexOf("async function boot()"));
     assert.ok(bootBody.includes('api.invoke("mail:listAccounts")'));
@@ -193,6 +193,129 @@ function createFixture(invokeImpl) {
     assert.ok(bootBody.indexOf("bootAccountsPromise") < bootBody.indexOf("Promise.allSettled(["));
     assert.ok(bootBody.includes("bootAccountsUpdated = true"));
     assert.ok(bootBody.includes("!bootAccountsUpdated && accountGen === bootAccountGenBefore"));
+
+    async function assertBootAccountsUpdatedRace({ label, emitOnChannel, deferEmitMs = 0, eventPayload }) {
+      const bootDom = new JSDOM(indexHtml, { url: "https://fixture.invalid/?role=shell" });
+      const { window: bWin } = bootDom;
+      const { document: bDoc } = bWin;
+      const timers = new Set();
+      try {
+        bWin.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+        bWin.HTMLDialogElement.prototype.close = function () { this.open = false; };
+        bWin.Element.prototype.scrollIntoView = function () {};
+        const listeners = new Map();
+        const emit = (ch, payload) => { for (const fn of listeners.get(ch) || []) fn(payload); };
+        const staleAccount = {
+          id: "acc-stale", email: "stale@fixture.invalid", platform: "gmail", mailTransport: "gmail_api", bodyEpoch: 1,
+          folders: { primary: [{ id: "INBOX", name: "Inbox", wellKnownName: "inbox", syncs: false }], more: [] },
+        };
+        const freshAccount = {
+          id: "acc-fresh", email: "fresh@fixture.invalid", platform: "gmail", mailTransport: "gmail_api", bodyEpoch: 1,
+          folders: { primary: [{ id: "INBOX", name: "Inbox", wellKnownName: "inbox", syncs: false }], more: [] },
+        };
+        const localAcc = { id: "local", name: "Local Folders", folders: [] };
+        const bootCalls = [];
+        let listAccountsCount = 0;
+        let savedOnboarding = null;
+        let emitted = false;
+        bWin.morrow = {
+          on(ch, fn) {
+            if (!listeners.has(ch)) listeners.set(ch, new Set());
+            listeners.get(ch).add(fn);
+          },
+          reportUpdateReady() {},
+          async invoke(channel, payload) {
+            bootCalls.push(channel);
+            if (!emitted && channel === emitOnChannel) {
+              emitted = true;
+              if (deferEmitMs > 0) {
+                await new Promise((r) => { const id = setTimeout(r, deferEmitMs); id.unref(); timers.add(id); });
+              }
+              emit("mail:accountsUpdated", eventPayload(freshAccount));
+            }
+            if (channel === "mail:listAccounts") {
+              listAccountsCount += 1;
+              return { success: true, data: listAccountsCount === 1 ? [staleAccount] : [freshAccount] };
+            }
+            if (channel === "mail:localFolders") return { success: true, data: localAcc };
+            if (channel === "mail:listSnoozed") return { success: true, data: [] };
+            if (channel === "mail:listFromCache") return { success: true, data: { emails: [], total: 0, initialSyncDone: true } };
+            if (channel === "mail:listProviderFolders") return { success: true, data: [] };
+            if (channel === "mail:bodySyncStatus") return { success: true, data: { state: "idle" } };
+            if (channel === "mail:syncStatus") return { success: true, data: { state: "idle" } };
+            if (channel === "mail:listPresets") return { success: true, data: [] };
+            if (channel === "mail:oauthStatus") return { success: true, data: {} };
+            if (channel === "mail:listScheduled") return { success: true, data: [] };
+            if (channel === "morrow:configGetOnboarding") return savedOnboarding;
+            if (channel === "morrow:configSetOnboarding") { savedOnboarding = payload; return true; }
+            if (channel === "morrow:configGetLayoutPanes") return "three";
+            if (channel === "morrow:configGetMailView") return {};
+            if (channel === "morrow:configGetMailColumnOrder") return null;
+            if (channel === "morrow:configGetLook") return {};
+            if (channel === "host:getUpdateState") return { status: "idle" };
+            return { success: true, data: [] };
+          },
+        };
+        const bootUi = renderer({
+          window: bWin, document: bDoc, navigator: bWin.navigator, localStorage: bWin.localStorage,
+          Node: bWin.Node, Event: bWin.Event, DOMParser: bWin.DOMParser, URL, URLSearchParams,
+          requestAnimationFrame: (cb) => { queueMicrotask(() => cb(16)); return 1; },
+          cancelAnimationFrame: () => {},
+          setTimeout: (fn, ms) => { const id = setTimeout(fn, ms); id.unref(); timers.add(id); return id; },
+          setInterval: (fn, ms) => { const id = setInterval(fn, ms); id.unref(); timers.add(id); return id; },
+          clearTimeout: (id) => { timers.delete(id); clearTimeout(id); },
+          clearInterval: (id) => { timers.delete(id); clearInterval(id); },
+        });
+        bootUi.run(sanitizerSrc);
+        bootUi.run(tableColsSrc);
+        bootUi.run(`
+          globalThis.__bootLoadAccountsCalls = [];
+          const __origLoadAccounts = loadAccounts;
+          loadAccounts = function (preferredId, supplied, options) {
+            globalThis.__bootLoadAccountsCalls.push({
+              hasSupplied: supplied !== undefined,
+              initialBoot: Boolean(options && options.initialBoot),
+            });
+            return __origLoadAccounts.apply(this, arguments);
+          };
+        `);
+        await bootUi.run("boot()");
+        await settle();
+        const laCalls = bootUi.run("globalThis.__bootLoadAccountsCalls");
+        assert.ok(
+          laCalls.some((c) => c.initialBoot && !c.hasSupplied),
+          `${label}: boot() must fall back to loadAccounts(undefined, undefined, { initialBoot: true })`
+        );
+        assert.ok(listAccountsCount >= 2, `${label}: boot() must re-fetch mail:listAccounts instead of reusing stale snapshot`);
+        assert.equal(bootUi.run("state.accounts.length"), 1, `${label}: state.accounts must be populated`);
+        assert.equal(bootUi.run("state.accounts[0].id"), "acc-fresh", `${label}: state.accounts must reflect fresh account`);
+        assert.equal(bootUi.run("state.localAccount && state.localAccount.id"), "local", `${label}: Local Folders must be loaded`);
+        assert.ok(bootCalls.includes("mail:listSnoozed"), `${label}: loadSnoozed() must run during initialBoot`);
+        assert.ok(bootCalls.includes("mail:listFromCache"), `${label}: loadList() must run during initialBoot`);
+        assert.equal(bDoc.getElementById("setup-guide").open, false, `${label}: startSetupGuide() must not open with empty accounts`);
+        assert.equal(savedOnboarding && savedOnboarding.status, "existing", `${label}: onboarding must record existing accounts`);
+      } finally {
+        for (const id of timers) { clearTimeout(id); clearInterval(id); }
+        bootDom.window.close();
+      }
+    }
+
+    await assertBootAccountsUpdatedRace({
+      label: "accountsUpdated without accounts during Promise.allSettled",
+      emitOnChannel: "morrow:configGetMailView",
+      eventPayload: () => ({ scheduledUpdated: true }),
+    });
+    await assertBootAccountsUpdatedRace({
+      label: "accountsUpdated with accounts during Promise.allSettled",
+      emitOnChannel: "morrow:configGetMailView",
+      eventPayload: (freshAccount) => ({ accounts: [freshAccount] }),
+    });
+    await assertBootAccountsUpdatedRace({
+      label: "accountsUpdated during bootLocalFoldersPromise await",
+      emitOnChannel: "mail:localFolders",
+      deferEmitMs: 15,
+      eventPayload: () => ({ scheduledUpdated: true }),
+    });
 
     flushRaf();
     await settle();

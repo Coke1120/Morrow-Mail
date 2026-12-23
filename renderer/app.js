@@ -42548,10 +42548,14 @@ async function boot() {
       }
       if (!bootAccountsUpdated && accountGen === bootAccountGenBefore) {
         await loadAccounts(undefined, bootAccountsEnvelope.data, { initialBoot: true });
+      } else {
+        await loadAccounts(undefined, undefined, { initialBoot: true });
       }
     } else {
       await loadAccounts(undefined, undefined, { initialBoot: true });
     }
+  } else {
+    await loadAccounts(undefined, undefined, { initialBoot: true });
   }
   notificationShellReady = true;
   await onMailNotificationClick().catch(() => {});
