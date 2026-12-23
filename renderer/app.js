@@ -8656,12 +8656,16 @@ function paintSidebarFolderTree(createConnectButton = connectButton) {
   }
 }
 
-function renderAccounts() {
+function renderAccounts(options = null) {
+  const skipVacation = !!options?.skipVacation;
   if (state.view === "templates") window.morrowMailTemplates?.refresh();
   paintDraftRecipients();
   observeCrossMailboxMoveContext();
   renderSettingsAccounts();
-  if (state.view === "mail") refreshMailVacation();
+  if (state.view === "mail") {
+    if (skipVacation) paintMailVacation();
+    else refreshMailVacation();
+  }
   paintSidebarFolderTree(() => connectButton());
 }
 
@@ -12303,17 +12307,32 @@ function renderList() {
   const keys = new Set(shown.map(email => email.accountId + "\0" + email.id));
   const focusedStarRow = document.activeElement?.closest?.(".row-star-overlay")?.parentElement;
   let returnStarFocus = false;
+  let hitCount = 0;
+  for (const key of keys) {
+    if (messageRows.has(key)) hitCount += 1;
+  }
+  const motionKey = [state.accountId || "", state.folderId || "", state.query, state.listOffset, state.allInbox ? "all" : "", state.outbox ? "outbox" : "", aggregateMailView()].join("\0");
+  const scopeRebuilt = motionKey !== listMotionKey;
+  const preserveFocusedRow = !!columnHeader?.contains?.(document.activeElement)
+    || (!scopeRebuilt && hitCount > 0 && list.contains(document.activeElement));
+  const useFragmentCommit = shown.length > 0
+    && typeof list.replaceChildren === "function"
+    && !preserveFocusedRow
+    && (scopeRebuilt || (hitCount * 4 < shown.length));
   for (const [key, cached] of messageRows) {
     if (!keys.has(key)) {
       returnStarFocus ||= cached.row === focusedStarRow;
-      cached.row.remove();
+      if (!useFragmentCommit) cached.row.remove();
       messageRows.delete(key);
     }
   }
   const existingPending = list.querySelector(":scope > .body-pending.list-pending");
   const hadPending = !!existingPending;
-  list.querySelector(":scope > .empty")?.remove();
-  list.querySelector(":scope > .outbox-load-error")?.remove();
+  if (!useFragmentCommit) {
+    list.querySelector(":scope > .empty")?.remove();
+    list.querySelector(":scope > .outbox-load-error")?.remove();
+  }
+  let outboxErrorNode = null;
   if (state.outbox && state.outboxError) {
     const error = document.createElement("p");
     error.className = "outbox-load-error hint";
@@ -12325,7 +12344,8 @@ function renderList() {
     retry.textContent = "Retry";
     retry.addEventListener("click", () => loadScheduled());
     error.appendChild(retry);
-    list.appendChild(error);
+    if (useFragmentCommit) outboxErrorNode = error;
+    else list.appendChild(error);
   }
   const listQuery = currentListFilter();
   const pendingCopy = !shown.length && state.listLoading
@@ -12344,7 +12364,7 @@ function renderList() {
         list.appendChild(pending);
       }
     }
-  } else {
+  } else if (!useFragmentCommit) {
     existingPending?.remove();
   }
   const existingSeparators = [...list.querySelectorAll(":scope > .mail-date-separator")];
@@ -12353,6 +12373,11 @@ function renderList() {
     for (const sep of existingSeparators) sep.remove();
     list.appendChild(buildMailListEmptyState({ listQuery, folder, account }));
   } else if (shown.length) {
+    const fragment = useFragmentCommit ? document.createDocumentFragment() : null;
+    if (fragment) {
+      if (columnHeader) fragment.appendChild(columnHeader);
+      if (outboxErrorNode) fragment.appendChild(outboxErrorNode);
+    }
     let previous = columnHeader;
     const showDateSeparators = mailDateSeparatorsActive();
     let lastDateGroupKey = null;
@@ -12375,9 +12400,13 @@ function renderList() {
             const label = sep.querySelector(".mail-date-separator-label");
             if (label && label.textContent !== group.label) label.textContent = group.label;
           }
-          const nextAfterPrev = previous ? previous.nextElementSibling : list.firstElementChild;
-          if (nextAfterPrev !== sep) list.insertBefore(sep, nextAfterPrev);
-          previous = sep;
+          if (fragment) {
+            fragment.appendChild(sep);
+          } else {
+            const nextAfterPrev = previous ? previous.nextElementSibling : list.firstElementChild;
+            if (nextAfterPrev !== sep) list.insertBefore(sep, nextAfterPrev);
+            previous = sep;
+          }
           lastDateGroupKey = group.key;
         }
       }
@@ -12389,17 +12418,16 @@ function renderList() {
         ? (mailbox ? accountLabel(mailbox) : "Mailbox unavailable") + " · "
           + (locations.get(email.accountId)?.get(email.folderId) || "Folder unavailable")
         : "";
-      const stamp = JSON.stringify([email.folderId, email.from, email.to, email.subject, email.snippet, searchPreviewLine(email), matchedAttachmentSummary(email), email.date,
-        email.unread, !!state.query, state.allInbox, state.outbox, columnKey, location,
-        state.allInbox && mailbox ? accountLabel(mailbox) : "",
-        state.query && mailbox ? mailbox.email : "",
-        state.prefs.timeFormat, state.prefs.dateFormat]);
+      const toStamp = Array.isArray(email.to)
+        ? (email.to.every((entry) => typeof entry === "string") ? email.to.join("\x02") : mailRecipientText(email))
+        : (typeof email.to === "string" ? email.to : mailRecipientText(email));
+      const stamp = `${email.folderId ?? ""}\x01${email.from ?? ""}\x01${toStamp}\x01${email.subject ?? ""}\x01${email.snippet ?? ""}\x01${searchPreviewLine(email) ?? ""}\x01${matchedAttachmentSummary(email) ?? ""}\x01${email.date ?? ""}\x01${email.unread ? 1 : 0}\x01${state.query ? 1 : 0}\x01${state.allInbox ? 1 : 0}\x01${state.outbox ? 1 : 0}\x01${columnKey}\x01${location}\x01${state.allInbox && mailbox ? accountLabel(mailbox) : ""}\x01${state.query && mailbox ? mailbox.email : ""}\x01${state.prefs.timeFormat ?? ""}\x01${state.prefs.dateFormat ?? ""}`;
       let cached = messageRows.get(key);
       if (!cached || cached.stamp !== stamp) {
         const row = messageRow(email, mailbox, columns, location, listNow);
         if (cached) {
           const previousRow = cached.row;
-          previousRow.replaceWith(row);
+          if (!fragment) previousRow.replaceWith(row);
           if (delegation) {
             let active = false;
             if (delegation.hoveredRow === previousRow) { delegation.hoveredRow = row; active = true; }
@@ -12442,12 +12470,20 @@ function renderList() {
       if (cached.opening !== opening) {
         cached.opening = syncRowOpeningState(row, email.id);
       }
-      const next = previous ? previous.nextElementSibling : list.firstElementChild;
-      if (next !== row) list.insertBefore(row, next);
-      previous = row;
+      if (fragment) {
+        fragment.appendChild(row);
+      } else {
+        const next = previous ? previous.nextElementSibling : list.firstElementChild;
+        if (next !== row) list.insertBefore(row, next);
+        previous = row;
+      }
     }
-    for (let i = separatorPoolIndex; i < existingSeparators.length; i += 1) {
-      existingSeparators[i].remove();
+    if (fragment) {
+      list.replaceChildren(fragment);
+    } else {
+      for (let i = separatorPoolIndex; i < existingSeparators.length; i += 1) {
+        existingSeparators[i].remove();
+      }
     }
   } else {
     for (const sep of existingSeparators) sep.remove();
@@ -12459,11 +12495,10 @@ function renderList() {
   }
   paintDraftRecipients();
   refreshMailListDates();
-  const motionKey = [state.accountId || "", state.folderId || "", state.query, state.listOffset, state.allInbox ? "all" : "", state.outbox ? "outbox" : "", aggregateMailView()].join("\0");
   if ((motionKey !== listMotionKey || hadPending) && shown.length) {
     listMotionKey = motionKey;
     const motion = motionApi();
-    if (motion) motion.rows(list.querySelectorAll("button.message"));
+    if (motion) motion.rows(Array.from(list.querySelectorAll("button.message")).slice(0, 24));
   } else {
     listMotionKey = motionKey;
   }
@@ -12472,8 +12507,10 @@ function renderList() {
   const currentId = readerCurrentId();
   const currentRow = (state.emails || []).find((row) => row && row.id === currentId);
   const openKey = currentRow ? currentRow.accountId + "\0" + currentRow.id : "";
+  const currentIndex = currentRow ? shown.indexOf(currentRow) : -1;
+  const alreadyAtTop = list.scrollTop === 0 && currentIndex === 0;
   // Revealing the open mail row scrolls the document. Skip it off the Mail page.
-  if (current && !filtering && openKey !== listOpenKey && state.view === "mail") current.scrollIntoView({ block: "nearest" });
+  if (current && !filtering && openKey !== listOpenKey && state.view === "mail" && !alreadyAtTop) current.scrollIntoView({ block: "nearest" });
   listOpenKey = openKey;
   if (delegation) {
     if (delegation.hoveredRow && !list.contains(delegation.hoveredRow)) delegation.hoveredRow = null;
@@ -13640,27 +13677,59 @@ function measureStickyHeight(node) {
   return Number.isFinite(node.offsetHeight) && node.offsetHeight > 0 ? Math.ceil(node.offsetHeight) : 0;
 }
 
-function syncReaderStickyMetrics(pane) {
+function syncReaderStickyMetrics(pane, immediate = false) {
   if (!pane || !pane.style) return;
   const bar = typeof pane.querySelector === "function" ? pane.querySelector(":scope > .reader-actions:not([hidden])") : null;
   const findBar = typeof pane.querySelector === "function" ? pane.querySelector("form.reader-find:not([hidden])") : null;
-  const actionsHeight = measureStickyHeight(bar);
-  const findHeight = measureStickyHeight(findBar);
-  if (actionsHeight > 0) pane.style.setProperty("--reader-actions-height", `${actionsHeight}px`);
-  else pane.style.removeProperty("--reader-actions-height");
-  const stickyTotal = actionsHeight + findHeight;
-  if (stickyTotal > 0) pane.style.setProperty("--reader-scroll-padding-top", `${stickyTotal + 8}px`);
-  else pane.style.removeProperty("--reader-scroll-padding-top");
-  if (typeof ResizeObserver !== "function") return;
-  let stateEntry = readerStickyObservers.get(pane);
-  if (!stateEntry) {
+  const applyMetrics = (actionsHeight, findHeight) => {
+    if (actionsHeight > 0) pane.style.setProperty("--reader-actions-height", `${actionsHeight}px`);
+    else pane.style.removeProperty("--reader-actions-height");
+    const stickyTotal = actionsHeight + findHeight;
+    if (stickyTotal > 0) pane.style.setProperty("--reader-scroll-padding-top", `${stickyTotal + 8}px`);
+    else pane.style.removeProperty("--reader-scroll-padding-top");
+  };
+  const observers = typeof readerStickyObservers !== "undefined" ? readerStickyObservers : null;
+  let stateEntry = observers ? observers.get(pane) : null;
+  if (!stateEntry && observers) {
     stateEntry = {
       bar: null,
       findBar: null,
-      observer: new ResizeObserver(() => syncReaderStickyMetrics(pane)),
+      lastActionsHeight: 0,
+      lastFindHeight: 0,
+      rafId: 0,
+      observer: typeof ResizeObserver === "function" ? new ResizeObserver(() => syncReaderStickyMetrics(pane, true)) : null,
     };
-    readerStickyObservers.set(pane, stateEntry);
+    observers.set(pane, stateEntry);
   }
+  const measureAndApply = () => {
+    const liveBar = typeof pane.querySelector === "function" ? pane.querySelector(":scope > .reader-actions:not([hidden])") : null;
+    const liveFindBar = typeof pane.querySelector === "function" ? pane.querySelector("form.reader-find:not([hidden])") : null;
+    const actionsHeight = measureStickyHeight(liveBar);
+    const findHeight = measureStickyHeight(liveFindBar);
+    if (stateEntry && liveBar && actionsHeight > 0) stateEntry.lastActionsHeight = actionsHeight;
+    if (stateEntry && liveFindBar && findHeight > 0) stateEntry.lastFindHeight = findHeight;
+    applyMetrics(actionsHeight, findHeight);
+  };
+  if (!stateEntry || immediate || typeof requestAnimationFrame !== "function") {
+    if (stateEntry?.rafId && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(stateEntry.rafId);
+      stateEntry.rafId = 0;
+    }
+    measureAndApply();
+  } else {
+    // Apply last known sticky metrics with zero synchronous layout reads, then verify in rAF.
+    applyMetrics(bar ? stateEntry.lastActionsHeight : 0, findBar ? stateEntry.lastFindHeight : 0);
+    if (!stateEntry.rafId && (bar || findBar)) {
+      stateEntry.rafId = requestAnimationFrame(() => {
+        stateEntry.rafId = 0;
+        measureAndApply();
+      });
+    } else if (!bar && !findBar && stateEntry.rafId && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(stateEntry.rafId);
+      stateEntry.rafId = 0;
+    }
+  }
+  if (!stateEntry?.observer) return;
   if (stateEntry.bar !== bar || stateEntry.findBar !== findBar) {
     stateEntry.observer.disconnect();
     stateEntry.bar = bar;
@@ -13962,8 +14031,11 @@ function renderReader(focus, onlyChanged = false, refreshPosition = false) {
   }
   renderUnsubscribe(pane, email);
   renderAttachments(pane, email);
-  renderRemoteGate(pane, email);
-  renderBody(pane, email);
+  const gateBefore = document.createComment("");
+  pane.appendChild(gateBefore);
+  const bodyReport = renderBody(pane, email);
+  renderRemoteGate(pane, email, null, bodyReport?.blockedRemoteImageList, gateBefore);
+  gateBefore.remove();
   window.morrowCompactMail?.mountReader(pane);
   syncReaderStickyMetrics(pane);
   window.morrowReaderPosition?.restore(pane, position);
@@ -13980,7 +14052,7 @@ function appendMessageBody(parent, email, options) {
   wrap.className = email?.htmlBody ? "body is-html" : "body is-plain";
   if (outgoing) wrap.classList.add("body--outgoing");
   if (email?.htmlBody) {
-    window.morrowMailSanitizer.append(wrap, email.htmlBody, outgoing ? "send-preview" : "received", { remoteImages: imagesOn });
+    wrap.morrowSanitizerReport = window.morrowMailSanitizer.append(wrap, email.htmlBody, outgoing ? "send-preview" : "received", { remoteImages: imagesOn }) || null;
   } else if (literalText) {
     wrap.textContent = email?.textBody || "";
   } else {
@@ -14004,16 +14076,20 @@ function previewFilesText(files) {
 }
 
 function appendSendPreviewBody(parent, email) {
-  if (remoteImageSrcs(email && email.htmlBody).length) {
-    const note = document.createElement("p");
-    note.className = "hint preview-remote-note";
-    note.textContent = "Remote images are blocked in this preview.";
-    parent.appendChild(note);
-  }
   // Local send previews never inherit received-mail image permission. Rendering
   // a frozen payload must not contact its sender or change the saved message.
   const content = email && (email.htmlBody || email.textBody) ? email : { textBody: "(empty message)" };
-  return appendMessageBody(parent, content, { outgoing: true });
+  const wrap = appendMessageBody(parent, content, { outgoing: true });
+  const blocked = Array.isArray(wrap?.morrowSanitizerReport?.blockedRemoteImageList)
+    ? wrap.morrowSanitizerReport.blockedRemoteImageList
+    : remoteImageSrcs(email && email.htmlBody);
+  if (blocked.length) {
+    const note = document.createElement("p");
+    note.className = "hint preview-remote-note";
+    note.textContent = "Remote images are blocked in this preview.";
+    parent.insertBefore(note, wrap);
+  }
+  return wrap;
 }
 
 function bodyRetryButton(email, refresh, label = "Retry download") {
@@ -14132,12 +14208,14 @@ function renderBody(pane, email, refresh) {
   if (!choice || choice.key !== key) { choice = { key, plain: false }; plainBodyViews.set(pane, choice); }
   const body = document.createElement("div");
   let presentBody;
+  let lastReport = null;
   const paint = () => {
     if (pane.id === "reader") window.morrowReaderLinks?.clear();
     body.replaceChildren();
     const wrapper = appendMessageBody(body, choice.plain ? { ...email, htmlBody: null } : email, {
       imagesOn: remoteVisible(state.prefs.images, allowed),
     });
+    lastReport = wrapper?.morrowSanitizerReport || null;
     if (pane.id === "reader" && !email.isDraft) {
       wrapper.tabIndex = 0;
       wrapper.setAttribute("role", "region");
@@ -14183,6 +14261,7 @@ function renderBody(pane, email, refresh) {
         current: () => !pendingOpenId && sameReaderLocalTimeSource(state.email, email),
       });
   }
+  return lastReport;
 }
 
 function readerChecklistEligible(email) {
@@ -14190,18 +14269,18 @@ function readerChecklistEligible(email) {
     && !isLocalMail(email) && Number.isSafeInteger(email.bodyEpoch) && !!(email.htmlBody || email.textBody?.trim());
 }
 
-function renderRemoteGate(pane, email, repaint) {
+function renderRemoteGate(pane, email, repaint, blockedImages, beforeNode) {
   const allowed = !!(email && state.remoteAllowed && state.remoteAllowed[email.id]);
   if (remoteVisible(state.prefs.images, allowed)) return;
   appendRemoteImageGate(pane, email, () => {
     state.remoteAllowed[email.id] = true;
     if (typeof repaint === "function") repaint();
     else renderReader(false);
-  }, "remote");
+  }, "remote", blockedImages, beforeNode);
 }
 
-function appendRemoteImageGate(pane, email, onAllow, action) {
-  const images = remoteImageSrcs(email?.htmlBody);
+function appendRemoteImageGate(pane, email, onAllow, action, blockedImages, beforeNode) {
+  const images = Array.isArray(blockedImages) ? blockedImages : remoteImageSrcs(email?.htmlBody);
   if (!images.length) return;
   const bar = document.createElement("div");
   bar.className = "remote-gate";
@@ -14216,7 +14295,8 @@ function appendRemoteImageGate(pane, email, onAllow, action) {
   button.textContent = "Load remote content";
   button.addEventListener("click", onAllow);
   bar.append(note, button);
-  pane.appendChild(bar);
+  if (beforeNode && beforeNode.parentNode === pane) pane.insertBefore(bar, beforeNode);
+  else pane.appendChild(bar);
 }
 
 function translateIcon() {
@@ -16821,16 +16901,28 @@ async function toggleStar(email, focus = true) {
 }
 
 const readWrites = new Map();
+const prePaintedReadByEmail = new WeakMap();
 async function setRead(email, isRead) {
+  const hasPrePaintedMap = typeof prePaintedReadByEmail !== "undefined" && email && typeof email === "object";
+  const pendingPrePainted = hasPrePaintedMap ? prePaintedReadByEmail.get(email) : null;
+  const prePaintedMatch = pendingPrePainted
+    && pendingPrePainted.id === email.id
+    && (pendingPrePainted.accountId ?? "") === (email.accountId ?? "")
+    && pendingPrePainted.isRead === !!isRead
+    ? pendingPrePainted
+    : null;
   const previousWrite = readWrites.get(email.id);
   if (previousWrite) {
+    if (prePaintedMatch) prePaintedMatch.waited = true;
     await previousWrite.catch(() => {});
     return setRead(email, isRead);
   }
-  const previous = !!email.unread;
-  const priorHold = state.unreadHold || null;
+  if (prePaintedMatch) prePaintedReadByEmail.delete(email);
+  const hasPrePainted = !!prePaintedMatch;
+  const previous = hasPrePainted ? !!prePaintedMatch.priorUnread : !!email.unread;
+  const priorHold = hasPrePainted ? (prePaintedMatch.priorHold ?? null) : (state.unreadHold || null);
   // check-mail-reader evals setRead without the hold helpers.
-  if (typeof applyUnreadHold === "function") {
+  if (!hasPrePainted && typeof applyUnreadHold === "function") {
     state.unreadHold = applyUnreadHold(priorHold, {
       kind: "mark",
       id: email.id,
@@ -16845,7 +16937,14 @@ async function setRead(email, isRead) {
     eachStarRow(email, (row) => { row.unread = unread; row.isRead = !unread; });
     renderList();
   };
-  paint(!isRead);
+  let needsInitialPaint = !hasPrePainted;
+  if (!needsInitialPaint && prePaintedMatch.waited) {
+    if (!!email.unread !== !isRead) needsInitialPaint = true;
+    else eachStarRow(email, (row) => {
+      if (!!row.unread !== !isRead || !!row.isRead !== !!isRead) needsInitialPaint = true;
+    });
+  }
+  if (needsInitialPaint) paint(!isRead);
   const write = call("mail:markRead", { emailId: email.id, accountId: email.accountId, isRead });
   readWrites.set(email.id, write);
   let data;
@@ -16887,15 +16986,14 @@ async function setRead(email, isRead) {
     if (tracked.pendingCount > 0) return data;
     if (tracked.batch.settled.some((row) => row && row.status === "superseded")) return data;
   }
-  const targetUnread = !isRead;
   let needsRepaint = (typeof listGen === "number" ? listGen : 0) !== startListGen;
   if (!needsRepaint) {
     eachStarRow(email, (row) => {
-      if (!!row.unread !== targetUnread || !!row.isRead !== !targetUnread) needsRepaint = true;
+      if (!!row.unread !== !isRead || !!row.isRead !== !!isRead) needsRepaint = true;
     });
   }
   // Re-paint after success only if a list reload or external mutation changed the row during the wait.
-  if (needsRepaint) paint(targetUnread);
+  if (needsRepaint) paint(!isRead);
   await settleOpenView();
   if (isLocalMail(email) && !isReaderWindow() && typeof loadLocalFolders === "function") {
     try {
@@ -17855,8 +17953,17 @@ function downloadedListRequest(listFilter, offset, pageCursor, fromNetwork, cach
   });
 }
 
+let listScopePendingTimer = null;
+let scopeClearPending = false;
+function clearListScopePendingTimer() {
+  if (!listScopePendingTimer) return;
+  clearTimeout(listScopePendingTimer);
+  listScopePendingTimer = null;
+}
+
 async function loadList(fromNetwork, requestedOffset, options) {
   reloadListStarted = true;
+  clearListScopePendingTimer();
   if (nextUnreadLookup || $("next-unread-status")?.textContent) cancelNextUnread();
   const cacheOnly = options?.cacheOnly;
   const resolvedPage = options?.resolvedPage ?? (Array.isArray(options?.emails) ? options : undefined);
@@ -17883,6 +17990,11 @@ async function loadList(fromNetwork, requestedOffset, options) {
       state.listOffset = prevListOffset;
       state.listCursors = prevListCursors;
       if (filterChanged) state.listFilterError = true;
+      if (scopeClearPending) {
+        scopeClearPending = false;
+        state.emails = [];
+        renderList();
+      }
       interruptedBailout = true;
     }
     return null;
@@ -17904,15 +18016,32 @@ async function loadList(fromNetwork, requestedOffset, options) {
     state.listCursors = [];
   }
   state.listLoading = true;
-  if (scopeChanged) {
-    state.emails = [];
-    renderList();
+  const needsScopeClear = scopeChanged || scopeClearPending;
+  const deferScopeClear = needsScopeClear && !fromNetwork && !state.query && !state.outbox && messageRows.size > 0;
+  if (needsScopeClear) {
+    if (deferScopeClear) {
+      scopeClearPending = true;
+      if (!resolvedPage) {
+        listScopePendingTimer = setTimeout(() => {
+          listScopePendingTimer = null;
+          if (gen !== listGen || !state.listLoading) return;
+          scopeClearPending = false;
+          state.emails = [];
+          renderList();
+        }, 60);
+      }
+    } else {
+      scopeClearPending = false;
+      state.emails = [];
+      renderList();
+    }
   } else paintLocalFilterSearch();
   paintListPaging();
   try {
     if (state.outbox && !state.query) {
       await loadScheduled();
       if (gen !== listGen) return null;
+      scopeClearPending = false;
       loadedListMeta = null;
       state.emails = outboxEmails(state.outboxRows);
       state.listOffset = 0;
@@ -17927,6 +18056,7 @@ async function loadList(fromNetwork, requestedOffset, options) {
       const request = mailListRequest(state, state.searchAccountId !== LOCAL_ACCOUNT_ID && $("search-match-previews")?.checked === true);
       const data = await call(request.channel, request.params);
       if (gen !== listGen || scope !== currentMailListScope()) return null;
+      scopeClearPending = false;
       completedSearchScope = scope;
       if (listFilterEditPending && state.selectedIds.length) {
         for (const email of selectedMessages()) filterSelection.set(String(email.id), email);
@@ -17948,7 +18078,8 @@ async function loadList(fromNetwork, requestedOffset, options) {
         }
       }
       loadedListMeta = { scope, filter: listFilter, offset: 0, sort: currentSortKey, total: state.emails.length, ids: loadedIds };
-      preloadProviderFoldersForEmails(state.emails);
+      const searchRowsForPreload = state.emails;
+      afterPaint(() => { if (gen === listGen) preloadProviderFoldersForEmails(searchRowsForPreload); });
       state.listLoading = false;
       renderList();
       noteMailListLoaded(gen);
@@ -17956,6 +18087,7 @@ async function loadList(fromNetwork, requestedOffset, options) {
     }
     const account = selectedAccount();
     if (!state.allInbox && (!account || !state.folderId)) {
+      scopeClearPending = false;
       state.emails = [];
       state.listLoading = false;
       renderList();
@@ -18036,32 +18168,49 @@ async function loadList(fromNetwork, requestedOffset, options) {
       }
     }
     loadedListMeta = { scope, filter: listFilter, offset, sort: currentSortKey, total: state.listTotal, ids: loadedIds };
-    if (state.allInbox) preloadProviderFoldersForEmails(state.emails);
+    if (state.allInbox) {
+      const inboxRowsForPreload = state.emails;
+      afterPaint(() => { if (gen === listGen) preloadProviderFoldersForEmails(inboxRowsForPreload); });
+    }
     if (listFilter && request.params.accountId === LOCAL_ACCOUNT_ID && data?.total === 0
       && Array.isArray(data.emails) && !data.emails.length) {
       emptyLocalFilterResult = { gen, folderId: request.params.folderId, filter: listFilter };
     }
     if (!state.allInbox && data && data.sync) rememberSyncStatus(Object.assign({ accountId: account.id }, data.sync));
+    clearListScopePendingTimer();
+    scopeClearPending = false;
     state.listLoading = false;
     renderList();
     loadedFolderListGen = gen;
     noteMailListLoaded(gen);
     return data;
   } catch (error) {
+    if (gen === listGen) clearListScopePendingTimer();
     if (gen === listGen && scopeChanged && state.allInbox) state.listScope = "";
     if (gen === listGen && state.query) {
+      scopeClearPending = false;
       state.emails = [];
       state.listSearchError = error instanceof Error ? error.message : String(error || "Search failed.");
       state.listLoading = false;
       renderList();
     } else if (gen === listGen && (listFilter || cacheOnly || state.hasFilesOnly) && !state.query && !state.outbox) {
+      if (scopeChanged || scopeClearPending) {
+        scopeClearPending = false;
+        state.emails = [];
+      }
       state.listFilterError = true;
+      state.listLoading = false;
+      renderList();
+    } else if (gen === listGen && (deferScopeClear || scopeClearPending)) {
+      scopeClearPending = false;
+      state.emails = [];
       state.listLoading = false;
       renderList();
     }
     throw error;
   } finally {
     if (gen === listGen) {
+      clearListScopePendingTimer();
       state.listLoading = false;
       paintListPaging();
       if (interruptedBailout) paintSearchCoverage(shownEmails());
@@ -18221,7 +18370,8 @@ async function loadAccounts(preferredId, supplied, options = null) {
   const listChanged = options?.localBadgeOnly
     ? (state.allInbox ? allStructureChanged : structureChanged)
     : (state.allInbox ? allAccountsChanged : providerChanged);
-  const skipListReload = (!!supplied || !!options?.localBadgeOnly)
+  const skipListReload = !options?.initialBoot
+    && (!!supplied || !!options?.localBadgeOnly)
     && !draftView
     && !isUnreadOrFlaggedView()
     && !listChanged;
@@ -18229,7 +18379,7 @@ async function loadAccounts(preferredId, supplied, options = null) {
     if (openDraftDirty || (state.email && state.email.isDraft)) await refreshOpenDraft();
     return;
   }
-  if (!supplied || (state.allInbox ? allAccountsChanged : previous?.id !== account?.id)) await loadSnoozed();
+  if (!supplied || options?.initialBoot || (state.allInbox ? allAccountsChanged : previous?.id !== account?.id)) await loadSnoozed();
   if (gen !== accountGen) return;
   await loadList();
   if (gen !== accountGen) return;
@@ -18237,7 +18387,12 @@ async function loadAccounts(preferredId, supplied, options = null) {
     await refreshOpenDraft();
     if (gen !== accountGen) return;
   }
-  if (providerChanged || !state.providerFolders) loadProviderFolders(gen);
+  if (providerChanged || !state.providerFolders) {
+    if (state.providerFolders && state.providerFolders.accountId !== account?.id) state.providerFolders = null;
+    afterPaint(() => {
+      if (gen === accountGen) loadProviderFolders(gen);
+    });
+  }
   if (state.view === "folders") paintProviderPage();
   renderReader(false, true);
   return true;
@@ -20857,7 +21012,7 @@ async function selectFolder(accountId, folderId, reveal = null) {
   state.selectionAnchor = "";
   if (reveal?.historyContext) { restoreReaderHistoryFilters(reveal.historyContext); paintFolderSortControls(); }
   else syncMailListSortForCurrentView();
-  renderAccounts();
+  renderAccounts({ skipVacation: true });
   if (state.view === "folders") paintProviderPage();
   syncRemove();
   renderReader(false);
@@ -20871,6 +21026,8 @@ async function selectFolder(accountId, folderId, reveal = null) {
   }).catch((error) => {
     if (navigation === mailboxNavigationGen && state.accountId === accountId && state.folderId === folderId) showStatus(error.message, true);
   });
+  const shouldLoadProviderFolders = (previous !== accountId || wasAllInbox || wasOutbox || snoozedMode !== accountId || snoozeDirty)
+    && !reveal && (previous !== accountId || wasAllInbox);
   if (previous !== accountId || wasAllInbox || wasOutbox || snoozedMode !== accountId || snoozeDirty) {
     snoozeDirty = false;
     clearSnoozeExpiryTimer();
@@ -20879,9 +21036,16 @@ async function selectFolder(accountId, folderId, reveal = null) {
         renderReader(false, true);
       }
     });
-    if (!reveal && (previous !== accountId || wasAllInbox)) loadProviderFolders(accountGen);
+    if (shouldLoadProviderFolders && state.providerFolders && state.providerFolders.accountId !== accountId) {
+      state.providerFolders = null;
+    }
   }
-  if (!reveal) refreshMailVacation();
+  const targetAccountGen = accountGen;
+  afterPaint(() => {
+    if (navigation !== mailboxNavigationGen || state.accountId !== accountId) return;
+    if (shouldLoadProviderFolders && targetAccountGen === accountGen) loadProviderFolders(targetAccountGen);
+    if (state.view === "mail") refreshMailVacation();
+  });
 }
 
 function readerHistoryPosition(selection) {
@@ -21221,6 +21385,38 @@ function pruneBodyNotices() {
   for (const key of bodyNotices.keys()) if (!keys.has(key)) bodyNotices.delete(key);
 }
 
+function cachedBodyValuesEqual(a, b, depth = 0) {
+  if (a === b) return true;
+  if (a == null || b == null || typeof a !== "object" || typeof b !== "object") return false;
+  if (Array.isArray(a)) {
+    if (!Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      const ai = a[i], bi = b[i];
+      if (ai === bi) continue;
+      if (depth >= 2 || ai == null || bi == null || typeof ai !== "object" || typeof bi !== "object") return false;
+      if (!cachedBodyValuesEqual(ai, bi, depth + 1)) return false;
+    }
+    return true;
+  }
+  if (Array.isArray(b)) return false;
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  for (let i = 0; i < keysA.length; i += 1) {
+    const key = keysA[i];
+    if (!Object.hasOwn(b, key)) return false;
+    if (a[key] === b[key]) continue;
+    if (depth >= 2 || !cachedBodyValuesEqual(a[key], b[key], depth + 1)) return false;
+  }
+  return true;
+}
+
+function cachedBodyFieldChanged(prev, next) {
+  if (prev === next) return false;
+  if (prev == null || next == null || typeof prev !== "object" || typeof next !== "object") return true;
+  return !cachedBodyValuesEqual(prev, next, 0);
+}
+
 function applyCachedBody(email) {
   const identity = bodyIdentity(email);
   if (!identity) return;
@@ -21236,9 +21432,11 @@ function applyCachedBody(email) {
     const metadata = {};
     for (const field of ["attachments", "hasAttachments", "draftRevision", "draftPending", "from", "fromAddress", "fromDisplayName", "recipientHeaders", "replyTo",
       "to", "cc", "bcc", "subject", "messageId", "inReplyTo", "threadId", "conversationId", "isDraft", "unsubscribe", "unsubscribeChecked", "dsnRedraftAvailable", "headerTimes"]) {
-      if (Object.hasOwn(email, field)) metadata[field] = email[field];
+      if (Object.hasOwn(email, field)) {
+        metadata[field] = email[field];
+        if (!changed && cachedBodyFieldChanged(target.email[field], email[field])) changed = true;
+      }
     }
-    changed ||= Object.entries(metadata).some(([field, value]) => JSON.stringify(target.email[field]) !== JSON.stringify(value));
     // Fresh local snapshots preserve body-associated draft/attachment identity.
     // Optimistic action flags stay with their own action-generation guards.
     const next = { ...target.email, ...metadata, ...body, bodyLoading, bodyMetadataVersion: body.bodyVersion };
@@ -21480,6 +21678,7 @@ async function openMessage(emailId, focus, full = false, keepUnread = false, nav
     window.morrowReaderFind?.clear();
     window.morrowReaderLinks?.clear();
   }
+  const previousPendingOpenId = pendingOpenId;
   pendingOpenId = emailId;
   pendingOpenBody = waitForBody;
   if (paintedPreview) {
@@ -21496,7 +21695,16 @@ async function openMessage(emailId, focus, full = false, keepUnread = false, nav
       paintReaderPending(knownView);
     }, OPEN_SPINNER_DELAY_MS);
   }
-  renderList();
+  if (fastCacheOpen) {
+    if (previousPendingOpenId && String(previousPendingOpenId) !== String(emailId)) {
+      const prevCached = visibleMessageRows.get(previousPendingOpenId);
+      if (prevCached) prevCached.opening = syncRowOpeningState(prevCached.row, previousPendingOpenId);
+    }
+    const nextCached = visibleMessageRows.get(emailId);
+    if (nextCached) nextCached.opening = syncRowOpeningState(nextCached.row, emailId);
+  } else {
+    renderList();
+  }
   let data;
   try {
     const openForReader = !isReaderWindow() && api?.openEmailForReader;
@@ -21584,6 +21792,26 @@ async function openMessage(emailId, focus, full = false, keepUnread = false, nav
   if (deferMarkRead) {
     pendingMarkRead = { id: String(email.id), accountId: email.accountId || "", gen };
   }
+  let prePaintedReadHold = null;
+  let prePaintedRead = false;
+  if (shouldMarkRead && !deferMarkRead) {
+    prePaintedRead = true;
+    prePaintedReadHold = state.unreadHold || null;
+    if (typeof applyUnreadHold === "function") {
+      state.unreadHold = applyUnreadHold(prePaintedReadHold, {
+        kind: "mark",
+        id: email.id,
+        isRead: true,
+        batch: false,
+        mailList: state.view === "mail",
+      });
+    }
+    email.unread = false;
+    email.isRead = true;
+    state.email.unread = false;
+    state.email.isRead = true;
+    eachStarRow(email, (row) => { row.unread = false; row.isRead = true; });
+  }
   renderReader(focus !== false, false, full || paintedPreview);
   renderList();
   pumpBodyRefreshes();
@@ -21612,10 +21840,21 @@ async function openMessage(emailId, focus, full = false, keepUnread = false, nav
     });
   }
   if (!shouldMarkRead || deferMarkRead) return;
+  if (prePaintedRead) {
+    prePaintedReadByEmail.set(email, {
+      id: email.id,
+      accountId: email.accountId,
+      isRead: true,
+      priorUnread: true,
+      priorHold: prePaintedReadHold,
+    });
+  }
   try {
     await setRead(email, true);
   } catch (error) {
     if (gen === openGen) showStatus("Message opened, but marking it read was not confirmed. Other clients may still show it unread. " + (error.message || String(error)), true);
+  } finally {
+    if (prePaintedRead) prePaintedReadByEmail.delete(email);
   }
 }
 
@@ -25163,6 +25402,17 @@ function buildQuotePreviewMessage(email, quoteKind) {
   }
   section.appendChild(head);
   const imagesOn = quoteImagesOn(email);
+  let quoteBodyWrap = null;
+  if (email.historyUnavailable || email.historyUnsupported) {
+    const missing = document.createElement("p");
+    missing.className = "hint compose-history-note";
+    missing.textContent = email.historyUnsupported
+      ? "No supported body content. This message is not included in the reply."
+      : "Body not downloaded. This message is not included in the reply.";
+    section.appendChild(missing);
+  } else {
+    quoteBodyWrap = appendMessageBody(section, email, { imagesOn });
+  }
   if (!imagesOn) {
     appendRemoteImageGate(section, email, () => {
       if (email.id) {
@@ -25172,16 +25422,8 @@ function buildQuotePreviewMessage(email, quoteKind) {
         state.composeQuote.images = true;
       }
       paintQuoteBody();
-    });
+    }, undefined, quoteBodyWrap?.morrowSanitizerReport?.blockedRemoteImageList, quoteBodyWrap || section.lastChild);
   }
-  if (email.historyUnavailable || email.historyUnsupported) {
-    const missing = document.createElement("p");
-    missing.className = "hint compose-history-note";
-    missing.textContent = email.historyUnsupported
-      ? "No supported body content. This message is not included in the reply."
-      : "Body not downloaded. This message is not included in the reply.";
-    section.appendChild(missing);
-  } else appendMessageBody(section, email, { imagesOn });
   const files = quoteKind === "forward" ? attachmentNote(email) : "";
   if (files) {
     const line = document.createElement("p");
@@ -34832,9 +35074,12 @@ function paintMailBody(pane, email, repaint, refresh) {
     line.textContent = `${label} ${text}`;
     pane.appendChild(line);
   }
-  renderRemoteGate(pane, email, repaint);
+  const gateBefore = document.createComment("");
+  pane.appendChild(gateBefore);
   renderAttachments(pane, email);
-  renderBody(pane, email, refresh);
+  const bodyReport = renderBody(pane, email, refresh);
+  renderRemoteGate(pane, email, repaint, bodyReport?.blockedRemoteImageList, gateBefore);
+  gateBefore.remove();
 }
 
 function paintPeek(email) {
@@ -42230,12 +42475,18 @@ async function boot() {
   watchMailListDates();
   setNavCollapsed(readNavCollapsed());
   watchNetwork();
-  api.on("mail:accountsUpdated", onAccountsUpdated);
+  let bootLocalFoldersUpdated = false;
+  let bootAccountsUpdated = false;
+  api.on("mail:accountsUpdated", (payload) => {
+    bootAccountsUpdated = true;
+    onAccountsUpdated(payload);
+  });
   api.on("mail:accountsUpdated", (payload) => {
     if (shouldRefreshSentFollowupsOnAccountsUpdated(payload)) sentFollowups?.refresh();
   });
   api.on("mail:localFoldersUpdated", payload => {
     if (!payload?.account) return;
+    bootLocalFoldersUpdated = true;
     state.localAccount = payload.account; rememberSelection(); renderAccounts();
     paintLocalFilterSearch();
   });
@@ -42268,6 +42519,9 @@ async function boot() {
   api.on("emailBrain:rebuildState", onBrainRebuildState);
   api.on("emailBrain:scheduleFired", onScheduleFired);
   window.addEventListener("focus", () => { refreshBodySyncStatus().catch(() => {}); });
+  const bootAccountGenBefore = accountGen;
+  const bootAccountsPromise = typeof api.invoke === "function" ? api.invoke("mail:listAccounts").catch(() => null) : null;
+  const bootLocalFoldersPromise = typeof api.invoke === "function" ? api.invoke("mail:localFolders").catch(() => null) : null;
   await Promise.allSettled([
     bootLayoutPanesTask,
     loadBootUpdateState(),
@@ -42279,7 +42533,30 @@ async function boot() {
     loadMailColumnOrder(),
   ]);
   // The first cached list and reader render use the saved mail preferences.
-  await loadAccounts();
+  const bootAccountsEnvelope = bootAccountsPromise ? await bootAccountsPromise : null;
+  if (!bootAccountsUpdated && accountGen === bootAccountGenBefore) {
+    if (bootAccountsEnvelope && !envelopeError(bootAccountsEnvelope) && Array.isArray(bootAccountsEnvelope.data)) {
+      const bootLocalEnvelope = bootLocalFoldersPromise ? await bootLocalFoldersPromise : null;
+      if (!bootLocalFoldersUpdated) {
+        if (bootLocalEnvelope && !envelopeError(bootLocalEnvelope)) {
+          state.localAccount = bootLocalEnvelope.data;
+        } else {
+          await loadLocalFolders().catch((error) => {
+            showStatus("Local Folders could not be opened. " + error.message, true);
+          });
+        }
+      }
+      if (!bootAccountsUpdated && accountGen === bootAccountGenBefore) {
+        await loadAccounts(undefined, bootAccountsEnvelope.data, { initialBoot: true });
+      } else {
+        await loadAccounts(undefined, undefined, { initialBoot: true });
+      }
+    } else {
+      await loadAccounts(undefined, undefined, { initialBoot: true });
+    }
+  } else {
+    await loadAccounts(undefined, undefined, { initialBoot: true });
+  }
   notificationShellReady = true;
   await onMailNotificationClick().catch(() => {});
   applyFeaturesHash();
