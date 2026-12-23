@@ -2762,6 +2762,27 @@ pub(super) fn should_cancel_skill_schedule_on_reply(
 
 pub(super) type SpokeDispatch = fn(&mut dyn SpokeHost, &str, &Value) -> Option<Value>;
 
+pub(super) fn spoke_is_in_place_sqlite_write(channel: &str) -> bool {
+    matches!(
+        channel,
+        "mail:markRead"
+            | "mail:markReadBatch"
+            | "mail:toggleStar"
+            | "mail:toggleStarBatch"
+            | "mail:archive"
+            | "mail:archiveBatch"
+            | "mail:threadArchive"
+            | "mail:delete"
+            | "mail:deleteBatch"
+            | "mail:threadTrash"
+            | "mail:moveToFolder"
+            | "mail:undoRemoval"
+            | "mail:snoozeThread"
+            | "mail:unsnoozeThread"
+            | "mail:listFromNetwork"
+    )
+}
+
 pub(super) fn spoke_requires_db_cache_release(channel: &str) -> bool {
     matches!(
         channel,
@@ -3063,9 +3084,12 @@ fn dispatch_spoke_with_shell_save_auth<E: PlatformEffects>(
         && channel == "mail:folderManagement"
         && should_route_folder_management_to_mail_engine(core, payload);
     let release_cache = spoke_requires_db_cache_release(channel);
+    let in_place_write = spoke_is_in_place_sqlite_write(channel);
     if release_cache {
-        if channel == "mail:removeAccount" {
+        if matches!(channel, "mail:removeAccount" | "mail:mboxDiscard") {
             core.close_cached_db();
+        } else if in_place_write {
+            core.release_cached_db_for_in_place_write();
         } else {
             core.release_cached_db_for_write();
         }
@@ -3281,8 +3305,10 @@ fn dispatch_spoke_with_shell_save_auth<E: PlatformEffects>(
         res
     };
     if release_cache {
-        if channel == "mail:removeAccount" {
+        if matches!(channel, "mail:removeAccount" | "mail:mboxDiscard") {
             core.close_cached_db();
+        } else if in_place_write {
+            core.release_cached_db_for_in_place_write();
         } else {
             core.release_cached_db_for_write();
         }
@@ -4460,10 +4486,10 @@ pub(crate) fn settle_pending_actions_pass<E: PlatformEffects>(
         if pending_ids.is_empty() {
             continue;
         }
-        core.release_cached_db_for_write();
+        core.release_cached_db_for_in_place_write();
         let mut host = CoreSpokeHost::new(core, WindowKey::Main);
         let outcome = settle_pending_action_ids(&mut host, &pending_ids);
-        core.release_cached_db_for_write();
+        core.release_cached_db_for_in_place_write();
         if !outcome.settled_outcomes.is_empty() {
             let restored_ids: Vec<String> = outcome
                 .settled_outcomes
@@ -4577,6 +4603,7 @@ fn dispatch_mailbox_state_live<E: PlatformEffects>(
     channel: &str,
     payload: &Value,
 ) -> Option<Value> {
+    let _fg_guard = host.core.enter_foreground_mail_activity();
     let mut reply = morrow_mailbox_state::ipc::dispatch(host, channel, payload)?;
     host.core.with_state(|state| state.live_reads += 1);
     if reply["value"]["success"] != true {
@@ -8377,6 +8404,9 @@ fn run_background_fts_catch_up<E: PlatformEffects>(core: &LiveCore<E>) -> Option
     let needs = !core.fts_catch_up_clean.load(Ordering::SeqCst) || core.has_pending_fts_resync();
     if !needs {
         return None;
+    }
+    if core.has_foreground_mail_activity() {
+        return Some(now_epoch_ms().saturating_add(50));
     }
     match core.run_fts_catch_up_slice() {
         Ok(report) if report.remaining || core.has_pending_fts_resync() => {
@@ -17742,6 +17772,120 @@ mod bg_body_2_tests {
             "removed account must not broadcast mail:accountsUpdated; events={events:?}"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rt1_live_sqlite_keeps_fast_db_cache_warm_across_mark_read_and_closes_on_discard() {
+        let dir = fresh_temp_dir("morrow-rt1-warm-cache");
+        let effects = BgTestEffects::new();
+        super::super::mail_schema::ensure_live_mail_db(&effects, &dir).unwrap();
+        {
+            let conn = rusqlite::Connection::open(dir.join(super::super::MAIL_DB)).unwrap();
+            conn.execute(
+                "INSERT INTO accounts (id, email, label, profile) VALUES ('acct-warm', 'warm@example.invalid', 'Warm', 'custom')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO folders (account_id, path, name, well_known) VALUES ('acct-warm', 'INBOX', 'Inbox', 'inbox')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO folders (account_id, path, name, well_known) VALUES ('acct-warm', 'Trash', 'Trash', 'deleteditems')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages (
+                   id, account_id, folder_path, subject, from_addr, from_address, from_display_name,
+                   date_iso, list_sort_ts, unread, starred, has_body, body_complete, snippet, text_body,
+                   to_json, cc_json, bcc_json, attachments_json
+                 ) VALUES (
+                   'm-warm-1', 'acct-warm', 'INBOX', 'Warm Cache Test', 'sender@example.invalid',
+                   'sender@example.invalid', 'Sender', '2026-12-23T01:00:00Z', 1798000001000,
+                   1, 0, 1, 1, 'Hello', 'Hello body', '[\"warm@example.invalid\"]', '[]', '[]', '[]'
+                 )",
+                [],
+            )
+            .unwrap();
+        }
+
+        let raw_core = LiveCore::new_with_options(dir.clone(), effects, false, true).unwrap();
+        let core = raw_core.clone_without_scheduler();
+        drop(raw_core);
+        let initial = core.reply(
+            Window::Main,
+            &json!({
+                "channel": "mail:listFromCache",
+                "payload": { "accountId": "acct-warm", "folderId": "INBOX", "limit": 10, "offset": 0 }
+            }),
+        );
+        assert_eq!(initial["value"]["success"], true, "{initial}");
+        assert_eq!(initial["value"]["data"]["emails"][0]["unread"], true);
+        assert!(core.has_cached_mail());
+        let epoch_before = core.db_cache_epoch.load(Ordering::SeqCst);
+
+        // Two consecutive markRead writes in live_sqlite mode must preserve fast_db_cache.
+        let r1 = core.reply(
+            Window::Main,
+            &json!({
+                "channel": "mail:markRead",
+                "payload": { "emailId": "m-warm-1", "isRead": true }
+            }),
+        );
+        assert_eq!(r1["value"]["success"], true, "{r1}");
+        assert!(
+            core.has_cached_mail(),
+            "live_sqlite markRead must keep fast_db_cache warm"
+        );
+        assert_eq!(
+            core.db_cache_epoch.load(Ordering::SeqCst),
+            epoch_before,
+            "live_sqlite in-place write must not bump db_cache_epoch"
+        );
+
+        let after_read = core.reply(
+            Window::Main,
+            &json!({
+                "channel": "mail:listFromCache",
+                "payload": { "accountId": "acct-warm", "folderId": "INBOX", "limit": 10, "offset": 0 }
+            }),
+        );
+        assert_eq!(after_read["value"]["data"]["emails"][0]["unread"], false);
+        assert!(core.has_cached_mail());
+
+        let r2 = core.reply(
+            Window::Main,
+            &json!({
+                "channel": "mail:markRead",
+                "payload": { "emailId": "m-warm-1", "isRead": false }
+            }),
+        );
+        assert_eq!(r2["value"]["success"], true, "{r2}");
+        assert!(core.has_cached_mail());
+        assert_eq!(core.db_cache_epoch.load(Ordering::SeqCst), epoch_before);
+
+        let after_unread = core.reply(
+            Window::Main,
+            &json!({
+                "channel": "mail:listFromCache",
+                "payload": { "accountId": "acct-warm", "folderId": "INBOX", "limit": 10, "offset": 0 }
+            }),
+        );
+        assert_eq!(after_unread["value"]["data"]["emails"][0]["unread"], true);
+
+        // Destructive DB file operations (mail:mboxDiscard) must still close fast_db_cache.
+        let _ = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:mboxDiscard", "payload": {} }),
+        );
+        assert!(
+            !core.has_cached_mail(),
+            "mail:mboxDiscard must close fast_db_cache"
+        );
+        assert!(core.db_cache_epoch.load(Ordering::SeqCst) > epoch_before);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
