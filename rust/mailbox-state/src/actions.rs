@@ -2241,8 +2241,7 @@ fn accept_all(
                 .as_ref()
                 .or(ro_conn.as_ref())
                 .expect("either rw_conn or ro_conn is open");
-            let row = pre_row;
-            if row.is_none() && kind != "undo" {
+            let Some(current) = pre_row else {
                 if cmd.stop_batch {
                     stopped = true;
                 }
@@ -2253,20 +2252,20 @@ fn accept_all(
                     "kind": kind,
                 }));
                 continue;
-            }
+            };
             let actions = match assert_identity_ready_with_caps(
                 conn,
                 &caps,
                 &mut account_cache,
                 &cmd.message_id,
-                row.as_ref(),
+                Some(&current),
             ) {
                 Ok(actions) => actions,
                 Err(err_msg) => {
                     if cmd.stop_batch {
                         stopped = true;
                     }
-                    let proj = display_of(row.as_ref());
+                    let proj = display_of(Some(&current));
                     outcomes.push(json!({
                         "id": cmd.message_id,
                         "status": "failed",
@@ -2278,8 +2277,6 @@ fn accept_all(
                     continue;
                 }
             };
-
-            let current = row.unwrap();
             let transport =
                 account_exists_cached(conn, &caps, &mut account_cache, &current.account_id)
                     .ok()
@@ -6017,6 +6014,149 @@ mod tests {
 
         let _ = blocker.execute_batch("ROLLBACK");
         drop(blocker);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w9_rust_2_accept_all_undo_missing_message_fails_without_panic() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "morrow-w9-rust-2-undo-missing-{}-{unique}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        {
+            let conn = init_r17_actions_db(&dir);
+            conn.execute_batch("INSERT INTO accounts VALUES ('im1', 'imap');")
+                .unwrap();
+        }
+
+        let (ro_conn, ro_caps) = open_ro_mail_db_with_caps(&dir).unwrap();
+        let commands = vec![Command {
+            message_id: "deleted-before-accept".to_string(),
+            op_id: Some("op-missing".to_string()),
+            error: None,
+            intent: json!({
+                "kind": "undo",
+                "opId": "op-missing",
+                "restore": {
+                    "folderPath": "INBOX",
+                    "uid": 101,
+                    "uidValidity": 10,
+                    "isDraft": 0,
+                },
+                "providerUndo": Value::Null,
+            }),
+            source: Some(json!({
+                "folderPath": "Trash",
+                "uid": 501,
+                "uidValidity": 20,
+            })),
+            stop_batch: false,
+        }];
+
+        let res = accept_all(&dir, ro_conn, ro_caps, commands, &mut |_, _| {}).unwrap();
+        assert!(res["pending"].as_array().unwrap().is_empty(), "{res}");
+        let outcomes = res["outcomes"].as_array().unwrap();
+        assert_eq!(outcomes.len(), 1, "{res}");
+        assert_eq!(outcomes[0]["id"], "deleted-before-accept");
+        assert_eq!(outcomes[0]["status"], "failed");
+        assert_eq!(outcomes[0]["kind"], "undo");
+        assert_eq!(
+            outcomes[0]["error"],
+            "Message or account is no longer available."
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w9_rust_2_accept_all_undo_batch_second_message_deleted_before_rw() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "morrow-w9-rust-2-undo-batch-race-{}-{unique}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        {
+            let conn = init_r17_actions_db(&dir);
+            conn.execute_batch(
+                "CREATE TABLE ops (id TEXT PRIMARY KEY, payload_json TEXT NOT NULL);
+                 INSERT INTO accounts VALUES ('im1', 'imap');
+                 INSERT INTO folders (account_id, path, well_known, unread, total) VALUES
+                   ('im1', 'INBOX', 'inbox', 0, 0),
+                   ('im1', 'Trash', 'deleteditems', 0, 2);
+                 INSERT INTO messages (id, account_id, folder_path, uid, uid_validity) VALUES
+                   ('m1', 'im1', 'Trash', 501, 20),
+                   ('m2', 'im1', 'Trash', 502, 20);",
+            )
+            .unwrap();
+            let op_payload = json!({
+                "moves": [
+                    {
+                        "id": "m1",
+                        "accountId": "im1",
+                        "folderPath": "INBOX",
+                        "uid": 101,
+                        "uidValidity": 10,
+                        "isDraft": 0,
+                        "destination": { "folderPath": "Trash", "uid": 501, "uidValidity": 20 }
+                    },
+                    {
+                        "id": "m2",
+                        "accountId": "im1",
+                        "folderPath": "INBOX",
+                        "uid": 102,
+                        "uidValidity": 10,
+                        "isDraft": 0,
+                        "destination": { "folderPath": "Trash", "uid": 502, "uidValidity": 20 }
+                    }
+                ]
+            })
+            .to_string();
+            conn.execute(
+                "INSERT INTO ops (id, payload_json) VALUES ('op-batch', ?1)",
+                [op_payload],
+            )
+            .unwrap();
+        }
+
+        // Build undo commands on ro_conn while both rows exist, then simulate sync deleting m2
+        // before accept_all upgrades to rw_conn and processes the second item in the batch.
+        let (ro_conn, ro_caps) = open_ro_mail_db_with_caps(&dir).unwrap();
+        let commands = undo_commands(&ro_conn, &ro_caps, &["op-batch".to_string()]);
+        assert_eq!(commands.len(), 2);
+        assert!(commands.iter().all(|c| c.error.is_none()));
+
+        {
+            let sync_conn = Connection::open(dir.join("mail.sqlite")).unwrap();
+            sync_conn
+                .execute("DELETE FROM messages WHERE id = 'm2'", [])
+                .unwrap();
+        }
+
+        let res = accept_all(&dir, ro_conn, ro_caps, commands, &mut |_, _| {}).unwrap();
+        let pending = res["pending"].as_array().unwrap();
+        assert_eq!(pending.len(), 1, "{res}");
+        assert_eq!(pending[0]["id"], "m1");
+        let outcomes = res["outcomes"].as_array().unwrap();
+        assert_eq!(outcomes.len(), 1, "{res}");
+        assert_eq!(outcomes[0]["id"], "m2");
+        assert_eq!(outcomes[0]["status"], "failed");
+        assert_eq!(outcomes[0]["kind"], "undo");
+        assert_eq!(
+            outcomes[0]["error"],
+            "Message or account is no longer available."
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
