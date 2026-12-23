@@ -593,8 +593,7 @@ fn verify_single_dkim(
     {
         return None;
     }
-    let canonical_body = canonicalize_body(body_bytes, body_canon)?;
-    let computed_bh = sha256_digest(&canonical_body);
+    let computed_bh = canonicalize_body_sha256(body_bytes, body_canon)?;
     let expected_bh = bh.as_deref().and_then(base64_decode)?;
     if expected_bh.len() != 32 || !constant_time_eq(&computed_bh, &expected_bh) {
         return None;
@@ -671,6 +670,7 @@ fn trim_end_wsp(mut bytes: &[u8]) -> &[u8] {
     bytes
 }
 
+#[cfg(test)]
 fn canonicalize_body(body: &[u8], mode: &str) -> Option<Vec<u8>> {
     match mode {
         "simple" => {
@@ -710,6 +710,57 @@ fn canonicalize_body(body: &[u8], mode: &str) -> Option<Vec<u8>> {
             let mut out = lines.join(b"\r\n".as_slice());
             out.extend_from_slice(b"\r\n");
             Some(out)
+        }
+        _ => None,
+    }
+}
+
+/// Stream RFC 6376 `simple` or `relaxed` body canonicalization directly into SHA-256
+/// without allocating intermediate line or full-body buffers.
+fn canonicalize_body_sha256(body: &[u8], mode: &str) -> Option<[u8; 32]> {
+    match mode {
+        "simple" => {
+            let mut trimmed = body;
+            while trimmed.ends_with(b"\r\n") {
+                trimmed = &trimmed[..trimmed.len() - 2];
+            }
+            let mut hasher = Sha256::new();
+            hasher.update(trimmed);
+            hasher.update(b"\r\n");
+            Some(hasher.finalize())
+        }
+        "relaxed" => {
+            let mut hasher = Sha256::new();
+            let mut pending_empty_lines: usize = 0;
+            for raw_line in split_crlf(body) {
+                let trimmed_end = trim_end_wsp(raw_line);
+                if trimmed_end.is_empty() {
+                    pending_empty_lines += 1;
+                    continue;
+                }
+                for _ in 0..pending_empty_lines {
+                    hasher.update(b"\r\n");
+                }
+                pending_empty_lines = 0;
+
+                let mut i = 0;
+                while i < trimmed_end.len() {
+                    if matches!(trimmed_end[i], b' ' | b'\t') {
+                        hasher.update(b" ");
+                        while i < trimmed_end.len() && matches!(trimmed_end[i], b' ' | b'\t') {
+                            i += 1;
+                        }
+                    } else {
+                        let start = i;
+                        while i < trimmed_end.len() && !matches!(trimmed_end[i], b' ' | b'\t') {
+                            i += 1;
+                        }
+                        hasher.update(&trimmed_end[start..i]);
+                    }
+                }
+                hasher.update(b"\r\n");
+            }
+            Some(hasher.finalize())
         }
         _ => None,
     }
@@ -1367,8 +1418,15 @@ fn base64_decode(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Pure-Rust FIPS 180-4 SHA-256 implementation (avoids adding external crypto deps).
-pub fn sha256_digest(data: &[u8]) -> [u8; 32] {
+/// Streaming pure-Rust FIPS 180-4 SHA-256 hasher (avoids adding external crypto deps).
+struct Sha256 {
+    h: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_len: u64,
+}
+
+impl Sha256 {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
         0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
@@ -1381,18 +1439,20 @@ pub fn sha256_digest(data: &[u8]) -> [u8; 32] {
         0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
         0xc67178f2,
     ];
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut msg = data.to_vec();
-    msg.push(0x80);
-    while (msg.len() % 64) != 56 {
-        msg.push(0);
+
+    fn new() -> Self {
+        Self {
+            h: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c,
+                0x1f83d9ab, 0x5be0cd19,
+            ],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_len: 0,
+        }
     }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in msg.as_chunks::<64>().0 {
+
+    fn compress(&mut self, chunk: &[u8; 64]) {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([
@@ -1410,15 +1470,15 @@ pub fn sha256_digest(data: &[u8]) -> [u8; 32] {
                 .wrapping_add(w[i - 7])
                 .wrapping_add(s1);
         }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-        for i in 0..64 {
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = self.h;
+        for (&k_i, &w_i) in Self::K.iter().zip(w.iter()) {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
             let temp1 = hh
                 .wrapping_add(s1)
                 .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
+                .wrapping_add(k_i)
+                .wrapping_add(w_i);
             let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
             let maj = (a & b) ^ (a & c) ^ (b & c);
             let temp2 = s0.wrapping_add(maj);
@@ -1431,20 +1491,68 @@ pub fn sha256_digest(data: &[u8]) -> [u8; 32] {
             b = a;
             a = temp1.wrapping_add(temp2);
         }
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-        h[5] = h[5].wrapping_add(f);
-        h[6] = h[6].wrapping_add(g);
-        h[7] = h[7].wrapping_add(hh);
+        self.h[0] = self.h[0].wrapping_add(a);
+        self.h[1] = self.h[1].wrapping_add(b);
+        self.h[2] = self.h[2].wrapping_add(c);
+        self.h[3] = self.h[3].wrapping_add(d);
+        self.h[4] = self.h[4].wrapping_add(e);
+        self.h[5] = self.h[5].wrapping_add(f);
+        self.h[6] = self.h[6].wrapping_add(g);
+        self.h[7] = self.h[7].wrapping_add(hh);
     }
-    let mut digest = [0u8; 32];
-    for (i, word) in h.iter().enumerate() {
-        digest[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+        if self.buf_len > 0 {
+            let need = 64 - self.buf_len;
+            if data.len() < need {
+                self.buf[self.buf_len..self.buf_len + data.len()].copy_from_slice(data);
+                self.buf_len += data.len();
+                return;
+            }
+            self.buf[self.buf_len..64].copy_from_slice(&data[..need]);
+            let block = self.buf;
+            self.compress(&block);
+            self.buf_len = 0;
+            data = &data[need..];
+        }
+        let (chunks, rem) = data.as_chunks::<64>();
+        for chunk in chunks {
+            self.compress(chunk);
+        }
+        if !rem.is_empty() {
+            self.buf[..rem.len()].copy_from_slice(rem);
+            self.buf_len = rem.len();
+        }
     }
-    digest
+
+    fn finalize(mut self) -> [u8; 32] {
+        let bit_len = self.total_len.wrapping_mul(8);
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            self.buf[self.buf_len..64].fill(0);
+            let block = self.buf;
+            self.compress(&block);
+            self.buf_len = 0;
+        }
+        self.buf[self.buf_len..56].fill(0);
+        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        let block = self.buf;
+        self.compress(&block);
+        let mut digest = [0u8; 32];
+        for (i, word) in self.h.iter().enumerate() {
+            digest[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        digest
+    }
+}
+
+/// Pure-Rust FIPS 180-4 SHA-256 implementation (avoids adding external crypto deps).
+pub fn sha256_digest(data: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    hasher.finalize()
 }
 
 #[cfg(test)]
@@ -1871,5 +1979,103 @@ mod tests {
         .unwrap();
         assert_eq!(res["status"], "error");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn streaming_dkim_body_sha256_matches_reference_across_edge_cases_and_rejects_l_tag() {
+        let large_55 = "a".repeat(55);
+        let large_56 = "b".repeat(56);
+        let large_64 = "c".repeat(64);
+        let large_multi = format!(
+            "  \t leading  \t  spaces \t \r\n\r\n   \t  \r\n{}\t\t{}\r\n{}\r\n\r\n\r\n",
+            "x".repeat(130),
+            "y".repeat(70),
+            "z".repeat(63)
+        );
+        let cases: Vec<&[u8]> = vec![
+            b"",
+            b"\r\n",
+            b"\r\n\r\n\r\n",
+            b"   \t \r\n\t  \r\n\r\n",
+            b"hello",
+            b"hello\r\n",
+            b"hello\r\n\r\n\r\n",
+            b"\r\n\r\nhello  \t world   \r\n",
+            b"a\r\n\r\n   \t\r\nb\r\n\r\n",
+            b"  \t leading  spaces",
+            b"Bonjour Ren\xe9  \t monde  \t\r\n\r\n",
+            large_55.as_bytes(),
+            large_56.as_bytes(),
+            large_64.as_bytes(),
+            large_multi.as_bytes(),
+        ];
+
+        for body in &cases {
+            for mode in ["relaxed", "simple"] {
+                let reference = sha256_digest(&canonicalize_body(body, mode).unwrap());
+                let streamed = canonicalize_body_sha256(body, mode).unwrap();
+                assert_eq!(
+                    streamed, reference,
+                    "digest mismatch for mode={mode}, len={}",
+                    body.len()
+                );
+            }
+            // Length-limited prefix slices (e.g. RFC 6376 l= lengths) also stay bit-identical.
+            for limit in [0, 1, 5, 16, 55, 56, 64, body.len()] {
+                if limit <= body.len() {
+                    let slice = &body[..limit];
+                    for mode in ["relaxed", "simple"] {
+                        let reference = sha256_digest(&canonicalize_body(slice, mode).unwrap());
+                        let streamed = canonicalize_body_sha256(slice, mode).unwrap();
+                        assert_eq!(
+                            streamed, reference,
+                            "l={limit} slice mismatch for mode={mode}"
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(canonicalize_body_sha256(b"hello\r\n", "bogus"), None);
+
+        // RFC 6376 l= length-limited DKIM signatures remain strictly rejected by verify_one_click_bytes.
+        let body = b"hello world\r\n";
+        let d = canonicalize_body_sha256(&body[..5], "relaxed").unwrap();
+        const B64: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut bh_b64 = String::new();
+        for chunk in d.chunks(3) {
+            let b0 = chunk[0] as usize;
+            let b1 = chunk.get(1).copied().unwrap_or(0) as usize;
+            let b2 = chunk.get(2).copied().unwrap_or(0) as usize;
+            bh_b64.push(B64[b0 >> 2] as char);
+            bh_b64.push(B64[((b0 & 0x3) << 4) | (b1 >> 4)] as char);
+            bh_b64.push(if chunk.len() > 1 {
+                B64[((b1 & 0xf) << 2) | (b2 >> 6)] as char
+            } else {
+                '='
+            });
+            bh_b64.push(if chunk.len() > 2 {
+                B64[b2 & 0x3f] as char
+            } else {
+                '='
+            });
+        }
+        let raw_with_l = format!(
+            "From: list@example.com\r\n\
+             List-Unsubscribe: <https://example.com/unsub>\r\n\
+             List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n\
+             DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed; d=example.com; s=sel1; \
+             l=5; h=from:list-unsubscribe:list-unsubscribe-post; bh={bh_b64}; b=c2ln\r\n\r\n\
+             hello world\r\n"
+        );
+        assert_eq!(
+            verify_one_click_bytes(
+                raw_with_l.as_bytes(),
+                1_700_000_000,
+                Some("http://127.0.0.1:9/verify"),
+                false
+            ),
+            None
+        );
     }
 }

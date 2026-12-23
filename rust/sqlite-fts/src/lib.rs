@@ -214,16 +214,41 @@ pub struct Search<'a> {
     pub limit: Option<f64>,
 }
 
+fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn parse_ascii_uint(part: &str) -> Option<i64> {
+    (!part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| part.parse::<i64>().ok())
+        .flatten()
+}
+
 /// Parse an ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SS(.sss)?Z`) into Unix epoch milliseconds.
 fn parse_iso_utc_ms(iso: &str) -> Option<i64> {
     let s = iso.trim();
     let s = s.strip_suffix('Z').or_else(|| s.strip_suffix('z'))?;
     let (date_part, time_part) = s.split_once('T').or_else(|| s.split_once('t'))?;
     let mut d = date_part.split('-');
-    let year: i64 = d.next()?.parse().ok()?;
-    let month: i64 = d.next()?.parse().ok()?;
-    let day: i64 = d.next()?.parse().ok()?;
-    if d.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    let year = parse_ascii_uint(d.next()?)?;
+    let month = parse_ascii_uint(d.next()?)?;
+    let day = parse_ascii_uint(d.next()?)?;
+    if d.next().is_some()
+        || !(1..=12).contains(&month)
+        || !(1..=days_in_month(year, month)).contains(&day)
+    {
         return None;
     }
     let (hms, frac) = match time_part.split_once('.') {
@@ -231,10 +256,14 @@ fn parse_iso_utc_ms(iso: &str) -> Option<i64> {
         None => (time_part, None),
     };
     let mut t = hms.split(':');
-    let hour: i64 = t.next()?.parse().ok()?;
-    let minute: i64 = t.next()?.parse().ok()?;
-    let second: i64 = t.next()?.parse().ok()?;
-    if t.next().is_some() || hour > 23 || minute > 59 || second > 59 {
+    let hour = parse_ascii_uint(t.next()?)?;
+    let minute = parse_ascii_uint(t.next()?)?;
+    let second = parse_ascii_uint(t.next()?)?;
+    if t.next().is_some()
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=59).contains(&second)
+    {
         return None;
     }
     let ms: i64 = match frac {
@@ -1112,5 +1141,53 @@ mod tests {
             "unexpected temp B-tree order by in account+folder date plan: {folder_date_plan:?}"
         );
         assert_eq!(folder_date_hits, date_hits);
+    }
+
+    #[test]
+    fn parse_iso_utc_ms_rejects_invalid_calendar_days_and_negative_time_fields() {
+        // Valid leap day and boundary dates
+        assert!(parse_iso_utc_ms("2024-02-29T23:59:59.999Z").is_some());
+        assert!(parse_iso_utc_ms("2000-02-29T00:00:00Z").is_some());
+        assert!(parse_iso_utc_ms("2026-04-30T00:00:00Z").is_some());
+
+        // Invalid calendar days (must match SQLite julianday -> NULL)
+        assert_eq!(parse_iso_utc_ms("2026-02-30T00:00:00Z"), None);
+        assert_eq!(parse_iso_utc_ms("2026-02-29T00:00:00Z"), None);
+        assert_eq!(parse_iso_utc_ms("2100-02-29T00:00:00Z"), None);
+        assert_eq!(parse_iso_utc_ms("2026-04-31T00:00:00Z"), None);
+        assert_eq!(parse_iso_utc_ms("2026-06-31T00:00:00Z"), None);
+        assert_eq!(parse_iso_utc_ms("2026-09-31T00:00:00Z"), None);
+        assert_eq!(parse_iso_utc_ms("2026-11-31T00:00:00Z"), None);
+
+        // Negative or signed time/date fields
+        assert_eq!(parse_iso_utc_ms("2026-05-01T-1:00:00Z"), None);
+        assert_eq!(parse_iso_utc_ms("2026-05-01T00:-1:00Z"), None);
+        assert_eq!(parse_iso_utc_ms("2026-05-01T00:00:-1Z"), None);
+        assert_eq!(parse_iso_utc_ms("2026-05-01T+1:00:00Z"), None);
+        assert_eq!(parse_iso_utc_ms("2026-+5-01T00:00:00Z"), None);
+
+        // Invalid timestamps must cause build_query to fall back to julianday() instead of list_sort_ts pushdown.
+        for invalid in ["2026-02-30T00:00:00Z", "2026-05-01T-1:00:00Z"] {
+            let query = build_query(
+                &Search {
+                    query: "invoice",
+                    date_from: Some(invalid),
+                    ..Search::default()
+                },
+                |_, _| Ok::<u64, ()>(1),
+            )
+            .unwrap()
+            .unwrap();
+            assert!(
+                query.sql.contains("julianday("),
+                "expected julianday fallback for invalid date_from={invalid}: {}",
+                query.sql
+            );
+            assert!(
+                !query.sql.contains("list_sort_ts >="),
+                "unexpected list_sort_ts pushdown for invalid date_from={invalid}: {}",
+                query.sql
+            );
+        }
     }
 }
