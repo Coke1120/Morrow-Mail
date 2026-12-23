@@ -21,6 +21,7 @@ use std::time::Duration;
 
 const MAX_SEQUENCE: u64 = 9_007_199_254_740_991;
 const MAX_REPLAY_FRAME_BYTES: u32 = 64 * 1024 * 1024;
+const SQLITE_BUSY_TIMEOUT_MS: u64 = 5_000;
 
 const DISPOSABLE_LEGACY_SIDECARS: &[&str] = &[
     "mail.sqlite.live",
@@ -76,7 +77,10 @@ impl WorkingCopy {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                 let metadata = fs::symlink_metadata(&dir)?;
-                if !metadata.is_dir() {
+                if !metadata.is_dir()
+                    || metadata.file_type().is_symlink()
+                    || is_reparse_point(&metadata)
+                {
                     return Err(invalid("invalid mail storage working directory").into());
                 }
                 #[cfg(unix)]
@@ -262,8 +266,9 @@ impl Storage {
                 | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
         db.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
+        db.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS))?;
         db.pragma_update(None, "trusted_schema", false)?;
-        db.pragma_update(None, "journal_mode", "DELETE")?;
+        ensure_delete_journal_mode(&db, Some(&working.0.join("mail.sqlite-wal")))?;
         db.pragma_update(None, "foreign_keys", true)?;
         let (generation, sequence) = db.query_row(
             "SELECT generation, sequence FROM main.morrow_storage WHERE id = 1",
@@ -548,10 +553,24 @@ impl SettlementLock {
         let file = options.open(path)?;
         let open_meta = file.metadata()?;
         check_regular_single_link_meta(&open_meta)?;
-        #[cfg(unix)]
         file.try_lock()?;
         Ok(Self { _file: file })
     }
+}
+
+fn ensure_delete_journal_mode(db: &Connection, wal_path: Option<&Path>) -> Result<()> {
+    let mode: String = db.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+    if !mode.eq_ignore_ascii_case("delete") {
+        db.pragma_update(None, "journal_mode", "DELETE")?;
+        let updated: String = db.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+        if !updated.eq_ignore_ascii_case("delete") {
+            return Err(invalid("failed to switch mail storage journal_mode to DELETE").into());
+        }
+        if wal_path.is_some_and(|path| path.exists()) {
+            return Err(invalid("mail storage WAL sidecar remains after DELETE settlement").into());
+        }
+    }
+    Ok(())
 }
 
 struct OwnSqlGuard<'a>(&'a AtomicBool);
@@ -831,6 +850,19 @@ pub fn settle_legacy_checkpoint(profile_dir: &Path) -> Result<LegacySettlement> 
     let active_len = file_len(&active_path)?;
 
     if pending_len == 0 && active_len == 0 {
+        {
+            let db = Connection::open_with_flags(
+                &db_path,
+                OpenFlags::SQLITE_OPEN_READ_WRITE
+                    | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                    | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )?;
+            db.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
+            db.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS))?;
+            db.pragma_update(None, "trusted_schema", false)?;
+            ensure_delete_journal_mode(&db, Some(&canon_dir.join("mail.sqlite-wal")))?;
+            db.close().map_err(|(_, err)| err)?;
+        }
         let mut removed_sidecars = 0usize;
         for name in DISPOSABLE_LEGACY_SIDECARS {
             if remove_verified_regular_file(&canon_dir.join(name))? {
@@ -880,7 +912,7 @@ pub fn settle_legacy_checkpoint(profile_dir: &Path) -> Result<LegacySettlement> 
                 | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
         db.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
-        db.busy_timeout(Duration::from_millis(2500))?;
+        db.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS))?;
         db.pragma_update(None, "trusted_schema", false)?;
 
         let (generation, seq_i64) = db.query_row(
@@ -906,7 +938,7 @@ pub fn settle_legacy_checkpoint(profile_dir: &Path) -> Result<LegacySettlement> 
             None => 0,
         };
 
-        db.pragma_update(None, "journal_mode", "DELETE")?;
+        ensure_delete_journal_mode(&db, Some(&canon_dir.join("mail.sqlite-wal")))?;
         db.pragma_update(None, "synchronous", "FULL")?;
         db.pragma_update(None, "foreign_keys", true)?;
 
@@ -1619,6 +1651,80 @@ mod tests {
             "unexpected error: {err}"
         );
         let _ = dir;
+        Ok(())
+    }
+
+    #[test]
+    fn settle_legacy_checkpoint_skips_redundant_delete_pragma_under_shared_reader() -> Result<()> {
+        let (dir, file) = checkpoint()?;
+        // Checkpoint is already at sequence 1 in DELETE mode; journal contains already-applied seq 1.
+        Connection::open(&file)?.execute_batch(
+            "PRAGMA journal_mode = DELETE;
+             INSERT INTO parent VALUES (1);
+             UPDATE morrow_storage SET sequence = 1 WHERE id = 1;",
+        )?;
+        let frame = encode_frame_bytes("test", 1, &[command("INSERT INTO parent VALUES (1)")])?;
+        fs::write(sidecar(&file, ".journal"), &frame)?;
+        fs::write(sidecar(&file, ".live"), b"disposable")?;
+
+        // Hold a concurrent SHARED read lock on mail.sqlite.
+        let reader = Connection::open_with_flags(&file, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        reader.execute_batch("BEGIN;")?;
+        let count: i64 = reader.query_row("SELECT count(*) FROM parent", [], |r| r.get(0))?;
+        assert_eq!(count, 1);
+
+        let outcome = settle_legacy_checkpoint(dir.path())?;
+        assert_eq!(
+            outcome,
+            LegacySettlement::Settled {
+                replayed_frames: 0,
+                removed_sidecars: 2,
+                sequence: Some(1),
+            }
+        );
+        drop(reader);
+        Ok(())
+    }
+
+    #[test]
+    fn settle_legacy_checkpoint_converts_wal_to_delete_when_journals_are_empty() -> Result<()> {
+        let (dir, file) = checkpoint()?;
+        {
+            let db = Connection::open(&file)?;
+            let mode: String = db.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
+            assert_eq!(mode.to_ascii_lowercase(), "delete");
+            db.pragma_update(None, "journal_mode", "WAL")?;
+            db.execute("INSERT INTO parent VALUES (1)", [])?;
+            let mode_after: String = db.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
+            assert_eq!(mode_after.to_ascii_lowercase(), "wal");
+        }
+        // Empty legacy journal + disposable sidecar triggers the zero-length fast-path.
+        fs::write(sidecar(&file, ".journal"), b"")?;
+        fs::write(sidecar(&file, ".live"), b"disposable")?;
+
+        let outcome = settle_legacy_checkpoint(dir.path())?;
+        assert_eq!(
+            outcome,
+            LegacySettlement::Settled {
+                replayed_frames: 0,
+                removed_sidecars: 2,
+                sequence: None,
+            }
+        );
+        assert!(!dir.path().join("mail.sqlite-wal").exists());
+        let db = Connection::open(&file)?;
+        let mode: String = db.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
+        assert_eq!(mode.to_ascii_lowercase(), "delete");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn working_copy_open_rejects_symlink_directory() -> Result<()> {
+        let (dir, file) = checkpoint()?;
+        let outside = tempfile::tempdir()?;
+        std::os::unix::fs::symlink(outside.path(), dir.path().join(".morrow-storage-live"))?;
+        assert!(Storage::open(&file).is_err());
         Ok(())
     }
 }
