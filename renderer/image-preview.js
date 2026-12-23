@@ -144,6 +144,11 @@
 
     function setZoom(value) {
       if (image.hidden || !image.naturalWidth) return;
+      if (value !== "fit") {
+        if ((value <= scale && scale <= ZOOM_MIN) || (value >= scale && scale >= ZOOM_MAX)) return;
+        const nextScale = Math.min(ZOOM_MAX, Math.max(Math.min(ZOOM_MIN, scale), value));
+        if (mode === "manual" && nextScale === scale) return;
+      }
       const before = image.getBoundingClientRect();
       const view = stage.getBoundingClientRect();
       const x = view.left + stage.clientWidth / 2;
@@ -164,8 +169,8 @@
 
     previous.addEventListener("click", () => navigate(-1));
     next.addEventListener("click", () => navigate(1));
-    zoomOut.addEventListener("click", () => setZoom(scale / ZOOM_STEP));
-    zoomIn.addEventListener("click", () => setZoom(scale * ZOOM_STEP));
+    zoomOut.addEventListener("click", () => { if (scale <= ZOOM_MIN) return; setZoom(scale / ZOOM_STEP); });
+    zoomIn.addEventListener("click", () => { if (scale >= ZOOM_MAX) return; setZoom(scale * ZOOM_STEP); });
     actual.addEventListener("click", () => setZoom(1));
     fit.addEventListener("click", () => setZoom("fit"));
     image.addEventListener("dblclick", () => {
@@ -219,6 +224,7 @@
       event.stopPropagation();
     });
     stage.addEventListener("pointerdown", event => {
+      suppressDblClick = false;
       if (event.target !== image || event.button !== 0 || event.pointerType === "touch" ||
           !stage.classList.contains("can-pan-image")) return;
       stage.focus({ preventScroll: true });
