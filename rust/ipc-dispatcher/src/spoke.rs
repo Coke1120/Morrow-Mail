@@ -1,4 +1,5 @@
 use std::{
+    net::{Ipv4Addr, Ipv6Addr},
     path::Path,
     sync::{atomic::AtomicBool, Arc},
 };
@@ -92,6 +93,14 @@ pub fn validate_external_url(url: &str) -> Result<&str, String> {
     {
         return Err("External URL contains forbidden control or whitespace characters".to_owned());
     }
+    if url.bytes().any(|b| {
+        matches!(
+            b,
+            b'"' | b'<' | b'>' | b'`' | b'{' | b'}' | b'|' | b'^' | b'\\'
+        )
+    }) {
+        return Err("External URL contains forbidden characters".to_owned());
+    }
     let Some((scheme, rest)) = url.split_once("://") else {
         return Err(
             "External URL must use an explicit https:// or loopback http:// scheme".to_owned(),
@@ -106,7 +115,7 @@ pub fn validate_external_url(url: &str) -> Result<&str, String> {
         return Err("External URL authority is missing or contains forbidden userinfo".to_owned());
     }
     if scheme.eq_ignore_ascii_case("https") {
-        let host = if authority.starts_with('[') {
+        if authority.starts_with('[') {
             let Some(close) = authority.find(']') else {
                 return Err("Invalid IPv6 host in external URL".to_owned());
             };
@@ -115,17 +124,21 @@ pub fn validate_external_url(url: &str) -> Result<&str, String> {
             if !port_part.is_empty() && !valid_port_suffix(port_part) {
                 return Err("Invalid port in external URL".to_owned());
             }
-            host_inner
-        } else if let Some((host, port_str)) = authority.split_once(':') {
-            if host.contains(':') || !valid_port_number(port_str) {
-                return Err("Invalid port in external URL".to_owned());
+            if host_inner.parse::<Ipv6Addr>().is_err() {
+                return Err("Invalid IPv6 host in external URL".to_owned());
             }
-            host
         } else {
-            authority
-        };
-        if host.is_empty() {
-            return Err("External URL host cannot be empty".to_owned());
+            let host = if let Some((host, port_str)) = authority.split_once(':') {
+                if host.contains(':') || !valid_port_number(port_str) {
+                    return Err("Invalid port in external URL".to_owned());
+                }
+                host
+            } else {
+                authority
+            };
+            if !valid_https_host(host) {
+                return Err("Invalid host in external URL".to_owned());
+            }
         }
         return Ok(url);
     }
@@ -142,6 +155,38 @@ pub fn validate_external_url(url: &str) -> Result<&str, String> {
         );
     }
     Err("Unsupported external URL scheme".to_owned())
+}
+
+fn valid_https_host(host: &str) -> bool {
+    if host.is_empty()
+        || host.len() > 253
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains("..")
+    {
+        return false;
+    }
+    if host.parse::<Ipv4Addr>().is_ok() {
+        return true;
+    }
+    let mut label_count = 0usize;
+    let mut last_label = "";
+    for label in host.split('.') {
+        let bytes = label.as_bytes();
+        if bytes.is_empty()
+            || bytes.len() > 63
+            || !bytes[0].is_ascii_alphanumeric()
+            || !bytes[bytes.len() - 1].is_ascii_alphanumeric()
+            || !bytes
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        {
+            return false;
+        }
+        label_count += 1;
+        last_label = label;
+    }
+    label_count >= 2 && last_label.bytes().any(|b| b.is_ascii_alphabetic())
 }
 
 fn valid_port_suffix(port_part: &str) -> bool {
@@ -261,5 +306,53 @@ mod tests {
         }
         let oversized = format!("https://example.com/{}", "a".repeat(4100));
         assert!(validate_external_url(&oversized).is_err());
+    }
+
+    #[test]
+    fn w16_rust_2_rejects_unsafe_metacharacters_and_malformed_https_hosts() {
+        for allowed in [
+            "https://example.com/path?a=1&b=2#frag",
+            "https://sub-1.example.co.uk:8443/ok",
+            "https://1.1.1.1/dns-query",
+            "https://[2001:db8::1]:8443/path",
+            "https://[::1]/",
+            "http://127.0.0.1:4321/callback?code=ok",
+        ] {
+            assert_eq!(
+                validate_external_url(allowed),
+                Ok(allowed),
+                "expected allowed URL {allowed:?}"
+            );
+        }
+
+        for rejected in [
+            "https://example.com/a\"b",
+            "https://example.com/a<b",
+            "https://example.com/a>b",
+            "https://example.com/a`b",
+            "https://example.com/a{b",
+            "https://example.com/a}b",
+            "https://example.com/a|b",
+            "https://example.com/a^b",
+            "https://example.com/a\\b",
+            "http://127.0.0.1:4321/callback?x=\"bad\"",
+            "https://[not-ipv6]/",
+            "https://[::1%25lo0]/",
+            "https://[fe80::1%eth0]/",
+            "https://./",
+            "https://.example.com/",
+            "https://example.com./",
+            "https://evil..com/",
+            "https://-bad.example.com/",
+            "https://bad-.example.com/",
+            "https://bad_host.example.com/",
+            "https://localhost/",
+            "https://999.999.999.999/",
+        ] {
+            assert!(
+                validate_external_url(rejected).is_err(),
+                "expected rejection for {rejected:?}"
+            );
+        }
     }
 }
