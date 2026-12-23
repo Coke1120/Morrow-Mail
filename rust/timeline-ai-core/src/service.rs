@@ -16,7 +16,8 @@ use crate::crypto::{is_valid_uuid, new_uuid_v4, write_atomic_nofollow};
 use crate::db_store::{
     accounts_by_ids_batch, delete_timeline, finish_job, get_timeline, inspect_search_tokens,
     list_timelines, load_ai_status, lookup_public_identity, messages_by_ids_batch, migrate,
-    namespace, open_timeline_db_readonly, open_timeline_db_unmigrated, public_identity_key,
+    namespace, open_timeline_db_readonly, open_timeline_db_unmigrated,
+    open_timeline_db_unmigrated_with_path, public_identity_key,
     query_data_version, resolve_public_identities_batch, save_timeline, search_messages,
     source_records, start_job, table_exists, thread_messages, verify_db_sidecars_and_path,
     AccountRow, AiEndpointConfig, CachedSchema, MailRow,
@@ -192,8 +193,7 @@ fn ensure_timeline_db_ready(
     profile_dir: &Path,
     st: &Arc<Mutex<ProfileTimelineState>>,
 ) -> Result<Connection, TimelineError> {
-    let canon_db = verify_db_sidecars_and_path(profile_dir)?;
-    let conn = open_timeline_db_unmigrated(profile_dir)?;
+    let (conn, canon_db) = open_timeline_db_unmigrated_with_path(profile_dir)?;
     let mut lock = st.lock().unwrap_or_else(|e| e.into_inner());
     let needs_migrate = !table_exists(&conn, "timelines")
         || (lock.jobs.is_empty() && lock.migrated_db_path.as_ref() != Some(&canon_db));
@@ -2899,11 +2899,26 @@ fn run_generation_worker(
                 }
             }
 
+            let mut candidates_by_source: HashMap<String, Vec<Candidate>> =
+                HashMap::with_capacity(entry.sources.len());
+            for candidate in all_candidates {
+                if let Some((source_id, _)) = candidate.source_token.rsplit_once(':') {
+                    candidates_by_source
+                        .entry(source_id.to_owned())
+                        .or_default()
+                        .push(candidate);
+                }
+            }
+
             let mut events_slots: Vec<Option<Event>> =
                 (0..entry.sources.len()).map(|_| None).collect();
             let mut cons_jobs: Vec<(usize, String, Vec<PartEntry>)> = Vec::new();
             for (m_idx, src) in entry.sources.iter().enumerate() {
-                let item = merge_parts(&src.source_message_id, &all_candidates)
+                let source_candidates = candidates_by_source
+                    .get(&src.source_message_id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let item = merge_parts(&src.source_message_id, source_candidates)
                     .map_err(|code| TimelineError::new(code, "Missing extraction result."))?;
                 let summary = item.summary;
                 let open_actions: Vec<String> =
@@ -3031,13 +3046,20 @@ fn run_generation_worker(
             let mut events: Vec<Event> = events_slots.into_iter().flatten().collect();
             sort_events(&mut events);
 
+            let mut events_by_id: HashMap<&str, &Event> = HashMap::with_capacity(events.len());
+            for ev in &events {
+                events_by_id
+                    .entry(ev.source_message_id.as_str())
+                    .or_insert(ev);
+            }
+
             let events_json: Vec<Value> = entry
                 .sources
                 .iter()
                 .filter_map(|src| {
-                    events
-                        .iter()
-                        .find(|e| e.source_message_id == src.source_message_id)
+                    events_by_id
+                        .get(src.source_message_id.as_str())
+                        .copied()
                         .map(|e| (src, e))
                 })
                 .map(|(src, ev)| {
