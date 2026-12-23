@@ -22096,6 +22096,7 @@ function scheduleReload(preferredId, accountsChanged = false, snapshot = null, o
 }
 
 function onAccountsUpdated(payload) {
+  clearRecipientSuggestCache();
   if (payload && payload.outboxReceipt) {
     const notice = payload.outboxReceipt;
     if (notice.uncertain) showStatus(notice.message || "Delivery is uncertain. Check Sent and Scheduled delivery review.", true);
@@ -22453,6 +22454,7 @@ function seedComposeReplyQuote(fields) {
 }
 
 function writeComposeBody(next, html) {
+  cancelComposeEditorPending();
   const quote = composeReplyQuoteNode();
   const body = $("compose-body");
   const value = next == null ? "" : String(next);
@@ -22568,25 +22570,107 @@ function setComposeFormatLocked(locked) {
   setComposeEditorEditable(editing);
 }
 
+const COMPOSE_INPUT_DEBOUNCE_MS = 120;
+let composeEditorInputTimer = 0;
+let composeEditorPendingFlush = null;
+const formatStateRafByBar = typeof WeakMap === "function" ? new WeakMap() : new Map();
+
+function cancelComposeEditorPending() {
+  if (composeEditorInputTimer) {
+    clearTimeout(composeEditorInputTimer);
+    composeEditorInputTimer = 0;
+  }
+  composeEditorPendingFlush = null;
+}
+
+function flushComposeEditorPending() {
+  if (composeEditorInputTimer) {
+    clearTimeout(composeEditorInputTimer);
+    composeEditorInputTimer = 0;
+  }
+  const run = composeEditorPendingFlush;
+  if (!run) return false;
+  composeEditorPendingFlush = null;
+  run();
+  return true;
+}
+
+function scheduleComposeEditorInput(run) {
+  if (composeEditorInputTimer) clearTimeout(composeEditorInputTimer);
+  composeEditorPendingFlush = run;
+  composeEditorInputTimer = setTimeout(() => {
+    composeEditorInputTimer = 0;
+    flushComposeEditorPending();
+  }, COMPOSE_INPUT_DEBOUNCE_MS);
+}
+
+function editorHasAttr(el, name) {
+  if (!el) return false;
+  if (typeof el.hasAttribute === "function") return el.hasAttribute(name);
+  return typeof el.getAttribute === "function" && el.getAttribute(name) !== null;
+}
+
+function editorSelectionInside(node) {
+  if (!node || typeof document === "undefined" || typeof document.getSelection !== "function") return false;
+  const sel = document.getSelection();
+  if (!sel || !sel.rangeCount) return false;
+  const range = sel.getRangeAt(0);
+  if (!range) return false;
+  if (typeof range.intersectsNode === "function") {
+    try { return range.intersectsNode(node) === true; } catch { /* fall through */ }
+  }
+  const target = range.commonAncestorContainer;
+  if (!target) return false;
+  if (target === node || (typeof node.contains === "function" && node.contains(target))) return true;
+  if (range.collapsed === false) {
+    if (typeof node.contains === "function" && (node.contains(range.startContainer) || node.contains(range.endContainer))) return true;
+    if (typeof target.contains === "function" && target.contains(node)) return true;
+  }
+  return false;
+}
+
 // style-src 'self' ignores style attributes. Reapply color and highlight through CSSOM so they stay visible.
-function revealEditorStyles(root) {
-  if (!root || typeof root.querySelectorAll !== "function") return;
-  let nodes = [];
-  try { nodes = root.querySelectorAll("[style], [data-mail-style], font[color], [bgcolor]"); } catch { return; }
-  for (const el of nodes) {
-    if (!el || el === root) continue;
+function revealEditorStyles(root, options) {
+  if (!root) return;
+  const isComposeEditor = root.id === "compose-editor";
+  const skipUntouchedQuote = isComposeEditor && !(options && options.includeQuote);
+  const applyNode = (el) => {
+    if (!el || el === root) return;
     // An empty live style in Compose can also mean that Undo or a format
     // command cleared it. Only a missing style needs the parked paste value.
-    const css = root.id === "compose-editor" ? (el.getAttribute("style") ?? window.morrowMailSanitizer.inlineStyle(el)) : window.morrowMailSanitizer.inlineStyle(el);
+    const css = isComposeEditor ? (el.getAttribute("style") ?? window.morrowMailSanitizer.inlineStyle(el)) : window.morrowMailSanitizer.inlineStyle(el);
     if (css) window.morrowMailSanitizer.applyEditorStyle(el, css);
-    if (typeof el.getAttribute !== "function" || !el.style || typeof el.style.setProperty !== "function") continue;
+    if (typeof el.getAttribute !== "function" || !el.style || typeof el.style.setProperty !== "function") return;
     if (String(el.tagName || "").toLowerCase() === "font") {
       const color = window.morrowMailSanitizer.color(el.getAttribute("color"));
       if (color) el.style.setProperty("color", color);
     }
     const bg = window.morrowMailSanitizer.color(el.getAttribute("bgcolor"));
     if (bg) el.style.setProperty("background-color", bg);
+  };
+  if (skipUntouchedQuote && root.children && typeof root.children.length === "number") {
+    const stack = [];
+    for (let i = root.children.length - 1; i >= 0; i -= 1) stack.push(root.children[i]);
+    while (stack.length) {
+      const el = stack.pop();
+      if (!el || el === root) continue;
+      if (editorHasAttr(el, "data-compose-reply-quote") && !editorSelectionInside(el)) continue;
+      const tag = String(el.tagName || "").toLowerCase();
+      if (editorHasAttr(el, "style") || editorHasAttr(el, "data-mail-style")
+          || (tag === "font" && editorHasAttr(el, "color")) || editorHasAttr(el, "bgcolor")) {
+        applyNode(el);
+      }
+      const kids = el.children;
+      if (kids && kids.length) {
+        for (let i = kids.length - 1; i >= 0; i -= 1) stack.push(kids[i]);
+      }
+    }
+    return;
   }
+  if (typeof root.querySelectorAll !== "function") return;
+  let nodes = [];
+  try { nodes = root.querySelectorAll("[style], [data-mail-style], font[color], [bgcolor]"); } catch { return; }
+  for (const el of nodes) applyNode(el);
 }
 
 function paintFormatState(bar) {
@@ -22596,6 +22680,20 @@ function paintFormatState(bar) {
     try { on = document.queryCommandState(button.getAttribute("data-command")) === true; } catch { on = false; }
     button.setAttribute("aria-pressed", on ? "true" : "false");
   }
+}
+
+function scheduleFormatStatePaint(bar) {
+  if (!bar) return;
+  if (typeof requestAnimationFrame !== "function") {
+    paintFormatState(bar);
+    return;
+  }
+  if (formatStateRafByBar.has(bar)) return;
+  const rafId = requestAnimationFrame(() => {
+    formatStateRafByBar.delete(bar);
+    paintFormatState(bar);
+  });
+  formatStateRafByBar.set(bar, rafId);
 }
 
 function activeRichEditor(editor) {
@@ -22967,8 +23065,9 @@ function bindRichEditor(bar, editor, onInput, pastePolicy = "editor-input") {
       editor.focus();
       const argument = command === "fontSize" ? steppedComposeFontSize(editor, value) : value;
       applyComposeCommand(command, editor, argument);
+      if (editor.id === "compose-editor") cancelComposeEditorPending();
       if (onInput) onInput();
-      paintFormatState(bar);
+      scheduleFormatStatePaint(bar);
     }
     for (const button of steps) button.addEventListener("click", () => applyFormat("fontSize", Number(button.dataset.fontStep)));
     bindComposeTextColor(editor, color => applyFormat("foreColor", color), rememberSelection);
@@ -22993,8 +23092,9 @@ function bindRichEditor(bar, editor, onInput, pastePolicy = "editor-input") {
       if (pastePolicy === "mail-template" && document.activeElement !== editor
           && hasRestorableSelection()) restoreEditorRange(editor, saved);
       applyComposeCommand(button.getAttribute("data-command"), editor);
+      if (editor && editor.id === "compose-editor") cancelComposeEditorPending();
       if (onInput) onInput();
-      paintFormatState(bar);
+      scheduleFormatStatePaint(bar);
     });
     bar.addEventListener("input", (event) => {
       const input = event.target && event.target.closest && event.target.closest("input[data-command]");
@@ -23003,13 +23103,21 @@ function bindRichEditor(bar, editor, onInput, pastePolicy = "editor-input") {
       applyComposeCommand(input.getAttribute("data-command"), editor, input.value);
       paintColorSwatch(input);
       rememberSelection();
+      if (editor && editor.id === "compose-editor") cancelComposeEditorPending();
       if (onInput) onInput();
     });
   }
   if (!editor || typeof editor.addEventListener !== "function") return;
-  editor.addEventListener("input", () => {
+  const runEditorInputSync = () => {
     revealEditorStyles(editor);
     if (onInput) onInput();
+  };
+  editor.addEventListener("input", () => {
+    if (editor.id === "compose-editor") {
+      scheduleComposeEditorInput(runEditorInputSync);
+      return;
+    }
+    runEditorInputSync();
   });
   editor.addEventListener("paste", (event) => {
     if (!event || !event.clipboardData) return;
@@ -23037,13 +23145,14 @@ function bindRichEditor(bar, editor, onInput, pastePolicy = "editor-input") {
     }
     if (markup) {
       insertComposeMarkup(markup, editor);
+      if (editor.id === "compose-editor") cancelComposeEditorPending();
       revealEditorStyles(editor);
       if (onInput) onInput();
     }
     reportRemovedPastedImages(editor, report || {});
   });
-  editor.addEventListener("keyup", () => { rememberSelection(); paintFormatState(bar); });
-  editor.addEventListener("mouseup", () => { rememberSelection(); paintFormatState(bar); });
+  editor.addEventListener("keyup", () => { rememberSelection(); scheduleFormatStatePaint(bar); });
+  editor.addEventListener("mouseup", () => { rememberSelection(); scheduleFormatStatePaint(bar); });
   editor.addEventListener("keydown", (event) => {
     if (event.key !== "Enter" || event.shiftKey || event.metaKey || event.ctrlKey || event.altKey || event.isComposing) return;
     event.stopPropagation();
@@ -23060,6 +23169,7 @@ function wireComposeFormat() {
 }
 
 function composePayload(account) {
+  flushComposeEditorPending();
   const meta = state.composeMeta || {};
   const plain = $("compose-body").value;
   const quote = state.composeQuote && !state.composeQuote.inEditor && state.composeQuote.text;
@@ -24122,6 +24232,7 @@ function paintComposeSuggestions() {
 }
 
 function applySuggestedReply(text) {
+  flushComposeEditorPending();
   if (composeAiLocked() || state.draftWrite?.pending) return;
   const body = $("compose-body");
   const current = body && typeof body.value === "string" ? body.value : "";
@@ -25247,6 +25358,7 @@ function onDraftEvent(event) {
 }
 
 async function startDraftWrite() {
+  flushComposeEditorPending();
   if (state.composeQueued || state.composePending || state.composeInitializing) return;
   const mode = readAiMode();
   const prompt = $("ai-prompt").value;
@@ -26303,6 +26415,8 @@ async function openCompose(seed) {
   }
   if ($("compose").open && !(await requestComposeClose())) return;
   hideRecipientSuggest();
+  cancelComposeEditorPending();
+  clearRecipientSuggestCache();
   window.morrowComposeDraftTools?.close();
   const fields = seed || {};
   state.composeSession = (state.composeSession || 0) + 1;
@@ -26473,6 +26587,7 @@ function setComposeStatus(text, isError) {
 }
 
 function composeSnapshot() {
+  flushComposeEditorPending();
   return JSON.stringify({ accountId: state.composeMeta && state.composeMeta.accountId,
     kind: state.composeMeta?.kind,
     fromAddress: state.composeMeta && state.composeMeta.fromAddress,
@@ -26486,6 +26601,7 @@ function composeSnapshot() {
 }
 
 async function requestComposeClose() {
+  flushComposeEditorPending();
   const preview = $("compose-preview");
   if (preview && preview.open) return false;
   if ($("compose-template-picker")?.open) {
@@ -26513,6 +26629,8 @@ async function requestComposeClose() {
     if (choice !== "discard") return false;
   }
   // Await the exit before another composition reuses this dialog.
+  cancelComposeEditorPending();
+  clearRecipientSuggestCache();
   state.composeSession += 1;
   state.composePdfBytes?.clear();
   state.composeDraftPdf = null;
@@ -26968,6 +27086,7 @@ async function composeOperation(work) {
 }
 
 async function scheduleMail(whenOverride, reviewedPayload) {
+  flushComposeEditorPending();
   if (state.botDraftReview) { setComposeStatus("Review this Bot proposal and use Send when ready. It cannot be scheduled from proposal review."); return false; }
   const account = composeAccount();
   if (!isLive(account)) return false;
@@ -27528,6 +27647,7 @@ function paintPreview(draft) {
 }
 
 function openComposePreview(when, scheduleDescription) {
+  flushComposeEditorPending();
   if (!composeReady()) return false;
   closeComposeReplyScopePreview();
   resetComposePreviewAttachmentPromise();
@@ -27621,6 +27741,7 @@ function cancelComposePreview() {
 }
 
 async function saveDraft() {
+  flushComposeEditorPending();
   const account = composeAccount();
   if (!isLive(account)) return false;
   return composeOperation(async () => {
@@ -27868,6 +27989,7 @@ async function undoOutboxItem(row) {
 
 // The local delay can be canceled only before mail:send begins.
 async function sendMail(reviewedPayload) {
+  flushComposeEditorPending();
   const account = composeAccount();
   if (!isLive(account) || state.composePending || state.composeQueued || state.composeInitializing || state.composeIdentityError || state.draftWrite?.pending || composeFilesPending() || sendTimer) return;
   if (reviewedPayload && reviewedPayload.accountId !== account.id) return;
@@ -27912,6 +28034,8 @@ async function sendMail(reviewedPayload) {
 }
 
 function resetRemovedAccountUiState(removedId) {
+  clearRecipientSuggestCache();
+  hideRecipientSuggest();
   const remaining = Array.isArray(state.accounts) ? state.accounts : [];
   snoozeGen += 1;
   const removedSnoozeThreads = new Set();
@@ -40898,6 +41022,10 @@ function wireSenderHistory() {
   }
 }
 
+const RECIPIENT_SUGGEST_CACHE_MAX = 64;
+const recipientSuggestCache = new Map();
+let recipientSuggestCacheEpoch = 0;
+let recipientSuggestGen = 0;
 let recipientSuggestTimer = 0;
 let recipientSuggestIndex = -1;
 let recipientSuggestRows = [];
@@ -40910,12 +41038,80 @@ function recipientSuggestApi() {
   return typeof window !== "undefined" ? window.morrowRecipientSuggest : null;
 }
 
+function recipientSuggestAccountId() {
+  const acct = typeof composeAccount === "function" ? composeAccount() : null;
+  return String((acct && acct.id) || (state && state.composeMeta && state.composeMeta.accountId) || (state && state.accountId) || "");
+}
+
+function recipientSuggestCacheKey(query) {
+  return recipientSuggestAccountId() + "\0" + String(query || "").trim().toLowerCase();
+}
+
+function recipientSuggestCacheGet(key) {
+  if (!recipientSuggestCache.has(key)) return null;
+  const value = recipientSuggestCache.get(key);
+  recipientSuggestCache.delete(key);
+  recipientSuggestCache.set(key, value);
+  return value;
+}
+
+function recipientSuggestCacheSet(key, suggestions) {
+  if (recipientSuggestCache.has(key)) recipientSuggestCache.delete(key);
+  recipientSuggestCache.set(key, Array.isArray(suggestions) ? suggestions.slice() : []);
+  while (recipientSuggestCache.size > RECIPIENT_SUGGEST_CACHE_MAX) {
+    const oldest = recipientSuggestCache.keys().next().value;
+    if (oldest === undefined) break;
+    recipientSuggestCache.delete(oldest);
+  }
+}
+
+function clearRecipientSuggestCache() {
+  recipientSuggestCache.clear();
+  recipientSuggestCacheEpoch += 1;
+}
+
+function setRecipientSuggestBusy(busy) {
+  if (typeof document === "undefined" || typeof document.getElementById !== "function") return;
+  const box = document.getElementById("recipient-suggest");
+  if (!box) return;
+  if (typeof box.setAttribute === "function") {
+    if (busy) {
+      box.setAttribute("aria-busy", "true");
+      box.setAttribute("data-busy", "true");
+    } else if (typeof box.removeAttribute === "function") {
+      box.removeAttribute("aria-busy");
+      box.removeAttribute("data-busy");
+    } else {
+      box.setAttribute("aria-busy", "false");
+      box.setAttribute("data-busy", "false");
+    }
+  }
+}
+
+function filterRecipientSuggestRows(suggestions, snapshot, input) {
+  const api = recipientSuggestApi();
+  if (!api) return [];
+  const used = api.usedAddresses(snapshot.value, snapshot.range);
+  const chipEmails = window.morrowComposeRecipientMove?.chipEmails?.(input);
+  if (chipEmails) {
+    for (const email of chipEmails) used.add(email);
+  }
+  const pasteKey = window.morrowComposeRecipientPaste?.mailboxKey;
+  return (suggestions || []).filter((row) => {
+    if (!row || !row.email || used.has(row.email)) return false;
+    const normalized = typeof pasteKey === "function" ? pasteKey(row.email) : "";
+    return !normalized || !used.has(normalized);
+  });
+}
+
 function hideRecipientSuggest() {
+  recipientSuggestGen += 1;
   if (!document || typeof document.getElementById !== "function") return false;
   const box = document.getElementById("recipient-suggest");
   const open = !!(box && box.hidden === false);
   if (box) {
     box.hidden = true;
+    setRecipientSuggestBusy(false);
     if (typeof box.replaceChildren === "function") box.replaceChildren();
   }
   const input = recipientSuggestInput;
@@ -40945,50 +41141,100 @@ function recipientSuggestIsCurrent(input) {
 }
 
 function scheduleRecipientSuggest(input) {
-  hideRecipientSuggest();
+  if (recipientSuggestTimer) {
+    clearTimeout(recipientSuggestTimer);
+    recipientSuggestTimer = 0;
+  }
   const api = recipientSuggestApi();
-  if (!api || !input || input.disabled || input.readOnly) return;
+  if (!api || !input || input.disabled || input.readOnly) {
+    hideRecipientSuggest();
+    return;
+  }
   const range = recipientSuggestRange(input);
   const query = api.activeQuery(input.value, range);
-  if (!query) return;
+  if (!query) {
+    hideRecipientSuggest();
+    return;
+  }
+  const box = typeof document !== "undefined" && typeof document.getElementById === "function"
+    ? document.getElementById("recipient-suggest") : null;
+  const wasSameOpen = !!(box && box.hidden === false && recipientSuggestInput === input && recipientSuggestRows.length);
+  if (!wasSameOpen && recipientSuggestInput && recipientSuggestInput !== input) {
+    hideRecipientSuggest();
+  }
+  const gen = ++recipientSuggestGen;
+  const cacheEpoch = recipientSuggestCacheEpoch;
   const snapshot = { value: input.value, range };
   recipientSuggestInput = input;
   recipientSuggestSnapshot = snapshot;
+  const cacheKey = recipientSuggestCacheKey(query);
+  const cached = recipientSuggestCacheGet(cacheKey);
+  if (cached !== null) {
+    setRecipientSuggestBusy(false);
+    const rows = filterRecipientSuggestRows(cached, snapshot, input);
+    if (!rows.length) {
+      hideRecipientSuggest();
+      return;
+    }
+    paintRecipientSuggest(input, rows, snapshot);
+    return;
+  }
+  if (wasSameOpen) {
+    const normalized = String(query).trim().toLowerCase();
+    const retained = filterRecipientSuggestRows(recipientSuggestRows, snapshot, input).filter((row) => {
+      const email = String(row.email || "").toLowerCase();
+      const name = String(row.name || "").toLowerCase();
+      return email.includes(normalized) || name.includes(normalized);
+    });
+    if (retained.length) {
+      if (retained.length !== recipientSuggestRows.length) {
+        paintRecipientSuggest(input, retained, snapshot);
+      }
+      setRecipientSuggestBusy(true);
+    } else {
+      recipientSuggestRows = [];
+      recipientSuggestIndex = -1;
+      if (box) {
+        box.hidden = true;
+        if (typeof box.replaceChildren === "function") box.replaceChildren();
+      }
+      if (typeof input.setAttribute === "function") {
+        input.setAttribute("aria-expanded", "false");
+        if (typeof input.removeAttribute === "function") input.removeAttribute("aria-activedescendant");
+      }
+      setRecipientSuggestBusy(false);
+    }
+  }
   recipientSuggestTimer = setTimeout(() => {
     recipientSuggestTimer = 0;
-    loadRecipientSuggest(input, snapshot, query);
+    loadRecipientSuggest(input, snapshot, query, gen, cacheKey, cacheEpoch);
   }, 80);
 }
 
-async function loadRecipientSuggest(input, snapshot, query) {
-  if (snapshot !== recipientSuggestSnapshot) return;
+async function loadRecipientSuggest(input, snapshot, query, gen = recipientSuggestGen, cacheKey = recipientSuggestCacheKey(query), cacheEpoch = recipientSuggestCacheEpoch) {
+  if (gen !== recipientSuggestGen || snapshot !== recipientSuggestSnapshot) return;
   if (!recipientSuggestIsCurrent(input)) {
     hideRecipientSuggest();
     return;
   }
+  setRecipientSuggestBusy(true);
   let result;
   try {
     result = await call("mail:suggestRecipients", { query });
   } catch {
-    if (snapshot === recipientSuggestSnapshot) hideRecipientSuggest();
+    if (gen === recipientSuggestGen && snapshot === recipientSuggestSnapshot) hideRecipientSuggest();
     return;
   }
-  if (snapshot !== recipientSuggestSnapshot) return;
+  if (gen !== recipientSuggestGen || snapshot !== recipientSuggestSnapshot) return;
   if (!recipientSuggestIsCurrent(input)) {
     hideRecipientSuggest();
     return;
   }
-  const used = recipientSuggestApi().usedAddresses(snapshot.value, snapshot.range);
-  const chipEmails = window.morrowComposeRecipientMove?.chipEmails?.(input);
-  if (chipEmails) {
-    for (const email of chipEmails) used.add(email);
-  }
-  const pasteKey = window.morrowComposeRecipientPaste?.mailboxKey;
-  const rows = ((result && result.suggestions) || []).filter((row) => {
-    if (!row || !row.email || used.has(row.email)) return false;
-    const normalized = typeof pasteKey === "function" ? pasteKey(row.email) : "";
-    return !normalized || !used.has(normalized);
-  });
+  setRecipientSuggestBusy(false);
+  if (result && result.interrupted) return;
+  const raw = (result && result.suggestions) || [];
+  if (cacheEpoch === recipientSuggestCacheEpoch) recipientSuggestCacheSet(cacheKey, raw);
+  const rows = filterRecipientSuggestRows(raw, snapshot, input);
   if (!rows.length) {
     hideRecipientSuggest();
     return;
