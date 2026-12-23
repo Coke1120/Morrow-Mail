@@ -46,10 +46,11 @@ use super::{
 
 const READONLY_BUSY_TIMEOUT_MS: u64 = 5_000;
 const TRANSIENT_SIDECAR_MAX_WAIT: Duration = Duration::from_millis(5_000);
-pub(crate) const FAST_READONLY_CACHE_SIZE_KIB: i64 = -16_384;
-pub(crate) const SLOW_READONLY_CACHE_SIZE_KIB: i64 = -8_192;
+pub(crate) const FAST_READONLY_CACHE_SIZE_KIB: i64 = -65_536;
+pub(crate) const SLOW_READONLY_CACHE_SIZE_KIB: i64 = -16_384;
 const STATEMENT_CACHE_CAPACITY: usize = 64;
 const LIST_COUNT_CACHE_CAPACITY: usize = 16;
+const VIRTUAL_FOLDER_TOTALS_CACHE_CAPACITY: usize = 64;
 const ATTACHMENT_META_CACHE_MAX_ENTRIES: usize = 65_536;
 const ATTACHMENT_META_MAX_NAMES_PER_MSG: usize = 64;
 const ATTACHMENT_META_MAX_NAME_BYTES: usize = 1_024;
@@ -294,6 +295,107 @@ struct CachedCount {
     valid_until_iso: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CachedVirtualFolderTotals {
+    totals: (i64, i64, i64, i64),
+    /// Earliest active snooze `until_iso` for this account when `snooze` exists.
+    /// Valid while `None` (no active snooze) or `until_iso > now_iso`, and cleared
+    /// whenever `PRAGMA data_version` advances.
+    valid_until_iso: Option<String>,
+}
+
+#[derive(Default)]
+struct VirtualFolderTotalsCache {
+    entries: HashMap<String, CachedVirtualFolderTotals>,
+}
+
+impl VirtualFolderTotalsCache {
+    fn peek_valid_until(&self, account_id: &str) -> Option<Option<&str>> {
+        self.entries
+            .get(account_id)
+            .map(|entry| entry.valid_until_iso.as_deref())
+    }
+
+    fn get(&mut self, account_id: &str, now_iso: Option<&str>) -> Option<(i64, i64, i64, i64)> {
+        let valid = match self.entries.get(account_id) {
+            Some(entry) => match entry.valid_until_iso.as_deref() {
+                None => true,
+                Some(until) => now_iso.is_some_and(|now| until > now),
+            },
+            None => return None,
+        };
+        if valid {
+            self.entries.get(account_id).map(|e| e.totals)
+        } else {
+            self.entries.remove(account_id);
+            None
+        }
+    }
+
+    fn insert(
+        &mut self,
+        account_id: &str,
+        totals: (i64, i64, i64, i64),
+        valid_until_iso: Option<String>,
+    ) {
+        if !self.entries.contains_key(account_id)
+            && self.entries.len() >= VIRTUAL_FOLDER_TOTALS_CACHE_CAPACITY
+        {
+            self.entries.clear();
+        }
+        self.entries.insert(
+            account_id.to_owned(),
+            CachedVirtualFolderTotals {
+                totals,
+                valid_until_iso,
+            },
+        );
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+thread_local! {
+    static ACTIVE_VIRTUAL_TOTALS_CACHE: RefCell<Option<(usize, Arc<Mutex<VirtualFolderTotalsCache>>)>> =
+        const { RefCell::new(None) };
+}
+
+struct ActiveVirtualTotalsCacheGuard {
+    prev: Option<(usize, Arc<Mutex<VirtualFolderTotalsCache>>)>,
+}
+
+impl ActiveVirtualTotalsCacheGuard {
+    fn enter(cached: &CachedDb) -> Self {
+        let conn_ptr = std::ptr::from_ref(&cached.conn) as usize;
+        let cache = Arc::clone(&cached.virtual_folder_totals_cache);
+        let prev = ACTIVE_VIRTUAL_TOTALS_CACHE.with(|slot| slot.replace(Some((conn_ptr, cache))));
+        Self { prev }
+    }
+}
+
+impl Drop for ActiveVirtualTotalsCacheGuard {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        ACTIVE_VIRTUAL_TOTALS_CACHE.with(|slot| {
+            *slot.borrow_mut() = prev;
+        });
+    }
+}
+
+fn active_virtual_totals_cache_for_conn(
+    db: &Connection,
+) -> Option<Arc<Mutex<VirtualFolderTotalsCache>>> {
+    let conn_ptr = std::ptr::from_ref(db) as usize;
+    ACTIVE_VIRTUAL_TOTALS_CACHE.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .filter(|(ptr, _)| *ptr == conn_ptr)
+            .map(|(_, cache)| Arc::clone(cache))
+    })
+}
+
 struct AttachmentMetaEntry {
     folded_names: Box<[Box<str>]>,
     kind_mask: u8,
@@ -312,8 +414,7 @@ impl AttachmentMetaCache {
     }
 
     fn insert(&mut self, id: &str, entry: AttachmentMetaEntry) {
-        if !self.entries.contains_key(id)
-            && self.entries.len() >= ATTACHMENT_META_CACHE_MAX_ENTRIES
+        if !self.entries.contains_key(id) && self.entries.len() >= ATTACHMENT_META_CACHE_MAX_ENTRIES
         {
             self.entries.clear();
         }
@@ -332,6 +433,7 @@ pub(crate) struct CachedDb {
     schema_version: i64,
     opened_epoch: u64,
     count_cache: Vec<(ListCountScope, CachedCount)>,
+    virtual_folder_totals_cache: Arc<Mutex<VirtualFolderTotalsCache>>,
     attachment_meta_cache: Option<Arc<Mutex<AttachmentMetaCache>>>,
     pub(crate) summary_cols: SummaryColumns,
     pub(crate) db_identity: Option<DbIdentity>,
@@ -386,6 +488,9 @@ impl CachedDb {
             .map_err(|_| ())?;
         if dv != self.data_version {
             self.count_cache.clear();
+            if let Ok(mut guard) = self.virtual_folder_totals_cache.lock() {
+                guard.clear();
+            }
             if let Some(att_cache) = &self.attachment_meta_cache {
                 if let Ok(mut guard) = att_cache.lock() {
                     guard.invalidate_volatile();
@@ -415,6 +520,30 @@ impl CachedDb {
         let complete = !has_missing_fts_doc(&self.conn);
         self.fts_doc_complete = Some(complete);
         complete
+    }
+
+    #[cfg(test)]
+    pub(crate) fn virtual_folder_totals_cache_len(&self) -> usize {
+        self.virtual_folder_totals_cache
+            .lock()
+            .map(|guard| guard.entries.len())
+            .unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn virtual_folder_totals_cache_entry(
+        &self,
+        account_id: &str,
+    ) -> Option<((i64, i64, i64, i64), Option<String>)> {
+        self.virtual_folder_totals_cache
+            .lock()
+            .ok()
+            .and_then(|guard| {
+                guard
+                    .entries
+                    .get(account_id)
+                    .map(|e| (e.totals, e.valid_until_iso.clone()))
+            })
     }
 }
 
@@ -543,6 +672,9 @@ impl DbCache {
                 schema_version: sv,
                 opened_epoch: current_epoch,
                 count_cache: Vec::new(),
+                virtual_folder_totals_cache: Arc::new(Mutex::new(
+                    VirtualFolderTotalsCache::default(),
+                )),
                 attachment_meta_cache,
                 summary_cols,
                 db_identity,
@@ -625,6 +757,7 @@ impl DbCache {
             cache_size_kib,
             0,
         )?;
+        let _vft_guard = ActiveVirtualTotalsCacheGuard::enter(cached);
         f(cached)
     }
 
@@ -660,6 +793,7 @@ impl DbCache {
             cache_size_kib,
             current_epoch,
         )?;
+        let _vft_guard = ActiveVirtualTotalsCacheGuard::enter(cached);
         f(cached)
     }
 
@@ -685,6 +819,7 @@ impl DbCache {
             0,
         )
         .ok();
+        let _vft_guard = cached.as_deref().map(ActiveVirtualTotalsCacheGuard::enter);
         f(cached)
     }
 
@@ -710,6 +845,7 @@ impl DbCache {
             current_epoch,
         )
         .ok();
+        let _vft_guard = cached.as_deref().map(ActiveVirtualTotalsCacheGuard::enter);
         f(cached)
     }
 
@@ -863,8 +999,7 @@ fn check_db_sidecars_with_mode_and_opener(
                 let transient = !journal
                     && is_transient_windows_sidecar_open_err(&err)
                     && (suffix == "-journal"
-                        || (mode == SidecarMode::LiveSqlite
-                            && matches!(suffix, "-wal" | "-shm")));
+                        || (mode == SidecarMode::LiveSqlite && matches!(suffix, "-wal" | "-shm")));
                 return Err((
                     error_envelope(
                         "mail_sidecar",
@@ -2100,11 +2235,7 @@ fn raw_json_filename_value_may_match(raw: &str, folded_needle: &str) -> bool {
     for_each_raw_json_filename_value(raw, |val| literal_contains_folded(val, folded_needle))
 }
 
-fn raw_json_filename_value_may_match_terms(
-    raw: &str,
-    terms: &[String],
-    full_query: &str,
-) -> bool {
+fn raw_json_filename_value_may_match_terms(raw: &str, terms: &[String], full_query: &str) -> bool {
     for_each_raw_json_filename_value(raw, |val| {
         (!full_query.is_empty() && literal_contains_folded(val, full_query))
             || (!terms.is_empty()
@@ -2212,15 +2343,30 @@ struct BorrowedAttachment<'a> {
     filename: Option<Cow<'a, str>>,
     #[serde(default, borrow, deserialize_with = "de_opt_cow_str")]
     name: Option<Cow<'a, str>>,
-    #[serde(default, borrow, rename = "mimeType", deserialize_with = "de_opt_cow_str")]
+    #[serde(
+        default,
+        borrow,
+        rename = "mimeType",
+        deserialize_with = "de_opt_cow_str"
+    )]
     mime_type_camel: Option<Cow<'a, str>>,
-    #[serde(default, borrow, rename = "contentType", deserialize_with = "de_opt_cow_str")]
+    #[serde(
+        default,
+        borrow,
+        rename = "contentType",
+        deserialize_with = "de_opt_cow_str"
+    )]
     content_type_camel: Option<Cow<'a, str>>,
     #[serde(default, borrow, deserialize_with = "de_opt_cow_str")]
     mime_type: Option<Cow<'a, str>>,
     #[serde(default, borrow, deserialize_with = "de_opt_cow_str")]
     content_type: Option<Cow<'a, str>>,
-    #[serde(default, borrow, rename = "contentId", deserialize_with = "de_opt_cow_str")]
+    #[serde(
+        default,
+        borrow,
+        rename = "contentId",
+        deserialize_with = "de_opt_cow_str"
+    )]
     content_id_camel: Option<Cow<'a, str>>,
     #[serde(default, borrow, deserialize_with = "de_opt_cow_str")]
     content_id: Option<Cow<'a, str>>,
@@ -3934,36 +4080,47 @@ impl MailboxFilterCaps {
     }
 }
 
+fn query_sqlite_now_iso(db: &Connection) -> Result<String, Value> {
+    db.prepare_cached("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now')")
+        .map_err(|err| map_db_err(err, "mail_db", "Clock query failed."))?
+        .query_row([], |row| row.get(0))
+        .map_err(|err| map_db_err(err, "mail_db", "Clock query failed."))
+}
+
 fn count_virtual_folder_totals(
     db: &Connection,
     account_id: &str,
     caps: MailboxFilterCaps,
     has_messages: bool,
-) -> Result<(i64, i64, i64, i64), Value> {
+    shared_now_iso: &mut Option<String>,
+) -> Result<((i64, i64, i64, i64), Option<String>), Value> {
     if !has_messages {
-        return Ok((0, 0, 0, 0));
+        return Ok(((0, 0, 0, 0), None));
     }
 
-    let now_iso: Option<String> = if caps.has_snooze {
-        let now: String = db
-            .query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now')", [], |row| {
-                row.get(0)
-            })
-            .map_err(|err| map_db_err(err, "mail_db", "Clock query failed."))?;
-        let has_active_snooze: bool = db
-            .query_row(
-                "SELECT EXISTS (
-                     SELECT 1 FROM main.snooze s
-                     WHERE s.account_id COLLATE BINARY = ?1
-                       AND s.until_iso COLLATE BINARY > ?2
-                 )",
-                params![account_id, &now],
-                |row| row.get(0),
+    let (now_iso, next_snooze_until): (Option<String>, Option<String>) = if caps.has_snooze {
+        let now = match shared_now_iso.as_deref() {
+            Some(existing) => existing.to_owned(),
+            None => {
+                let fetched = query_sqlite_now_iso(db)?;
+                *shared_now_iso = Some(fetched.clone());
+                fetched
+            }
+        };
+        let next_until: Option<String> = db
+            .prepare_cached(
+                "SELECT MIN(s.until_iso)
+                 FROM main.snooze s
+                 WHERE s.account_id COLLATE BINARY = ?1
+                   AND s.until_iso COLLATE BINARY > ?2",
             )
+            .map_err(|err| map_db_err(err, "mail_db", "Snooze query failed."))?
+            .query_row(params![account_id, &now], |row| row.get(0))
             .map_err(|err| map_db_err(err, "mail_db", "Snooze query failed."))?;
-        has_active_snooze.then_some(now)
+        let active_now = next_until.as_ref().map(|_| now);
+        (active_now, next_until)
     } else {
-        None
+        (None, None)
     };
 
     let unread_cond = caps.unread_exclusions_sql_with_snooze("messages", now_iso.is_some());
@@ -4063,10 +4220,13 @@ fn count_virtual_folder_totals(
     };
 
     Ok((
-        unread_total,
-        starred_total,
-        snoozed_total,
-        snoozed_inbox_unread_total,
+        (
+            unread_total,
+            starred_total,
+            snoozed_total,
+            snoozed_inbox_unread_total,
+        ),
+        next_snooze_until,
     ))
 }
 
@@ -4115,6 +4275,8 @@ pub(crate) fn handle_list_accounts_with_db(db: &Connection) -> Result<Value, Val
         },
     );
     let mut views = morrow_mail_engine::storage::account_views(db);
+    let active_vft_cache = active_virtual_totals_cache_for_conn(db);
+    let mut shared_now_iso: Option<String> = None;
 
     for view in &mut views {
         let Some(obj) = view.as_object_mut() else {
@@ -4206,8 +4368,45 @@ pub(crate) fn handle_list_accounts_with_db(db: &Connection) -> Result<Value, Val
             }
         }
 
-        let (unread_total, starred_total, snoozed_total, snoozed_inbox_unread) =
-            count_virtual_folder_totals(db, &account_id, caps, has_messages)?;
+        let (unread_total, starred_total, snoozed_total, snoozed_inbox_unread) = {
+            let cached_hit = if let Some(ref cache_arc) = active_vft_cache {
+                let needs_now = cache_arc
+                    .lock()
+                    .ok()
+                    .and_then(|guard| {
+                        guard
+                            .peek_valid_until(&account_id)
+                            .map(|until| until.is_some())
+                    })
+                    .unwrap_or(false);
+                if needs_now && shared_now_iso.is_none() {
+                    shared_now_iso = Some(query_sqlite_now_iso(db)?);
+                }
+                cache_arc
+                    .lock()
+                    .ok()
+                    .and_then(|mut guard| guard.get(&account_id, shared_now_iso.as_deref()))
+            } else {
+                None
+            };
+            if let Some(totals) = cached_hit {
+                totals
+            } else {
+                let (totals, next_snooze_until) = count_virtual_folder_totals(
+                    db,
+                    &account_id,
+                    caps,
+                    has_messages,
+                    &mut shared_now_iso,
+                )?;
+                if let Some(ref cache_arc) = active_vft_cache {
+                    if let Ok(mut guard) = cache_arc.lock() {
+                        guard.insert(&account_id, totals, next_snooze_until);
+                    }
+                }
+                totals
+            }
+        };
         if snoozed_inbox_unread > 0 {
             for folder in primary.iter_mut().chain(more.iter_mut()) {
                 let is_inbox = folder.get("wellKnownName").and_then(Value::as_str) == Some("inbox")
@@ -5118,6 +5317,7 @@ pub fn handle_list_from_cache(
         schema_version: 0,
         opened_epoch: 0,
         count_cache: Vec::new(),
+        virtual_folder_totals_cache: Arc::new(Mutex::new(VirtualFolderTotalsCache::default())),
         attachment_meta_cache: None,
         summary_cols,
         db_identity: None,
@@ -5329,6 +5529,91 @@ fn resolve_extra_sender_filter_ids(
     Ok(extra_ids)
 }
 
+pub(crate) fn build_primary_union_phase1_sql(
+    pairs: &[(String, String)],
+    extra_where_sql: &str,
+    base_bindings: &[rusqlite::types::Value],
+    order_col: &str,
+    direction: &str,
+    limit_offset: Option<(i64, i64)>,
+) -> (String, Vec<rusqlite::types::Value>) {
+    let mut union_bindings = Vec::with_capacity(
+        base_bindings.len() + pairs.len() * 2 + usize::from(limit_offset.is_some()) * 2,
+    );
+    union_bindings.extend_from_slice(base_bindings);
+    let is_date_sort = order_col == "list_sort_ts";
+    let mut branches = Vec::with_capacity(pairs.len());
+    for (acct, path) in pairs {
+        union_bindings.push(acct.clone().into());
+        let pa = format!("?{}", union_bindings.len());
+        union_bindings.push(path.clone().into());
+        let pp = format!("?{}", union_bindings.len());
+        let branch_where = if extra_where_sql.is_empty() {
+            format!("account_id COLLATE BINARY = {pa} AND folder_path COLLATE BINARY = {pp}")
+        } else {
+            format!(
+                "account_id COLLATE BINARY = {pa} AND folder_path COLLATE BINARY = {pp} AND {extra_where_sql}"
+            )
+        };
+        if is_date_sort {
+            branches.push(format!(
+                "SELECT id, list_sort_ts FROM main.messages WHERE {branch_where}"
+            ));
+        } else {
+            branches.push(format!(
+                "SELECT id, {order_col} AS sort_key, list_sort_ts FROM main.messages WHERE {branch_where}"
+            ));
+        }
+    }
+    let mut sql = branches.join(" UNION ALL ");
+    if is_date_sort {
+        let _ = write!(
+            sql,
+            " ORDER BY list_sort_ts {direction}, id COLLATE BINARY {direction}"
+        );
+    } else {
+        let _ = write!(
+            sql,
+            " ORDER BY sort_key COLLATE NOCASE {direction}, id COLLATE BINARY {direction}"
+        );
+    }
+    if let Some((limit, offset)) = limit_offset {
+        union_bindings.push(limit.into());
+        let pl = format!("?{}", union_bindings.len());
+        union_bindings.push(offset.into());
+        let po = format!("?{}", union_bindings.len());
+        let _ = write!(sql, " LIMIT {pl} OFFSET {po}");
+    }
+    (sql, union_bindings)
+}
+
+pub(crate) fn build_primary_union_count_sql(
+    pairs: &[(String, String)],
+    extra_where_sql: &str,
+    base_bindings: &[rusqlite::types::Value],
+) -> (String, Vec<rusqlite::types::Value>) {
+    let mut union_bindings = Vec::with_capacity(base_bindings.len() + pairs.len() * 2);
+    union_bindings.extend_from_slice(base_bindings);
+    let mut terms = Vec::with_capacity(pairs.len());
+    for (acct, path) in pairs {
+        union_bindings.push(acct.clone().into());
+        let pa = format!("?{}", union_bindings.len());
+        union_bindings.push(path.clone().into());
+        let pp = format!("?{}", union_bindings.len());
+        let branch_where = if extra_where_sql.is_empty() {
+            format!("account_id COLLATE BINARY = {pa} AND folder_path COLLATE BINARY = {pp}")
+        } else {
+            format!(
+                "account_id COLLATE BINARY = {pa} AND folder_path COLLATE BINARY = {pp} AND {extra_where_sql}"
+            )
+        };
+        terms.push(format!(
+            "(SELECT COUNT(*) FROM main.messages WHERE {branch_where})"
+        ));
+    }
+    (format!("SELECT {}", terms.join(" + ")), union_bindings)
+}
+
 pub(crate) fn handle_list_from_cache_with_db_and_dirty(
     cached: &mut CachedDb,
     payload: &Value,
@@ -5446,6 +5731,7 @@ pub(crate) fn handle_list_from_cache_with_db_and_dirty(
 
     let mut is_drafts_scope = false;
     let mut folder_initial_sync_done = true;
+    let mut primary_union_pairs: Option<Vec<(String, String)>> = None;
     let count_scope: ListCountScope;
     let caps = MailboxFilterCaps::detect(&cached.conn, cols);
     let has_gmail_messages = caps.has_gmail_messages;
@@ -5580,7 +5866,7 @@ pub(crate) fn handle_list_from_cache_with_db_and_dirty(
             filter_key,
         };
     } else if query.folder_key.as_deref() == Some("primary") {
-        let pairs: Vec<(String, String)> = match query.mailboxes {
+        let raw_pairs: Vec<(String, String)> = match query.mailboxes {
             Some(boxes) => boxes
                 .into_iter()
                 .filter(|b| !b.account_id.is_empty() && !b.path.is_empty())
@@ -5599,6 +5885,13 @@ pub(crate) fn handle_list_from_cache_with_db_and_dirty(
                 .collect::<rusqlite::Result<Vec<_>>>()
                 .map_err(|err| map_db_err(err, "mail_db", "Folders query failed."))?,
         };
+        let mut seen_pairs: HashSet<(String, String)> = HashSet::with_capacity(raw_pairs.len());
+        let mut pairs: Vec<(String, String)> = Vec::with_capacity(raw_pairs.len());
+        for pair in raw_pairs {
+            if seen_pairs.insert(pair.clone()) {
+                pairs.push(pair);
+            }
+        }
         if pairs.is_empty() {
             return Ok(
                 json!({ "emails": [], "total": 0, "initialSyncDone": true, "hasMoreInCache": false }),
@@ -5612,16 +5905,15 @@ pub(crate) fn handle_list_from_cache_with_db_and_dirty(
             .map(|(a, p)| json!({ "a": a, "p": p }))
             .collect::<Vec<_>>())
         .to_string();
-        if pairs.len() <= 32 {
-            let mut branches = Vec::with_capacity(pairs.len());
-            for (acct, path) in &pairs {
-                let pa = push_param(&mut bindings, acct.clone().into());
-                let pp = push_param(&mut bindings, path.clone().into());
-                branches.push(format!(
-                    "(account_id COLLATE BINARY = {pa} AND folder_path COLLATE BINARY = {pp})"
-                ));
-            }
-            where_parts.push(format!("({})", branches.join(" OR ")));
+        if pairs.len() == 1 {
+            let (acct, path) = &pairs[0];
+            let pa = push_param(&mut bindings, acct.clone().into());
+            let pp = push_param(&mut bindings, path.clone().into());
+            where_parts.push(format!(
+                "account_id COLLATE BINARY = {pa} AND folder_path COLLATE BINARY = {pp}"
+            ));
+        } else if pairs.len() <= 32 {
+            primary_union_pairs = Some(pairs);
         } else {
             let pj = push_param(&mut bindings, boxes_json.clone().into());
             where_parts.push(format!(
@@ -6052,141 +6344,175 @@ pub(crate) fn handle_list_from_cache_with_db_and_dirty(
         (allow_known_total && query.offset > 0 && query.known_total.is_some_and(|n| n >= 0))
             || cached_total.is_some();
 
-    let (total, effective_offset, page_ids): (i64, usize, Vec<String>) =
-        if reveal_id.is_some() || (has_expensive_filter && !can_reuse_total) {
-            // Single-pass Phase 1 streaming count + O(limit) page slice / revealId rolling window.
-            let full_id_sql = format!(
-                "SELECT id FROM main.messages WHERE {where_sql}
-                 ORDER BY {order_col} {direction}, id COLLATE BINARY {direction}"
-            );
-            let mut total_len: usize = 0;
-            let mut eff_off = query.offset as usize;
-            let page_ids: Vec<String> = {
-                let mut stmt = cached
-                    .conn
-                    .prepare_cached(&full_id_sql)
-                    .map_err(|err| map_db_err(err, "mail_db", "Message list query failed."))?;
-                let mut rows = stmt
-                    .query(params_from_iter(&bindings))
-                    .map_err(|err| map_db_err(err, "mail_db", "Message list query failed."))?;
-                let req_offset = query.offset as usize;
-                let cap = limit_usize.min(256);
-                if let Some(target_id) = reveal_id.as_deref() {
-                    let mut found_target = false;
-                    let mut fallback_page: Vec<String> = Vec::with_capacity(cap);
-                    let mut current_window: Vec<String> = Vec::with_capacity(cap);
-                    let mut locked_page: Vec<String> = Vec::new();
-                    while let Some(row) = rows
-                        .next()
-                        .map_err(|err| map_db_err(err, "mail_db", "Message list query failed."))?
-                    {
-                        let idx = total_len;
-                        total_len += 1;
-                        if found_target {
-                            if locked_page.len() < limit_usize && idx < eff_off + limit_usize {
-                                let id = row.get::<_, String>(0).map_err(|err| {
-                                    map_db_err(err, "mail_db", "Message list query failed.")
-                                })?;
-                                locked_page.push(id);
-                            }
-                            continue;
-                        }
-                        let id_str = row
-                            .get_ref(0)
-                            .map_err(|err| map_db_err(err, "mail_db", "Message list query failed."))?
-                            .as_str()
-                            .map_err(|err| {
-                                map_db_err(err.into(), "mail_db", "Message list query failed.")
-                            })?;
-                        if idx % limit_usize == 0 {
-                            current_window.clear();
-                        }
-                        let id_owned = id_str.to_owned();
-                        if idx >= req_offset && fallback_page.len() < limit_usize {
-                            fallback_page.push(id_owned.clone());
-                        }
-                        let is_match = id_owned == target_id;
-                        current_window.push(id_owned);
-                        if is_match {
-                            found_target = true;
-                            eff_off = (idx / limit_usize) * limit_usize;
-                            locked_page = std::mem::take(&mut current_window);
-                        }
-                    }
+    let (total, effective_offset, page_ids): (i64, usize, Vec<String>) = if reveal_id.is_some()
+        || (has_expensive_filter && !can_reuse_total)
+    {
+        // Single-pass Phase 1 streaming count + O(limit) page slice / revealId rolling window.
+        let (full_id_sql, stream_bindings) = if let Some(ref union_pairs) = primary_union_pairs {
+            build_primary_union_phase1_sql(
+                union_pairs,
+                &where_sql,
+                &bindings,
+                order_col,
+                direction,
+                None,
+            )
+        } else {
+            (
+                format!(
+                    "SELECT id FROM main.messages WHERE {where_sql}
+                         ORDER BY {order_col} {direction}, id COLLATE BINARY {direction}"
+                ),
+                bindings.clone(),
+            )
+        };
+        let mut total_len: usize = 0;
+        let mut eff_off = query.offset as usize;
+        let page_ids: Vec<String> = {
+            let mut stmt = cached
+                .conn
+                .prepare_cached(&full_id_sql)
+                .map_err(|err| map_db_err(err, "mail_db", "Message list query failed."))?;
+            let mut rows = stmt
+                .query(params_from_iter(&stream_bindings))
+                .map_err(|err| map_db_err(err, "mail_db", "Message list query failed."))?;
+            let req_offset = query.offset as usize;
+            let cap = limit_usize.min(256);
+            if let Some(target_id) = reveal_id.as_deref() {
+                let mut found_target = false;
+                let mut fallback_page: Vec<String> = Vec::with_capacity(cap);
+                let mut current_window: Vec<String> = Vec::with_capacity(cap);
+                let mut locked_page: Vec<String> = Vec::new();
+                while let Some(row) = rows
+                    .next()
+                    .map_err(|err| map_db_err(err, "mail_db", "Message list query failed."))?
+                {
+                    let idx = total_len;
+                    total_len += 1;
                     if found_target {
-                        locked_page
-                    } else {
-                        fallback_page
-                    }
-                } else {
-                    let mut slice: Vec<String> = Vec::with_capacity(cap);
-                    while let Some(row) = rows
-                        .next()
-                        .map_err(|err| map_db_err(err, "mail_db", "Message list query failed."))?
-                    {
-                        let idx = total_len;
-                        total_len += 1;
-                        if idx >= req_offset && slice.len() < limit_usize {
+                        if locked_page.len() < limit_usize && idx < eff_off + limit_usize {
                             let id = row.get::<_, String>(0).map_err(|err| {
                                 map_db_err(err, "mail_db", "Message list query failed.")
                             })?;
-                            slice.push(id);
+                            locked_page.push(id);
                         }
+                        continue;
                     }
-                    slice
+                    let id_str = row
+                        .get_ref(0)
+                        .map_err(|err| map_db_err(err, "mail_db", "Message list query failed."))?
+                        .as_str()
+                        .map_err(|err| {
+                            map_db_err(err.into(), "mail_db", "Message list query failed.")
+                        })?;
+                    if idx % limit_usize == 0 {
+                        current_window.clear();
+                    }
+                    let id_owned = id_str.to_owned();
+                    if idx >= req_offset && fallback_page.len() < limit_usize {
+                        fallback_page.push(id_owned.clone());
+                    }
+                    let is_match = id_owned == target_id;
+                    current_window.push(id_owned);
+                    if is_match {
+                        found_target = true;
+                        eff_off = (idx / limit_usize) * limit_usize;
+                        locked_page = std::mem::take(&mut current_window);
+                    }
                 }
-            };
-            let total_len_i64 = total_len as i64;
-            if reveal_id.is_none() && snooze_probe_ok {
-                cached.insert_count(count_scope, total_len_i64, next_snooze_until);
-            }
-            (total_len_i64, eff_off, page_ids)
-        } else {
-            let total = if let Some(known) = query
-                .known_total
-                .filter(|&n| allow_known_total && query.offset > 0 && n >= 0)
-            {
-                known
-            } else if let Some(cached_total) = cached_total {
-                cached_total
+                if found_target {
+                    locked_page
+                } else {
+                    fallback_page
+                }
             } else {
-                let count_sql = format!("SELECT COUNT(*) FROM main.messages WHERE {where_sql}");
-                let computed: i64 = cached
-                    .conn
-                    .prepare_cached(&count_sql)
-                    .map_err(|err| map_db_err(err, "mail_db", "Message count failed."))?
-                    .query_row(params_from_iter(&bindings), |row| row.get(0))
-                    .map_err(|err| map_db_err(err, "mail_db", "Message count failed."))?;
-                if snooze_probe_ok {
-                    cached.insert_count(count_scope, computed, next_snooze_until);
+                let mut slice: Vec<String> = Vec::with_capacity(cap);
+                while let Some(row) = rows
+                    .next()
+                    .map_err(|err| map_db_err(err, "mail_db", "Message list query failed."))?
+                {
+                    let idx = total_len;
+                    total_len += 1;
+                    if idx >= req_offset && slice.len() < limit_usize {
+                        let id = row.get::<_, String>(0).map_err(|err| {
+                            map_db_err(err, "mail_db", "Message list query failed.")
+                        })?;
+                        slice.push(id);
+                    }
                 }
-                computed
+                slice
+            }
+        };
+        let total_len_i64 = total_len as i64;
+        if reveal_id.is_none() && snooze_probe_ok {
+            cached.insert_count(count_scope, total_len_i64, next_snooze_until);
+        }
+        (total_len_i64, eff_off, page_ids)
+    } else {
+        let total = if let Some(known) = query
+            .known_total
+            .filter(|&n| allow_known_total && query.offset > 0 && n >= 0)
+        {
+            known
+        } else if let Some(cached_total) = cached_total {
+            cached_total
+        } else {
+            let (count_sql, count_bindings) = if let Some(ref union_pairs) = primary_union_pairs {
+                build_primary_union_count_sql(union_pairs, &where_sql, &bindings)
+            } else {
+                (
+                    format!("SELECT COUNT(*) FROM main.messages WHERE {where_sql}"),
+                    bindings.clone(),
+                )
             };
+            let computed: i64 = cached
+                .conn
+                .prepare_cached(&count_sql)
+                .map_err(|err| map_db_err(err, "mail_db", "Message count failed."))?
+                .query_row(params_from_iter(&count_bindings), |row| row.get(0))
+                .map_err(|err| map_db_err(err, "mail_db", "Message count failed."))?;
+            if snooze_probe_ok {
+                cached.insert_count(count_scope, computed, next_snooze_until);
+            }
+            computed
+        };
 
+        let (id_sql, page_bindings) = if let Some(ref union_pairs) = primary_union_pairs {
+            build_primary_union_phase1_sql(
+                union_pairs,
+                &where_sql,
+                &bindings,
+                order_col,
+                direction,
+                Some((i64::from(query.limit), i64::from(query.offset))),
+            )
+        } else {
             let mut page_bindings = bindings.clone();
             let pl = push_param(&mut page_bindings, i64::from(query.limit).into());
             let po = push_param(&mut page_bindings, i64::from(query.offset).into());
             let id_sql = format!(
                 "SELECT id FROM main.messages WHERE {where_sql}
-                 ORDER BY {order_col} {direction}, id COLLATE BINARY {direction}
-                 LIMIT {pl} OFFSET {po}"
+                     ORDER BY {order_col} {direction}, id COLLATE BINARY {direction}
+                     LIMIT {pl} OFFSET {po}"
             );
-            let ids: Vec<String> = {
-                let mut stmt = cached
-                    .conn
-                    .prepare_cached(&id_sql)
-                    .map_err(|err| map_db_err(err, "mail_db", "Message list query failed."))?;
-                let rows = stmt
-                    .query_map(params_from_iter(&page_bindings), |row| {
-                        row.get::<_, String>(0)
-                    })
-                    .map_err(|err| map_db_err(err, "mail_db", "Message list query failed."))?
-                    .collect::<rusqlite::Result<Vec<_>>>()
-                    .map_err(|err| map_db_err(err, "mail_db", "Message list query failed."))?;
-                rows
-            };
-            (total, query.offset as usize, ids)
+            (id_sql, page_bindings)
         };
+        let ids: Vec<String> = {
+            let mut stmt = cached
+                .conn
+                .prepare_cached(&id_sql)
+                .map_err(|err| map_db_err(err, "mail_db", "Message list query failed."))?;
+            let rows = stmt
+                .query_map(params_from_iter(&page_bindings), |row| {
+                    row.get::<_, String>(0)
+                })
+                .map_err(|err| map_db_err(err, "mail_db", "Message list query failed."))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|err| map_db_err(err, "mail_db", "Message list query failed."))?;
+            rows
+        };
+        (total, query.offset as usize, ids)
+    };
 
     // Phase 2: Batch primary-key projection for <= limit matching rows (single query per chunk).
     let select_cols = cols.select_exprs_aliased(Some("m"));
@@ -9574,6 +9900,7 @@ mod inbox_attachment_review_tests {
             schema_version: 0,
             opened_epoch: 0,
             count_cache: Vec::new(),
+            virtual_folder_totals_cache: Arc::new(Mutex::new(VirtualFolderTotalsCache::default())),
             attachment_meta_cache: None,
             summary_cols: SummaryColumns::default(),
             db_identity: None,
@@ -9674,6 +10001,7 @@ mod inbox_attachment_review_tests {
             schema_version: 0,
             opened_epoch: 0,
             count_cache: Vec::new(),
+            virtual_folder_totals_cache: Arc::new(Mutex::new(VirtualFolderTotalsCache::default())),
             attachment_meta_cache: None,
             summary_cols: SummaryColumns::default(),
             db_identity: None,
@@ -9777,6 +10105,7 @@ mod inbox_attachment_review_tests {
             schema_version: 0,
             opened_epoch: 0,
             count_cache: Vec::new(),
+            virtual_folder_totals_cache: Arc::new(Mutex::new(VirtualFolderTotalsCache::default())),
             attachment_meta_cache: None,
             summary_cols: SummaryColumns::default(),
             db_identity: None,
@@ -9994,6 +10323,7 @@ mod inbox_attachment_review_tests {
             schema_version: 0,
             opened_epoch: 0,
             count_cache: Vec::new(),
+            virtual_folder_totals_cache: Arc::new(Mutex::new(VirtualFolderTotalsCache::default())),
             attachment_meta_cache: None,
             summary_cols: SummaryColumns::default(),
             db_identity: None,
@@ -10269,6 +10599,7 @@ mod inbox_attachment_review_tests {
             schema_version: 0,
             opened_epoch: 0,
             count_cache: Vec::new(),
+            virtual_folder_totals_cache: Arc::new(Mutex::new(VirtualFolderTotalsCache::default())),
             attachment_meta_cache: None,
             summary_cols: SummaryColumns::default(),
             db_identity: None,
@@ -10333,6 +10664,7 @@ mod inbox_attachment_review_tests {
             schema_version: 0,
             opened_epoch: 0,
             count_cache: Vec::new(),
+            virtual_folder_totals_cache: Arc::new(Mutex::new(VirtualFolderTotalsCache::default())),
             attachment_meta_cache: None,
             summary_cols: SummaryColumns::default(),
             db_identity: None,
@@ -10499,6 +10831,7 @@ mod exact_sender_tests {
             schema_version: 0,
             opened_epoch: 0,
             count_cache: Vec::new(),
+            virtual_folder_totals_cache: Arc::new(Mutex::new(VirtualFolderTotalsCache::default())),
             attachment_meta_cache: None,
             summary_cols,
             db_identity: None,
