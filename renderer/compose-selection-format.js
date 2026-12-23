@@ -16,6 +16,16 @@
       && !Array.from(editor.querySelectorAll(protectedContent)).some(node => range.intersectsNode(node));
   }
 
+  function restoreQuoteStyles(editor) {
+    const apply = window.morrowMailSanitizer?.applyEditorStyle;
+    if (!apply || typeof editor.querySelectorAll !== "function") return;
+    for (const node of editor.querySelectorAll("[data-compose-reply-quote][data-mail-style], [data-compose-reply-quote] [data-mail-style]")) {
+      if (node.hasAttribute("style")) continue;
+      const css = node.getAttribute("data-mail-style");
+      if (css) apply(node, css);
+    }
+  }
+
   function insertHTML(editor, range, holder) {
     editor.focus();
     const selection = document.getSelection();
@@ -24,7 +34,9 @@
     for (const element of holder.querySelectorAll("[style][data-mail-style]")) {
       element.removeAttribute("data-mail-style");
     }
-    return document.execCommand("insertHTML", false, window.morrowMailSanitizer.parkStyles(holder.innerHTML));
+    const applied = document.execCommand("insertHTML", false, window.morrowMailSanitizer.parkStyles(holder.innerHTML));
+    if (applied) restoreQuoteStyles(editor);
+    return applied;
   }
 
   function appearanceWrapper(copy) {
