@@ -30,7 +30,7 @@ use morrow_ipc_dispatcher::{
     Window,
 };
 use morrow_mail_engine::transport::{
-    ensure_attachment_bytes_cached, ensure_attachment_bytes_cached_cancellable,
+    ensure_attachment_bytes_cached_cancellable,
     fetch_full_email_bodies_batch, fetch_raw_message_for_unsubscribe, grant_rules, is_online,
     sync_saved_draft_remote, BodyBatchStatus, BodyFetchOptions, TestLoopbackEndpoints,
 };
@@ -3454,29 +3454,48 @@ fn handle_preview_attachment_data_live<E: PlatformEffects>(
         });
         return core.wrap_result(res);
     }
-    let res = if window == Window::Compose {
-        core.with_slow_mail_db(|cached| {
-            db::handle_preview_attachment_data_with_db(&cached.conn, seed, payload)
-        })
-    } else {
-        core.with_mail_db(|cached| {
-            db::handle_preview_attachment_data_with_db(&cached.conn, seed, payload)
-        })
-    };
+    let res = core.with_slow_mail_db(|cached| {
+        db::handle_preview_attachment_data_with_db(&cached.conn, seed, payload)
+    });
     if let Err(ref err) = res {
         if err["error"]["code"].as_str() == Some("not-found") && core.live_sqlite && is_online() {
             if let Ok(query) = domain::parse_preview_attachment_request(seed, payload) {
                 let _fg_guard = core.enter_foreground_mail_activity();
                 let _active_guard = ActiveSpokeGuard::enter(&core.active_spokes);
-                core.release_cached_db_for_write();
                 let mut host = CoreSpokeHost::new(core, window_key);
+                let _preflight_guard = match morrow_attachment_store::store::begin_preflight_request(
+                    &host, payload,
+                ) {
+                    Ok(Some(pre)) => {
+                        host.cancellation = Some(pre.cancelled_flag());
+                        Some(pre)
+                    }
+                    Ok(None) => None,
+                    Err(err) => {
+                        return core.wrap_result(Err(error_envelope(err.code, err.message)));
+                    }
+                };
+                core.release_cached_db_for_in_place_write();
                 let att_id = query.attachment_id.to_owned();
-                let _ = ensure_attachment_bytes_cached(
+                let cancel_flag = host.cancellation.clone();
+                let fetch_res = ensure_attachment_bytes_cached_cancellable(
                     &mut host,
                     query.account_id,
                     query.email_id,
                     Some(slice::from_ref(&att_id)),
+                    cancel_flag.as_ref(),
                 );
+                if cancel_flag
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(Ordering::SeqCst))
+                {
+                    return core.wrap_result(Err(error_envelope("cancelled", "cancelled")));
+                }
+                if let Err(fetch_err) = fetch_res {
+                    if fetch_err["error"]["code"].as_str() == Some("cancelled") {
+                        return core.wrap_result(Err(fetch_err));
+                    }
+                }
                 let retry = core.with_slow_mail_db(|cached| {
                     db::handle_preview_attachment_data_with_db(&cached.conn, seed, payload)
                 });
@@ -19082,5 +19101,174 @@ mod bg_body_2_tests {
         }
 
         assert!(!spoke_is_in_place_sqlite_write("mail:listLocal"));
+    }
+
+    #[test]
+    fn w4_bug_d2_preview_attachment_data_remote_prefetch_is_cancellable_and_cleans_up() {
+        let dir = fresh_temp_dir("morrow-w4-bug-d2-preview-cancel");
+        let mut effects = BgTestEffects::new();
+        effects
+            .write_secret("imap-preview-cancel", &json!({ "password": "pw" }).to_string())
+            .unwrap();
+        super::super::mail_schema::ensure_live_mail_db(&effects, &dir).unwrap();
+        let core = LiveCore::new_with_settlement(dir.clone(), effects, true).unwrap();
+
+        {
+            let mdb = Connection::open(dir.join(super::super::MAIL_DB)).unwrap();
+            mdb.execute_batch(
+                "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, delimiter, auth_kind, mail_transport)
+                 VALUES ('imap-preview-cancel', 'u@ex.test', 'u@ex.test', 'custom', '127.0.0.1', 993, 0, '127.0.0.1', 465, 0, '/', 'password', 'imap');
+                 INSERT INTO folders (account_id, path, name, well_known, uid_validity)
+                 VALUES ('imap-preview-cancel', 'INBOX', 'Inbox', 'inbox', 1);",
+            )
+            .unwrap();
+            let atts = json!([
+                { "id": "2", "partId": "2", "filename": "report.csv", "mimeType": "text/csv", "size": 64 }
+            ])
+            .to_string();
+            mdb.execute(
+                "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, to_json, date_iso, list_sort_ts, has_body, body_complete, text_body, html_body, attachments_json, has_attachments)
+                 VALUES ('m-preview-slow', 'imap-preview-cancel', 'INBOX', 10, 1, 't-preview-slow', 'Slow CSV', 'Snip', 'a@ex', '[]', '2026-12-23T08:00:00Z', 1000, 1, 1, 'Body', '<p>Body</p>', ?1, 1)",
+                [&atts],
+            )
+            .unwrap();
+        }
+
+        // Prime fast_db_cache so we can verify in-place write preserves it in live_sqlite mode.
+        let accounts_before = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:listAccounts", "payload": {} }),
+        );
+        assert_eq!(accounts_before["value"]["success"], true, "{accounts_before}");
+        let prime_epoch = core.db_cache_epoch.load(Ordering::SeqCst);
+
+        let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let gate_srv = Arc::clone(&gate);
+        let stop_imap = Arc::new(AtomicBool::new(false));
+        let stop_imap_srv = Arc::clone(&stop_imap);
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let imap_port = listener.local_addr().unwrap().port();
+        let srv_thread = std::thread::spawn(move || {
+            while !stop_imap_srv.load(Ordering::SeqCst) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                stream.set_nonblocking(false).unwrap();
+                let _ = stream.write_all(b"* OK Ready\r\n");
+                let mut reader = StdBufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let trimmed = line.trim();
+                    let tag = trimmed.split_whitespace().next().unwrap_or("A0");
+                    if trimmed.contains("LOGIN ") {
+                        let _ = stream.write_all(format!("{tag} OK LOGIN\r\n").as_bytes());
+                    } else if trimmed.contains("SELECT ") {
+                        let _ = stream.write_all(b"* 1 EXISTS\r\n* OK [UIDVALIDITY 1]\r\n");
+                        let _ = stream.write_all(format!("{tag} OK SELECT\r\n").as_bytes());
+                    } else if trimmed.contains("UID FETCH ") {
+                        {
+                            let (lk, cv) = &*gate_srv;
+                            let mut g = lk.lock().unwrap();
+                            g.0 = true;
+                            cv.notify_all();
+                            while !g.1 {
+                                let (ng, res) =
+                                    cv.wait_timeout(g, Duration::from_millis(50)).unwrap();
+                                g = ng;
+                                if res.timed_out() && stop_imap_srv.load(Ordering::SeqCst) {
+                                    break;
+                                }
+                            }
+                        }
+                        break;
+                    } else if trimmed.contains("LOGOUT") {
+                        let _ = stream.write_all(format!("{tag} OK BYE\r\n").as_bytes());
+                        break;
+                    } else {
+                        let _ = stream.write_all(format!("{tag} OK\r\n").as_bytes());
+                    }
+                }
+            }
+        });
+
+        let _lp = LoopbackGuard::set(&json!({ "imapPort": imap_port }));
+        morrow_mail_engine::transport::set_online(true);
+
+        let preview_core = core.clone_without_scheduler();
+        let preview_handle = std::thread::spawn(move || {
+            preview_core.reply(
+                Window::Main,
+                &json!({
+                    "channel": "mail:previewAttachmentData",
+                    "payload": {
+                        "requestId": "req-preview-cancel",
+                        "accountId": "imap-preview-cancel",
+                        "emailId": "m-preview-slow",
+                        "attachmentId": "2",
+                    }
+                }),
+            )
+        });
+
+        {
+            let (lk, cv) = &*gate;
+            let mut g = lk.lock().unwrap();
+            while !g.0 {
+                g = cv.wait(g).unwrap();
+            }
+        }
+
+        let cancel_res = core.reply(
+            Window::Main,
+            &json!({
+                "channel": "mail:cancelAttachmentRequest",
+                "payload": { "requestId": "req-preview-cancel" }
+            }),
+        );
+        assert_eq!(
+            cancel_res["value"]["data"], true,
+            "cancel during preview remote prefetch must find active requestId and return true: {cancel_res}"
+        );
+
+        let preview_reply = preview_handle.join().unwrap();
+        assert_eq!(preview_reply["value"]["success"], false, "{preview_reply}");
+        assert_eq!(
+            preview_reply["value"]["error"]["code"], "cancelled",
+            "{preview_reply}"
+        );
+        assert_eq!(
+            core.db_cache_epoch.load(Ordering::SeqCst),
+            prime_epoch,
+            "live_sqlite preview prefetch must use in-place write release and preserve fast_db_cache"
+        );
+
+        // Request slot must be cleaned up on exit.
+        let cancel_after = core.reply(
+            Window::Main,
+            &json!({
+                "channel": "mail:cancelAttachmentRequest",
+                "payload": { "requestId": "req-preview-cancel" }
+            }),
+        );
+        assert_eq!(
+            cancel_after["value"]["data"], false,
+            "requestId must be deregistered after preview returns: {cancel_after}"
+        );
+
+        {
+            let (lk, cv) = &*gate;
+            let mut g = lk.lock().unwrap();
+            g.1 = true;
+            cv.notify_all();
+        }
+        stop_imap.store(true, Ordering::SeqCst);
+        srv_thread.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -68,7 +68,6 @@ pub fn is_slow_spoke_channel(window: Window, body: &Value) -> bool {
                     | "reader:arrangePair"
                     | "reader:privateChecklist"
                     | "mail:readCachedBody"
-                    | "mail:previewAttachmentData"
                     | "mail:prepareSummary"
                     | "mail:cancelSummary"
                     | "mail:translateStart"
@@ -114,7 +113,6 @@ pub fn is_slow_spoke_channel(window: Window, body: &Value) -> bool {
                     | "mail:listAccounts"
                     | "mail:listTemplates"
                     | "mail:readCachedBody"
-                    | "mail:previewAttachmentData"
                     | "mail:listThreadMessages"
                     | "mail-list:copyAsTable"
                     | "reader:privateChecklist"
@@ -448,6 +446,39 @@ mod tests {
             assert!(
                 !is_ai_lane_spoke_channel(Window::Translate, &body),
                 "expected Translate {channel} off AI lane"
+            );
+        }
+    }
+
+    #[test]
+    fn preview_attachment_data_routes_to_spoke_pool_while_cancel_stays_fast() {
+        let preview = json!({
+            "channel": "mail:previewAttachmentData",
+            "payload": {
+                "accountId": "acct-1",
+                "emailId": "m-1",
+                "attachmentId": "att-1",
+                "requestId": "req-preview-1"
+            }
+        });
+        for window in [Window::Main, Window::Reader, Window::Compose] {
+            assert!(
+                is_slow_spoke_channel(window, &preview),
+                "mail:previewAttachmentData must run on SpokePool in {window:?}"
+            );
+            assert!(
+                !is_ai_lane_spoke_channel(window, &preview),
+                "mail:previewAttachmentData must stay on mail spoke lane in {window:?}"
+            );
+            assert!(
+                !is_slow_spoke_channel(
+                    window,
+                    &json!({
+                        "channel": "mail:cancelAttachmentRequest",
+                        "payload": { "requestId": "req-preview-1" }
+                    })
+                ),
+                "mail:cancelAttachmentRequest must remain on fast lane in {window:?}"
             );
         }
     }
