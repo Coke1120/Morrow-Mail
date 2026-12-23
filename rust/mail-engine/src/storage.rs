@@ -1013,12 +1013,14 @@ pub fn reconcile_imap_folder_list(
         .filter(|path| !server_paths.contains(path.as_str()))
         .collect();
 
-    let mut tx = db.transaction().map_err(|_| {
-        fail(
-            "storage",
-            "Could not start folder reconciliation transaction.",
-        )
-    })?;
+    let mut tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| {
+            fail(
+                "storage",
+                "Could not start folder reconciliation transaction.",
+            )
+        })?;
     let mut batch_started = Instant::now();
     let mut ops_in_tx = 0usize;
 
@@ -1049,12 +1051,14 @@ pub fn reconcile_imap_folder_list(
             tx.commit()
                 .map_err(|_| fail("storage", "Could not commit folder reconciliation."))?;
             yield_after_sync_micro_batch();
-            tx = db.transaction().map_err(|_| {
-                fail(
-                    "storage",
-                    "Could not start folder reconciliation transaction.",
-                )
-            })?;
+            tx = db
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|_| {
+                    fail(
+                        "storage",
+                        "Could not start folder reconciliation transaction.",
+                    )
+                })?;
             batch_started = Instant::now();
             ops_in_tx = 0;
         }
@@ -1099,12 +1103,14 @@ pub fn reconcile_imap_folder_list(
             tx.commit()
                 .map_err(|_| fail("storage", "Could not commit folder reconciliation."))?;
             yield_after_sync_micro_batch();
-            tx = db.transaction().map_err(|_| {
-                fail(
-                    "storage",
-                    "Could not start folder reconciliation transaction.",
-                )
-            })?;
+            tx = db
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|_| {
+                    fail(
+                        "storage",
+                        "Could not start folder reconciliation transaction.",
+                    )
+                })?;
             batch_started = Instant::now();
             ops_in_tx = 0;
         }
@@ -2204,7 +2210,7 @@ pub(crate) fn upsert_synced_messages_batch_with_limits(
     let mut idx = 0usize;
     while idx < msgs.len() {
         let tx = db
-            .transaction()
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| fail("mail_db", "Could not start sync transaction."))?;
         let batch_started = Instant::now();
         let mut in_tx = 0usize;
@@ -2638,6 +2644,7 @@ pub(crate) fn reconcile_gmail_folder_page_with_limits(
     let mut ops_in_tx = 0usize;
     let mut prune_verified = false;
     let mut guards = load_pending_action_guards(&tx, account_id, folder_id);
+    let action_candidates = load_unreconciled_gmail_candidates(&tx, account_id);
 
     if has_gmail_messages && !label_updates.is_empty() {
         let has_local_uid = gcols.contains("local_uid");
@@ -2693,6 +2700,7 @@ pub(crate) fn reconcile_gmail_folder_page_with_limits(
             if has_more
                 && should_flush_sync_micro_batch(ops_in_tx, batch_started, max_items, max_duration)
             {
+                *pruned_data_version = None;
                 tx.commit()
                     .map_err(|_| fail("mail_db", "Could not commit Gmail sync transaction."))?;
                 tx_count += 1;
@@ -2921,6 +2929,7 @@ pub(crate) fn reconcile_gmail_folder_page_with_limits(
         if has_more
             && should_flush_sync_micro_batch(ops_in_tx, batch_started, max_items, max_duration)
         {
+            *pruned_data_version = None;
             tx.commit()
                 .map_err(|_| fail("mail_db", "Could not commit Gmail sync transaction."))?;
             tx_count += 1;
@@ -2935,6 +2944,7 @@ pub(crate) fn reconcile_gmail_folder_page_with_limits(
     }
 
     if should_flush_sync_micro_batch(ops_in_tx, batch_started, max_items, max_duration) {
+        *pruned_data_version = None;
         tx.commit()
             .map_err(|_| fail("mail_db", "Could not commit Gmail sync transaction."))?;
         tx_count += 1;
@@ -2950,7 +2960,6 @@ pub(crate) fn reconcile_gmail_folder_page_with_limits(
     let data_version = tx
         .query_row("PRAGMA main.data_version", [], |row| row.get::<_, i64>(0))
         .ok();
-    let action_candidates = load_unreconciled_gmail_candidates(&tx, account_id);
 
     if has_gmail_id {
         let not_pending = if has_pending {
@@ -3010,6 +3019,7 @@ pub(crate) fn reconcile_gmail_folder_page_with_limits(
                         max_duration,
                     )
                 {
+                    *pruned_data_version = None;
                     tx.commit()
                         .map_err(|_| fail("mail_db", "Could not commit Gmail sync transaction."))?;
                     tx_count += 1;
