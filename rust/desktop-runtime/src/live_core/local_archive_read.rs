@@ -715,9 +715,11 @@ pub(crate) fn handle_local_list_from_cache(
             let subj = info_str(&info, "subject");
             let from = info_str(&info, "from");
             let snip = info_str(&info, "snippet");
-            let combined = fold_nfc_lower(&format!("{subj}\n{from}\n{snip}"));
+            let text_hit = db::literal_contains_folded(subj, needle)
+                || db::literal_contains_folded(from, needle)
+                || db::literal_contains_folded(snip, needle);
             let matched_atts = db::matched_attachment_filenames(att_slice, &[needle], needle);
-            if !combined.contains(needle) && matched_atts.is_empty() {
+            if !text_hit && matched_atts.is_empty() {
                 continue;
             }
             if !matched_atts.is_empty() {
