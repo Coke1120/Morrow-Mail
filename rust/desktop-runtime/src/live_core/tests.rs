@@ -19937,3 +19937,54 @@ fn html_tokenizer_unclosed_script_and_style_stay_omitted_and_undecoded() {
         "unclosed <style> must not leak into receipt text: {style_receipt}"
     );
 }
+
+#[test]
+fn html_tokenizer_unclosed_tags_stay_linear_time() {
+    // Case A: repeated unclosed open tags with no '>' anywhere in the input.
+    let case_a_count = 170_000;
+    let mut case_a = "<a ".repeat(case_a_count);
+    case_a.push_str("Tail");
+    let start_a = std::time::Instant::now();
+    let tokens_a = html::tokenize_simple_html(&case_a);
+    let elapsed_a = start_a.elapsed();
+    assert!(
+        elapsed_a < std::time::Duration::from_secs(5),
+        "Case A took too long ({elapsed_a:?}), expected linear time"
+    );
+    let text_a: String = tokens_a
+        .iter()
+        .filter_map(|t| match t {
+            document::HtmlEvent::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(text_a.len(), case_a.len());
+    assert!(
+        text_a.ends_with("<a Tail"),
+        "expected Case A to preserve full literal content without truncation"
+    );
+
+    // Case B: repeated unclosed quoted attributes with a trailing '>' so last_gt is Some.
+    let case_b_count = 50_000;
+    let mut case_b = "<a x='".repeat(case_b_count);
+    case_b.push_str("<a y=\">");
+    let start_b = std::time::Instant::now();
+    let tokens_b = html::tokenize_simple_html(&case_b);
+    let elapsed_b = start_b.elapsed();
+    assert!(
+        elapsed_b < std::time::Duration::from_secs(5),
+        "Case B took too long ({elapsed_b:?}), expected linear time"
+    );
+    let text_b: String = tokens_b
+        .iter()
+        .filter_map(|t| match t {
+            document::HtmlEvent::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(text_b.len(), case_b.len());
+    assert!(
+        text_b.ends_with("<a y=\">"),
+        "expected Case B to preserve full literal content without truncation"
+    );
+}

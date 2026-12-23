@@ -278,6 +278,9 @@ pub fn tokenize_simple_html(html: &str) -> Vec<document::HtmlEvent> {
     let mut events = Vec::new();
     let mut open_tags = Vec::<String>::new();
     let bytes = html.as_bytes();
+    let last_gt = html.rfind('>');
+    let failed_open_tag_scan_limit = html.len().saturating_mul(2).max(4096);
+    let mut failed_open_tag_scan_bytes: usize = 0;
     let mut cursor = 0;
 
     while cursor < html.len() {
@@ -341,7 +344,18 @@ pub fn tokenize_simple_html(html: &str) -> Vec<document::HtmlEvent> {
             cursor = tag_start;
             continue;
         }
+        if last_gt.is_none_or(|gt| gt < tag_start)
+            || failed_open_tag_scan_bytes >= failed_open_tag_scan_limit
+        {
+            events.push(document::HtmlEvent::Text {
+                text: "<".to_owned(),
+            });
+            cursor = tag_start;
+            continue;
+        }
         let Some(parsed) = parse_open_tag(html, tag_start) else {
+            failed_open_tag_scan_bytes =
+                failed_open_tag_scan_bytes.saturating_add(html.len().saturating_sub(tag_start));
             events.push(document::HtmlEvent::Text {
                 text: "<".to_owned(),
             });
