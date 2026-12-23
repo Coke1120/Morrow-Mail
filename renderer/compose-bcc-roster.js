@@ -35,13 +35,24 @@
 
   function* tokens(value) {
     let quoted = false;
+    let commentDepth = 0;
     let angle = false;
     let start = 0;
     for (let i = 0; i < value.length; i++) {
       const char = value[i];
-      if (quoted && char === "\\") { i++; continue; }
-      if (char === '"') { quoted = !quoted; continue; }
-      if (quoted) continue;
+      if (quoted) {
+        if (char === "\\") { i++; continue; }
+        if (char === '"') quoted = false;
+        continue;
+      }
+      if (commentDepth > 0) {
+        if (char === "\\") { i++; continue; }
+        if (char === "(") commentDepth++;
+        else if (char === ")") commentDepth--;
+        continue;
+      }
+      if (char === '"') { quoted = true; continue; }
+      if (char === "(" && !angle) { commentDepth = 1; continue; }
       if (char === "<") angle = true;
       else if (char === ">") angle = false;
       else if (!angle && (char === "," || char === ";")) {
@@ -70,9 +81,27 @@
     yield* tokens(value);
   }
 
+  function maskComments(text) {
+    let malformed = false;
+    const header = text.replace(/"(?:[^"\\]|\\.)*"|\((?:[^()\\]|\\.)*\)|["()\\]/g, part => {
+      if (part.length === 1) malformed = true;
+      return part.startsWith("(") ? " ".repeat(part.length) : part;
+    });
+    return { header, malformed };
+  }
+
   function recipient(token) {
-    const named = /^(?:"(?:[^"\\\p{Cc}]|\\[^\p{Cc}])*"[ \t]*|[\p{L}\p{M}\p{N}!#$%&'*+/=?^_`{|}~. \t-]+)?<([^<>\s]+)>$/u.exec(token);
-    return address(named ? named[1] : token);
+    if (/[\p{Cc}\p{Cf}]/u.test(token)) return null;
+    const { header, malformed } = maskComments(token);
+    if (malformed) return null;
+    const cleaned = header.trim();
+    const named = /^((?:[^"<>]|"(?:[^"\\\p{Cc}]|\\[^\p{Cc}])*")*)<([^<>\s]+)>$/u.exec(cleaned);
+    if (named) {
+      const unquoted = named[1].replace(/"(?:[^"\\\p{Cc}]|\\[^\p{Cc}])*"/gu, " ");
+      if (/(?:^|\s)[^\s<>@,;:"\\]+@[^\s<>@,;:"\\]+\.[^\s<>@,;:"\\]+(?:\s|$)/u.test(unquoted)) return null;
+      return address(named[2]);
+    }
+    return address(cleaned);
   }
 
   function compare(text, payload) {
