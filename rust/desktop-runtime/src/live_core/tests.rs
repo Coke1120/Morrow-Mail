@@ -19751,3 +19751,240 @@ fn search_sender_mailbox_latest_excludes_explicit_non_sent_folders_named_sent() 
         "m-legacy-sent"
     );
 }
+
+#[test]
+fn html_tokenizer_preserves_text_after_unclosed_quote_and_missing_gt_open_tag() {
+    let unclosed_quote_html = "<p>Item 1 <a title=\"unclosed>Total $500</p>";
+    let tokens = html::tokenize_simple_html(unclosed_quote_html);
+    let combined_text: String = tokens
+        .iter()
+        .filter_map(|t| match t {
+            document::HtmlEvent::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        combined_text.contains("Item 1 ") && combined_text.contains("Total $500"),
+        "expected unclosed quote tag not to truncate trailing receipt text, got: {combined_text:?}"
+    );
+    assert!(
+        tokens
+            .iter()
+            .any(|t| matches!(t, document::HtmlEvent::Close { tag } if tag == "p")),
+        "expected enclosing <p> to still close cleanly"
+    );
+
+    let receipt = document::receipt_html(
+        &document::Email {
+            html_body: Some(unclosed_quote_html.to_owned()),
+            has_body: true,
+            body_complete: true,
+            ..Default::default()
+        },
+        "html",
+        html::tokenize_simple_html,
+    )
+    .expect("receipt_html should render text after unclosed quote");
+    assert!(
+        receipt.contains("Item 1 ") && receipt.contains("Total $500"),
+        "expected receipt HTML to preserve trailing text, got: {receipt}"
+    );
+
+    let missing_gt_eof = "<p>Item 1 <span class=\"badge";
+    let eof_tokens = html::tokenize_simple_html(missing_gt_eof);
+    let eof_text: String = eof_tokens
+        .iter()
+        .filter_map(|t| match t {
+            document::HtmlEvent::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        eof_text.contains("Item 1 ") && eof_text.contains("<span class=\"badge"),
+        "expected missing '>' at EOF to preserve literal tail, got: {eof_text:?}"
+    );
+    assert!(
+        eof_tokens
+            .iter()
+            .any(|t| matches!(t, document::HtmlEvent::Close { tag } if tag == "p")),
+        "expected enclosing <p> to close at EOF"
+    );
+
+    let trailing_tags = "<p>A <a title=\"x>B &amp; <b>C</b></p>";
+    let trailing_tokens = html::tokenize_simple_html(trailing_tags);
+    let trailing_text: String = trailing_tokens
+        .iter()
+        .filter_map(|t| match t {
+            document::HtmlEvent::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        trailing_text.contains("B & ") && trailing_text.contains("C"),
+        "expected entities and subsequent tags to still parse, got: {trailing_text:?}"
+    );
+    assert!(
+        trailing_tokens
+            .iter()
+            .any(|t| matches!(t, document::HtmlEvent::Open { tag, .. } if tag == "b")),
+        "expected <b> after unclosed tag to still tokenize as an element"
+    );
+}
+
+#[test]
+fn html_tokenizer_decodes_entities_in_unclosed_title_and_textarea() {
+    let title_tokens = html::tokenize_simple_html("<title>Invoice &amp; Receipt &lt;2026&gt;");
+    let title_texts: Vec<&str> = title_tokens
+        .iter()
+        .filter_map(|t| match t {
+            document::HtmlEvent::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        title_texts.iter().any(|&text| text == "Invoice & Receipt <2026>"),
+        "expected unclosed <title> to decode HTML entities, got: {title_texts:?}"
+    );
+    assert!(
+        title_tokens
+            .iter()
+            .any(|t| matches!(t, document::HtmlEvent::Close { tag } if tag == "title"))
+    );
+
+    let textarea_tokens =
+        html::tokenize_simple_html("<textarea>Notes &quot;A &amp; B&quot;");
+    let textarea_texts: Vec<&str> = textarea_tokens
+        .iter()
+        .filter_map(|t| match t {
+            document::HtmlEvent::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        textarea_texts.iter().any(|&text| text == "Notes \"A & B\""),
+        "expected unclosed <textarea> to decode HTML entities, got: {textarea_texts:?}"
+    );
+    assert!(
+        textarea_tokens
+            .iter()
+            .any(|t| matches!(t, document::HtmlEvent::Close { tag } if tag == "textarea"))
+    );
+}
+
+#[test]
+fn html_tokenizer_unclosed_script_and_style_stay_omitted_and_undecoded() {
+    let script_html = "<p>Visible</p><script>if (a &lt; b) { alert(1) }";
+    let script_tokens = html::tokenize_simple_html(script_html);
+    let script_texts: Vec<&str> = script_tokens
+        .iter()
+        .filter_map(|t| match t {
+            document::HtmlEvent::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        script_texts
+            .iter()
+            .any(|&text| text == "if (a &lt; b) { alert(1) }"),
+        "expected unclosed <script> to keep rawtext undecoded, got: {script_texts:?}"
+    );
+    let script_receipt = document::receipt_html(
+        &document::Email {
+            html_body: Some(script_html.to_owned()),
+            has_body: true,
+            body_complete: true,
+            ..Default::default()
+        },
+        "html",
+        html::tokenize_simple_html,
+    )
+    .expect("receipt_html should ignore unclosed <script>");
+    assert!(script_receipt.contains("Visible"));
+    assert!(
+        !script_receipt.contains("alert") && !script_receipt.contains("a &lt; b"),
+        "unclosed <script> must not leak into receipt text: {script_receipt}"
+    );
+
+    let style_html = "<p>Visible</p><style>.secret::after { content: \"&amp;\"; }";
+    let style_tokens = html::tokenize_simple_html(style_html);
+    let style_texts: Vec<&str> = style_tokens
+        .iter()
+        .filter_map(|t| match t {
+            document::HtmlEvent::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        style_texts
+            .iter()
+            .any(|&text| text == ".secret::after { content: \"&amp;\"; }"),
+        "expected unclosed <style> to keep rawtext undecoded, got: {style_texts:?}"
+    );
+    let style_receipt = document::receipt_html(
+        &document::Email {
+            html_body: Some(style_html.to_owned()),
+            has_body: true,
+            body_complete: true,
+            ..Default::default()
+        },
+        "html",
+        html::tokenize_simple_html,
+    )
+    .expect("receipt_html should ignore unclosed <style>");
+    assert!(style_receipt.contains("<main dir=\"auto\"><p>Visible</p></main>"));
+    assert!(
+        !style_receipt.contains(".secret") && !style_receipt.contains("secret::after"),
+        "unclosed <style> must not leak into receipt text: {style_receipt}"
+    );
+}
+
+#[test]
+fn html_tokenizer_unclosed_tags_stay_linear_time() {
+    // Case A: repeated unclosed open tags with no '>' anywhere in the input.
+    let case_a_count = 170_000;
+    let mut case_a = "<a ".repeat(case_a_count);
+    case_a.push_str("Tail");
+    let start_a = std::time::Instant::now();
+    let tokens_a = html::tokenize_simple_html(&case_a);
+    let elapsed_a = start_a.elapsed();
+    assert!(
+        elapsed_a < std::time::Duration::from_secs(5),
+        "Case A took too long ({elapsed_a:?}), expected linear time"
+    );
+    let text_a: String = tokens_a
+        .iter()
+        .filter_map(|t| match t {
+            document::HtmlEvent::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(text_a.len(), case_a.len());
+    assert!(
+        text_a.ends_with("<a Tail"),
+        "expected Case A to preserve full literal content without truncation"
+    );
+
+    // Case B: repeated unclosed quoted attributes with a trailing '>' so last_gt is Some.
+    let case_b_count = 50_000;
+    let mut case_b = "<a x='".repeat(case_b_count);
+    case_b.push_str("<a y=\">");
+    let start_b = std::time::Instant::now();
+    let tokens_b = html::tokenize_simple_html(&case_b);
+    let elapsed_b = start_b.elapsed();
+    assert!(
+        elapsed_b < std::time::Duration::from_secs(5),
+        "Case B took too long ({elapsed_b:?}), expected linear time"
+    );
+    let text_b: String = tokens_b
+        .iter()
+        .filter_map(|t| match t {
+            document::HtmlEvent::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(text_b.len(), case_b.len());
+    assert!(
+        text_b.ends_with("<a y=\">"),
+        "expected Case B to preserve full literal content without truncation"
+    );
+}
