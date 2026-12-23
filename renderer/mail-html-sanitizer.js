@@ -222,7 +222,7 @@
   }
 
   const MAIL_CSS_FUNCTIONS = new Set(["url", "rgb", "rgba", "hsl", "hsla", "hwb", "lab", "lch", "oklab", "oklch", "color", "color-mix", "calc", "min", "max", "clamp", "linear-gradient", "radial-gradient", "conic-gradient", "repeating-linear-gradient", "repeating-radial-gradient", "repeating-conic-gradient"]);
-  function mailCssValue(prop, raw, imagesOn) {
+  function mailCssValue(prop, raw, imagesOn, onBlockedRemote) {
     let value = String(raw || "").trim();
     if (!value || value.length > 100000) return "";
     if (/\/\*|[\u0000-\u001f\u007f]/.test(value)) return "";
@@ -241,6 +241,12 @@
       }).replace(/\s+/g, " ").trim();
       if (/\burl\s*\(/i.test(stripped) || !mailBalancedCss(stripped)) return "";
       if (urls.length && !imagesOn) {
+        if (typeof onBlockedRemote === "function") {
+          for (let i = 0; i < urls.length; i++) {
+            const remote = mailRemoteUrl(urls[i]);
+            if (remote) onBlockedRemote(remote);
+          }
+        }
         const layers = mailSplitCssLayers(value);
         if (layers.length <= 1) {
           value = stripped;
@@ -280,7 +286,7 @@
     return value;
   }
 
-  function mailParseCssDecls(css, imagesOn) {
+  function mailParseCssDecls(css, imagesOn, onBlockedRemote) {
     const normal = [];
     const important = [];
     for (const part of mailSplitDecls(css)) {
@@ -291,7 +297,7 @@
       let raw = part.slice(idx + 1).trim();
       const isImportant = /!important\s*$/i.test(raw);
       if (isImportant) raw = raw.replace(/!important\s*$/i, "").trim();
-      const value = mailCssValue(prop, raw, imagesOn);
+      const value = mailCssValue(prop, raw, imagesOn, onBlockedRemote);
       if (!value) continue;
       (isImportant ? important : normal).push([prop, value]);
     }
@@ -369,7 +375,7 @@
     el.setAttribute(name, value);
   }
 
-  function mailCopyLayout(el, tag, source, imagesOn, scopedNames) {
+  function mailCopyLayout(el, tag, source, imagesOn, scopedNames, onBlockedRemote) {
     const names = MAIL_LAYOUT[tag] || [];
     for (const name of names) {
       if (name === "nowrap") {
@@ -406,42 +412,101 @@
     if (klass) mailSet(el, "class", klass);
     const id = mailScopeToken(source.getAttribute("id"), scopedNames);
     if (id) mailSet(el, "id", id);
-    if (imagesOn && /^(table|thead|tbody|tfoot|tr|td|th)$/.test(tag)) {
+    if (/^(table|thead|tbody|tfoot|tr|td|th)$/.test(tag)) {
       const bg = mailRemoteUrl(source.getAttribute("background"));
-      if (bg) mailSet(el, "background", bg);
+      if (bg) {
+        if (imagesOn) mailSet(el, "background", bg);
+        else if (typeof onBlockedRemote === "function") onBlockedRemote(bg);
+      }
     }
+  }
+
+  const RAW_TEXT_TAGS = new Set(["style", "script", "textarea", "title", "iframe", "xmp", "noembed", "noframes"]);
+
+  function isAsciiBody(src, start, end) {
+    return end - start === 4
+      && (src.charCodeAt(start) | 32) === 98
+      && (src.charCodeAt(start + 1) | 32) === 111
+      && (src.charCodeAt(start + 2) | 32) === 100
+      && (src.charCodeAt(start + 3) | 32) === 121;
+  }
+
+  function isAsciiStyle(src, start, end) {
+    return end - start === 5
+      && (src.charCodeAt(start) | 32) === 115
+      && (src.charCodeAt(start + 1) | 32) === 116
+      && (src.charCodeAt(start + 2) | 32) === 121
+      && (src.charCodeAt(start + 3) | 32) === 108
+      && (src.charCodeAt(start + 4) | 32) === 101;
+  }
+
+  function findRawTextCloseEnd(src, from, lowerTag) {
+    const len = src.length;
+    const tagLen = lowerTag.length;
+    let pos = from;
+    while ((pos = src.indexOf("<", pos)) >= 0) {
+      if (src.charCodeAt(pos + 1) === 47 && pos + 2 + tagLen < len) {
+        let match = true;
+        for (let k = 0; k < tagLen; k++) {
+          if ((src.charCodeAt(pos + 2 + k) | 32) !== lowerTag.charCodeAt(k)) {
+            match = false;
+            break;
+          }
+        }
+        if (match) {
+          const after = pos + 2 + tagLen;
+          const ch = src.charCodeAt(after);
+          if (ch === 62) return after + 1;
+          if (ch === 32 || ch === 9 || ch === 10 || ch === 11 || ch === 12 || ch === 13 || /\s/.test(src[after])) {
+            const gt = src.indexOf(">", after + 1);
+            return gt < 0 ? len : gt + 1;
+          }
+        }
+      }
+      pos += 1;
+    }
+    return len;
   }
 
   // style-src 'self' refuses a style attribute while the parser builds the tree.
   // Rename it first so the console stays quiet, then read the parked value below.
   function parkMailStyleAttributes(html) {
     const src = String(html || "");
-    const out = [];
     const len = src.length;
+    if (!len || src.indexOf("<") < 0 || !/(?:style|body)/i.test(src)) return src;
+    const out = [];
+    let flushStart = 0;
     let i = 0;
+    const emit = (start, end, replacement) => {
+      if (start > flushStart) out.push(src.slice(flushStart, start));
+      out.push(replacement);
+      flushStart = end;
+    };
     while (i < len) {
       const lt = src.indexOf("<", i);
-      if (lt < 0) { out.push(src.slice(i)); break; }
-      if (lt > i) out.push(src.slice(i, lt));
-      if (src.startsWith("<!--", lt)) {
-        const end = src.indexOf("-->", lt + 4);
-        const stop = end < 0 ? len : end + 3;
-        out.push(src.slice(lt, stop));
-        i = stop;
+      if (lt < 0) break;
+      const next = src.charCodeAt(lt + 1);
+      if (next === 33) {
+        if (src.charCodeAt(lt + 2) === 45 && src.charCodeAt(lt + 3) === 45) {
+          const end = src.indexOf("-->", lt + 4);
+          i = end < 0 ? len : end + 3;
+          continue;
+        }
+        const end = src.indexOf(">", lt + 2);
+        i = end < 0 ? len : end + 1;
         continue;
       }
-      if (src.startsWith("<!", lt) || src.startsWith("<?", lt)) {
+      if (next === 63) {
         const end = src.indexOf(">", lt + 2);
-        const stop = end < 0 ? len : end + 1;
-        out.push(src.slice(lt, stop));
-        i = stop;
+        i = end < 0 ? len : end + 1;
         continue;
       }
-      if (src.charCodeAt(lt + 1) === 47) {
+      if (next === 47) {
         const end = src.indexOf(">", lt + 2);
         const stop = end < 0 ? len : end + 1;
-        const rawClose = src.slice(lt, stop);
-        out.push(/^<\/body(?:\s[^>]*)?>$/i.test(rawClose) ? "</div>" : rawClose);
+        if (end >= lt + 6 && isAsciiBody(src, lt + 2, lt + 6) && (lt + 6 === end || /\s/.test(src[lt + 6]))) {
+          emit(lt, stop, "</div>");
+        }
         i = stop;
         continue;
       }
@@ -453,81 +518,68 @@
         if (!ok) break;
         j += 1;
       }
-      if (j === nameStart) { out.push("<"); i = lt + 1; continue; }
-      const tag = src.slice(nameStart, j);
-      const isBodyTag = /^body$/i.test(tag);
-      out.push(isBodyTag ? '<div data-mail-body=""' : src.slice(lt, j));
+      if (j === nameStart) { i = lt + 1; continue; }
+      const tagLen = j - nameStart;
+      if (isAsciiBody(src, nameStart, j)) {
+        emit(lt, j, '<div data-mail-body=""');
+      }
+      const rawLowerTag = tagLen >= 3 && tagLen <= 8 ? src.slice(nameStart, j).toLowerCase() : "";
+      const isRawTextTag = rawLowerTag !== "" && RAW_TEXT_TAGS.has(rawLowerTag);
       let closed = false;
       while (j < len && !closed) {
         const c = src.charCodeAt(j);
         if (c === 32 || c === 9 || c === 10 || c === 12 || c === 13) {
-          const wsStart = j;
           j += 1;
           while (j < len) {
             const w = src.charCodeAt(j);
             if (w !== 32 && w !== 9 && w !== 10 && w !== 12 && w !== 13) break;
             j += 1;
           }
-          out.push(src.slice(wsStart, j));
           continue;
         }
-        if (c === 62) { out.push(">"); j += 1; closed = true; break; }
-        if (c === 47 && src.charCodeAt(j + 1) === 62) { out.push("/>"); j += 2; closed = true; break; }
+        if (c === 62) { j += 1; closed = true; break; }
+        if (c === 47 && src.charCodeAt(j + 1) === 62) { j += 2; closed = true; break; }
         const attrStart = j;
         while (j < len) {
           const a = src.charCodeAt(j);
           if (a === 32 || a === 9 || a === 10 || a === 12 || a === 13 || a === 61 || a === 47 || a === 62) break;
           j += 1;
         }
-        const name = src.slice(attrStart, j);
-        if (!name) { out.push(src[j] || ""); j += 1; continue; }
-        out.push(/^style$/i.test(name) ? "data-mail-style" : name);
-        const eqWsStart = j;
+        if (j === attrStart) { j += 1; continue; }
+        if (isAsciiStyle(src, attrStart, j)) {
+          emit(attrStart, j, "data-mail-style");
+        }
         while (j < len) {
           const s = src.charCodeAt(j);
           if (s !== 32 && s !== 9 && s !== 10 && s !== 12 && s !== 13) break;
           j += 1;
         }
-        if (j > eqWsStart) out.push(src.slice(eqWsStart, j));
         if (src.charCodeAt(j) !== 61) continue;
-        out.push("=");
         j += 1;
-        const valWsStart = j;
         while (j < len) {
           const s = src.charCodeAt(j);
           if (s !== 32 && s !== 9 && s !== 10 && s !== 12 && s !== 13) break;
           j += 1;
         }
-        if (j > valWsStart) out.push(src.slice(valWsStart, j));
         const q = src.charCodeAt(j);
         if (q === 34 || q === 39) {
-          const end = src.indexOf(src[j], j + 1);
-          const stop = end < 0 ? len : end + 1;
-          out.push(src.slice(j, stop));
-          j = stop;
+          const end = src.indexOf(q === 34 ? '"' : "'", j + 1);
+          j = end < 0 ? len : end + 1;
         } else {
-          const start = j;
           while (j < len) {
             const u = src.charCodeAt(j);
             if (u === 32 || u === 9 || u === 10 || u === 12 || u === 13 || u === 62) break;
             j += 1;
           }
-          out.push(src.slice(start, j));
         }
       }
       i = j;
-      if (/^(style|script|textarea|title|iframe|xmp|noembed|noframes)$/i.test(tag)) {
-        const rest = src.slice(i);
-        const close = new RegExp("</" + tag.replace(/[^\w:-]/g, "") + "(?:\\s[^>]*)?>", "i");
-        const found = close.exec(rest);
-        if (!found) { out.push(rest); i = len; }
-        else {
-          const stop = found.index + found[0].length;
-          out.push(rest.slice(0, stop));
-          i += stop;
-        }
+      if (isRawTextTag) {
+        i = findRawTextCloseEnd(src, i, rawLowerTag);
       }
     }
+    if (flushStart === 0) return src;
+    if (flushStart < len) out.push(src.slice(flushStart));
     return out.join("");
   }
 
@@ -847,6 +899,31 @@
     return matched;
   }
 
+  const cleanTables = new WeakSet();
+  const TABLE_HIDDEN_SELECTOR = '[hidden], [aria-hidden="true" i], [role="presentation" i], [role="none" i]';
+
+  function sourceHasHiddenMarkup(el) {
+    if (!el || typeof el.hasAttribute !== "function") return false;
+    if (el.hasAttribute("hidden")) return true;
+    const ariaHidden = el.getAttribute("aria-hidden");
+    if (ariaHidden != null && ariaHidden.trim().toLowerCase() === "true") return true;
+    const role = el.getAttribute("role");
+    if (role != null) {
+      const token = role.trim().toLowerCase();
+      if (token === "presentation" || token === "none") return true;
+    }
+    return false;
+  }
+
+  function sourceCellUnsafeForTableColumns(el) {
+    if (!el || typeof el.hasAttribute !== "function") return false;
+    if (el.hasAttribute("colspan") && !/^0*1$/.test(String(el.getAttribute("colspan") || "").trim())) return true;
+    if (el.hasAttribute("rowspan") && !/^0*1$/.test(String(el.getAttribute("rowspan") || "").trim())) return true;
+    if (el.hasAttribute("headers")) return true;
+    if (el.hasAttribute("scope") && String(el.getAttribute("scope") || "").trim().toLowerCase() !== "col") return true;
+    return false;
+  }
+
   function append(parent, source, policy, { remoteImages = false } = {}) {
     const config = policies.get(policy);
     if (!config) throw new Error("Unknown mail HTML policy");
@@ -863,6 +940,27 @@
     const blocked = new Set("script iframe object embed svg math title template link meta base audio video source input textarea select noscript".split(" "));
     const styles = [];
     const inlines = [];
+    const blockedRemoteImageList = [];
+    const blockedRemoteSeen = !imagesOn ? new Map() : null;
+    const recordBlockedRemote = !imagesOn
+      ? (src, alt = "") => {
+        if (!src) return;
+        const cleanAlt = alt ? String(alt).trim().slice(0, 300) : "";
+        const existing = blockedRemoteSeen.get(src);
+        if (existing) {
+          if (!existing.alt && cleanAlt) existing.alt = cleanAlt;
+          return;
+        }
+        const entry = { src, alt: cleanAlt };
+        blockedRemoteSeen.set(src, entry);
+        blockedRemoteImageList.push(entry);
+      }
+      : null;
+    let hiddenAncestorDepth = 0;
+    const activeTables = [];
+    const markActiveTablesDirty = () => {
+      for (let k = 0; k < activeTables.length; k++) activeTables[k].dirty = true;
+    };
     const useIndex = !parent.childNodes || parent.childNodes.length === 0;
     const tagNodes = useIndex ? new Map() : null;
     const classNodes = useIndex ? new Map() : null;
@@ -911,7 +1009,7 @@
     let blockedRemoteImages = 0;
     function decorate(dest, tag, source) {
       if (typeof source.hasAttributes === "function" && !source.hasAttributes()) return;
-      mailCopyLayout(dest, tag, source, imagesOn, scopedNames);
+      mailCopyLayout(dest, tag, source, imagesOn, scopedNames, recordBlockedRemote);
       const inline = mailInlineStyle(source);
       if (inline) inlines.push({ el: dest, css: inline });
     }
@@ -946,8 +1044,12 @@
         indexNode(image);
         return;
       }
-      if (remote) blockedRemoteImages += 1;
-      else unsupportedImages += 1;
+      if (remote) {
+        blockedRemoteImages += 1;
+        if (recordBlockedRemote) recordBlockedRemote(remote, alt);
+      } else {
+        unsupportedImages += 1;
+      }
       if (remote && (width || height)) {
         const hold = document.createElement("span");
         hold.className = "mail-image-hold";
@@ -977,9 +1079,10 @@
       if (bg) dest.style.setProperty("background-color", bg);
       const text = mailColor(source.getAttribute("text"));
       if (text) dest.style.setProperty("color", text);
-      if (imagesOn) {
-        const bgUrl = mailRemoteUrl(source.getAttribute("background"));
-        if (bgUrl) dest.style.setProperty("background-image", 'url("' + bgUrl.replace(/"/g, "") + '")');
+      const bgUrl = mailRemoteUrl(source.getAttribute("background"));
+      if (bgUrl) {
+        if (imagesOn) dest.style.setProperty("background-image", 'url("' + bgUrl.replace(/"/g, "") + '")');
+        else if (recordBlockedRemote) recordBlockedRemote(bgUrl, "");
       }
     }
     function copy(source, target) {
@@ -989,17 +1092,29 @@
       if (policy === "mail-template" && source.matches("img, [data-compose-signature], [data-compose-reply-quote]")) return;
       const tag = String(source.localName || "").toLowerCase();
       if (!tag) return;
+      const hasHidden = sourceHasHiddenMarkup(source);
+      if (hasHidden && activeTables.length) markActiveTablesDirty();
       if (tag === "style") { styles.push(source.textContent || ""); return; }
       if (tag === "head") {
+        if (hasHidden) hiddenAncestorDepth += 1;
         for (const child of source.childNodes) if (child.nodeType === 1) copy(child, target);
+        if (hasHidden) hiddenAncestorDepth -= 1;
         return;
       }
       if (tag === "html" || tag === "body" || tag === "form") {
         if (tag === "body") applyBodyAttributes(target, source);
+        if (hasHidden) hiddenAncestorDepth += 1;
         for (const child of source.childNodes) copy(child, target);
+        if (hasHidden) hiddenAncestorDepth -= 1;
         return;
       }
-      if (blocked.has(tag)) return;
+      if (blocked.has(tag)) {
+        if (activeTables.length && typeof source.querySelector === "function" &&
+            (source.querySelector(TABLE_HIDDEN_SELECTOR) || source.querySelector("th, td"))) {
+          markActiveTablesDirty();
+        }
+        return;
+      }
       if (tag === "img") { placeImage(source, target); return; }
       if (tag === "a") {
         const href = mailHref(source.getAttribute("href"));
@@ -1013,10 +1128,15 @@
         }
         decorate(dest, href ? "a" : "span", source);
         indexNode(dest);
+        if (hasHidden) hiddenAncestorDepth += 1;
         for (const child of source.childNodes) copy(child, dest);
+        if (hasHidden) hiddenAncestorDepth -= 1;
         finishNode(dest);
         target.appendChild(dest);
         return;
+      }
+      if ((tag === "th" || tag === "td") && activeTables.length && sourceCellUnsafeForTableColumns(source)) {
+        markActiveTablesDirty();
       }
       const keep = allowed.has(tag);
       const dest = keep ? document.createElement(tag) : document.createElement("span");
@@ -1027,7 +1147,15 @@
       }
       decorate(dest, keep ? tag : "span", source);
       indexNode(dest);
+      const tableEntry = tag === "table" ? { dirty: hiddenAncestorDepth > 0 || hasHidden } : null;
+      if (tableEntry) activeTables.push(tableEntry);
+      if (hasHidden) hiddenAncestorDepth += 1;
       for (const child of source.childNodes) copy(child, dest);
+      if (hasHidden) hiddenAncestorDepth -= 1;
+      if (tableEntry) {
+        activeTables.pop();
+        if (!tableEntry.dirty) cleanTables.add(dest);
+      }
       finishNode(dest);
       target.appendChild(dest);
     }
@@ -1083,7 +1211,7 @@
       for (const rule of rules) {
         const rawLen = rule.body.length;
         if (!rawLen) continue;
-        if (!rule.parsed) rule.parsed = mailParseCssDecls(rule.body, imagesOn);
+        if (!rule.parsed) rule.parsed = mailParseCssDecls(rule.body, imagesOn, recordBlockedRemote);
         const decls = important ? rule.parsed.important : rule.parsed.normal;
         if (!decls.length) continue;
         let maxNodes = Infinity;
@@ -1134,7 +1262,7 @@
       if (!chargeBudget(len, true)) break;
       let parsed = inlineParseCache.get(item.css);
       if (!parsed) {
-        parsed = mailParseCssDecls(item.css, imagesOn);
+        parsed = mailParseCssDecls(item.css, imagesOn, recordBlockedRemote);
         if (inlineParseCache.size < 512) inlineParseCache.set(item.css, parsed);
       }
       if (parsed.normal.length) mailSetParsedCss(item.el, parsed.normal);
@@ -1149,6 +1277,7 @@
       formattingLimited,
       unsupportedImages,
       blockedRemoteImages,
+      blockedRemoteImageList,
       removedImages: unsupportedImages + blockedRemoteImages,
     };
   }
@@ -1166,8 +1295,12 @@
     return lastReport;
   }
 
+  function isCleanTable(table) {
+    return Boolean(table && cleanTables.has(table));
+  }
+
   window.morrowMailSanitizer = Object.freeze({
-    append, parse, serialize, lastSerializeReport, parkStyles: parkMailStyleAttributes, inlineStyle: mailInlineStyle,
+    append, parse, serialize, lastSerializeReport, isCleanTable, parkStyles: parkMailStyleAttributes, inlineStyle: mailInlineStyle,
     color: mailColor, href: mailHref, applyEditorStyle: (element, css) => mailApplyCss(element, css, false),
   });
 })();
