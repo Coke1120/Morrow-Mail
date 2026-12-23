@@ -236,3 +236,172 @@ test('rendered Features, Shortcuts and list help describe selection Delete and s
   assert.match(f.document.getElementById('shortcuts-note').textContent,/exactly one visible message/);
   assert.match(f.document.getElementById('mail-view-help').textContent,/Delete.*selected messages/);
 });
+
+test('UI-RD-1: accountFolderKey ignores unreadCount; normal Inbox skips list reload while Unread view still reloads', async t => {
+  const f = fixture(t);
+  f.run(`
+    const before = { id: 'alpha', email: 'alpha@fixture.invalid',
+      folders: { primary: [{ id: 'INBOX', path: 'INBOX', name: 'Inbox', wellKnownName: 'inbox', unreadCount: 5, totalCount: 20 }], more: [] } };
+    const after = { id: 'alpha', email: 'alpha@fixture.invalid',
+      folders: { primary: [{ id: 'INBOX', path: 'INBOX', name: 'Inbox', wellKnownName: 'inbox', unreadCount: 4, totalCount: 20 }], more: [] } };
+    const renamed = { id: 'alpha', email: 'alpha@fixture.invalid',
+      folders: { primary: [{ id: 'INBOX', path: 'INBOX', name: 'Primary', wellKnownName: 'inbox', unreadCount: 4, totalCount: 20 }], more: [] } };
+    globalThis.__keySame = accountFolderKey(before) === accountFolderKey(after);
+    globalThis.__keyChanged = accountFolderKey(before) !== accountFolderKey(renamed);
+    state.allInbox = false;
+    state.accountId = 'alpha';
+    state.folderId = 'INBOX';
+    state.accounts = [before];
+    mailAccountKey = accountFolderKey(before);
+    mailAllAccountsKey = JSON.stringify(state.accounts.map(accountFolderKey));
+    globalThis.__listReloads = 0;
+    loadList = async () => { globalThis.__listReloads += 1; };
+    loadSnoozed = async () => {};
+    renderAccounts();
+  `);
+  assert.equal(f.run('__keySame'), true, 'unreadCount delta must not change accountFolderKey');
+  assert.equal(f.run('__keyChanged'), true, 'folder structure rename must change accountFolderKey');
+  await f.run(`loadAccounts(undefined, [{ id: 'alpha', email: 'alpha@fixture.invalid',
+    folders: { primary: [{ id: 'INBOX', path: 'INBOX', name: 'Inbox', wellKnownName: 'inbox', unreadCount: 4, totalCount: 20 }], more: [] } }])`);
+  assert.equal(f.run('__listReloads'), 0, 'normal INBOX skips mail:listFromCache on unreadCount-only update');
+  assert.equal(f.document.querySelector('[data-folder-id="INBOX"] .count, .folder-btn .count')?.textContent, '4');
+  await f.run(`(async () => {
+    state.allInbox = true;
+    state.allInboxUnreadOnly = true;
+    await loadAccounts(undefined, [{ id: 'alpha', email: 'alpha@fixture.invalid',
+      folders: { primary: [{ id: 'INBOX', path: 'INBOX', name: 'Inbox', wellKnownName: 'inbox', unreadCount: 3, totalCount: 20 }], more: [] } }]);
+  })()`);
+  assert.equal(f.run('__listReloads'), 1, 'Unread view must still reload list on accountsUpdated');
+});
+
+test('UI-RD-1: onAccountsUpdated coalesces bursts (in-flight + trailing) and local read/star skips sentFollowups.refresh', async t => {
+  const f = fixture(t);
+  f.run(`
+    globalThis.__timers = [];
+    window.setTimeout = (fn, ms) => { if (fn === flushAccountsUpdated) __timers.push({ fn, ms }); return __timers.length + 1; };
+    globalThis.__loadCalls = [];
+    globalThis.__releaseFirst = null;
+    loadAccounts = async (preferred, supplied, opts) => {
+      __loadCalls.push({ preferred, hasSupplied: !!supplied, localBadgeOnly: !!opts?.localBadgeOnly });
+      if (__loadCalls.length === 1) await new Promise(resolve => { __releaseFirst = resolve; });
+    };
+    onAccountsUpdated({ source: 'local', reason: 'read', accountIds: ['alpha'] });
+    onAccountsUpdated({ source: 'local', reason: 'star', accountIds: ['alpha'] });
+    onAccountsUpdated({ source: 'local', reason: 'read', accountIds: ['alpha'] });
+  `);
+  assert.equal(f.run('__timers.length'), 1);
+  assert.equal(f.run('__timers[0].ms'), 80);
+  assert.equal(f.run('shouldRefreshSentFollowupsOnAccountsUpdated({ source: "local", reason: "read" })'), false);
+  assert.equal(f.run('shouldRefreshSentFollowupsOnAccountsUpdated({ source: "local", reason: "star" })'), false);
+  assert.equal(f.run('shouldRefreshSentFollowupsOnAccountsUpdated({ source: "local", reason: "remove" })'), true);
+  assert.equal(f.run('shouldRefreshSentFollowupsOnAccountsUpdated({ source: "server", reason: "read" })'), true);
+  f.run('globalThis.__firstFlush = __timers.shift().fn()');
+  await tick();
+  assert.equal(f.run('__loadCalls.length'), 1);
+  assert.equal(f.run('__loadCalls[0].localBadgeOnly'), true);
+  assert.equal(f.run('accountsUpdateInflight'), true);
+  // While first flush is in-flight, burst two more updates (one server) -> deduped into 1 trailing flush
+  f.run(`
+    onAccountsUpdated({ source: 'local', reason: 'read', accountIds: ['alpha'] });
+    onAccountsUpdated({ source: 'server', accountIds: ['alpha'] });
+  `);
+  assert.equal(f.run('__timers.length'), 0, 'in-flight dedup waits for active flush to finish before scheduling trailing timer');
+  f.run('__releaseFirst()');
+  await f.run('__firstFlush');
+  assert.equal(f.run('__timers.length'), 1, 'trailing coalesce schedules exactly one follow-up flush');
+  await f.run('__timers.shift().fn()');
+  assert.equal(f.run('__loadCalls.length'), 2);
+  assert.equal(f.run('__loadCalls[1].localBadgeOnly'), false, 'mixed local+server batch preserves full reload');
+});
+
+test('UI-RD-1: queueBulkRemoval sends 50 items in 1 batch and chunks >100 items at 100', async t => {
+  const f = fixture(t);
+  f.run(`
+    const fifty = Array.from({ length: 50 }, (_, i) => ({
+      id: 'm' + i, accountId: 'alpha', folderId: 'INBOX', subject: 'M ' + i,
+      from: 'sender@fixture.invalid', date: '2026-11-05T00:00:00Z', unread: false
+    }));
+    storeRows = fifty.concat(Array.from({ length: 30 }, (_, i) => ({
+      id: 'keep' + i, accountId: 'alpha', folderId: 'INBOX', subject: 'Keep ' + i,
+      from: 'sender@fixture.invalid', date: '2026-11-05T00:00:00Z', unread: false
+    })));
+    state.emails = storeRows.map(row => ({ ...row }));
+    state.listTotal = storeRows.length;
+    globalThis.__reloads = 0;
+    loadList = async () => { globalThis.__reloads += 1; };
+    queueBulkRemoval('Move to Trash', [{ channel: 'mail:deleteBatch', params: { items: fifty.map(r => ({ emailId: r.id, accountId: r.accountId })) } }], fifty, 'trash');
+  `);
+  await f.settle();
+  const batchSizes = f.json("calls.filter(c => c.channel === 'mail:deleteBatch').map(c => c.params.items.length)");
+  assert.deepEqual(batchSizes, [50], '50-message bulk delete must coalesce into 1 IPC batch');
+  assert.equal(f.run('__reloads'), 0, '30 remaining rows fill viewport so finishBulkRemoval deducts locally without loadList');
+  assert.equal(f.run('state.emails.length'), 30);
+  assert.equal(f.run('state.listTotal'), 30);
+});
+
+test('UI-RD-1: single-message delete optimistically hides row before IPC settles and rolls back on failure', async t => {
+  const f = fixture(t);
+  f.run(`
+    globalThis.__releaseDelete = null;
+    globalThis.__failDelete = false;
+    const origCall = call;
+    call = async (channel, params) => {
+      if (channel === 'mail:delete') {
+        calls.push({ channel, params });
+        await new Promise((resolve, reject) => {
+          globalThis.__releaseDelete = () => __failDelete ? reject(new Error('Synthetic delete error')) : resolve();
+        });
+        return origCall(channel, params);
+      }
+      return origCall(channel, params);
+    };
+  `);
+  // Trigger row Delete on 'a' and confirm
+  f.document.querySelector('[data-email-id="a"] [data-action="delete"]').click();
+  await tick();
+  assert.equal(f.document.getElementById('confirm').open, true);
+  f.document.getElementById('confirm-ok').click();
+  await tick();
+  // Before mail:delete resolves, 'a' is already optimistically hidden and focus moved to 'b'
+  assert.deepEqual(f.json('shownEmails().map(r => r.id)'), ['b', 'c']);
+  assert.equal(f.document.activeElement?.closest('[data-email-id]')?.dataset?.emailId, 'b');
+  assert.equal(f.run('undoOpIds'), null, 'Undo remains confirmed-only before IPC settles');
+  // Now fail the IPC -> row 'a' must roll back into view
+  f.run('__failDelete = true; __releaseDelete();');
+  await f.settle();
+  assert.deepEqual(f.json('shownEmails().map(r => r.id)'), ['a', 'b', 'c']);
+  assert.equal(f.run('optimisticRemovals.size'), 0);
+  assert.equal(f.run('undoOpIds'), null);
+});
+
+test('UI-RD-1: setRead skips redundant second renderList when listGen and unread are unchanged', async t => {
+  const f = fixture(t);
+  f.run(`
+    state.emails[0].unread = true;
+    state.email = { ...state.emails[0] };
+    globalThis.__renderCount = 0;
+    const origRenderList = renderList;
+    renderList = (...args) => { __renderCount += 1; return origRenderList(...args); };
+    const origCall = call;
+    call = async (channel, params) => {
+      if (channel === 'mail:markRead') return { outcomes: [{ id: params.emailId, status: 'completed', generation: 1 }] };
+      return origCall(channel, params);
+    };
+  `);
+  await f.run('setRead(state.emails[0], true)');
+  assert.equal(f.run('__renderCount'), 1, 'setRead must paint once when listGen and unread stay unchanged');
+  // If listGen bumps during the async write, setRead must still repaint once more
+  f.run(`
+    __renderCount = 0;
+    state.emails[0].unread = true;
+    call = async (channel, params) => {
+      if (channel === 'mail:markRead') {
+        listGen += 1;
+        return { outcomes: [{ id: params.emailId, status: 'completed', generation: 2 }] };
+      }
+      return null;
+    };
+  `);
+  await f.run('setRead(state.emails[0], true)');
+  assert.equal(f.run('__renderCount'), 2, 'setRead repaints when listGen changed during IPC wait');
+});

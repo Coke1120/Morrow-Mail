@@ -16840,6 +16840,7 @@ async function setRead(email, isRead) {
     });
   }
   const appliedHold = state.unreadHold;
+  const startListGen = typeof listGen === "number" ? listGen : 0;
   const paint = (unread) => {
     eachStarRow(email, (row) => { row.unread = unread; row.isRead = !unread; });
     renderList();
@@ -16886,8 +16887,15 @@ async function setRead(email, isRead) {
     if (tracked.pendingCount > 0) return data;
     if (tracked.batch.settled.some((row) => row && row.status === "superseded")) return data;
   }
-  // Re-paint after success so a list reload during the network wait still gets the confirmed unread flag.
-  paint(!isRead);
+  const targetUnread = !isRead;
+  let needsRepaint = (typeof listGen === "number" ? listGen : 0) !== startListGen;
+  if (!needsRepaint) {
+    eachStarRow(email, (row) => {
+      if (!!row.unread !== targetUnread || !!row.isRead !== !targetUnread) needsRepaint = true;
+    });
+  }
+  // Re-paint after success only if a list reload or external mutation changed the row during the wait.
+  if (needsRepaint) paint(targetUnread);
   await settleOpenView();
   if (isLocalMail(email) && !isReaderWindow() && typeof loadLocalFolders === "function") {
     try {
@@ -16898,12 +16906,78 @@ async function setRead(email, isRead) {
   return data;
 }
 
+function beginOptimisticRemoval(messages, primaryEmail) {
+  const list = Array.isArray(messages) ? messages.filter((row) => row && row.id) : [];
+  const removedIds = new Set(list.map((row) => row.id));
+  const visibleBefore = typeof shownEmails === "function" ? shownEmails() : [];
+  const anchorId = primaryEmail?.id || list[0]?.id;
+  const anchorIdx = visibleBefore.findIndex((row) => row && row.id === anchorId);
+  let nextRow = null;
+  if (anchorIdx >= 0) {
+    nextRow = visibleBefore.slice(anchorIdx + 1).find((row) => row && !removedIds.has(row.id))
+      || visibleBefore.slice(0, anchorIdx).reverse().find((row) => row && !removedIds.has(row.id))
+      || null;
+  }
+  const optimistic = new Map();
+  for (const message of list) {
+    const entry = { generation: (actionGeneration.get(message.id) || 0) + 1 };
+    optimistic.set(message.id, entry);
+    optimisticRemovals.set(message.id, entry);
+  }
+  const prevSelectedIds = state.selectedIds.slice();
+  state.selectedIds = state.selectedIds.filter((id) => !removedIds.has(id));
+  const prevEmail = state.email;
+  const prevThread = state.thread;
+  const clearedOpen = removedIds.has(pendingOpenId) || !!(state.email && removedIds.has(state.email.id));
+  if (clearedOpen) {
+    invalidateReaderOpen();
+    state.email = null;
+    state.thread = [];
+    renderReader(false);
+  }
+  renderList();
+  if (nextRow && !isReaderWindow()) {
+    const listEl = $("message-list");
+    if (listEl && typeof listEl.querySelectorAll === "function") {
+      const targetId = String(nextRow.id);
+      for (const li of listEl.querySelectorAll("[data-email-id]")) {
+        if (li.dataset?.emailId === targetId) {
+          const btn = li.querySelector("button.message");
+          if (btn && typeof btn.focus === "function") btn.focus({ preventScroll: true });
+          break;
+        }
+      }
+    }
+  }
+  const rollback = () => {
+    for (const [id, entry] of optimistic) {
+      if (optimisticRemovals.get(id) === entry) optimisticRemovals.delete(id);
+    }
+    state.selectedIds = prevSelectedIds;
+    if (clearedOpen && !state.email && prevEmail) {
+      state.email = prevEmail;
+      state.thread = prevThread;
+      renderReader(false);
+    }
+    renderList();
+  };
+  return { optimistic, rollback };
+}
+
 async function deleteFromList(email) {
   if (isLocalMail(email)) return trashLocalMessages([email]);
   const answer = await askConfirm(bulkConfirmCopy("trash", 1, { scope: selectionScopeCopy([email], [email]) }));
   if (!answer || !answer.ok) return;
   const epoch = beginRemovalRequest([email], "trash");
-  await finishRemoval(email, "Move to Trash", await call("mail:delete", removalPayload(email, false)), undefined, epoch);
+  const { optimistic, rollback } = beginOptimisticRemoval([email], email);
+  let data;
+  try {
+    data = await call("mail:delete", removalPayload(email, false));
+  } catch (error) {
+    rollback();
+    throw error;
+  }
+  await finishRemoval(email, "Move to Trash", data, undefined, epoch, optimistic);
 }
 
 async function replyFromList(email, kind) {
@@ -16923,7 +16997,7 @@ async function replyFromList(email, kind) {
   await presentCompose(composeSeed(opened, kind, self));
 }
 
-async function finishRemoval(email, label, data, destinationLabel, epoch) {
+async function finishRemoval(email, label, data, destinationLabel, epoch, optimistic) {
   rememberRemovalReceipt(data, epoch);
   const outcomes = receiptRows(data, { params: { emailId: email.id } });
   return finishBulkRemoval(label, {
@@ -16935,6 +17009,7 @@ async function finishRemoval(email, label, data, destinationLabel, epoch) {
     messages: [email],
     action: removalAction(label),
     destinationLabel,
+    ...(optimistic ? { optimistic } : {}),
   });
 }
 
@@ -16945,9 +17020,18 @@ async function removeOpen(email, channel, label) {
   const answer = await askConfirm(bulkConfirmCopy(kind, review.rows.length, review.detail));
   if (!answer || !answer.ok) return;
   const epoch = beginRemovalRequest(review.rows, kind);
-  await finishBulkRemoval(kind === "trash" ? "Move to Trash" : "Archive", await runBulk(review.calls, epoch), review.rows.map((row) => row.id), {
+  const { optimistic, rollback } = beginOptimisticRemoval(review.rows, email);
+  let outcome;
+  try {
+    outcome = await runBulk(review.calls, epoch);
+  } catch (error) {
+    rollback();
+    throw error;
+  }
+  await finishBulkRemoval(kind === "trash" ? "Move to Trash" : "Archive", outcome, review.rows.map((row) => row.id), {
     messages: review.rows,
     action: kind === "trash" ? "trash" : "archive",
+    optimistic,
   });
 }
 
@@ -18068,13 +18152,13 @@ function accountFolderKey(account) {
   return JSON.stringify([account?.id, account?.bodyEpoch, account?.authKind, account?.mailTransport, account?.needsReauth,
     foldersOf(account).map(folder => [
       folder.id,
+      folder.path || "",
       folder.name,
-      folder.unreadCount ?? folder.unread ?? 0,
-      folder.totalCount ?? folder.total ?? 0,
+      folder.wellKnownName || folder.wellKnown || "",
     ])]);
 }
 
-async function loadAccounts(preferredId, supplied) {
+async function loadAccounts(preferredId, supplied, options = null) {
   const gen = ++accountGen;
   const previous = selectedAccount();
   let data = supplied;
@@ -18109,7 +18193,11 @@ async function loadAccounts(preferredId, supplied) {
   if (state.view === "folders" && (providerChanged || !state.providerFolders)) loadProviderFolders(gen);
   if (state.view !== "mail") { mailListDirty = true; return; }
   const draftView = isDraftsMailView();
-  if (supplied && !draftView && !(state.allInbox ? allAccountsChanged : providerChanged)) {
+  const skipListReload = (!!supplied || !!options?.localBadgeOnly)
+    && !draftView
+    && !isUnreadOrFlaggedView()
+    && !(state.allInbox ? allAccountsChanged : providerChanged);
+  if (skipListReload) {
     if (openDraftDirty || (state.email && state.email.isDraft)) await refreshOpenDraft();
     return;
   }
@@ -19718,9 +19806,41 @@ async function finishBulkRemoval(label, outcome, ids, extra) {
     else if (hasPendingRemovalUndo()) showStatus(text, !!outcome.error);
     else { clearUndo(); showStatus(text, !!outcome.error); }
   }
-  if (completed.size) await loadList();
-  else renderList();
+  const MIN_LOCAL_REMOVAL_ROWS = 25;
+  if (completed.size) {
+    const beforeCount = state.emails.length;
+    const remaining = state.emails.filter((row) => !row || !completed.has(row.id));
+    const removedFromPage = beforeCount - remaining.length;
+    const singlePageComplete = state.listOffset === 0
+      && Number.isFinite(state.listTotal)
+      && state.listTotal <= beforeCount
+      && remaining.length > 0;
+    const enoughForViewport = remaining.length >= MIN_LOCAL_REMOVAL_ROWS || singlePageComplete;
+    const canDeductLocally = removedFromPage > 0
+      && epoch === undoEpoch
+      && restoredUndoOpIds.size === 0
+      && state.view === "mail"
+      && !state.outbox
+      && !state.query
+      && !isDraftsMailView()
+      && !(state.prefs.conversation && completed.size > removedFromPage)
+      && enoughForViewport;
+    if (canDeductLocally) {
+      state.emails = remaining;
+      if (Number.isFinite(state.listTotal)) {
+        state.listTotal = Math.max(remaining.length, state.listTotal - removedFromPage);
+      }
+      state.listCursors = [];
+      renderList();
+    } else {
+      await loadList();
+    }
+  } else {
+    renderList();
+  }
 }
+
+const BULK_REMOVAL_BATCH_SIZE = 100;
 
 function queueBulkRemoval(label, calls, messages, action, receipt = null) {
   const epoch = beginRemovalRequest(messages, action);
@@ -19743,8 +19863,8 @@ function queueBulkRemoval(label, calls, messages, action, receipt = null) {
   const chunks = calls.flatMap((spec) => {
     if (!spec.params.items) return [spec];
     const batches = [];
-    for (let offset = 0; offset < spec.params.items.length; offset += 4) {
-      const items = spec.params.items.slice(offset, offset + 4);
+    for (let offset = 0; offset < spec.params.items.length; offset += BULK_REMOVAL_BATCH_SIZE) {
+      const items = spec.params.items.slice(offset, offset + BULK_REMOVAL_BATCH_SIZE);
       const params = { ...spec.params, items };
       if (Array.isArray(params.contextOwners)) {
         const itemIds = new Set(items.map((item) => item.emailId || item.id));
@@ -21666,26 +21786,69 @@ function scheduleReload(preferredId, accountsChanged = false, snapshot = null) {
   }, 150);
 }
 
-function onAccountsUpdated(payload) {
-  const preferred = preferredAccountId(payload);
-  const accounts = payload && Array.isArray(payload.accounts) ? payload.accounts : null;
-  if (accounts) {
-    acceptBodyAccounts(accounts);
-    window.morrowSelectionDigest?.pruneRemovedAccounts?.(accounts.map(account => account.id));
-    rememberSelection(preferred);
-    renderAccounts();
-    syncRemove();
-    if (preferred && state.oauthPending) {
-      const view = accounts.find((account) => account.id === preferred);
-      if (view && view.email && !view.needsReauth) {
-        connectOAuthBusy = false;
-        state.oauthPending = false;
-        paintConnectPending();
-        closeDialog("connect");
-        showStatus(`Connected ${view.email}. ${view.grantWarning || "Downloading recent Inbox mail…"}`);
+const ACCOUNTS_UPDATED_COALESCE_MS = 80;
+let accountsUpdateTimer = null;
+let accountsUpdateInflight = false;
+let accountsUpdateTrailing = false;
+let accountsUpdatePending = null;
+
+function isLocalBadgeOnlyAccountsUpdate(payload) {
+  return payload?.source === "local"
+    && (payload?.reason === "read" || payload?.reason === "star" || payload?.reason === "remove");
+}
+
+function shouldRefreshSentFollowupsOnAccountsUpdated(payload) {
+  return !(payload?.source === "local" && (payload?.reason === "read" || payload?.reason === "star"));
+}
+
+function scheduleAccountsUpdatedFlush() {
+  if (accountsUpdateInflight) {
+    accountsUpdateTrailing = true;
+    return;
+  }
+  if (accountsUpdateTimer) return;
+  accountsUpdateTimer = setTimeout(flushAccountsUpdated, ACCOUNTS_UPDATED_COALESCE_MS);
+}
+
+async function flushAccountsUpdated() {
+  accountsUpdateTimer = null;
+  const batch = accountsUpdatePending;
+  accountsUpdatePending = null;
+  if (!batch) return;
+  accountsUpdateInflight = true;
+  try {
+    const { preferred, accounts, scheduledUpdated, localBadgeOnly } = batch;
+    if (accounts) {
+      acceptBodyAccounts(accounts);
+      window.morrowSelectionDigest?.pruneRemovedAccounts?.(accounts.map(account => account.id));
+      rememberSelection(preferred);
+      renderAccounts();
+      syncRemove();
+      if (preferred && state.oauthPending) {
+        const view = accounts.find((account) => account.id === preferred);
+        if (view && view.email && !view.needsReauth) {
+          connectOAuthBusy = false;
+          state.oauthPending = false;
+          paintConnectPending();
+          closeDialog("connect");
+          showStatus(`Connected ${view.email}. ${view.grantWarning || "Downloading recent Inbox mail…"}`);
+        }
       }
     }
+    await loadAccounts(preferred || undefined, accounts, { localBadgeOnly });
+    if (scheduledUpdated) loadScheduled({ invalidate: true }).catch(() => {});
+  } catch (error) {
+    pushDebug("sync", error instanceof Error ? error.message : String(error));
+  } finally {
+    accountsUpdateInflight = false;
+    if (accountsUpdateTrailing || accountsUpdatePending) {
+      accountsUpdateTrailing = false;
+      scheduleAccountsUpdatedFlush();
+    }
   }
+}
+
+function onAccountsUpdated(payload) {
   if (payload && payload.outboxReceipt) {
     const notice = payload.outboxReceipt;
     if (notice.uncertain) showStatus(notice.message || "Delivery is uncertain. Check Sent and Scheduled delivery review.", true);
@@ -21699,8 +21862,23 @@ function onAccountsUpdated(payload) {
       ...(explicitAgentTodo(draft.agentTodo) ? { agentTodo: explicitAgentTodo(draft.agentTodo) } : {}),
     }).catch(() => showStatus("Message was not sent. Compose could not open. Resume the saved copy from Drafts.", true));
   }
-  scheduleReload(preferred, true, accounts);
-  if (payload?.scheduledUpdated) loadScheduled({ invalidate: true }).catch(() => {});
+  const preferred = preferredAccountId(payload);
+  const accounts = payload && Array.isArray(payload.accounts) ? payload.accounts : null;
+  const badgeOnly = isLocalBadgeOnlyAccountsUpdate(payload);
+  if (!accountsUpdatePending) {
+    accountsUpdatePending = {
+      preferred: preferred || "",
+      accounts,
+      scheduledUpdated: !!payload?.scheduledUpdated,
+      localBadgeOnly: badgeOnly,
+    };
+  } else {
+    if (preferred) accountsUpdatePending.preferred = preferred;
+    if (accounts) accountsUpdatePending.accounts = accounts;
+    if (payload?.scheduledUpdated) accountsUpdatePending.scheduledUpdated = true;
+    if (!badgeOnly) accountsUpdatePending.localBadgeOnly = false;
+  }
+  scheduleAccountsUpdatedFlush();
 }
 
 function connectPayload() {
@@ -42039,7 +42217,9 @@ async function boot() {
   setNavCollapsed(readNavCollapsed());
   watchNetwork();
   api.on("mail:accountsUpdated", onAccountsUpdated);
-  api.on("mail:accountsUpdated", () => sentFollowups?.refresh());
+  api.on("mail:accountsUpdated", (payload) => {
+    if (shouldRefreshSentFollowupsOnAccountsUpdated(payload)) sentFollowups?.refresh();
+  });
   api.on("mail:localFoldersUpdated", payload => {
     if (!payload?.account) return;
     state.localAccount = payload.account; rememberSelection(); renderAccounts();
