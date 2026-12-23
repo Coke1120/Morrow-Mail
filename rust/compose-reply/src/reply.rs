@@ -8,9 +8,10 @@ use std::sync::LazyLock;
 fn last_angled(text: &str) -> Option<&str> {
     let mut last = None;
     let mut angle_start: Option<usize> = None;
+    let mut unclosed_quote_from: Option<usize> = None;
     let mut chars = text.char_indices();
     while let Some((i, ch)) = chars.next() {
-        if ch == '"' && angle_start.is_none() {
+        if ch == '"' && angle_start.is_none() && unclosed_quote_from.is_none_or(|pos| i < pos) {
             let mut snapshot = chars.clone();
             let mut closed = false;
             while let Some((_, qch)) = snapshot.next() {
@@ -27,6 +28,7 @@ fn last_angled(text: &str) -> Option<&str> {
                 chars = snapshot;
                 continue;
             }
+            unclosed_quote_from = Some(i);
         }
         match ch {
             '<' => angle_start = Some(i + 1),
@@ -45,9 +47,10 @@ fn split_address_list(text: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut start = 0usize;
     let mut angle_depth = 0usize;
+    let mut unclosed_quote_from: Option<usize> = None;
     let mut chars = text.char_indices();
     while let Some((i, ch)) = chars.next() {
-        if ch == '"' && angle_depth == 0 {
+        if ch == '"' && angle_depth == 0 && unclosed_quote_from.is_none_or(|pos| i < pos) {
             let mut snapshot = chars.clone();
             let mut closed = false;
             while let Some((_, qch)) = snapshot.next() {
@@ -64,6 +67,7 @@ fn split_address_list(text: &str) -> Vec<&str> {
                 chars = snapshot;
                 continue;
             }
+            unclosed_quote_from = Some(i);
         }
         match ch {
             '<' => angle_depth += 1,
@@ -659,5 +663,34 @@ mod tests {
             "inReplyTo": true
         }));
         assert!(bool_irt.get("inReplyTo").is_none());
+    }
+
+    #[test]
+    fn w7_rust3_unclosed_quote_avoids_quadratic_scan_and_preserves_parsing() {
+        // Normal quoted display names with escaped quotes still work identically.
+        assert_eq!(
+            last_angled("\"A \\\"<ignored@x.test>\\\" B\" <real@x.test>"),
+            Some("real@x.test")
+        );
+        assert_eq!(
+            split_address_list("\"Doe, \\\"J\\\"\" <jane@x.test>, bob@x.test"),
+            vec!["\"Doe, \\\"J\\\"\" <jane@x.test>", "bob@x.test"]
+        );
+
+        // Adversarial unclosed quote followed by many escaped quotes: O(n^2) takes seconds,
+        // O(n) finishes in a few milliseconds.
+        let adversarial = format!("\"{} <real@x.test>, bob@x.test", "\\\"".repeat(12_000));
+        let started = std::time::Instant::now();
+        let angled = last_angled(&adversarial);
+        let split = split_address_list(&adversarial);
+        let elapsed = started.elapsed();
+        assert_eq!(angled, Some("real@x.test"));
+        assert_eq!(split.len(), 2);
+        assert_eq!(split[1], "bob@x.test");
+        assert!(
+            elapsed < std::time::Duration::from_millis(250),
+            "unclosed quote scan took {:?}, expected linear time",
+            elapsed
+        );
     }
 }

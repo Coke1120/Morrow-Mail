@@ -2537,7 +2537,11 @@ impl FollowupAccount {
         if !connected(&row) {
             return Ok(None);
         }
-        let domain = identity::domain(&row.email);
+        let domain = row
+            .email
+            .rsplit_once('@')
+            .map(|(_, d)| identity::domain(d))
+            .unwrap_or_default();
         let own = identity::identities(&row.to_view_value(), identity_settings)
             .iter()
             .filter_map(|item| item["email"].as_str().map(str::to_owned))
@@ -2596,7 +2600,7 @@ impl FollowupAccount {
                 | "zoho.com"
         ) && sender
             .rsplit_once('@')
-            .is_some_and(|(_, domain)| domain == self.domain)
+            .is_some_and(|(_, domain)| domain.eq_ignore_ascii_case(&self.domain))
     }
 }
 
@@ -3297,10 +3301,11 @@ fn semantic_thread(
         "gmail_generation",
         "credential_revision",
     ];
+    let existing_account_cols = crate::storage::table_columns(conn, "accounts");
     let column_proof = account_columns
         .iter()
         .map(|col| {
-            if crate::storage::table_has_column(conn, "accounts", col) {
+            if existing_account_cols.contains(*col) {
                 format!("COALESCE(CAST({col} AS TEXT), '')")
             } else {
                 "''".to_owned()
@@ -3581,4 +3586,71 @@ pub fn list_push_eligible_unowned_threads_for_target(
             .collect()
     })
     .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod w7_rust3_colleague_tests {
+    use super::*;
+
+    fn account_row(id: &str, email: &str) -> AccountRow {
+        AccountRow {
+            id: id.to_owned(),
+            email: email.to_owned(),
+            display_name: "Test User".to_owned(),
+            send_as_json: String::new(),
+            auth_error: None,
+            mail_transport: "imap".to_owned(),
+            label: None,
+            created_at: 1,
+        }
+    }
+
+    #[test]
+    fn colleague_matches_corporate_domain_and_excludes_free_mail_domains() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE folders (account_id TEXT NOT NULL, path TEXT NOT NULL, well_known TEXT);",
+        )
+        .unwrap();
+
+        let corp = FollowupAccount::try_load(
+            &conn,
+            account_row("acct-corp", "Alice@Acme.Example"),
+            &Value::Null,
+        )
+        .unwrap()
+        .expect("connected corporate account should load");
+        assert!(
+            corp.colleague("bob@acme.example"),
+            "same corporate domain should be recognized as colleague"
+        );
+        assert!(
+            corp.colleague("Carol@ACME.EXAMPLE"),
+            "corporate domain match should be case-insensitive"
+        );
+        assert!(!corp.colleague("bob@other.example"));
+        assert!(!corp.colleague("bob@gmail.com"));
+        assert!(!corp.colleague("not-an-email"));
+
+        let free = FollowupAccount::try_load(
+            &conn,
+            account_row("acct-free", "alice@gmail.com"),
+            &Value::Null,
+        )
+        .unwrap()
+        .expect("connected free-mail account should load");
+        assert!(
+            !free.colleague("bob@gmail.com"),
+            "free-mail domain must never match as colleague"
+        );
+        assert!(!free.colleague("bob@acme.example"));
+
+        let invalid = FollowupAccount::try_load(
+            &conn,
+            account_row("acct-bad", "no-at-sign"),
+            &Value::Null,
+        )
+        .unwrap();
+        assert!(invalid.is_none());
+    }
 }
