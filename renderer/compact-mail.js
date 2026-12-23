@@ -291,9 +291,11 @@
 
   function mountReader(pane) {
     if (!HTMLElement.prototype.showPopover) return;
+    const bar = pane?.querySelector(":scope > .reader-actions");
+    if (bar?.classList.contains("compact-reader")) return;
     readerObserver?.disconnect();
-    const bar = pane.querySelector(":scope > .reader-actions");
-    if (!bar || bar.classList.contains("compact-reader")) return;
+    readerObserver = null;
+    if (!bar) return;
     for (const previous of readerPanels) {
       previous.close(false);
       managedPanels.delete(previous);
@@ -345,7 +347,11 @@
     bar.setAttribute("role", "group");
     bar.setAttribute("aria-label", "Message actions");
     function layout() {
-      if (!bar.isConnected) { observer.disconnect(); return; }
+      if (!bar.isConnected) {
+        observer.disconnect();
+        if (readerObserver === observer) readerObserver = null;
+        return;
+      }
       bar.classList.remove("compact-reader-wrap");
       const width = bar.clientWidth;
       const place = (action, target) => {
