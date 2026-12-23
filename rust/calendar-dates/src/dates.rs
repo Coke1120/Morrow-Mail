@@ -263,11 +263,15 @@ fn split_time_and_tz(s: &str) -> Option<(&str, Option<i32>)> {
         let sign = if bytes[pos] == b'-' { -1 } else { 1 };
         let tz = &s[pos + 1..];
         let (hh, mm) = if let Some((h, m)) = tz.split_once(':') {
-            if h.len() != 2 || m.len() != 2 {
+            if h.len() != 2
+                || m.len() != 2
+                || !h.bytes().all(|b| b.is_ascii_digit())
+                || !m.bytes().all(|b| b.is_ascii_digit())
+            {
                 return None;
             }
             (h.parse::<i32>().ok()?, m.parse::<i32>().ok()?)
-        } else if tz.len() == 4 {
+        } else if tz.len() == 4 && tz.bytes().all(|b| b.is_ascii_digit()) {
             (tz[..2].parse::<i32>().ok()?, tz[2..].parse::<i32>().ok()?)
         } else {
             return None;
@@ -472,6 +476,27 @@ mod tests {
         assert_eq!(
             parse_ecmascript_date("2026-05-01T24:00:00.000Z").and_then(format_iso_ms),
             Some("2026-05-02T00:00:00.000Z".to_owned())
+        );
+    }
+
+    #[test]
+    fn split_time_and_tz_rejects_non_ascii_and_non_digit_offsets() {
+        // 4-byte UTF-8 offset ("1漢" is 1 + 3 = 4 bytes) must not panic on slicing.
+        assert_eq!(split_time_and_tz("12:00:00+1漢"), None);
+        assert_eq!(parse_ecmascript_date("2026-05-05T12:00:00+1漢"), None);
+        // Non-digit characters inside HH:MM or HHMM offsets must be rejected.
+        assert_eq!(split_time_and_tz("12:00:00+01:+0"), None);
+        assert_eq!(split_time_and_tz("12:00:00+01:-0"), None);
+        assert_eq!(split_time_and_tz("12:00:00+01:漢"), None);
+        assert_eq!(split_time_and_tz("12:00:00++100"), None);
+        // Valid ASCII-digit offsets continue to work.
+        assert_eq!(
+            split_time_and_tz("12:00:00+08:00"),
+            Some(("12:00:00", Some(28_800)))
+        );
+        assert_eq!(
+            split_time_and_tz("12:00:00-0530"),
+            Some(("12:00:00", Some(-19_800)))
         );
     }
 }

@@ -93,9 +93,9 @@ pub fn page_token(value: Option<&Value>) -> String {
     };
     if token.is_empty()
         || token.len() > 512
-        || !token
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        || !token.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'=' | b'+' | b'/' | b'.' | b'~')
+        })
     {
         return String::new();
     }
@@ -2505,5 +2505,21 @@ mod tests {
         let patch_title_only: Value = serde_json::from_str(&requests[4].body).unwrap();
         assert!(patch_title_only.get("start").is_none());
         assert!(patch_title_only.get("end").is_none());
+    }
+
+    #[test]
+    fn page_token_accepts_google_opaque_base64_and_rejects_unsafe_chars() {
+        let tok = "CiAKGjBpNDd2Nmp2Zml2cXRwYjBpOXA+abc/def.ghi~jkl==";
+        assert_eq!(page_token(Some(&json!(tok))), tok);
+        assert_eq!(
+            page_token(Some(&json!("a_b-c=d+e/f.g~h"))),
+            "a_b-c=d+e/f.g~h"
+        );
+        assert_eq!(page_token(Some(&json!(""))), "");
+        assert_eq!(page_token(Some(&json!("bad token"))), "");
+        assert_eq!(page_token(Some(&json!("bad&param=1"))), "");
+        assert_eq!(page_token(Some(&json!("bad?query"))), "");
+        assert_eq!(page_token(Some(&json!("a".repeat(512)))).len(), 512);
+        assert_eq!(page_token(Some(&json!("a".repeat(513)))), "");
     }
 }
