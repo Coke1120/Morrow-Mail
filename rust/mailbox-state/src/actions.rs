@@ -18,7 +18,8 @@ use serde_json::{json, Value};
 
 const SNOOZE_MAX_MS: i64 = 365 * 24 * 60 * 60 * 1000;
 const RO_BUSY_TIMEOUT_MS: u64 = 5_000;
-const RW_BUSY_TIMEOUT_MS: u64 = 1_300;
+const RW_DEFAULT_BUSY_TIMEOUT_MS: u64 = 5_000;
+const RW_RETRY_STEP_BUSY_TIMEOUT_MS: u64 = 1_300;
 const MAX_TX_RETRY_ATTEMPTS: usize = 4;
 const MAX_TX_RETRY_BUDGET_MS: u64 = 5_500;
 const MAX_DB_CACHE_ENTRIES: usize = 128;
@@ -279,9 +280,15 @@ impl Drop for ForegroundWaiterGuard<'_> {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct CachedDbSchema {
+    schema_version: i64,
+    caps: TableSchemaCaps,
+}
+
 static GLOBAL_FOREGROUND_WAITING: AtomicUsize = AtomicUsize::new(0);
 static DB_WRITE_BUCKETS: OnceLock<Mutex<HashMap<PathBuf, Arc<DbWriteBucket>>>> = OnceLock::new();
-static INITIALIZED_DBS: OnceLock<Mutex<HashMap<DbFileIdentity, TableSchemaCaps>>> = OnceLock::new();
+static INITIALIZED_DBS: OnceLock<Mutex<HashMap<DbFileIdentity, CachedDbSchema>>> = OnceLock::new();
 
 fn db_write_bucket(canonical_db_path: &Path) -> Arc<DbWriteBucket> {
     let mut map = DB_WRITE_BUCKETS
@@ -348,7 +355,12 @@ pub fn any_foreground_write_waiting() -> bool {
     GLOBAL_FOREGROUND_WAITING.load(Ordering::Acquire) > 0
 }
 
-fn lookup_initialized_db(identity: &DbFileIdentity) -> Option<TableSchemaCaps> {
+fn read_schema_version(conn: &Connection) -> Option<i64> {
+    conn.pragma_query_value(None, "schema_version", |r| r.get::<_, i64>(0))
+        .ok()
+}
+
+fn lookup_initialized_db_entry(identity: &DbFileIdentity) -> Option<CachedDbSchema> {
     let map = INITIALIZED_DBS
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
@@ -356,7 +368,13 @@ fn lookup_initialized_db(identity: &DbFileIdentity) -> Option<TableSchemaCaps> {
     map.get(identity).copied()
 }
 
-fn record_initialized_db(identity: DbFileIdentity, caps: TableSchemaCaps) {
+fn lookup_initialized_db(identity: &DbFileIdentity, schema_version: i64) -> Option<TableSchemaCaps> {
+    lookup_initialized_db_entry(identity)
+        .filter(|entry| entry.schema_version == schema_version)
+        .map(|entry| entry.caps)
+}
+
+fn record_initialized_db(identity: DbFileIdentity, entry: CachedDbSchema) {
     let mut map = INITIALIZED_DBS
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
@@ -364,7 +382,7 @@ fn record_initialized_db(identity: DbFileIdentity, caps: TableSchemaCaps) {
     if map.len() >= MAX_DB_CACHE_ENTRIES && !map.contains_key(&identity) {
         map.clear();
     }
-    map.insert(identity, caps);
+    map.insert(identity, entry);
 }
 
 fn is_sqlite_busy_or_locked(err: &rusqlite::Error) -> bool {
@@ -398,7 +416,18 @@ fn retry_jitter_ms(attempt: usize) -> u64 {
     15 + ((nanos ^ seq.wrapping_mul(31) ^ ((attempt as u64).wrapping_mul(17))) % 46)
 }
 
+struct RestoreRwBusyTimeout<'a>(&'a Connection);
+
+impl Drop for RestoreRwBusyTimeout<'_> {
+    fn drop(&mut self) {
+        let _ = self
+            .0
+            .busy_timeout(Duration::from_millis(RW_DEFAULT_BUSY_TIMEOUT_MS));
+    }
+}
+
 fn execute_batch_with_busy_retry(conn: &Connection, sql: &str) -> rusqlite::Result<()> {
+    let _restore_timeout = RestoreRwBusyTimeout(conn);
     let started = Instant::now();
     let budget = Duration::from_millis(MAX_TX_RETRY_BUDGET_MS);
     let mut last_err: Option<rusqlite::Error> = None;
@@ -408,7 +437,7 @@ fn execute_batch_with_busy_retry(conn: &Connection, sql: &str) -> rusqlite::Resu
         if attempt > 0 && remaining < Duration::from_millis(50) {
             break;
         }
-        let step_timeout = Duration::from_millis(RW_BUSY_TIMEOUT_MS)
+        let step_timeout = Duration::from_millis(RW_RETRY_STEP_BUSY_TIMEOUT_MS)
             .min(remaining.max(Duration::from_millis(50)));
         let _ = conn.busy_timeout(step_timeout);
         match conn.execute_batch(sql) {
@@ -518,6 +547,25 @@ fn open_mail_db_raw(
     Ok((conn, identity))
 }
 
+fn index_exists(conn: &Connection, index: &str) -> bool {
+    conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+        [index],
+        |r| r.get::<_, i64>(0),
+    )
+    .map(|count| count > 0)
+    .unwrap_or(false)
+}
+
+fn has_required_mailbox_state_schema(conn: &Connection) -> bool {
+    table_exists(conn, "snooze")
+        && table_exists(conn, "ops")
+        && table_exists(conn, "mail_actions")
+        && index_exists(conn, "idx_mail_actions_message_generation")
+        && index_exists(conn, "idx_mail_actions_message_open_phase")
+        && column_exists(conn, "mail_actions", "reconciled_at")
+}
+
 fn open_ro_mail_db_with_caps(
     profile_dir: &Path,
 ) -> Result<(Connection, TableSchemaCaps), StateError> {
@@ -528,7 +576,9 @@ fn open_ro_mail_db_with_caps(
             | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         RO_BUSY_TIMEOUT_MS,
     )?;
-    let caps = lookup_initialized_db(&identity).unwrap_or_else(|| TableSchemaCaps::probe(&conn));
+    let caps = read_schema_version(&conn)
+        .and_then(|sv| lookup_initialized_db(&identity, sv))
+        .unwrap_or_else(|| TableSchemaCaps::probe(&conn));
     Ok((conn, caps))
 }
 
@@ -545,43 +595,92 @@ fn open_rw_mail_db_locked(
         OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_NO_MUTEX
             | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        RW_BUSY_TIMEOUT_MS,
+        RW_DEFAULT_BUSY_TIMEOUT_MS,
     )?;
     let gate = acquire_db_write_gate(&identity.path, foreground);
-    if let Some(caps) = lookup_initialized_db(&identity) {
-        return Ok((conn, caps, gate));
+    let schema_version = read_schema_version(&conn);
+    let cached_entry = lookup_initialized_db_entry(&identity);
+    if let (Some(sv), Some(entry)) = (schema_version, cached_entry) {
+        if entry.schema_version == sv {
+            return Ok((conn, entry.caps, gate));
+        }
     }
-    let current_mode: String = conn
-        .pragma_query_value(None, "journal_mode", |r| r.get(0))
-        .unwrap_or_default();
-    if !current_mode.eq_ignore_ascii_case("delete") {
-        execute_batch_with_busy_retry(&conn, "PRAGMA journal_mode = DELETE;").map_err(|err| {
+    let schema_complete = has_required_mailbox_state_schema(&conn);
+    if !schema_complete {
+        let current_mode: String = conn
+            .pragma_query_value(None, "journal_mode", |r| r.get(0))
+            .unwrap_or_default();
+        if !current_mode.eq_ignore_ascii_case("delete") {
+            execute_batch_with_busy_retry(&conn, "PRAGMA journal_mode = DELETE;").map_err(
+                |err| {
+                    StateError::new(
+                        "mail_db",
+                        format!(
+                            "Synthetic database configuration failed. ({})",
+                            sanitized_sqlite_error_tag(&err)
+                        ),
+                    )
+                },
+            )?;
+        }
+        execute_batch_with_busy_retry(&conn, SCHEMA_INIT_SQL).map_err(|err| {
             StateError::new(
                 "mail_db",
                 format!(
-                    "Synthetic database configuration failed. ({})",
+                    "Mailbox state schema initialization failed. ({})",
                     sanitized_sqlite_error_tag(&err)
                 ),
             )
         })?;
-    }
-    execute_batch_with_busy_retry(&conn, SCHEMA_INIT_SQL).map_err(|err| {
-        StateError::new(
-            "mail_db",
-            format!(
-                "Mailbox state schema initialization failed. ({})",
-                sanitized_sqlite_error_tag(&err)
-            ),
-        )
-    })?;
-    if !column_exists(&conn, "mail_actions", "reconciled_at") {
-        let _ = conn.execute(
-            "ALTER TABLE mail_actions ADD COLUMN reconciled_at INTEGER",
-            [],
-        );
+        if !column_exists(&conn, "mail_actions", "reconciled_at") {
+            if let Err(err) = execute_batch_with_busy_retry(
+                &conn,
+                "ALTER TABLE mail_actions ADD COLUMN reconciled_at INTEGER;",
+            ) {
+                let is_duplicate = !is_sqlite_busy_or_locked(&err)
+                    && err
+                        .to_string()
+                        .to_ascii_lowercase()
+                        .contains("duplicate column name");
+                if !is_duplicate {
+                    return Err(StateError::new(
+                        "mail_db",
+                        format!(
+                            "Mailbox state schema migration failed. ({})",
+                            sanitized_sqlite_error_tag(&err)
+                        ),
+                    ));
+                }
+            }
+        }
+    } else if cached_entry.is_none() {
+        let current_mode: String = conn
+            .pragma_query_value(None, "journal_mode", |r| r.get(0))
+            .unwrap_or_default();
+        if !current_mode.eq_ignore_ascii_case("delete") {
+            execute_batch_with_busy_retry(&conn, "PRAGMA journal_mode = DELETE;").map_err(
+                |err| {
+                    StateError::new(
+                        "mail_db",
+                        format!(
+                            "Synthetic database configuration failed. ({})",
+                            sanitized_sqlite_error_tag(&err)
+                        ),
+                    )
+                },
+            )?;
+        }
     }
     let caps = TableSchemaCaps::probe(&conn);
-    record_initialized_db(identity, caps);
+    if let Some(final_sv) = read_schema_version(&conn) {
+        record_initialized_db(
+            identity,
+            CachedDbSchema {
+                schema_version: final_sv,
+                caps,
+            },
+        );
+    }
     Ok((conn, caps, gate))
 }
 
@@ -3055,11 +3154,42 @@ fn handle_snooze(
         .ok_or_else(|| StateError::new("invalid", "Missing thread."))?;
     let iso = format_iso8601_millis(when);
     let (conn, _caps, _gate) = open_rw_mail_db_locked(profile_dir, true)?;
-    conn.execute(
+    execute_batch_with_busy_retry(&conn, "BEGIN IMMEDIATE").map_err(|err| {
+        StateError::new(
+            "mail_db",
+            format!(
+                "Snooze update failed. ({})",
+                sanitized_sqlite_error_tag(&err)
+            ),
+        )
+    })?;
+    if let Err(err) = conn.execute(
         "INSERT OR REPLACE INTO snooze (account_id, thread_id, until_iso) VALUES (?1, ?2, ?3)",
         params![account_id, thread_id, iso],
-    )
-    .map_err(|_| StateError::new("mail_db", "Snooze update failed."))?;
+    ) {
+        if !conn.is_autocommit() {
+            let _ = conn.execute_batch("ROLLBACK");
+        }
+        return Err(StateError::new(
+            "mail_db",
+            format!(
+                "Snooze update failed. ({})",
+                sanitized_sqlite_error_tag(&err)
+            ),
+        ));
+    }
+    if let Err(err) = execute_batch_with_busy_retry(&conn, "COMMIT") {
+        if !conn.is_autocommit() {
+            let _ = conn.execute_batch("ROLLBACK");
+        }
+        return Err(StateError::new(
+            "mail_db",
+            format!(
+                "Snooze update failed. ({})",
+                sanitized_sqlite_error_tag(&err)
+            ),
+        ));
+    }
     drop(conn);
     drop(_gate);
     emit(
@@ -3085,10 +3215,42 @@ fn handle_unsnooze(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| StateError::new("invalid", "Missing thread."))?;
     let (conn, _caps, _gate) = open_rw_mail_db_locked(profile_dir, true)?;
-    let _ = conn.execute(
+    execute_batch_with_busy_retry(&conn, "BEGIN IMMEDIATE").map_err(|err| {
+        StateError::new(
+            "mail_db",
+            format!(
+                "Unsnooze update failed. ({})",
+                sanitized_sqlite_error_tag(&err)
+            ),
+        )
+    })?;
+    if let Err(err) = conn.execute(
         "DELETE FROM snooze WHERE account_id = ?1 AND thread_id = ?2",
         params![account_id, thread_id],
-    );
+    ) {
+        if !conn.is_autocommit() {
+            let _ = conn.execute_batch("ROLLBACK");
+        }
+        return Err(StateError::new(
+            "mail_db",
+            format!(
+                "Unsnooze update failed. ({})",
+                sanitized_sqlite_error_tag(&err)
+            ),
+        ));
+    }
+    if let Err(err) = execute_batch_with_busy_retry(&conn, "COMMIT") {
+        if !conn.is_autocommit() {
+            let _ = conn.execute_batch("ROLLBACK");
+        }
+        return Err(StateError::new(
+            "mail_db",
+            format!(
+                "Unsnooze update failed. ({})",
+                sanitized_sqlite_error_tag(&err)
+            ),
+        ));
+    }
     drop(conn);
     drop(_gate);
     emit(
@@ -3410,7 +3572,16 @@ pub fn claim_pending_action(
     if !table_exists(&conn, "mail_actions") {
         return Ok(ClaimActionOutcome::NotFound);
     }
-    let row = conn
+    execute_batch_with_busy_retry(&conn, "BEGIN IMMEDIATE").map_err(|err| {
+        StateError::new(
+            "mail_db",
+            format!(
+                "Could not start claim mail action transaction. ({})",
+                sanitized_sqlite_error_tag(&err)
+            ),
+        )
+    })?;
+    let row = match conn
         .query_row(
             "SELECT message_id, account_id, generation, intent_json, source_json, phase
              FROM mail_actions WHERE id = ?1",
@@ -3427,11 +3598,28 @@ pub fn claim_pending_action(
             },
         )
         .optional()
-        .map_err(|_| StateError::new("mail_db", "Could not inspect pending mail action."))?;
+    {
+        Ok(row) => row,
+        Err(_) => {
+            if !conn.is_autocommit() {
+                let _ = conn.execute_batch("ROLLBACK");
+            }
+            return Err(StateError::new(
+                "mail_db",
+                "Could not inspect pending mail action.",
+            ));
+        }
+    };
     let Some((message_id, account_id, generation, intent_raw, source_raw, phase)) = row else {
+        if !conn.is_autocommit() {
+            let _ = conn.execute_batch("ROLLBACK");
+        }
         return Ok(ClaimActionOutcome::NotFound);
     };
     if phase != "accepted" {
+        if !conn.is_autocommit() {
+            let _ = conn.execute_batch("ROLLBACK");
+        }
         return Ok(ClaimActionOutcome::NotAccepted);
     }
     let intent: Value = serde_json::from_str(&intent_raw).unwrap_or(Value::Null);
@@ -3443,12 +3631,34 @@ pub fn claim_pending_action(
         .to_owned();
 
     if has_newer_pending_in_family(&conn, &message_id, generation, &kind) {
-        conn.execute(
+        if let Err(err) = conn.execute(
             "UPDATE mail_actions SET phase = 'closed', receipt = 'superseded' WHERE id = ?1 AND phase = 'accepted'",
             [action_id],
-        )
-        .map_err(|_| StateError::new("mail_db", "Could not supersede stale mail action."))?;
+        ) {
+            if !conn.is_autocommit() {
+                let _ = conn.execute_batch("ROLLBACK");
+            }
+            return Err(StateError::new(
+                "mail_db",
+                format!(
+                    "Could not supersede stale mail action. ({})",
+                    sanitized_sqlite_error_tag(&err)
+                ),
+            ));
+        }
         let fresh_row = load_message_with_caps(&conn, &caps, &message_id).ok().flatten();
+        if let Err(err) = execute_batch_with_busy_retry(&conn, "COMMIT") {
+            if !conn.is_autocommit() {
+                let _ = conn.execute_batch("ROLLBACK");
+            }
+            return Err(StateError::new(
+                "mail_db",
+                format!(
+                    "Could not commit superseded mail action. ({})",
+                    sanitized_sqlite_error_tag(&err)
+                ),
+            ));
+        }
         let outcome_val = json!({
             "id": message_id,
             "actionId": action_id,
@@ -3466,18 +3676,40 @@ pub fn claim_pending_action(
         return Ok(ClaimActionOutcome::Superseded(outcome_val));
     }
 
-    let claimed = conn
-        .execute(
-            "UPDATE mail_actions SET phase = 'publishing' WHERE id = ?1 AND phase = 'accepted'",
-            [action_id],
-        )
-        .map_err(|_| StateError::new("mail_db", "Could not claim pending mail action."))?;
+    let claimed = match conn.execute(
+        "UPDATE mail_actions SET phase = 'publishing' WHERE id = ?1 AND phase = 'accepted'",
+        [action_id],
+    ) {
+        Ok(n) => n,
+        Err(err) => {
+            if !conn.is_autocommit() {
+                let _ = conn.execute_batch("ROLLBACK");
+            }
+            return Err(StateError::new(
+                "mail_db",
+                format!(
+                    "Could not claim pending mail action. ({})",
+                    sanitized_sqlite_error_tag(&err)
+                ),
+            ));
+        }
+    };
     if claimed == 0 {
+        if !conn.is_autocommit() {
+            let _ = conn.execute_batch("ROLLBACK");
+        }
         return Ok(ClaimActionOutcome::NotAccepted);
     }
 
-    let mail_transport =
-        account_exists_with_caps(&conn, &caps, &account_id)?.unwrap_or_else(|| "imap".to_owned());
+    let mail_transport = match account_exists_with_caps(&conn, &caps, &account_id) {
+        Ok(found) => found.unwrap_or_else(|| "imap".to_owned()),
+        Err(err) => {
+            if !conn.is_autocommit() {
+                let _ = conn.execute_batch("ROLLBACK");
+            }
+            return Err(err);
+        }
+    };
     let msg_row = load_message_with_caps(&conn, &caps, &message_id).ok().flatten();
     let gmail_id = msg_row
         .as_ref()
@@ -3509,6 +3741,19 @@ pub fn claim_pending_action(
     };
     let (src_label_id, src_well) = gmail_label_for_folder(&conn, &caps, &account_id, &src_folder);
     let (dest_label_id, _) = gmail_label_for_folder(&conn, &caps, &account_id, &dest_folder);
+
+    if let Err(err) = execute_batch_with_busy_retry(&conn, "COMMIT") {
+        if !conn.is_autocommit() {
+            let _ = conn.execute_batch("ROLLBACK");
+        }
+        return Err(StateError::new(
+            "mail_db",
+            format!(
+                "Could not commit claimed mail action. ({})",
+                sanitized_sqlite_error_tag(&err)
+            ),
+        ));
+    }
 
     Ok(ClaimActionOutcome::Claimed(Box::new(PendingMailAction {
         action_id: action_id.to_owned(),
@@ -3544,11 +3789,42 @@ pub fn release_claimed_action(profile_dir: &Path, action_id: &str) -> Result<(),
     if !table_exists(&conn, "mail_actions") {
         return Ok(());
     }
-    conn.execute(
+    execute_batch_with_busy_retry(&conn, "BEGIN IMMEDIATE").map_err(|err| {
+        StateError::new(
+            "mail_db",
+            format!(
+                "Could not release claimed mail action. ({})",
+                sanitized_sqlite_error_tag(&err)
+            ),
+        )
+    })?;
+    if let Err(err) = conn.execute(
         "UPDATE mail_actions SET phase = 'accepted' WHERE id = ?1 AND phase = 'publishing'",
         [action_id],
-    )
-    .map_err(|_| StateError::new("mail_db", "Could not release claimed mail action."))?;
+    ) {
+        if !conn.is_autocommit() {
+            let _ = conn.execute_batch("ROLLBACK");
+        }
+        return Err(StateError::new(
+            "mail_db",
+            format!(
+                "Could not release claimed mail action. ({})",
+                sanitized_sqlite_error_tag(&err)
+            ),
+        ));
+    }
+    if let Err(err) = execute_batch_with_busy_retry(&conn, "COMMIT") {
+        if !conn.is_autocommit() {
+            let _ = conn.execute_batch("ROLLBACK");
+        }
+        return Err(StateError::new(
+            "mail_db",
+            format!(
+                "Could not release claimed mail action. ({})",
+                sanitized_sqlite_error_tag(&err)
+            ),
+        ));
+    }
     Ok(())
 }
 
@@ -3941,39 +4217,67 @@ pub fn recover_interrupted_actions(profile_dir: &Path) -> Result<Vec<String>, St
     if !table_exists(&conn, "mail_actions") {
         return Ok(Vec::new());
     }
-    let mut stmt = conn
-        .prepare(
-            "SELECT id, batch_id, message_id, account_id, generation, intent_json, prior_json, prior_row_json, source_json, phase, receipt
-             FROM mail_actions
-             WHERE phase = 'publishing'
-             ORDER BY created_at ASC, generation ASC",
+    execute_batch_with_busy_retry(&conn, "BEGIN IMMEDIATE").map_err(|err| {
+        StateError::new(
+            "mail_db",
+            format!(
+                "Could not start interrupted mail action recovery transaction. ({})",
+                sanitized_sqlite_error_tag(&err)
+            ),
         )
-        .map_err(|_| StateError::new("mail_db", "Could not query interrupted mail actions."))?;
-    let rows: Vec<(ActionRow, Value)> = stmt
-        .query_map([], |r| {
-            Ok((
-                ActionRow {
-                    id: r.get(0)?,
-                    batch_id: r.get(1)?,
-                    message_id: r.get(2)?,
-                    account_id: r.get(3)?,
-                    generation: r.get(4)?,
-                    intent: serde_json::from_str(&r.get::<_, String>(5)?).unwrap_or(Value::Null),
-                    prior: serde_json::from_str(&r.get::<_, String>(6)?).unwrap_or(Value::Null),
-                    prior_row: r
-                        .get::<_, Option<String>>(7)?
-                        .and_then(|s| serde_json::from_str(&s).ok()),
-                    phase: r.get(9)?,
-                    receipt: r.get(10)?,
-                    reconciled_at: None,
-                },
-                serde_json::from_str::<Value>(&r.get::<_, String>(8)?).unwrap_or(Value::Null),
-            ))
-        })
-        .map_err(|_| StateError::new("mail_db", "Could not query interrupted mail actions."))?
-        .filter_map(Result::ok)
-        .collect();
-    drop(stmt);
+    })?;
+    let query_res: Result<Vec<(ActionRow, Value)>, ()> = (|| {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, batch_id, message_id, account_id, generation, intent_json, prior_json, prior_row_json, source_json, phase, receipt
+                 FROM mail_actions
+                 WHERE phase = 'publishing'
+                 ORDER BY created_at ASC, generation ASC",
+            )
+            .map_err(|_| ())?;
+        let iter = stmt
+            .query_map([], |r| {
+                Ok((
+                    ActionRow {
+                        id: r.get(0)?,
+                        batch_id: r.get(1)?,
+                        message_id: r.get(2)?,
+                        account_id: r.get(3)?,
+                        generation: r.get(4)?,
+                        intent: serde_json::from_str(&r.get::<_, String>(5)?).unwrap_or(Value::Null),
+                        prior: serde_json::from_str(&r.get::<_, String>(6)?).unwrap_or(Value::Null),
+                        prior_row: r
+                            .get::<_, Option<String>>(7)?
+                            .and_then(|s| serde_json::from_str(&s).ok()),
+                        phase: r.get(9)?,
+                        receipt: r.get(10)?,
+                        reconciled_at: None,
+                    },
+                    serde_json::from_str::<Value>(&r.get::<_, String>(8)?).unwrap_or(Value::Null),
+                ))
+            })
+            .map_err(|_| ())?;
+        Ok(iter.filter_map(Result::ok).collect())
+    })();
+    let rows = match query_res {
+        Ok(rows) => rows,
+        Err(()) => {
+            if !conn.is_autocommit() {
+                let _ = conn.execute_batch("ROLLBACK");
+            }
+            return Err(StateError::new(
+                "mail_db",
+                "Could not query interrupted mail actions.",
+            ));
+        }
+    };
+
+    if rows.is_empty() {
+        if !conn.is_autocommit() {
+            let _ = conn.execute_batch("ROLLBACK");
+        }
+        return Ok(Vec::new());
+    }
 
     let mut restored_remove_ids = Vec::new();
     for (action, source) in rows {
@@ -3994,7 +4298,24 @@ pub fn recover_interrupted_actions(profile_dir: &Path) -> Result<Vec<String>, St
                     error: "Action was interrupted before server confirmation.".to_owned(),
                 }
             };
-        let _ = settle_action_on_conn(&conn, &caps, &action, &source, outcome)?;
+        if let Err(err) = settle_action_on_conn(&conn, &caps, &action, &source, outcome) {
+            if !conn.is_autocommit() {
+                let _ = conn.execute_batch("ROLLBACK");
+            }
+            return Err(err);
+        }
+    }
+    if let Err(err) = execute_batch_with_busy_retry(&conn, "COMMIT") {
+        if !conn.is_autocommit() {
+            let _ = conn.execute_batch("ROLLBACK");
+        }
+        return Err(StateError::new(
+            "mail_db",
+            format!(
+                "Could not commit interrupted mail action recovery. ({})",
+                sanitized_sqlite_error_tag(&err)
+            ),
+        ));
     }
     Ok(restored_remove_ids)
 }
@@ -5536,6 +5857,166 @@ mod tests {
             "retry budget must remain bounded (<=5.5s target), took {elapsed:?}"
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ms1_schema_version_invalidation_refreshes_inbox_rules_caps_on_settle_into_inbox() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "morrow-ms1-schema-version-inbox-rules-{}-{unique}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        {
+            let conn = init_r17_actions_db(&dir);
+            conn.execute_batch(
+                "INSERT INTO accounts VALUES ('im1', 'imap');
+                 INSERT INTO folders (account_id, path, well_known, unread, total) VALUES
+                   ('im1', 'INBOX', 'inbox', 0, 0),
+                   ('im1', 'Archive', 'archive', 1, 1);
+                 INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, unread) VALUES
+                   ('m1', 'im1', 'Archive', 10, 1, 1);",
+            )
+            .unwrap();
+        }
+
+        // Step 1: Prime INITIALIZED_DBS via markRead BEFORE inbox_rules exists.
+        let r1 = handle_action(
+            &dir,
+            "mail:markRead",
+            &json!({ "emailId": "m1", "isRead": true }),
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(r1["pending"].as_array().unwrap().len(), 1);
+
+        // Step 2: Lazily create inbox_rules on the same DB (simulating mail-rules).
+        {
+            let conn = Connection::open(dir.join("mail.sqlite")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE inbox_rules (
+                    id TEXT PRIMARY KEY,
+                    account_id TEXT NOT NULL,
+                    since_uid INTEGER NOT NULL DEFAULT 0
+                );
+                INSERT INTO inbox_rules (id, account_id, since_uid) VALUES ('rule-1', 'im1', 5);",
+            )
+            .unwrap();
+        }
+
+        // Step 3: Move message into INBOX and settle the claimed action with new_uid = 42.
+        let move_res = handle_action(
+            &dir,
+            "mail:moveToFolder",
+            &json!({ "emailId": "m1", "targetFolderId": "INBOX" }),
+            &mut |_, _| {},
+        )
+        .unwrap();
+        let action_id = move_res["pending"][0]["actionId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(matches!(
+            claim_pending_action(&dir, &action_id, &mut |_, _| {}).unwrap(),
+            ClaimActionOutcome::Claimed(_)
+        ));
+        let settled = settle_claimed_action(
+            &dir,
+            &action_id,
+            MailActionSettlementKind::Completed {
+                new_uid: Some(42),
+                new_uid_validity: Some(1),
+                gmail_labels: None,
+            },
+            &mut |_, _| {},
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(settled["status"], "completed");
+
+        // Step 4: Verify inbox_rules.since_uid was updated to 42 after schema_version invalidation.
+        let conn = Connection::open(dir.join("mail.sqlite")).unwrap();
+        let since_uid: i64 = conn
+            .query_row(
+                "SELECT since_uid FROM inbox_rules WHERE id = 'rule-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            since_uid, 42,
+            "inbox_rules.since_uid must be updated after schema_version changes"
+        );
+
+        drop(conn);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ms1_busy_timeout_restored_to_5000ms_and_unsnooze_surfaces_busy_error() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "morrow-ms1-busy-timeout-unsnooze-{}-{unique}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        {
+            let conn = init_r17_actions_db(&dir);
+            conn.execute_batch("INSERT INTO accounts VALUES ('im1', 'imap');")
+                .unwrap();
+        }
+        let conn = open_rw_mail_db(&dir).unwrap();
+        let initial_timeout: i64 = conn
+            .pragma_query_value(None, "busy_timeout", |r| r.get(0))
+            .unwrap();
+        assert_eq!(initial_timeout, RW_DEFAULT_BUSY_TIMEOUT_MS as i64);
+
+        // Verify execute_batch_with_busy_retry restores 5000ms on Ok.
+        execute_batch_with_busy_retry(&conn, "BEGIN IMMEDIATE; COMMIT;").unwrap();
+        let after_ok_timeout: i64 = conn
+            .pragma_query_value(None, "busy_timeout", |r| r.get(0))
+            .unwrap();
+        assert_eq!(after_ok_timeout, RW_DEFAULT_BUSY_TIMEOUT_MS as i64);
+
+        // Hold an external IMMEDIATE lock so execute_batch_with_busy_retry fails with SQLITE_BUSY,
+        // and verify timeout is still restored to 5000ms on Err.
+        let blocker = Connection::open(dir.join("mail.sqlite")).unwrap();
+        blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+        let retry_err = execute_batch_with_busy_retry(&conn, "BEGIN IMMEDIATE").unwrap_err();
+        assert!(is_sqlite_busy_or_locked(&retry_err));
+        let after_err_timeout: i64 = conn
+            .pragma_query_value(None, "busy_timeout", |r| r.get(0))
+            .unwrap();
+        assert_eq!(after_err_timeout, RW_DEFAULT_BUSY_TIMEOUT_MS as i64);
+        drop(conn);
+
+        // Verify handle_unsnooze no longer swallows SQLITE_BUSY and returns Err(mail_db).
+        let unsnooze_err = handle_action(
+            &dir,
+            "mail:unsnoozeThread",
+            &json!({ "accountId": "im1", "threadId": "t1" }),
+            &mut |_, _| {},
+        )
+        .unwrap_err();
+        assert_eq!(unsnooze_err.code, "mail_db");
+        assert!(
+            unsnooze_err.message.contains("(sqlite_busy)"),
+            "expected sqlite_busy tag in unsnooze error: {}",
+            unsnooze_err.message
+        );
+
+        let _ = blocker.execute_batch("ROLLBACK");
+        drop(blocker);
         let _ = fs::remove_dir_all(&dir);
     }
 }
