@@ -13302,7 +13302,7 @@ fn p1_4_fast_lane_unblocked_during_active_slow_search_and_cache_budgets() {
     seed_synthetic_db(dir.path());
     let core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
 
-    // Verify per-lane page-cache budgets (Fast 16 MiB, Slow 8 MiB).
+    // Verify per-lane page-cache budgets (Fast 64 MiB, Slow 16 MiB).
     let fast_cache_kib: i64 = core
         .with_mail_db(|cached| {
             Ok(cached
@@ -18241,5 +18241,425 @@ fn list_from_cache_non_preempting_requests_do_not_cancel_query_lane_list() {
     assert!(
         core.query_interrupts.is_stale(QueryLane::List, list_gen),
         "regular listFromCache should still preempt older QueryLane::List"
+    );
+}
+
+#[test]
+fn lf3_primary_union_all_explain_query_plan_uses_merge_and_folder_index() {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE messages (
+             id TEXT PRIMARY KEY,
+             account_id TEXT NOT NULL,
+             folder_path TEXT NOT NULL,
+             list_sort_ts INTEGER NOT NULL,
+             unread INTEGER NOT NULL DEFAULT 0,
+             subject TEXT NOT NULL DEFAULT '',
+             from_addr TEXT NOT NULL DEFAULT ''
+         );
+         CREATE INDEX idx_messages_account_folder_sort
+             ON messages(account_id, folder_path, list_sort_ts DESC, id DESC);
+         CREATE INDEX idx_messages_global_sort
+             ON messages(list_sort_ts DESC, id DESC);",
+    )
+    .unwrap();
+
+    // Seed 5 accounts with Inbox + non-Inbox archive rows so global index would be tempting.
+    let mut stmt = conn
+        .prepare(
+            "INSERT INTO messages (id, account_id, folder_path, list_sort_ts, unread, subject, from_addr)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        )
+        .unwrap();
+    for acct_idx in 1..=5 {
+        let acct = format!("acct-{acct_idx}");
+        for i in 0..40 {
+            stmt.execute(rusqlite::params![
+                format!("m-{acct_idx}-in-{i}"),
+                acct,
+                "INBOX",
+                10_000 + acct_idx * 100 + i,
+                i % 2,
+                format!("Inbox {i}"),
+                format!("sender{i}@example.invalid"),
+            ])
+            .unwrap();
+        }
+        for i in 0..200 {
+            stmt.execute(rusqlite::params![
+                format!("m-{acct_idx}-ar-{i}"),
+                acct,
+                "Archive",
+                20_000 + acct_idx * 100 + i,
+                0,
+                format!("Archive {i}"),
+                format!("arch{i}@example.invalid"),
+            ])
+            .unwrap();
+        }
+    }
+    drop(stmt);
+
+    for account_count in [2usize, 3, 5] {
+        let pairs: Vec<(String, String)> = (1..=account_count)
+            .map(|idx| (format!("acct-{idx}"), "INBOX".to_owned()))
+            .collect();
+        for direction in ["DESC", "ASC"] {
+            for limit_offset in [Some((200i64, 0i64)), None] {
+                let (sql, bindings) = super::db::build_primary_union_phase1_sql(
+                    &pairs,
+                    "",
+                    &[],
+                    "list_sort_ts",
+                    direction,
+                    limit_offset,
+                );
+                let plan_sql = format!("EXPLAIN QUERY PLAN {sql}");
+                let mut eqp = conn.prepare(&plan_sql).unwrap();
+                let lines: Vec<String> = eqp
+                    .query_map(rusqlite::params_from_iter(&bindings), |row| {
+                        row.get::<_, String>(3)
+                    })
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap();
+                let joined = lines.join("\n");
+                assert!(
+                    joined.contains("MERGE (UNION ALL)"),
+                    "expected MERGE (UNION ALL) for {account_count} accounts {direction} ({limit_offset:?}), got:\n{joined}"
+                );
+                assert!(
+                    joined.contains("idx_messages_account_folder_sort")
+                        || joined.contains("messages_folder_page"),
+                    "expected per-folder index for {account_count} accounts {direction}, got:\n{joined}"
+                );
+                assert!(
+                    !joined.contains("idx_messages_global_sort")
+                        && !joined.contains("messages_global_page"),
+                    "must never scan global sort index for {account_count} accounts {direction}, got:\n{joined}"
+                );
+                assert!(
+                    !joined.contains("USE TEMP B-TREE"),
+                    "must never use TEMP B-TREE for {account_count} accounts {direction}, got:\n{joined}"
+                );
+            }
+        }
+
+        let (count_sql, count_bindings) = super::db::build_primary_union_count_sql(&pairs, "", &[]);
+        let mut eqp_cnt = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {count_sql}"))
+            .unwrap();
+        let cnt_lines: Vec<String> = eqp_cnt
+            .query_map(rusqlite::params_from_iter(&count_bindings), |row| {
+                row.get::<_, String>(3)
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        let cnt_joined = cnt_lines.join("\n");
+        assert!(
+            cnt_joined.contains("idx_messages_account_folder_sort")
+                || cnt_joined.contains("messages_folder_page"),
+            "expected per-folder covering index for primary COUNT(*), got:\n{cnt_joined}"
+        );
+        assert!(
+            !cnt_joined.contains("idx_messages_global_sort")
+                && !cnt_joined.contains("messages_global_page")
+                && !cnt_joined.contains("USE TEMP B-TREE"),
+            "unexpected global scan or temp sort in primary COUNT(*), got:\n{cnt_joined}"
+        );
+    }
+}
+
+#[test]
+fn lf3_primary_dedup_sorting_and_streaming_filter() {
+    let dir = temp_profile();
+    {
+        let db = rusqlite::Connection::open(dir.path().join(super::MAIL_DB)).unwrap();
+        db.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT NOT NULL DEFAULT '');
+             CREATE TABLE folders (
+                 account_id TEXT NOT NULL,
+                 path TEXT NOT NULL,
+                 name TEXT NOT NULL DEFAULT '',
+                 well_known TEXT NOT NULL DEFAULT '',
+                 initial_sync_done INTEGER NOT NULL DEFAULT 1,
+                 PRIMARY KEY (account_id, path)
+             );
+             CREATE TABLE messages (
+                 id TEXT PRIMARY KEY,
+                 account_id TEXT NOT NULL,
+                 folder_path TEXT NOT NULL,
+                 uid INTEGER NOT NULL DEFAULT 0,
+                 uid_validity INTEGER NOT NULL DEFAULT 0,
+                 thread_id TEXT NOT NULL DEFAULT '',
+                 subject TEXT NOT NULL DEFAULT '',
+                 snippet TEXT NOT NULL DEFAULT '',
+                 from_addr TEXT NOT NULL DEFAULT '',
+                 date_iso TEXT NOT NULL DEFAULT '2026-12-20T00:00:00Z',
+                 list_sort_ts INTEGER NOT NULL,
+                 unread INTEGER NOT NULL DEFAULT 0,
+                 starred INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE INDEX idx_messages_account_folder_sort
+                 ON messages(account_id, folder_path, list_sort_ts DESC, id DESC);
+             INSERT INTO accounts (id, email) VALUES
+                 ('a1', 'one@example.invalid'),
+                 ('a2', 'two@example.invalid');
+             INSERT INTO folders (account_id, path, name, well_known) VALUES
+                 ('a1', 'INBOX', 'INBOX', 'inbox'),
+                 ('a1', 'Archive', 'Archive', 'archive'),
+                 ('a2', 'INBOX', 'INBOX', 'inbox');
+             INSERT INTO messages (id, account_id, folder_path, uid, subject, snippet, from_addr, list_sort_ts, unread) VALUES
+                 ('m-a1-1', 'a1', 'INBOX', 1, 'beta invoice', 'body', 'Bob <bob@example.invalid>', 1000, 1),
+                 ('m-a2-1', 'a2', 'INBOX', 2, 'Alpha Invoice', 'body', 'alice <alice@example.invalid>', 3000, 0),
+                 ('m-a1-2', 'a1', 'INBOX', 3, 'gamma note', 'body', 'charlie <charlie@example.invalid>', 2000, 1),
+                 ('m-a1-ar', 'a1', 'Archive', 4, 'Archive Invoice', 'body', 'zoe@example.invalid', 9999, 1);",
+        )
+        .unwrap();
+        db.pragma_update(None, "journal_mode", "DELETE").unwrap();
+    }
+
+    let core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+
+    // 1. Duplicate (accountId, path) pairs in mailboxes must be deduped (zero duplicate rows).
+    let dedup_res = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:listFromCache",
+            "payload": {
+                "folderKey": "primary",
+                "mailboxes": [
+                    { "accountId": "a1", "path": "INBOX" },
+                    { "accountId": "a2", "path": "INBOX" },
+                    { "accountId": "a1", "path": "INBOX" }
+                ],
+                "limit": 50,
+                "offset": 0
+            }
+        }),
+    );
+    assert_eq!(dedup_res["value"]["data"]["total"], 3, "{dedup_res}");
+    let ids: Vec<&str> = dedup_res["value"]["data"]["emails"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec!["m-a2-1", "m-a1-2", "m-a1-1"]);
+
+    // 2. Single pair (after dedup) takes single-branch path and returns exact rows.
+    let single_res = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:listFromCache",
+            "payload": {
+                "folderKey": "primary",
+                "mailboxes": [
+                    { "accountId": "a1", "path": "INBOX" },
+                    { "accountId": "a1", "path": "INBOX" }
+                ],
+                "limit": 50,
+                "offset": 0
+            }
+        }),
+    );
+    assert_eq!(single_res["value"]["data"]["total"], 2, "{single_res}");
+    let single_ids: Vec<&str> = single_res["value"]["data"]["emails"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(single_ids, vec!["m-a1-2", "m-a1-1"]);
+
+    // 3. Date ASC order across UNION ALL branches.
+    let asc_res = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:listFromCache",
+            "payload": {
+                "folderKey": "primary",
+                "sortBy": "date",
+                "sortDirection": "asc",
+                "limit": 50,
+                "offset": 0
+            }
+        }),
+    );
+    let asc_ids: Vec<&str> = asc_res["value"]["data"]["emails"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(asc_ids, vec!["m-a1-1", "m-a1-2", "m-a2-1"]);
+
+    // 4. Custom sort (sender ASC, NOCASE: "alice" < "Bob" < "charlie").
+    let sender_res = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:listFromCache",
+            "payload": {
+                "folderKey": "primary",
+                "sortBy": "sender",
+                "sortDirection": "asc",
+                "limit": 50,
+                "offset": 0
+            }
+        }),
+    );
+    let sender_ids: Vec<&str> = sender_res["value"]["data"]["emails"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(sender_ids, vec!["m-a2-1", "m-a1-1", "m-a1-2"]);
+
+    // 5. Streaming listFilter across UNION ALL branches excludes Archive and counts accurately.
+    let filter_res = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:listFromCache",
+            "payload": {
+                "folderKey": "primary",
+                "listFilter": "invoice",
+                "limit": 1,
+                "offset": 0
+            }
+        }),
+    );
+    assert_eq!(filter_res["value"]["data"]["total"], 2, "{filter_res}");
+    let filter_ids: Vec<&str> = filter_res["value"]["data"]["emails"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(filter_ids, vec!["m-a2-1"]);
+}
+
+#[test]
+fn lf3_readonly_cache_sizes_and_virtual_folder_totals_cache_invalidation() {
+    assert_eq!(super::db::FAST_READONLY_CACHE_SIZE_KIB, -65_536);
+    assert_eq!(super::db::SLOW_READONLY_CACHE_SIZE_KIB, -16_384);
+
+    let dir = temp_profile();
+    let db_path = dir.path().join(super::MAIL_DB);
+    {
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE accounts (
+                 id TEXT PRIMARY KEY,
+                 email TEXT NOT NULL DEFAULT '',
+                 label TEXT NOT NULL DEFAULT '',
+                 provider TEXT NOT NULL DEFAULT 'imap'
+             );
+             CREATE TABLE folders (
+                 account_id TEXT NOT NULL,
+                 path TEXT NOT NULL,
+                 name TEXT NOT NULL DEFAULT '',
+                 well_known TEXT NOT NULL DEFAULT '',
+                 unread_count INTEGER NOT NULL DEFAULT 0,
+                 total_count INTEGER NOT NULL DEFAULT 0,
+                 PRIMARY KEY (account_id, path)
+             );
+             CREATE TABLE messages (
+                 id TEXT PRIMARY KEY,
+                 account_id TEXT NOT NULL,
+                 folder_path TEXT NOT NULL,
+                 uid INTEGER NOT NULL DEFAULT 0,
+                 thread_id TEXT NOT NULL DEFAULT '',
+                 subject TEXT NOT NULL DEFAULT '',
+                 snippet TEXT NOT NULL DEFAULT '',
+                 from_addr TEXT NOT NULL DEFAULT '',
+                 date_iso TEXT NOT NULL DEFAULT '2026-12-20T00:00:00Z',
+                 list_sort_ts INTEGER NOT NULL,
+                 unread INTEGER NOT NULL DEFAULT 0,
+                 starred INTEGER NOT NULL DEFAULT 0,
+                 is_draft INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE snooze (
+                 account_id TEXT NOT NULL,
+                 thread_id TEXT NOT NULL,
+                 until_iso TEXT NOT NULL,
+                 PRIMARY KEY (account_id, thread_id)
+             );
+             INSERT INTO accounts (id, email, label) VALUES ('acct-1', 'u1@example.invalid', 'U1');
+             INSERT INTO folders (account_id, path, name, well_known, unread_count, total_count)
+             VALUES ('acct-1', 'INBOX', 'INBOX', 'inbox', 2, 2);
+             INSERT INTO messages (id, account_id, folder_path, uid, thread_id, list_sort_ts, unread, starred)
+             VALUES
+                 ('m-1', 'acct-1', 'INBOX', 1, 't-1', 1000, 1, 1),
+                 ('m-2', 'acct-1', 'INBOX', 2, 't-2', 2000, 1, 0);
+             INSERT INTO snooze (account_id, thread_id, until_iso)
+             VALUES ('acct-1', 't-2', '2099-01-01T00:00:00.000Z');",
+        )
+        .unwrap();
+        db.pragma_update(None, "journal_mode", "DELETE").unwrap();
+    }
+
+    let core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+
+    // 1. First list_accounts populates CachedDb.virtual_folder_totals_cache with next_snooze_until.
+    let (entry_after_first, len_after_first) = core
+        .with_mail_db(|cached| {
+            let views = super::db::handle_list_accounts_with_db(&cached.conn)?;
+            assert_eq!(views.as_array().unwrap().len(), 1);
+            Ok((
+                cached.virtual_folder_totals_cache_entry("acct-1"),
+                cached.virtual_folder_totals_cache_len(),
+            ))
+        })
+        .unwrap();
+    assert_eq!(len_after_first, 1);
+    assert_eq!(
+        entry_after_first,
+        Some(((1, 1, 1, 1), Some("2099-01-01T00:00:00.000Z".to_owned())))
+    );
+
+    // 2. External write advances PRAGMA data_version -> refresh_data_version clears cache -> recomputes fresh totals.
+    {
+        let rw = rusqlite::Connection::open(&db_path).unwrap();
+        rw.execute("UPDATE messages SET unread = 0 WHERE id = 'm-1'", [])
+            .unwrap();
+        rw.execute("DELETE FROM snooze WHERE thread_id = 't-2'", [])
+            .unwrap();
+    }
+    let entry_after_write = core
+        .with_mail_db(|cached| {
+            // Before handle_list_accounts_with_db, refresh_data_version already cleared stale cache.
+            assert_eq!(cached.virtual_folder_totals_cache_len(), 0);
+            let _views = super::db::handle_list_accounts_with_db(&cached.conn)?;
+            Ok(cached.virtual_folder_totals_cache_entry("acct-1"))
+        })
+        .unwrap();
+    assert_eq!(entry_after_write, Some(((1, 1, 0, 0), None)));
+
+    // 3. Verify 64-account cache cap: inserting 70 accounts stays bounded <= 64.
+    {
+        let rw = rusqlite::Connection::open(&db_path).unwrap();
+        for idx in 2..=70 {
+            rw.execute(
+                "INSERT INTO accounts (id, email, label) VALUES (?1, ?2, ?3)",
+                rusqlite::params![
+                    format!("acct-{idx}"),
+                    format!("u{idx}@example.invalid"),
+                    format!("U{idx}"),
+                ],
+            )
+            .unwrap();
+        }
+    }
+    let len_after_70 = core
+        .with_mail_db(|cached| {
+            let _views = super::db::handle_list_accounts_with_db(&cached.conn)?;
+            Ok(cached.virtual_folder_totals_cache_len())
+        })
+        .unwrap();
+    assert!(
+        len_after_70 <= 64 && len_after_70 > 0,
+        "virtual folder totals cache must be capped at 64 accounts, got {len_after_70}"
     );
 }
