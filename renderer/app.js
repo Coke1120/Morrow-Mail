@@ -22454,6 +22454,7 @@ function seedComposeReplyQuote(fields) {
 }
 
 function writeComposeBody(next, html) {
+  cancelComposeEditorPending();
   const quote = composeReplyQuoteNode();
   const body = $("compose-body");
   const value = next == null ? "" : String(next);
@@ -22613,9 +22614,19 @@ function editorSelectionInside(node) {
   if (!node || typeof document === "undefined" || typeof document.getSelection !== "function") return false;
   const sel = document.getSelection();
   if (!sel || !sel.rangeCount) return false;
-  const target = sel.getRangeAt(0)?.commonAncestorContainer;
+  const range = sel.getRangeAt(0);
+  if (!range) return false;
+  if (typeof range.intersectsNode === "function") {
+    try { return range.intersectsNode(node) === true; } catch { /* fall through */ }
+  }
+  const target = range.commonAncestorContainer;
   if (!target) return false;
-  return target === node || (typeof node.contains === "function" && node.contains(target));
+  if (target === node || (typeof node.contains === "function" && node.contains(target))) return true;
+  if (range.collapsed === false) {
+    if (typeof node.contains === "function" && (node.contains(range.startContainer) || node.contains(range.endContainer))) return true;
+    if (typeof target.contains === "function" && target.contains(node)) return true;
+  }
+  return false;
 }
 
 // style-src 'self' ignores style attributes. Reapply color and highlight through CSSOM so they stay visible.
@@ -24221,6 +24232,7 @@ function paintComposeSuggestions() {
 }
 
 function applySuggestedReply(text) {
+  flushComposeEditorPending();
   if (composeAiLocked() || state.draftWrite?.pending) return;
   const body = $("compose-body");
   const current = body && typeof body.value === "string" ? body.value : "";
@@ -28022,6 +28034,8 @@ async function sendMail(reviewedPayload) {
 }
 
 function resetRemovedAccountUiState(removedId) {
+  clearRecipientSuggestCache();
+  hideRecipientSuggest();
   const remaining = Array.isArray(state.accounts) ? state.accounts : [];
   snoozeGen += 1;
   const removedSnoozeThreads = new Set();
@@ -41010,6 +41024,7 @@ function wireSenderHistory() {
 
 const RECIPIENT_SUGGEST_CACHE_MAX = 64;
 const recipientSuggestCache = new Map();
+let recipientSuggestCacheEpoch = 0;
 let recipientSuggestGen = 0;
 let recipientSuggestTimer = 0;
 let recipientSuggestIndex = -1;
@@ -41052,7 +41067,7 @@ function recipientSuggestCacheSet(key, suggestions) {
 
 function clearRecipientSuggestCache() {
   recipientSuggestCache.clear();
-  recipientSuggestGen += 1;
+  recipientSuggestCacheEpoch += 1;
 }
 
 function setRecipientSuggestBusy(busy) {
@@ -41148,6 +41163,7 @@ function scheduleRecipientSuggest(input) {
     hideRecipientSuggest();
   }
   const gen = ++recipientSuggestGen;
+  const cacheEpoch = recipientSuggestCacheEpoch;
   const snapshot = { value: input.value, range };
   recipientSuggestInput = input;
   recipientSuggestSnapshot = snapshot;
@@ -41176,16 +41192,26 @@ function scheduleRecipientSuggest(input) {
       }
       setRecipientSuggestBusy(true);
     } else {
-      setRecipientSuggestBusy(true);
+      recipientSuggestRows = [];
+      recipientSuggestIndex = -1;
+      if (box) {
+        box.hidden = true;
+        if (typeof box.replaceChildren === "function") box.replaceChildren();
+      }
+      if (typeof input.setAttribute === "function") {
+        input.setAttribute("aria-expanded", "false");
+        if (typeof input.removeAttribute === "function") input.removeAttribute("aria-activedescendant");
+      }
+      setRecipientSuggestBusy(false);
     }
   }
   recipientSuggestTimer = setTimeout(() => {
     recipientSuggestTimer = 0;
-    loadRecipientSuggest(input, snapshot, query, gen, cacheKey);
+    loadRecipientSuggest(input, snapshot, query, gen, cacheKey, cacheEpoch);
   }, 80);
 }
 
-async function loadRecipientSuggest(input, snapshot, query, gen = recipientSuggestGen, cacheKey = recipientSuggestCacheKey(query)) {
+async function loadRecipientSuggest(input, snapshot, query, gen = recipientSuggestGen, cacheKey = recipientSuggestCacheKey(query), cacheEpoch = recipientSuggestCacheEpoch) {
   if (gen !== recipientSuggestGen || snapshot !== recipientSuggestSnapshot) return;
   if (!recipientSuggestIsCurrent(input)) {
     hideRecipientSuggest();
@@ -41205,8 +41231,9 @@ async function loadRecipientSuggest(input, snapshot, query, gen = recipientSugge
     return;
   }
   setRecipientSuggestBusy(false);
+  if (result && result.interrupted) return;
   const raw = (result && result.suggestions) || [];
-  recipientSuggestCacheSet(cacheKey, raw);
+  if (cacheEpoch === recipientSuggestCacheEpoch) recipientSuggestCacheSet(cacheKey, raw);
   const rows = filterRecipientSuggestRows(raw, snapshot, input);
   if (!rows.length) {
     hideRecipientSuggest();

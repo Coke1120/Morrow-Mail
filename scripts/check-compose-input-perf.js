@@ -169,6 +169,7 @@ function makeNode(tag, attrs = {}) {
     "composeSnapshot",
     "requestComposeClose",
     "composePayload",
+    "applySuggestedReply",
   ]) {
     const src = extractFunction(appJs, fnName);
     const firstLines = src.split("\n").slice(0, 4).join("\n");
@@ -177,7 +178,17 @@ function makeNode(tag, attrs = {}) {
       `${fnName} must synchronously call flushComposeEditorPending() at its start`
     );
   }
+  {
+    const writeSrc = extractFunction(appJs, "writeComposeBody");
+    const firstLines = writeSrc.split("\n").slice(0, 4).join("\n");
+    assert.ok(
+      firstLines.includes("cancelComposeEditorPending()"),
+      "writeComposeBody must synchronously call cancelComposeEditorPending() at its start"
+    );
+  }
   assert.ok(extractFunction(appJs, "onAccountsUpdated").includes("clearRecipientSuggestCache()"), "onAccountsUpdated must clear recipient suggest cache");
+  assert.ok(extractFunction(appJs, "resetRemovedAccountUiState").includes("clearRecipientSuggestCache()"), "resetRemovedAccountUiState must clear recipient suggest cache");
+  assert.ok(extractFunction(appJs, "resetRemovedAccountUiState").includes("hideRecipientSuggest()"), "resetRemovedAccountUiState must hide recipient suggest dropdown");
   assert.ok(extractFunction(appJs, "openCompose").includes("clearRecipientSuggestCache()"), "openCompose must clear recipient suggest cache");
   assert.ok(extractFunction(appJs, "requestComposeClose").includes("clearRecipientSuggestCache()"), "requestComposeClose must clear recipient suggest cache");
   assert.ok(!extractFunction(appJs, "paintRecipientSuggest").includes("innerHTML"), "paintRecipientSuggest must never use innerHTML");
@@ -190,7 +201,7 @@ function makeNode(tag, attrs = {}) {
   const rafQueue = [];
   let useRaf = true;
 
-  let selectionContainer = null;
+  let selectionRange = null;
   let queryCommandStateCalls = 0;
   const appliedStyles = [];
 
@@ -217,8 +228,8 @@ function makeNode(tag, attrs = {}) {
     document: {
       activeElement: editor,
       getSelection() {
-        if (!selectionContainer) return { rangeCount: 0 };
-        return { rangeCount: 1, getRangeAt: () => ({ commonAncestorContainer: selectionContainer }) };
+        if (!selectionRange) return { rangeCount: 0 };
+        return { rangeCount: 1, getRangeAt: () => selectionRange };
       },
       queryCommandState() {
         queryCommandStateCalls += 1;
@@ -279,7 +290,7 @@ function makeNode(tag, attrs = {}) {
   vm.runInContext(composeBlock, ctx);
 
   // 2a. Untouched quote subtree skipped completely.
-  selectionContainer = styledSpan;
+  selectionRange = { commonAncestorContainer: styledSpan };
   appliedStyles.length = 0;
   ctx.revealEditorStyles(editor);
   assert.equal(appliedStyles.length, 1, "Only authored styled span should be visited when quote is untouched");
@@ -288,13 +299,42 @@ function makeNode(tag, attrs = {}) {
   assert.equal(fontNode.style.getPropertyValue("background-color"), "#ffeeaa");
 
   // 2b. Touched quote (selection inside quote) IS revealed.
-  selectionContainer = quote.children[0];
+  selectionRange = { commonAncestorContainer: quote.children[0] };
   appliedStyles.length = 0;
   ctx.revealEditorStyles(editor);
   assert.equal(appliedStyles.length, 501, "Quote subtree should be traversed when selection is inside quote");
 
+  // 2b-2. P1-4: Select-All / cross-region selection intersecting quote reveals quote (both intersectsNode and minimal mock range).
+  selectionRange = {
+    commonAncestorContainer: editor,
+    collapsed: false,
+    intersectsNode(n) { return n === quote; },
+  };
+  appliedStyles.length = 0;
+  ctx.revealEditorStyles(editor);
+  assert.equal(appliedStyles.length, 501, "Select-All / cross-region range intersecting quote must traverse quote");
+
+  selectionRange = {
+    commonAncestorContainer: editor,
+    collapsed: false,
+    intersectsNode() { return false; },
+  };
+  appliedStyles.length = 0;
+  ctx.revealEditorStyles(editor);
+  assert.equal(appliedStyles.length, 1, "Range not intersecting quote must still skip quote subtree");
+
+  selectionRange = { commonAncestorContainer: editor, collapsed: false };
+  appliedStyles.length = 0;
+  ctx.revealEditorStyles(editor);
+  assert.equal(appliedStyles.length, 501, "Non-collapsed minimal mock range spanning editor must traverse quote");
+
+  selectionRange = { commonAncestorContainer: editor, collapsed: true };
+  appliedStyles.length = 0;
+  ctx.revealEditorStyles(editor);
+  assert.equal(appliedStyles.length, 1, "Collapsed minimal mock range on editor must skip quote subtree");
+
   // 2c. 120ms debounce + synchronous flushComposeEditorPending().
-  selectionContainer = styledSpan;
+  selectionRange = { commonAncestorContainer: styledSpan };
   let syncCount = 0;
   ctx.bindRichEditor(bar, editor, () => { syncCount += 1; });
   appliedStyles.length = 0;
@@ -380,6 +420,7 @@ function makeNode(tag, attrs = {}) {
   const suggestBlock = [
     "const RECIPIENT_SUGGEST_CACHE_MAX = 64;",
     "const recipientSuggestCache = new Map();",
+    "let recipientSuggestCacheEpoch = 0;",
     "let recipientSuggestGen = 0;",
     "let recipientSuggestTimer = 0;",
     "let recipientSuggestIndex = -1;",
@@ -416,11 +457,11 @@ function makeNode(tag, attrs = {}) {
     timers.clear();
     for (const [, t] of entries) t.fn();
   };
-  const resolveIpc = async (query, suggestions) => {
+  const resolveIpc = async (query, payload) => {
     const list = pendingIpc.get(query) || [];
     const req = list.shift();
     assert.ok(req, `Expected pending IPC for query ${query}`);
-    req.resolve({ suggestions });
+    req.resolve(Array.isArray(payload) ? { suggestions: payload } : payload);
     await Promise.resolve();
     await Promise.resolve();
   };
@@ -512,6 +553,64 @@ function makeNode(tag, attrs = {}) {
   assert.equal(vm.runInContext("recipientSuggestCache.size", ctx), 64, "Cache must be bounded to <= 64 entries");
   assert.equal(ctx.recipientSuggestCacheGet("acct-1\0p0"), null, "Oldest entry must be evicted");
   assert.ok(ctx.recipientSuggestCacheGet("acct-1\0p69"), "Newest entry must be retained");
+
+  // 3f. P1-1: Non-matching query (retained.length === 0) clears stale rows/index/aria and hides box before scheduling new query.
+  pendingIpc.clear();
+  ctx.clearRecipientSuggestCache();
+  sandbox.state.composeMeta.accountId = "acct-1";
+  input.value = "al";
+  input.selectionStart = 2;
+  input.selectionEnd = 2;
+  ctx.scheduleRecipientSuggest(input);
+  flushTimers();
+  await resolveIpc("al", [{ name: "Alice Wong", email: "alice@example.com" }]);
+  vm.runInContext("recipientSuggestIndex = 0;", ctx);
+  input.setAttribute("aria-activedescendant", "recipient-suggest-0");
+  assert.equal(box.hidden, false);
+
+  const ipcBeforeNonMatch = ipcCalls.length;
+  input.value = "zz";
+  input.selectionStart = 2;
+  input.selectionEnd = 2;
+  ctx.scheduleRecipientSuggest(input);
+  assert.equal(box.hidden, true, "Non-matching query must hide stale suggestion box immediately");
+  assert.equal(vm.runInContext("recipientSuggestRows.length", ctx), 0, "Non-matching query must clear recipientSuggestRows");
+  assert.equal(vm.runInContext("recipientSuggestIndex", ctx), -1, "Non-matching query must reset recipientSuggestIndex to -1");
+  assert.equal(input.getAttribute("aria-expanded"), "false", "Non-matching query must set aria-expanded=false");
+  assert.equal(input.getAttribute("aria-activedescendant"), null, "Non-matching query must remove aria-activedescendant");
+  assert.equal(box.getAttribute("aria-busy"), null, "Non-matching query must clear busy state while hidden");
+  flushTimers();
+  assert.equal(ipcCalls.length, ipcBeforeNonMatch + 1, "Non-matching query must still schedule fresh IPC");
+  await resolveIpc("zz", [{ name: "Zoe Zhang", email: "zoe@example.com" }]);
+  assert.equal(box.hidden, false);
+  assert.equal(box.children[0].dataset.email, "zoe@example.com");
+
+  // 3g. P1-2: Background clearRecipientSuggestCache() during in-flight IPC must not strand aria-busy and must not write stale cache.
+  input.value = "ca";
+  input.selectionStart = 2;
+  input.selectionEnd = 2;
+  ctx.scheduleRecipientSuggest(input);
+  flushTimers();
+  assert.equal(box.getAttribute("aria-busy"), "true", "In-flight request sets aria-busy");
+  ctx.clearRecipientSuggestCache();
+  await resolveIpc("ca", [{ name: "Carol Tan", email: "carol@example.com" }]);
+  assert.equal(box.getAttribute("aria-busy"), null, "Background cache clear must NOT strand aria-busy");
+  assert.equal(box.hidden, false, "In-flight UI request must still render after background cache invalidation");
+  assert.equal(box.children[0].dataset.email, "carol@example.com");
+  assert.equal(ctx.recipientSuggestCacheGet("acct-1\0ca"), null, "Pre-invalidation response must NOT be written back to cache");
+
+  // 3h. P1-3: interrupted: true clears busy without caching empty list or overwriting open suggestions.
+  input.value = "car";
+  input.selectionStart = 3;
+  input.selectionEnd = 3;
+  ctx.scheduleRecipientSuggest(input);
+  flushTimers();
+  assert.equal(box.getAttribute("aria-busy"), "true");
+  await resolveIpc("car", { interrupted: true, suggestions: [] });
+  assert.equal(box.getAttribute("aria-busy"), null, "Interrupted response must clear aria-busy");
+  assert.equal(box.hidden, false, "Interrupted response must not hide existing open suggestions");
+  assert.equal(box.children[0].dataset.email, "carol@example.com", "Interrupted response must not overwrite existing suggestions");
+  assert.equal(ctx.recipientSuggestCacheGet("acct-1\0car"), null, "Interrupted response must not be cached");
 
   console.log("check-compose-input-perf: PASS");
 })().catch((err) => {
