@@ -8656,7 +8656,8 @@ function paintSidebarFolderTree(createConnectButton = connectButton) {
   }
 }
 
-function renderAccounts({ skipVacation = false } = {}) {
+function renderAccounts(options = null) {
+  const skipVacation = !!options?.skipVacation;
   if (state.view === "templates") window.morrowMailTemplates?.refresh();
   paintDraftRecipients();
   observeCrossMailboxMoveContext();
@@ -16900,18 +16901,23 @@ async function toggleStar(email, focus = true) {
 }
 
 const readWrites = new Map();
-async function setRead(email, isRead, prePainted = null) {
-  const prePaintedMatch = prePainted
-    && prePainted.id === email.id
-    && (prePainted.accountId ?? "") === (email.accountId ?? "")
-    && prePainted.isRead === !!isRead
-    ? prePainted
+const prePaintedReadByEmail = new WeakMap();
+async function setRead(email, isRead) {
+  const hasPrePaintedMap = typeof prePaintedReadByEmail !== "undefined" && email && typeof email === "object";
+  const pendingPrePainted = hasPrePaintedMap ? prePaintedReadByEmail.get(email) : null;
+  const prePaintedMatch = pendingPrePainted
+    && pendingPrePainted.id === email.id
+    && (pendingPrePainted.accountId ?? "") === (email.accountId ?? "")
+    && pendingPrePainted.isRead === !!isRead
+    ? pendingPrePainted
     : null;
   const previousWrite = readWrites.get(email.id);
   if (previousWrite) {
+    if (prePaintedMatch) prePaintedMatch.waited = true;
     await previousWrite.catch(() => {});
-    return setRead(email, isRead, prePaintedMatch ? { ...prePaintedMatch, waited: true } : null);
+    return setRead(email, isRead);
   }
+  if (prePaintedMatch) prePaintedReadByEmail.delete(email);
   const hasPrePainted = !!prePaintedMatch;
   const previous = hasPrePainted ? !!prePaintedMatch.priorUnread : !!email.unread;
   const priorHold = hasPrePainted ? (prePaintedMatch.priorHold ?? null) : (state.unreadHold || null);
@@ -16931,15 +16937,14 @@ async function setRead(email, isRead, prePainted = null) {
     eachStarRow(email, (row) => { row.unread = unread; row.isRead = !unread; });
     renderList();
   };
-  const targetUnread = !isRead;
   let needsInitialPaint = !hasPrePainted;
   if (!needsInitialPaint && prePaintedMatch.waited) {
-    if (!!email.unread !== targetUnread) needsInitialPaint = true;
+    if (!!email.unread !== !isRead) needsInitialPaint = true;
     else eachStarRow(email, (row) => {
-      if (!!row.unread !== targetUnread || !!row.isRead !== !targetUnread) needsInitialPaint = true;
+      if (!!row.unread !== !isRead || !!row.isRead !== !!isRead) needsInitialPaint = true;
     });
   }
-  if (needsInitialPaint) paint(targetUnread);
+  if (needsInitialPaint) paint(!isRead);
   const write = call("mail:markRead", { emailId: email.id, accountId: email.accountId, isRead });
   readWrites.set(email.id, write);
   let data;
@@ -16984,11 +16989,11 @@ async function setRead(email, isRead, prePainted = null) {
   let needsRepaint = (typeof listGen === "number" ? listGen : 0) !== startListGen;
   if (!needsRepaint) {
     eachStarRow(email, (row) => {
-      if (!!row.unread !== targetUnread || !!row.isRead !== !targetUnread) needsRepaint = true;
+      if (!!row.unread !== !isRead || !!row.isRead !== !!isRead) needsRepaint = true;
     });
   }
   // Re-paint after success only if a list reload or external mutation changed the row during the wait.
-  if (needsRepaint) paint(targetUnread);
+  if (needsRepaint) paint(!isRead);
   await settleOpenView();
   if (isLocalMail(email) && !isReaderWindow() && typeof loadLocalFolders === "function") {
     try {
@@ -21835,12 +21840,21 @@ async function openMessage(emailId, focus, full = false, keepUnread = false, nav
     });
   }
   if (!shouldMarkRead || deferMarkRead) return;
+  if (prePaintedRead) {
+    prePaintedReadByEmail.set(email, {
+      id: email.id,
+      accountId: email.accountId,
+      isRead: true,
+      priorUnread: true,
+      priorHold: prePaintedReadHold,
+    });
+  }
   try {
-    await setRead(email, true, prePaintedRead
-      ? { id: email.id, accountId: email.accountId, isRead: true, priorUnread: true, priorHold: prePaintedReadHold }
-      : null);
+    await setRead(email, true);
   } catch (error) {
     if (gen === openGen) showStatus("Message opened, but marking it read was not confirmed. Other clients may still show it unread. " + (error.message || String(error)), true);
+  } finally {
+    if (prePaintedRead) prePaintedReadByEmail.delete(email);
   }
 }
 
@@ -42462,7 +42476,11 @@ async function boot() {
   setNavCollapsed(readNavCollapsed());
   watchNetwork();
   let bootLocalFoldersUpdated = false;
-  api.on("mail:accountsUpdated", onAccountsUpdated);
+  let bootAccountsUpdated = false;
+  api.on("mail:accountsUpdated", (payload) => {
+    bootAccountsUpdated = true;
+    onAccountsUpdated(payload);
+  });
   api.on("mail:accountsUpdated", (payload) => {
     if (shouldRefreshSentFollowupsOnAccountsUpdated(payload)) sentFollowups?.refresh();
   });
@@ -42516,7 +42534,7 @@ async function boot() {
   ]);
   // The first cached list and reader render use the saved mail preferences.
   const bootAccountsEnvelope = bootAccountsPromise ? await bootAccountsPromise : null;
-  if (accountGen === bootAccountGenBefore) {
+  if (!bootAccountsUpdated && accountGen === bootAccountGenBefore) {
     if (bootAccountsEnvelope && !envelopeError(bootAccountsEnvelope) && Array.isArray(bootAccountsEnvelope.data)) {
       const bootLocalEnvelope = bootLocalFoldersPromise ? await bootLocalFoldersPromise : null;
       if (!bootLocalFoldersUpdated) {
@@ -42528,7 +42546,7 @@ async function boot() {
           });
         }
       }
-      if (accountGen === bootAccountGenBefore) {
+      if (!bootAccountsUpdated && accountGen === bootAccountGenBefore) {
         await loadAccounts(undefined, bootAccountsEnvelope.data, { initialBoot: true });
       }
     } else {

@@ -185,12 +185,14 @@ function createFixture(invokeImpl) {
     ui.run(`state.email = state.emails[10]; renderList();`);
     assert.equal(scrollCalls, 1, "scrollIntoView must run when active index > 0");
 
-    // 4. Cold-boot parallel mail:listAccounts contract
+    // 4. Cold-boot parallel mail:listAccounts contract + <150ms accountsUpdated stale-snapshot guard
     const appSrc = fs.readFileSync(path.join(root, "renderer/app.js"), "utf8");
     const bootBody = appSrc.slice(appSrc.indexOf("async function boot()"));
     assert.ok(bootBody.includes('api.invoke("mail:listAccounts")'));
     assert.ok(bootBody.includes('api.invoke("mail:localFolders")'));
     assert.ok(bootBody.indexOf("bootAccountsPromise") < bootBody.indexOf("Promise.allSettled(["));
+    assert.ok(bootBody.includes("bootAccountsUpdated = true"));
+    assert.ok(bootBody.includes("!bootAccountsUpdated && accountGen === bootAccountGenBefore"));
 
     flushRaf();
     await settle();
