@@ -55,6 +55,16 @@
     return range;
   }
 
+  function restoreQuoteStyles(editor) {
+    const apply = window.morrowMailSanitizer?.applyEditorStyle;
+    if (!apply || typeof editor.querySelectorAll !== "function") return;
+    for (const node of editor.querySelectorAll("[data-compose-reply-quote][data-mail-style], [data-compose-reply-quote] [data-mail-style]")) {
+      if (node.hasAttribute("style")) continue;
+      const css = node.getAttribute("data-mail-style");
+      if (css) apply(node, css);
+    }
+  }
+
   function applyText(match, replacement) {
     const { nodes, start, end } = match;
     if (nodes.length === 1) {
@@ -212,6 +222,7 @@
         applied = html
           ? document.execCommand("insertHTML", false, html)
           : document.execCommand("delete");
+        if (applied && html) restoreQuoteStyles(editor);
       } finally { observer.takeRecords(); mutating = false; }
       if (applied) sync();
       if (applied && all) index = 0;
