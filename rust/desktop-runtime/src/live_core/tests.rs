@@ -19094,3 +19094,660 @@ fn warm_attachment_meta_cache_udf_insert_does_not_leak_to_account_zero_and_chunk
         "unmanaged UDF-inserted row must not leak into accounts[0] search results"
     );
 }
+
+#[test]
+fn search_sender_mailbox_latest_returns_exact_incoming_and_sent_excluding_drafts_other_addresses_and_accounts(
+) {
+    let dir = temp_profile();
+    let db_path = dir.path().join(MAIL_DB);
+    {
+        let db = Connection::open(&db_path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE morrow_storage (id INTEGER PRIMARY KEY, generation TEXT, sequence INTEGER);
+             INSERT INTO morrow_storage VALUES (1, 'w4-rs-2-a', 1);
+             CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, label TEXT, profile TEXT, mail_transport TEXT);
+             INSERT INTO accounts VALUES ('acct-1', 'me@work.example', 'Work', 'custom', 'imap');
+             INSERT INTO accounts VALUES ('acct-2', 'me@home.example', 'Home', 'custom', 'imap');
+             CREATE TABLE folders (account_id TEXT, path TEXT, name TEXT, well_known TEXT);
+             INSERT INTO folders VALUES ('acct-1', 'INBOX', 'Inbox', 'inbox');
+             INSERT INTO folders VALUES ('acct-1', 'Sent Items', 'Sent Items', 'sentitems');
+             INSERT INTO folders VALUES ('acct-1', 'Drafts', 'Drafts', 'drafts');
+             INSERT INTO folders VALUES ('acct-1', 'Trash', 'Trash', 'trash');
+             INSERT INTO folders VALUES ('acct-1', 'Outbox', 'Outbox', 'outbox');
+             INSERT INTO folders VALUES ('acct-2', 'INBOX', 'Inbox', 'inbox');
+             INSERT INTO folders VALUES ('acct-2', 'Sent', 'Sent', 'sent');
+             CREATE TABLE messages (
+               id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+               uid INTEGER NOT NULL DEFAULT 0, uid_validity INTEGER NOT NULL DEFAULT 0,
+               thread_id TEXT NOT NULL DEFAULT '', rfc_message_id TEXT, in_reply_to TEXT,
+               subject TEXT NOT NULL DEFAULT '', snippet TEXT NOT NULL DEFAULT '',
+               from_addr TEXT NOT NULL DEFAULT '',
+               to_json TEXT NOT NULL DEFAULT '[]', cc_json TEXT NOT NULL DEFAULT '[]', bcc_json TEXT NOT NULL DEFAULT '[]',
+               date_iso TEXT NOT NULL, list_sort_ts INTEGER NOT NULL,
+               unread INTEGER NOT NULL DEFAULT 0, starred INTEGER NOT NULL DEFAULT 0,
+               is_draft INTEGER NOT NULL DEFAULT 0, has_attachments INTEGER NOT NULL DEFAULT 0,
+               html_body TEXT, text_body TEXT, attachments_json TEXT NOT NULL DEFAULT '[]',
+               body_complete INTEGER NOT NULL DEFAULT 1, body_warning TEXT,
+               draft_pending INTEGER NOT NULL DEFAULT 0,
+               from_display_name TEXT, from_address TEXT, gmail_id TEXT, has_body INTEGER
+             );
+             INSERT INTO messages (
+               id, account_id, folder_path, thread_id, rfc_message_id, subject, snippet,
+               from_addr, to_json, cc_json, bcc_json,
+               date_iso, list_sort_ts, unread, is_draft, draft_pending,
+               from_display_name, from_address, has_body
+             ) VALUES
+             (
+               'm-in-old', 'acct-1', 'INBOX', 't-1', '<in-old@building.example>', 'Older Reply', 'Earlier',
+               'Alex Manager <alex@building.example>', '[\"me@work.example\"]', '[]', '[]',
+               '2026-12-01T10:00:00Z', 1796119200000, 0, 0, 0,
+               'Alex Manager', 'alex@building.example', 1
+             ),
+             (
+               'm-in-latest', 'acct-1', 'INBOX', 't-2', '<in-latest@building.example>', 'Latest Building Reply', 'Confirmed',
+               'Alex Manager <ALEX@building.example>', '[\"me@work.example\"]', '[]', '[]',
+               '2026-12-05T10:00:00Z', 1796464800000, 1, 0, 0,
+               'Alex Manager', 'alex@building.example', 1
+             ),
+             (
+               'm-in-trash-newer', 'acct-1', 'Trash', 't-trash', '<in-trash@building.example>', 'Trashed Reply', 'Deleted',
+               'Alex Manager <alex@building.example>', '[\"me@work.example\"]', '[]', '[]',
+               '2026-12-09T10:00:00Z', 1796810400000, 1, 0, 0,
+               'Alex Manager', 'alex@building.example', 1
+             ),
+             (
+               'm-in-samename-otheraddr', 'acct-1', 'INBOX', 't-other', '<other@gmail.example>', 'Wrong Address Reply', 'Noise',
+               'Alex Manager <alex.other@gmail.example>', '[\"me@work.example\"]', '[]', '[]',
+               '2026-12-10T10:00:00Z', 1796896800000, 1, 0, 0,
+               'Alex Manager', 'alex.other@gmail.example', 1
+             ),
+             (
+               'm-sent-old', 'acct-1', 'Sent Items', 't-1', '<sent-old@work.example>', 'Older Question', 'Old ask',
+               'Me <me@work.example>', '[\"other@work.example\"]', '[\"Alex Manager <alex@building.example>\"]', '[]',
+               '2026-12-02T10:00:00Z', 1796205600000, 0, 0, 0,
+               'Me', 'me@work.example', 1
+             ),
+             (
+               'm-sent-latest', 'acct-1', 'Sent Items', 't-2', '<sent-latest@work.example>', 'Latest Ask To Alex', 'Leak fix?',
+               'Me <me@work.example>', '[{\"name\":\"Alex Manager\",\"address\":\"ALEX@building.example\"}]', '[]', '[]',
+               '2026-12-06T10:00:00Z', 1796551200000, 0, 0, 0,
+               'Me', 'me@work.example', 1
+             ),
+             (
+               'm-draft-newer', 'acct-1', 'Drafts', 't-draft', '<draft-new@work.example>', 'Unsent Draft To Alex', 'Not sent yet',
+               'Me <me@work.example>', '[\"alex@building.example\"]', '[]', '[]',
+               '2026-12-11T10:00:00Z', 1796983200000, 0, 1, 0,
+               'Me', 'me@work.example', 1
+             ),
+             (
+               'm-sent-pending-draft', 'acct-1', 'Sent Items', 't-pend', '<pending@work.example>', 'Pending Draft In Sent', 'Pending',
+               'Me <me@work.example>', '[\"alex@building.example\"]', '[]', '[]',
+               '2026-12-12T10:00:00Z', 1797069600000, 0, 0, 1,
+               'Me', 'me@work.example', 1
+             ),
+             (
+               'm-outbox-newer', 'acct-1', 'Outbox', 't-out', '<outbox@work.example>', 'Queued Outbox Mail', 'Scheduled',
+               'Me <me@work.example>', '[\"alex@building.example\"]', '[]', '[]',
+               '2026-12-13T10:00:00Z', 1797156000000, 0, 0, 0,
+               'Me', 'me@work.example', 1
+             ),
+             (
+               'm-sent-samename-otheraddr', 'acct-1', 'Sent Items', 't-other2', '<sent-other@work.example>', 'Sent To Wrong Alex', 'Other',
+               'Me <me@work.example>', '[\"Alex Manager <alex.other@gmail.example>\"]', '[]', '[]',
+               '2026-12-14T10:00:00Z', 1797242400000, 0, 0, 0,
+               'Me', 'me@work.example', 1
+             ),
+             (
+               'm-acct2-in-newer', 'acct-2', 'INBOX', 't-a2-1', '<a2-in@building.example>', 'Acct2 Incoming', 'Other mailbox',
+               'Alex Manager <alex@building.example>', '[\"me@home.example\"]', '[]', '[]',
+               '2026-12-15T10:00:00Z', 1797328800000, 1, 0, 0,
+               'Alex Manager', 'alex@building.example', 1
+             ),
+             (
+               'm-acct2-sent-newer', 'acct-2', 'Sent', 't-a2-2', '<a2-sent@home.example>', 'Acct2 Sent', 'Other mailbox sent',
+               'Me <me@home.example>', '[\"alex@building.example\"]', '[]', '[]',
+               '2026-12-16T10:00:00Z', 1797415200000, 0, 0, 0,
+               'Me', 'me@home.example', 1
+             );",
+        )
+        .unwrap();
+    }
+
+    let core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+
+    let res = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:searchSender",
+            "payload": {
+                "address": "Alex Manager <alex@building.example>",
+                "preferAccountId": "acct-1",
+                "limit": 50
+            }
+        }),
+    );
+    assert_eq!(res["value"]["success"], true);
+    let data = &res["value"]["data"];
+    assert_eq!(data["exhausted"], true);
+    assert!(data["rows"].is_array());
+    assert!(data["accounts"].is_array());
+
+    let latest = &data["mailboxLatest"];
+    assert_eq!(latest["accountId"], "acct-1");
+    assert_eq!(latest["scope"], "downloaded");
+    assert_eq!(latest["incoming"]["id"], "m-in-latest");
+    assert_eq!(latest["incoming"]["subject"], "Latest Building Reply");
+    assert_eq!(latest["incoming"]["unread"], true);
+    assert_eq!(latest["sent"]["id"], "m-sent-latest");
+    assert_eq!(latest["sent"]["subject"], "Latest Ask To Alex");
+
+    // Switching mailbox scope via selectedAccountId isolates to acct-2.
+    let res_acct2 = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:searchSender",
+            "payload": {
+                "address": "alex@building.example",
+                "selectedAccountId": "acct-2",
+                "preferAccountId": "acct-1",
+                "limit": 50
+            }
+        }),
+    );
+    let latest2 = &res_acct2["value"]["data"]["mailboxLatest"];
+    assert_eq!(latest2["accountId"], "acct-2");
+    assert_eq!(latest2["scope"], "downloaded");
+    assert_eq!(latest2["incoming"]["id"], "m-acct2-in-newer");
+    assert_eq!(latest2["sent"]["id"], "m-acct2-sent-newer");
+
+    // Verify unread flag was never mutated by the lookup.
+    let db = Connection::open(&db_path).unwrap();
+    let unread: i64 = db
+        .query_row(
+            "SELECT unread FROM main.messages WHERE id = 'm-in-latest'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(unread, 1);
+}
+
+#[test]
+fn search_sender_mailbox_latest_respects_gmail_labels_sent_draft_trash() {
+    let dir = temp_profile();
+    let db_path = dir.path().join(MAIL_DB);
+    {
+        let db = Connection::open(&db_path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE morrow_storage (id INTEGER PRIMARY KEY, generation TEXT, sequence INTEGER);
+             INSERT INTO morrow_storage VALUES (1, 'w4-rs-2-gmail', 1);
+             CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, label TEXT, profile TEXT, mail_transport TEXT);
+             INSERT INTO accounts VALUES ('gm-1', 'me@gmail.example', 'Gmail', 'gmail', 'gmail');
+             CREATE TABLE folders (account_id TEXT, path TEXT, name TEXT, well_known TEXT, provider_id TEXT);
+             INSERT INTO folders VALUES ('gm-1', 'INBOX', 'Inbox', 'inbox', 'INBOX');
+             INSERT INTO folders VALUES ('gm-1', '[Gmail]/All Mail', 'All Mail', 'archive', 'ALL');
+             INSERT INTO folders VALUES ('gm-1', '[Gmail]/Sent Mail', 'Sent', 'sent', 'SENT');
+             CREATE TABLE gmail_messages (account_id TEXT NOT NULL, provider_id TEXT NOT NULL, labels_json TEXT NOT NULL, PRIMARY KEY (account_id, provider_id));
+             INSERT INTO gmail_messages VALUES
+               ('gm-1', 'g-in-ok', '[\"INBOX\"]'),
+               ('gm-1', 'g-in-trash', '[\"INBOX\",\"TRASH\"]'),
+               ('gm-1', 'g-sent-allmail', '[\"SENT\"]'),
+               ('gm-1', 'g-sent-draft', '[\"SENT\",\"DRAFT\"]');
+             CREATE TABLE messages (
+               id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+               uid INTEGER NOT NULL DEFAULT 0, uid_validity INTEGER NOT NULL DEFAULT 0,
+               thread_id TEXT NOT NULL DEFAULT '', rfc_message_id TEXT, in_reply_to TEXT,
+               subject TEXT NOT NULL DEFAULT '', snippet TEXT NOT NULL DEFAULT '',
+               from_addr TEXT NOT NULL DEFAULT '',
+               to_json TEXT NOT NULL DEFAULT '[]', cc_json TEXT NOT NULL DEFAULT '[]', bcc_json TEXT NOT NULL DEFAULT '[]',
+               date_iso TEXT NOT NULL, list_sort_ts INTEGER NOT NULL,
+               unread INTEGER NOT NULL DEFAULT 0, starred INTEGER NOT NULL DEFAULT 0,
+               is_draft INTEGER NOT NULL DEFAULT 0, has_attachments INTEGER NOT NULL DEFAULT 0,
+               html_body TEXT, text_body TEXT, attachments_json TEXT NOT NULL DEFAULT '[]',
+               body_complete INTEGER NOT NULL DEFAULT 1, body_warning TEXT,
+               draft_pending INTEGER NOT NULL DEFAULT 0,
+               from_display_name TEXT, from_address TEXT, gmail_id TEXT, has_body INTEGER
+             );
+             INSERT INTO messages (
+               id, account_id, folder_path, thread_id, subject,
+               from_addr, to_json, cc_json, bcc_json,
+               date_iso, list_sort_ts, is_draft, gmail_id, has_body
+             ) VALUES
+             (
+               'm-g-in-ok', 'gm-1', 'INBOX', 't-1', 'Lesson Confirmed',
+               'Music Tutor <tutor@music.example>', '[\"me@gmail.example\"]', '[]', '[]',
+               '2026-12-03T09:00:00Z', 1796288400000, 0, 'g-in-ok', 1
+             ),
+             (
+               'm-g-in-trash', 'gm-1', 'INBOX', 't-2', 'Trashed Tutor Note',
+               'Music Tutor <tutor@music.example>', '[\"me@gmail.example\"]', '[]', '[]',
+               '2026-12-08T09:00:00Z', 1796720400000, 0, 'g-in-trash', 1
+             ),
+             (
+               'm-g-sent-allmail', 'gm-1', '[Gmail]/All Mail', 't-3', 'Proposed Lesson Date',
+               'Me <me@gmail.example>', '[]', '[\"Music Tutor <tutor@music.example>\"]', '[]',
+               '2026-12-04T09:00:00Z', 1796374800000, 0, 'g-sent-allmail', 1
+             ),
+             (
+               'm-g-sent-draft', 'gm-1', '[Gmail]/Sent Mail', 't-4', 'Draft Labeled In Sent',
+               'Me <me@gmail.example>', '[\"tutor@music.example\"]', '[]', '[]',
+               '2026-12-09T09:00:00Z', 1796806800000, 0, 'g-sent-draft', 1
+             );",
+        )
+        .unwrap();
+    }
+
+    let core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+    let res = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:searchSender",
+            "payload": {
+                "address": "tutor@music.example",
+                "preferAccountId": "gm-1"
+            }
+        }),
+    );
+    assert_eq!(res["value"]["success"], true);
+    let latest = &res["value"]["data"]["mailboxLatest"];
+    assert_eq!(latest["accountId"], "gm-1");
+    assert_eq!(latest["scope"], "downloaded");
+    assert_eq!(latest["incoming"]["id"], "m-g-in-ok");
+    assert_eq!(latest["sent"]["id"], "m-g-sent-allmail");
+}
+
+#[test]
+fn search_sender_mailbox_latest_handles_uncached_direction_incoming_only_or_sent_only() {
+    let dir = temp_profile();
+    let db_path = dir.path().join(MAIL_DB);
+    {
+        let db = Connection::open(&db_path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE morrow_storage (id INTEGER PRIMARY KEY, generation TEXT, sequence INTEGER);
+             INSERT INTO morrow_storage VALUES (1, 'w4-rs-2-dir', 1);
+             CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, label TEXT, profile TEXT, mail_transport TEXT);
+             INSERT INTO accounts VALUES ('acct-1', 'me@work.example', 'Work', 'custom', 'imap');
+             CREATE TABLE folders (account_id TEXT, path TEXT, name TEXT, well_known TEXT);
+             INSERT INTO folders VALUES ('acct-1', 'INBOX', 'Inbox', 'inbox');
+             INSERT INTO folders VALUES ('acct-1', 'Sent', 'Sent', 'sent');
+             CREATE TABLE messages (
+               id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+               uid INTEGER NOT NULL DEFAULT 0, uid_validity INTEGER NOT NULL DEFAULT 0,
+               thread_id TEXT NOT NULL DEFAULT '', rfc_message_id TEXT, in_reply_to TEXT,
+               subject TEXT NOT NULL DEFAULT '', snippet TEXT NOT NULL DEFAULT '',
+               from_addr TEXT NOT NULL DEFAULT '',
+               to_json TEXT NOT NULL DEFAULT '[]', cc_json TEXT NOT NULL DEFAULT '[]', bcc_json TEXT NOT NULL DEFAULT '[]',
+               date_iso TEXT NOT NULL, list_sort_ts INTEGER NOT NULL,
+               unread INTEGER NOT NULL DEFAULT 0, starred INTEGER NOT NULL DEFAULT 0,
+               is_draft INTEGER NOT NULL DEFAULT 0, has_attachments INTEGER NOT NULL DEFAULT 0,
+               html_body TEXT, text_body TEXT, attachments_json TEXT NOT NULL DEFAULT '[]',
+               body_complete INTEGER NOT NULL DEFAULT 1, body_warning TEXT,
+               draft_pending INTEGER NOT NULL DEFAULT 0,
+               from_display_name TEXT, from_address TEXT, gmail_id TEXT, has_body INTEGER
+             );
+             INSERT INTO messages (
+               id, account_id, folder_path, thread_id, subject,
+               from_addr, to_json, cc_json, bcc_json,
+               date_iso, list_sort_ts, is_draft, has_body
+             ) VALUES
+             (
+               'm-only-in', 'acct-1', 'INBOX', 't-in', 'Only Received',
+               'inbound-only@example.invalid', '[\"me@work.example\"]', '[]', '[]',
+               '2026-12-01T10:00:00Z', 1796119200000, 0, 1
+             ),
+             (
+               'm-only-sent-bcc', 'acct-1', 'Sent', 't-sent', 'Only Sent Via Bcc',
+               'me@work.example', '[\"someone@example.invalid\"]', '[]', '[\"sent-only@example.invalid\"]',
+               '2026-12-02T10:00:00Z', 1796205600000, 0, 1
+             );",
+        )
+        .unwrap();
+    }
+
+    let core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+
+    let incoming_only = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:searchSender",
+            "payload": { "address": "inbound-only@example.invalid", "preferAccountId": "acct-1" }
+        }),
+    );
+    assert_eq!(
+        incoming_only["value"]["data"]["mailboxLatest"]["incoming"]["id"],
+        "m-only-in"
+    );
+    assert!(incoming_only["value"]["data"]["mailboxLatest"]["sent"].is_null());
+
+    let sent_only = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:searchSender",
+            "payload": { "address": "sent-only@example.invalid", "preferAccountId": "acct-1" }
+        }),
+    );
+    assert!(sent_only["value"]["data"]["mailboxLatest"]["incoming"].is_null());
+    assert_eq!(
+        sent_only["value"]["data"]["mailboxLatest"]["sent"]["id"],
+        "m-only-sent-bcc"
+    );
+
+    let neither = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:searchSender",
+            "payload": { "address": "uncached@example.invalid", "preferAccountId": "acct-1" }
+        }),
+    );
+    assert_eq!(
+        neither["value"]["data"]["mailboxLatest"]["accountId"],
+        "acct-1"
+    );
+    assert_eq!(
+        neither["value"]["data"]["mailboxLatest"]["scope"],
+        "downloaded"
+    );
+    assert!(neither["value"]["data"]["mailboxLatest"]["incoming"].is_null());
+    assert!(neither["value"]["data"]["mailboxLatest"]["sent"].is_null());
+}
+
+#[test]
+fn search_sender_mailbox_latest_handles_missing_and_unavailable_mailbox_scope() {
+    let dir = temp_profile();
+    let db_path = dir.path().join(MAIL_DB);
+    {
+        let db = Connection::open(&db_path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE morrow_storage (id INTEGER PRIMARY KEY, generation TEXT, sequence INTEGER);
+             INSERT INTO morrow_storage VALUES (1, 'w4-rs-2-scope', 1);
+             CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, label TEXT, profile TEXT, mail_transport TEXT);
+             INSERT INTO accounts VALUES ('acct-1', 'me@work.example', 'Work', 'custom', 'imap');
+             CREATE TABLE folders (account_id TEXT, path TEXT, name TEXT, well_known TEXT);
+             INSERT INTO folders VALUES ('acct-1', 'INBOX', 'Inbox', 'inbox');
+             CREATE TABLE messages (
+               id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+               uid INTEGER NOT NULL DEFAULT 0, uid_validity INTEGER NOT NULL DEFAULT 0,
+               thread_id TEXT NOT NULL DEFAULT '', rfc_message_id TEXT, in_reply_to TEXT,
+               subject TEXT NOT NULL DEFAULT '', snippet TEXT NOT NULL DEFAULT '',
+               from_addr TEXT NOT NULL DEFAULT '',
+               to_json TEXT NOT NULL DEFAULT '[]', cc_json TEXT NOT NULL DEFAULT '[]', bcc_json TEXT NOT NULL DEFAULT '[]',
+               date_iso TEXT NOT NULL, list_sort_ts INTEGER NOT NULL,
+               unread INTEGER NOT NULL DEFAULT 0, starred INTEGER NOT NULL DEFAULT 0,
+               is_draft INTEGER NOT NULL DEFAULT 0, has_attachments INTEGER NOT NULL DEFAULT 0,
+               html_body TEXT, text_body TEXT, attachments_json TEXT NOT NULL DEFAULT '[]',
+               body_complete INTEGER NOT NULL DEFAULT 1, body_warning TEXT,
+               draft_pending INTEGER NOT NULL DEFAULT 0,
+               from_display_name TEXT, from_address TEXT, gmail_id TEXT, has_body INTEGER
+             );
+             INSERT INTO messages (
+               id, account_id, folder_path, thread_id, subject,
+               from_addr, date_iso, list_sort_ts, is_draft, has_body
+             ) VALUES (
+               'm-1', 'acct-1', 'INBOX', 't-1', 'Hello',
+               'alice@example.invalid', '2026-12-01T10:00:00Z', 1796119200000, 0, 1
+             );",
+        )
+        .unwrap();
+    }
+
+    let core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+
+    // 1. Missing preferAccountId / selectedAccountId -> mailboxLatest is null, rows unchanged.
+    let no_scope = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:searchSender",
+            "payload": { "address": "alice@example.invalid" }
+        }),
+    );
+    assert_eq!(no_scope["value"]["success"], true);
+    assert_eq!(
+        no_scope["value"]["data"]["rows"].as_array().unwrap().len(),
+        1
+    );
+    assert!(no_scope["value"]["data"]["mailboxLatest"].is_null());
+
+    // 2. Empty preferAccountId -> mailboxLatest is null.
+    let empty_scope = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:searchSender",
+            "payload": { "address": "alice@example.invalid", "preferAccountId": "   " }
+        }),
+    );
+    assert!(empty_scope["value"]["data"]["mailboxLatest"].is_null());
+
+    // 3. Unavailable/unknown account -> mailboxLatest is null.
+    let missing_acct = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:searchSender",
+            "payload": { "address": "alice@example.invalid", "selectedAccountId": "acct-missing" }
+        }),
+    );
+    assert_eq!(missing_acct["value"]["success"], true);
+    assert!(missing_acct["value"]["data"]["mailboxLatest"].is_null());
+}
+
+#[test]
+fn search_sender_mailbox_latest_non_fts_fallback_legacy_html_overflow_and_empty_from_addr() {
+    let dir = temp_profile();
+    let db_path = dir.path().join(MAIL_DB);
+    {
+        let db = Connection::open(&db_path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE morrow_storage (id INTEGER PRIMARY KEY, generation TEXT, sequence INTEGER);
+             INSERT INTO morrow_storage VALUES (1, 'w4-rs-2-overflow', 1);
+             CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, label TEXT, profile TEXT, mail_transport TEXT);
+             INSERT INTO accounts VALUES ('acct-1', 'me@work.example', 'Work', 'custom', 'imap');
+             CREATE TABLE folders (account_id TEXT, path TEXT, name TEXT, well_known TEXT);
+             INSERT INTO folders VALUES ('acct-1', 'INBOX', 'Inbox', 'inbox');
+             INSERT INTO folders VALUES ('acct-1', 'Sent', 'Sent', 'sent');
+             CREATE TABLE messages (
+               id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+               uid INTEGER NOT NULL DEFAULT 0, uid_validity INTEGER NOT NULL DEFAULT 0,
+               thread_id TEXT NOT NULL DEFAULT '', rfc_message_id TEXT, in_reply_to TEXT,
+               subject TEXT NOT NULL DEFAULT '', snippet TEXT NOT NULL DEFAULT '',
+               from_addr TEXT NOT NULL DEFAULT '',
+               to_json TEXT NOT NULL DEFAULT '[]', cc_json TEXT NOT NULL DEFAULT '[]', bcc_json TEXT NOT NULL DEFAULT '[]',
+               date_iso TEXT NOT NULL, list_sort_ts INTEGER NOT NULL,
+               unread INTEGER NOT NULL DEFAULT 0, starred INTEGER NOT NULL DEFAULT 0,
+               is_draft INTEGER NOT NULL DEFAULT 0, has_attachments INTEGER NOT NULL DEFAULT 0,
+               html_body TEXT, text_body TEXT, attachments_json TEXT NOT NULL DEFAULT '[]',
+               body_complete INTEGER NOT NULL DEFAULT 1, body_warning TEXT,
+               draft_pending INTEGER NOT NULL DEFAULT 0,
+               from_display_name TEXT, from_address TEXT, gmail_id TEXT, has_body INTEGER
+             );",
+        )
+        .unwrap();
+
+        let big_html = format!("<p>{}</p>", "x".repeat(40 * 1024));
+        let tx = db.unchecked_transaction().unwrap();
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO messages (
+                       id, account_id, folder_path, thread_id, subject,
+                       from_addr, to_json, date_iso, list_sort_ts, is_draft,
+                       html_body, from_address, has_body
+                     ) VALUES (?1, 'acct-1', ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9, ?10, 1)",
+                )
+                .unwrap();
+            for i in 0..200_i64 {
+                let id = format!("m-noise-{i}");
+                let from_addr = format!("Other {i} <other{i}@example.invalid>");
+                let from_address = format!("other{i}@example.invalid");
+                stmt.execute(rusqlite::params![
+                    id,
+                    "INBOX",
+                    format!("t-noise-{i}"),
+                    format!("Noise {i}"),
+                    from_addr,
+                    "[]",
+                    "2026-12-01T00:00:00Z",
+                    1796100000000_i64 + i * 1000,
+                    &big_html,
+                    from_address,
+                ])
+                .unwrap();
+            }
+            // Normal row with '@' in from_addr (short-circuits before from_address overflow read).
+            stmt.execute(rusqlite::params![
+                "m-in-normal",
+                "INBOX",
+                "t-alice",
+                "Normal incoming",
+                "Alice <alice@example.invalid>",
+                "[]",
+                "2026-12-02T10:00:00Z",
+                1796205600000_i64,
+                &big_html,
+                Option::<String>::None,
+            ])
+            .unwrap();
+            stmt.execute(rusqlite::params![
+                "m-sent-alice",
+                "Sent",
+                "t-alice",
+                "Reply to Alice",
+                "Me <me@work.example>",
+                r#"[{"address":"alice@example.invalid"}]"#,
+                "2026-12-02T11:00:00Z",
+                1796209200000_i64,
+                &big_html,
+                Some("me@work.example"),
+            ])
+            .unwrap();
+            // Legacy row with empty from_addr (no '@') that must fall back to from_address.
+            stmt.execute(rusqlite::params![
+                "m-in-legacy",
+                "INBOX",
+                "t-bob",
+                "Legacy incoming",
+                "",
+                "[]",
+                "2026-12-02T12:00:00Z",
+                1796212800000_i64,
+                &big_html,
+                Some("bob@example.invalid"),
+            ])
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+
+    let core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+
+    // Non-FTS fallback with preferAccountId matches normal from_addr and sent.
+    let res_alice = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:searchSender",
+            "payload": { "address": "alice@example.invalid", "preferAccountId": "acct-1" }
+        }),
+    );
+    assert_eq!(res_alice["value"]["success"], true);
+    assert_eq!(
+        res_alice["value"]["data"]["mailboxLatest"]["incoming"]["id"],
+        "m-in-normal"
+    );
+    assert_eq!(
+        res_alice["value"]["data"]["mailboxLatest"]["sent"]["id"],
+        "m-sent-alice"
+    );
+
+    // Legacy empty from_addr still resolves via CASE ELSE -> from_address.
+    let res_bob = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:searchSender",
+            "payload": { "address": "bob@example.invalid", "preferAccountId": "acct-1" }
+        }),
+    );
+    assert_eq!(res_bob["value"]["success"], true);
+    assert_eq!(
+        res_bob["value"]["data"]["mailboxLatest"]["incoming"]["id"],
+        "m-in-legacy"
+    );
+    assert!(res_bob["value"]["data"]["mailboxLatest"]["sent"].is_null());
+}
+
+#[test]
+fn search_sender_mailbox_latest_excludes_explicit_non_sent_folders_named_sent() {
+    let dir = temp_profile();
+    let db_path = dir.path().join(MAIL_DB);
+    {
+        let db = Connection::open(&db_path).unwrap();
+        db.execute_batch(
+            r#"CREATE TABLE morrow_storage (id INTEGER PRIMARY KEY, generation TEXT, sequence INTEGER);
+             INSERT INTO morrow_storage VALUES (1, 'w4-rs-2-sent-role', 1);
+             CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, label TEXT, profile TEXT, mail_transport TEXT);
+             INSERT INTO accounts VALUES ('acct-1', 'me@work.example', 'Work', 'custom', 'imap');
+             INSERT INTO accounts VALUES ('acct-2', 'legacy@work.example', 'Legacy', 'custom', 'imap');
+             CREATE TABLE folders (account_id TEXT, path TEXT, name TEXT, well_known TEXT);
+             INSERT INTO folders VALUES ('acct-1', 'INBOX', 'Inbox', 'inbox');
+             INSERT INTO folders VALUES ('acct-1', 'Sent', 'Sent', 'archive');
+             INSERT INTO folders VALUES ('acct-1', 'Sent Items', 'Sent Items', 'inbox');
+             INSERT INTO folders VALUES ('acct-2', 'INBOX', 'Inbox', 'inbox');
+             CREATE TABLE messages (
+               id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+               uid INTEGER NOT NULL DEFAULT 0, uid_validity INTEGER NOT NULL DEFAULT 0,
+               thread_id TEXT NOT NULL DEFAULT '', rfc_message_id TEXT, in_reply_to TEXT,
+               subject TEXT NOT NULL DEFAULT '', snippet TEXT NOT NULL DEFAULT '',
+               from_addr TEXT NOT NULL DEFAULT '',
+               to_json TEXT NOT NULL DEFAULT '[]', cc_json TEXT NOT NULL DEFAULT '[]', bcc_json TEXT NOT NULL DEFAULT '[]',
+               date_iso TEXT NOT NULL, list_sort_ts INTEGER NOT NULL,
+               unread INTEGER NOT NULL DEFAULT 0, starred INTEGER NOT NULL DEFAULT 0,
+               is_draft INTEGER NOT NULL DEFAULT 0, has_attachments INTEGER NOT NULL DEFAULT 0,
+               html_body TEXT, text_body TEXT, attachments_json TEXT NOT NULL DEFAULT '[]',
+               body_complete INTEGER NOT NULL DEFAULT 1, body_warning TEXT,
+               draft_pending INTEGER NOT NULL DEFAULT 0,
+               from_display_name TEXT, from_address TEXT, gmail_id TEXT, has_body INTEGER
+             );
+             INSERT INTO messages (
+               id, account_id, folder_path, thread_id, subject,
+               from_addr, to_json, date_iso, list_sort_ts, is_draft, has_body
+             ) VALUES
+               ('m-in-1', 'acct-1', 'INBOX', 't-1', 'Incoming', 'alice@example.invalid', '[]', '2026-12-01T10:00:00Z', 1796119200000, 0, 1),
+               ('m-fake-sent-archive', 'acct-1', 'Sent', 't-2', 'Archived named Sent', 'me@work.example', '[{"address":"alice@example.invalid"}]', '2026-12-01T11:00:00Z', 1796122800000, 0, 1),
+               ('m-fake-sent-inbox', 'acct-1', 'Sent Items', 't-3', 'Inbox named Sent Items', 'me@work.example', '[{"address":"alice@example.invalid"}]', '2026-12-01T12:00:00Z', 1796126400000, 0, 1),
+               ('m-legacy-sent', 'acct-2', 'Sent', 't-4', 'Legacy Sent without folder row', 'legacy@work.example', '[{"address":"alice@example.invalid"}]', '2026-12-01T13:00:00Z', 1796130000000, 0, 1);"#,
+        )
+        .unwrap();
+    }
+
+    let core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+
+    // acct-1 has no well_known='sent' folder; folders named 'Sent'/'Sent Items' are explicitly archive/inbox.
+    let res_acct1 = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:searchSender",
+            "payload": { "address": "alice@example.invalid", "preferAccountId": "acct-1" }
+        }),
+    );
+    assert_eq!(res_acct1["value"]["success"], true);
+    assert_eq!(
+        res_acct1["value"]["data"]["mailboxLatest"]["incoming"]["id"],
+        "m-in-1"
+    );
+    assert!(
+        res_acct1["value"]["data"]["mailboxLatest"]["sent"].is_null(),
+        "folders explicitly marked archive/inbox must not be treated as Sent: {:?}",
+        res_acct1["value"]["data"]["mailboxLatest"]["sent"]
+    );
+
+    // acct-2 has no folder row for 'Sent', so legacy name-based fallback still resolves it as Sent.
+    let res_acct2 = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:searchSender",
+            "payload": { "address": "alice@example.invalid", "preferAccountId": "acct-2" }
+        }),
+    );
+    assert_eq!(res_acct2["value"]["success"], true);
+    assert_eq!(
+        res_acct2["value"]["data"]["mailboxLatest"]["sent"]["id"],
+        "m-legacy-sent"
+    );
+}
