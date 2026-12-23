@@ -11,6 +11,16 @@
   let activeMenuAnchor = null;
   let activeMenuCleanup = null;
   let suppressClickForAnchor = null;
+  let activeSuppressCleanup = null;
+
+  function clearActiveSuppress() {
+    if (activeSuppressCleanup) {
+      const cleanup = activeSuppressCleanup;
+      activeSuppressCleanup = null;
+      try { cleanup(); } catch { /* noop */ }
+    }
+    suppressClickForAnchor = null;
+  }
 
   function createSvg(doc, className, size, shapes) {
     const svg = doc.createElementNS(SVG_NS, "svg");
@@ -556,6 +566,7 @@
   function closeRowMenu(options) {
     const returnFocus = Boolean(options && options.returnFocus);
     const anchor = activeMenuAnchor;
+    clearActiveSuppress();
     if (activeMenuCleanup) {
       try { activeMenuCleanup(); } catch { /* noop */ }
       activeMenuCleanup = null;
@@ -692,27 +703,58 @@
       );
       closeRowMenu({ returnFocus: false });
       if (clickedSameRow) {
+        clearActiveSuppress();
         suppressClickForAnchor = anchor;
-        const clearSuppress = () => {
+        let pointerUpTimer = null;
+        let cleaned = false;
+        const cleanupSuppress = () => {
+          if (cleaned) return;
+          cleaned = true;
+          if (pointerUpTimer !== null) {
+            clearTimeout(pointerUpTimer);
+            pointerUpTimer = null;
+          }
+          doc.removeEventListener("click", onSuppressClick, true);
+          doc.removeEventListener("pointerdown", onNextPointerDown, true);
+          doc.removeEventListener("pointerup", onPointerUp, true);
+          doc.removeEventListener("pointercancel", onPointerCancel, true);
+          doc.removeEventListener("keydown", onKeyDown, true);
+          if (activeSuppressCleanup === cleanupSuppress) activeSuppressCleanup = null;
           if (suppressClickForAnchor === anchor) suppressClickForAnchor = null;
         };
         const onSuppressClick = (clickEvent) => {
-          doc.removeEventListener("click", onSuppressClick, true);
-          doc.removeEventListener("pointerdown", onNextPointerDown, true);
-          if (suppressClickForAnchor === anchor && anchor.contains && anchor.contains(clickEvent.target)) {
+          const shouldSuppress = suppressClickForAnchor === anchor && anchor.contains && anchor.contains(clickEvent.target);
+          cleanupSuppress();
+          if (shouldSuppress) {
             clickEvent.preventDefault();
             clickEvent.stopPropagation();
           }
-          clearSuppress();
         };
         const onNextPointerDown = () => {
-          doc.removeEventListener("click", onSuppressClick, true);
-          doc.removeEventListener("pointerdown", onNextPointerDown, true);
-          clearSuppress();
+          cleanupSuppress();
         };
+        const onPointerUp = (upEvent) => {
+          if (!anchor.contains || !anchor.contains(upEvent.target)) {
+            cleanupSuppress();
+            return;
+          }
+          if (pointerUpTimer === null) {
+            pointerUpTimer = setTimeout(cleanupSuppress, 0);
+          }
+        };
+        const onPointerCancel = () => {
+          cleanupSuppress();
+        };
+        const onKeyDown = () => {
+          cleanupSuppress();
+        };
+        activeSuppressCleanup = cleanupSuppress;
         doc.addEventListener("click", onSuppressClick, true);
+        doc.addEventListener("pointerup", onPointerUp, true);
+        doc.addEventListener("pointercancel", onPointerCancel, true);
+        doc.addEventListener("keydown", onKeyDown, true);
         Promise.resolve().then(() => {
-          if (suppressClickForAnchor === anchor) {
+          if (!cleaned && suppressClickForAnchor === anchor) {
             doc.addEventListener("pointerdown", onNextPointerDown, true);
           }
         });
@@ -723,11 +765,11 @@
     doc.addEventListener("pointerdown", onOutsidePointer, true);
     const win = doc.defaultView;
     if (win) win.addEventListener("resize", onResize);
-    if (host) host.addEventListener("scroll", onScroll, { passive: true });
+    if (host) host.addEventListener("scroll", onScroll, { passive: true, capture: true });
     activeMenuCleanup = () => {
       doc.removeEventListener("pointerdown", onOutsidePointer, true);
       if (win) win.removeEventListener("resize", onResize);
-      if (host) host.removeEventListener("scroll", onScroll);
+      if (host) host.removeEventListener("scroll", onScroll, true);
     };
 
     if (opts.focusFirst !== false) focusIndex(0);

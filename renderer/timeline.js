@@ -275,16 +275,21 @@
         }
       }
     }
+    let savedListSignature = null;
     async function savedList() {
       const current = ++listSerial;
       const rows = await invoke("timeline:list");
       if (current !== listSerial) return;
-      node("timeline-saved").replaceChildren(...rows.map(row => {
-        const button = element("button", `${new Date(row.generated_at).toLocaleString()} · ${row.id.slice(0, 8)}`, "ghost");
-        button.type = "button";
-        button.addEventListener("click", () => load(row.id).catch(report));
-        return button;
-      }));
+      const nextSignature = JSON.stringify(rows.map(row => [row.id, row.generated_at]));
+      if (nextSignature !== savedListSignature) {
+        savedListSignature = nextSignature;
+        node("timeline-saved").replaceChildren(...rows.map(row => {
+          const button = element("button", `${new Date(row.generated_at).toLocaleString()} · ${row.id.slice(0, 8)}`, "ghost");
+          button.type = "button";
+          button.addEventListener("click", () => load(row.id).catch(report));
+          return button;
+        }));
+      }
       node("timeline-history").hidden = !rows.length;
       buttons();
     }
@@ -649,7 +654,8 @@
       finally { if (serial === current) { working = false; buttons(); } }
     });
     api.on("timeline:progress", value => progress(value).catch(report));
-    api.on("mail:accountsUpdated", () => {
+    let accountsUpdatedTimer = null;
+    function handleAccountsUpdated() {
       // This notification also carries sync progress and cosmetic account updates.
       // Only the host can compare incarnation, credentials and frozen source data.
       const current = serial, snapshot = sourceToken;
@@ -670,6 +676,13 @@
         });
       }
       if (dialog.open) savedList().catch(error => { if (serial === current) report(error); });
+    }
+    api.on("mail:accountsUpdated", () => {
+      if (accountsUpdatedTimer !== null) return;
+      accountsUpdatedTimer = setTimeout(() => {
+        accountsUpdatedTimer = null;
+        handleAccountsUpdated();
+      }, 300);
     });
     buttons();
     return { open, renderResult };
