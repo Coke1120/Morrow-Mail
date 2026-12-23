@@ -769,6 +769,8 @@ fn open_mail_db_readonly_guarded(profile_dir: &Path) -> Result<Connection, Strin
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .map_err(|_| bot_err("Morrow mail storage is not open."))?;
+    conn.busy_timeout(std::time::Duration::from_millis(5_000))
+        .map_err(|_| bot_err("Morrow mail storage is not open."))?;
     conn.pragma_update(None, "trusted_schema", false)
         .map_err(|_| bot_err("Morrow mail storage is not open."))?;
     Ok(conn)
@@ -2719,7 +2721,26 @@ mod tests {
             .query_row("PRAGMA trusted_schema", [], |r| r.get(0))
             .unwrap();
         assert_eq!(trusted, 0);
+        let busy_timeout: i64 = ro
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(busy_timeout, 5_000);
         drop(ro);
+
+        // Concurrent EXCLUSIVE writer transaction must wait up to busy_timeout instead of immediate SQLITE_BUSY.
+        let writer = Connection::open(&mail_db).unwrap();
+        writer.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            let _ = writer.execute_batch("COMMIT;");
+        });
+        let ro_concurrent = open_mail_db_readonly_guarded(&dir.0).unwrap();
+        let count: i64 = ro_concurrent
+            .query_row("SELECT COUNT(*) FROM accounts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+        drop(ro_concurrent);
+        releaser.join().unwrap();
 
         #[cfg(unix)]
         {
