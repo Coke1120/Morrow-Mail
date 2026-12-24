@@ -8,6 +8,25 @@
   const SYNC_RETRY_DELAYS_MS = [5000, 15000, 45000];
   const OOO_RETRY_DELAYS_MS = [5000, 15000, 45000];
   const VACATION_CACHE_MS = 60000;
+  const MAX_TIMER_DELAY_MS = 2147483647;
+
+  const NON_AUTH_ERROR_CODES = new Set([
+    "rate_limit",
+    "quota",
+    "gmail_api_disabled",
+    "gmail_domain_policy",
+    "provider",
+    "timeout",
+    "network",
+    "offline",
+  ]);
+  const NON_AUTH_GMAIL_CATEGORIES = new Set(["quota", "rate_limit", "api_disabled", "domain_policy"]);
+  const NON_AUTH_403_PATTERN = /rate[- ]?limit|quota|too many requests|user-rate limit|api has not been used|service disabled|temporarily unavailable/i;
+
+  function clampDelay(delay) {
+    const numeric = Number(delay);
+    return Number.isFinite(numeric) ? Math.min(MAX_TIMER_DELAY_MS, Math.max(0, numeric)) : 0;
+  }
 
   function isStickyAuthSyncError(message, error) {
     // Typed renewal/storage failures take precedence over HTTP status and the
@@ -15,9 +34,17 @@
     if (error && (["oauth_refresh_unavailable", "oauth_refresh_response", "oauth_configuration", "oauth_not_ready"].includes(error.code)
         || /^secure_storage_/.test(error.code || ""))) return false;
     if (error && (error.code === "auth" || error.code === "needs_auth" || error.authenticationFailed === true)) return true;
-    const status = error && Number(error.status || error.statusCode);
-    if (status === 401 || status === 403) return true;
+    if (error && (error.authenticationFailed === false
+        || NON_AUTH_ERROR_CODES.has(error.code)
+        || error.retryable === true
+        || NON_AUTH_GMAIL_CATEGORIES.has(error.gmailDiagnostic && error.gmailDiagnostic.category))) return false;
     const text = String(message || "");
+    const status = error && Number(error.status || error.statusCode);
+    if (status === 401) return true;
+    if (status === 403) {
+      const detail = text || String((error && error.message) || "");
+      return !NON_AUTH_403_PATTERN.test(detail);
+    }
     if (!text) return false;
     return /password|keychain|rejected the password|rejected the credentials|rejected credential|sign in again|connect the account again|grant access again|authorization expired|authentication failed|authenticationfailed|invalid credentials|invalid login|login failed|oauth access token|refresh token/i.test(text);
   }
@@ -30,7 +57,7 @@
 
   function createRetryScheduler(options) {
     const settings = options || {};
-    const delays = (settings.delays || SYNC_RETRY_DELAYS_MS).slice();
+    const delays = (Array.isArray(settings.delays) ? settings.delays : SYNC_RETRY_DELAYS_MS).map(clampDelay);
     const now = settings.now || (() => Date.now());
     const setTimer = settings.setTimer || defaultSetTimer;
     const clearTimer = settings.clearTimer || ((timer) => clearTimeout(timer));
@@ -53,7 +80,7 @@
 
     function arm(key, row, delay) {
       dropTimer(row);
-      const wait = Math.max(0, Number(delay) || 0);
+      const wait = clampDelay(delay);
       row.retryAt = now() + wait;
       row.timer = setTimer(() => {
         const current = rows.get(key);
@@ -90,7 +117,10 @@
     function hold(key, ms) {
       const row = rows.get(key);
       if (!row || row.exhausted || row.attempt <= 0) return false;
-      arm(key, row, ms);
+      if (typeof ms !== "number" && (typeof ms !== "string" || !ms.trim())) return false;
+      const numeric = Number(ms);
+      if (!Number.isFinite(numeric) || numeric < 0) return false;
+      arm(key, row, numeric);
       return true;
     }
 
@@ -133,9 +163,12 @@
     if (status && status.exhausted) return "stop";
     if (status && status.attempt > 0) return "fetch";
     const previous = options.previous;
-    const now = Number(options.now) || 0;
-    const cacheMs = Number.isFinite(Number(options.cacheMs)) ? Number(options.cacheMs) : VACATION_CACHE_MS;
-    if (previous && !previous.retrying && previous.at && now - previous.at < cacheMs) return "cache";
+    const now = Number(options.now);
+    const prevAt = previous && Number(previous.at);
+    const rawCache = options.cacheMs;
+    const parsedCache = rawCache == null || rawCache === "" || typeof rawCache === "boolean" ? NaN : Number(rawCache);
+    const cacheMs = Number.isFinite(parsedCache) && parsedCache >= 0 ? parsedCache : VACATION_CACHE_MS;
+    if (previous && !previous.retrying && Number.isFinite(now) && Number.isFinite(prevAt) && prevAt > 0 && now >= prevAt && now - prevAt < cacheMs) return "cache";
     return "fetch";
   }
 
