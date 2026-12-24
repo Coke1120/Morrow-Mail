@@ -470,31 +470,30 @@ impl PlatformEffects for MacOsEffects {
     }
 
     fn open_regular_profile_file(&self, directory: &Path, filename: &str) -> io::Result<File> {
-        use rustix::fs::{open, openat, Mode, OFlags};
-        use std::os::unix::fs::MetadataExt;
-
         if !is_allowed_readable_file(filename) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "Invalid profile file",
             ));
         }
-        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let dir_fd = open(directory, flags | OFlags::DIRECTORY, Mode::empty())?;
-        let file = File::from(openat(
-            &dir_fd,
-            filename,
-            flags | OFlags::NONBLOCK,
-            Mode::empty(),
-        )?);
-        let metadata = file.metadata()?;
-        if !metadata.is_file() || metadata.nlink() != 1 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Live profile requires a regular file without extra links",
-            ));
+        let map_err = |err: morrow_fs_guard::FsGuardError| {
+            let kind = match err.code {
+                "ENOENT" => io::ErrorKind::NotFound,
+                "EACCES" => io::ErrorKind::PermissionDenied,
+                _ => io::ErrorKind::InvalidInput,
+            };
+            io::Error::new(kind, err.message)
+        };
+        let (canon_dir, _) = morrow_fs_guard::inspect_regular_dir(directory).map_err(map_err)?;
+        let target = canon_dir.join(filename);
+        if let Err(err) = fs::symlink_metadata(&target) {
+            if err.kind() == io::ErrorKind::NotFound {
+                return Err(err);
+            }
         }
-        Ok(file)
+        morrow_fs_guard::open_regular_file_nofollow(&target)
+            .map(|(file, _)| file)
+            .map_err(map_err)
     }
 
     fn read_secret(&self, account: &str) -> Result<Option<String>, String> {
@@ -816,6 +815,11 @@ impl LiveProfile {
 
     pub fn smoke_clipboard_text(&self) -> Option<String> {
         self.core.smoke_clipboard_text()
+    }
+
+    #[allow(dead_code)]
+    pub fn close_cached_db(&self) {
+        self.core.close_cached_db();
     }
 
     pub fn smoke_external_urls(&self) -> Vec<String> {

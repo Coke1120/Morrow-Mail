@@ -75,20 +75,7 @@ pub fn random_hex(num_bytes: usize) -> io::Result<String> {
             "Invalid random byte count",
         ));
     }
-    let fd = open(
-        "/dev/urandom",
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?;
-    let mut file = File::from(fd);
-    let mut raw = SecretBuf(vec![0u8; num_bytes]);
-    file.read_exact(&mut raw.0)?;
-    let mut hex = String::with_capacity(num_bytes * 2);
-    for byte in &raw.0 {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{byte:02x}");
-    }
-    Ok(hex)
+    morrow_fs_guard::random_hex_token(num_bytes).map_err(|err| io::Error::other(err.message))
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -102,6 +89,16 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     std::hint::black_box(diff) == 0
 }
 
+fn map_fs_guard_err(err: morrow_fs_guard::FsGuardError) -> io::Error {
+    let kind = match err.code {
+        "ENOENT" => io::ErrorKind::NotFound,
+        "EACCES" => io::ErrorKind::PermissionDenied,
+        "too-large" => io::ErrorKind::InvalidData,
+        _ => io::ErrorKind::InvalidInput,
+    };
+    io::Error::new(kind, err.message)
+}
+
 fn validate_dir(profile_dir: &Path) -> io::Result<()> {
     if profile_dir.as_os_str().is_empty()
         || profile_dir
@@ -113,14 +110,9 @@ fn validate_dir(profile_dir: &Path) -> io::Result<()> {
             "Invalid profile directory for single-instance lock",
         ));
     }
-    let meta = fs::symlink_metadata(profile_dir)?;
-    if !meta.is_dir() || meta.file_type().is_symlink() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Profile directory must be a regular directory",
-        ));
-    }
-    Ok(())
+    morrow_fs_guard::inspect_regular_dir(profile_dir)
+        .map(|_| ())
+        .map_err(map_fs_guard_err)
 }
 
 fn try_open_exclusive_lock(lock_path: &Path) -> io::Result<Option<File>> {
@@ -160,16 +152,6 @@ fn try_open_exclusive_lock(lock_path: &Path) -> io::Result<Option<File>> {
 
 fn write_handoff_file(profile_dir: &Path, port: u16, token: &str) -> io::Result<PathBuf> {
     let dest = profile_dir.join(HANDOFF_FILE);
-    if let Ok(meta) = fs::symlink_metadata(&dest) {
-        if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.nlink() != 1 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Handoff file cannot be a symlink, directory, or hard link",
-            ));
-        }
-    }
-    let tmp = profile_dir.join(format!("{HANDOFF_FILE}.{}.tmp", std::process::id()));
-    let _ = fs::remove_file(&tmp);
     let payload = SecretBuf(
         serde_json::to_vec(&json!({
             "port": port,
@@ -178,62 +160,24 @@ fn write_handoff_file(profile_dir: &Path, port: u16, token: &str) -> io::Result<
         }))
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?,
     );
-    let fd = open(
-        &tmp,
-        OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::from_bits_truncate(0o600),
-    )?;
-    let mut file = File::from(fd);
-    let fmeta = file.metadata()?;
-    if !fmeta.is_file() || fmeta.nlink() != 1 || (fmeta.mode() & 0o077) != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Temporary handoff file has invalid metadata",
-        ));
-    }
-    file.write_all(&payload.0)?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(&tmp, &dest)?;
+    morrow_fs_guard::write_file_atomic_nofollow(profile_dir, HANDOFF_FILE, &payload.0)
+        .map_err(map_fs_guard_err)?;
     Ok(dest)
 }
 
 fn read_handoff_record(profile_dir: &Path) -> io::Result<(u16, SecretBuf, Option<u32>)> {
     validate_dir(profile_dir)?;
     let path = profile_dir.join(HANDOFF_FILE);
-    let meta = fs::symlink_metadata(&path)?;
-    if meta.file_type().is_symlink()
-        || !meta.file_type().is_file()
-        || meta.nlink() != 1
-        || (meta.mode() & 0o077) != 0
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "Unsafe handoff file metadata or permissions",
-        ));
-    }
-
-    let fd = open(
-        &path,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?;
-    let file = File::from(fd);
-    let fmeta = file.metadata()?;
-    if !fmeta.is_file()
-        || fmeta.nlink() != 1
-        || (fmeta.mode() & 0o077) != 0
-        || fmeta.len() == 0
-        || fmeta.len() > MAX_HANDOFF_FILE_BYTES
-    {
+    let raw_bytes =
+        morrow_fs_guard::read_private_file_bounded(&path, MAX_HANDOFF_FILE_BYTES as usize)
+            .map_err(map_fs_guard_err)?;
+    let raw = SecretBuf(raw_bytes);
+    if raw.0.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "Handoff file metadata or size out of bounds",
         ));
     }
-    let mut raw = SecretBuf(Vec::new());
-    file.take(MAX_HANDOFF_FILE_BYTES + 1)
-        .read_to_end(&mut raw.0)?;
     let parsed: Value = serde_json::from_slice(&raw.0)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
     let port = parsed["port"]

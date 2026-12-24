@@ -4187,9 +4187,14 @@ fn w1_hf1_live_sqlite_normalizes_wal_and_allows_regular_sidecar_while_rejecting_
         assert!(dir.path().join("mail.sqlite-wal").exists());
     }
 
-    // LiveSqlite mode normalizes WAL -> DELETE at startup and removes -wal/-shm.
+    // LiveSqlite mode replays pre-existing WAL at startup and mounts LiveWal.
     let live =
         LiveCore::new_with_settlement(dir.path().to_owned(), TestEffects::default(), true).unwrap();
+    let accts_replayed = live.reply(Window::Main, &json!({ "channel": "mail:listAccounts" }));
+    assert_eq!(accts_replayed["value"]["data"][0]["label"], "WalEdited");
+
+    // Clean close settles WAL -> DELETE so an external DELETE-mode writer can run concurrently.
+    live.close_cached_db();
     assert!(!dir.path().join("mail.sqlite-wal").exists());
     assert!(!dir.path().join("mail.sqlite-shm").exists());
 
@@ -4920,12 +4925,10 @@ fn live_sqlite_list_templates_reads_mail_sqlite_and_stays_readonly_before_save()
         "pre-save mail:listTemplates mutated mail.sqlite SHA-256"
     );
     assert!(!dir.path().join(TEMPLATES_DB).exists());
-    for sidecar in ["mail.sqlite-wal", "mail.sqlite-shm", "mail.sqlite-journal"] {
-        assert!(
-            !dir.path().join(sidecar).exists(),
-            "unexpected sidecar {sidecar} after read-only mail:listTemplates"
-        );
-    }
+    assert!(
+        !dir.path().join("mail.sqlite-journal").exists(),
+        "unexpected sidecar mail.sqlite-journal after read-only mail:listTemplates"
+    );
     {
         let ro = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
         let table_count: i64 = ro
@@ -5137,9 +5140,10 @@ fn w1_a_live_sqlite_empty_profile_creates_mail_db_0600_and_17_tables_and_lists_e
         assert_eq!(meta.mode() & 0o777, 0o600);
     }
 
-    for sidecar in ["mail.sqlite-wal", "mail.sqlite-shm", "mail.sqlite-journal"] {
-        assert!(!dir.path().join(sidecar).exists(), "unexpected {sidecar}");
-    }
+    assert!(
+        !dir.path().join("mail.sqlite-journal").exists(),
+        "unexpected mail.sqlite-journal"
+    );
 
     let check_schema = |path: &Path| {
         let ro = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
@@ -5287,6 +5291,11 @@ fn w1_a_live_sqlite_empty_profile_creates_mail_db_0600_and_17_tables_and_lists_e
     let accts_after = core.reply(Window::Main, &json!({ "channel": "mail:listAccounts" }));
     assert_eq!(accts_after["value"]["success"], true, "{accts_after}");
     assert_eq!(accts_after["value"]["data"], json!([]));
+
+    drop(core);
+    for sidecar in ["mail.sqlite-wal", "mail.sqlite-shm", "mail.sqlite-journal"] {
+        assert!(!dir.path().join(sidecar).exists(), "unexpected {sidecar}");
+    }
 }
 
 #[test]
@@ -9733,7 +9742,11 @@ fn bu4_updater_ephemeral_http_macos_preflight_cache_and_bu5_cancel_reset() {
     );
     assert!(prep_gatekeeper.get("updateQuitAndInstall").is_none());
     assert!(prep_gatekeeper.get("updateResume").is_some());
-    assert_eq!(prep_gatekeeper["updateState"]["manualRequired"], true);
+    assert_eq!(
+        prep_gatekeeper["updateState"]["manualRequired"],
+        true,
+        "{prep_gatekeeper}"
+    );
     assert_eq!(prep_gatekeeper["updateState"]["gateClosed"], false);
     assert!(!commit_path.exists());
 
@@ -20009,7 +20022,7 @@ fn p1_w3_a_live_core_wires_app_runtime_mail_db_engine_and_drains_on_drop() {
         "LiveCore::drop must cancel AppRuntime root CancelToken"
     );
 
-    // 2. Live mode mounts MailDbEngine in LiveDeleteFallback + wires SpokeHost seams.
+    // 2. Live mode mounts MailDbEngine in LiveWal + wires SpokeHost seams.
     let live_dir = tempfile::tempdir().unwrap();
     let core =
         LiveCore::new_with_settlement(live_dir.path().to_path_buf(), TestEffects::default(), true)
@@ -20017,10 +20030,7 @@ fn p1_w3_a_live_core_wires_app_runtime_mail_db_engine_and_drains_on_drop() {
     let engine = core
         .mail_db_engine()
         .expect("live_sqlite LiveCore must mount MailDbEngine");
-    assert_eq!(
-        engine.effective_mode(),
-        EffectiveJournalMode::LiveDeleteFallback
-    );
+    assert_eq!(engine.effective_mode(), EffectiveJournalMode::LiveWal);
 
     // Verify SpokeHost exposes AppRuntime, MailDbEngine, isolated HTTP pools, and mutation sink.
     let host = super::handlers::CoreSpokeHost::new(&core, WindowKey::Main);
@@ -20231,4 +20241,556 @@ fn p1_w3_a_spoke_cancel_token_cascades_per_window_without_affecting_main() {
         main_tok.is_cancelled(),
         "LiveCore::drop must cancel remaining Main spoke token"
     );
+}
+
+#[test]
+fn p1_w5_a_live_wal_enabled_and_clean_shutdown_settles_to_delete_1_1() {
+    use morrow_storage_core::{
+        read_sqlite_header_versions, EffectiveJournalMode, JournalPolicy, ReadLane, WritePriority,
+    };
+
+    // 1. UNC/network paths automatically degrade LiveWal -> LiveDeleteFallback.
+    assert_eq!(
+        EffectiveJournalMode::resolve(
+            JournalPolicy::LiveWal,
+            Path::new(r"\\fileserver\share\morrow")
+        ),
+        EffectiveJournalMode::LiveDeleteFallback
+    );
+    assert_eq!(
+        EffectiveJournalMode::resolve(
+            JournalPolicy::LiveWal,
+            Path::new(r"\\?\UNC\fileserver\share\morrow")
+        ),
+        EffectiveJournalMode::LiveDeleteFallback
+    );
+
+    // 2. Local disk LiveCore enables LiveWal with ADR D2 pragmas.
+    let live_dir = tempfile::tempdir().unwrap();
+    let core =
+        LiveCore::new_with_settlement(live_dir.path().to_path_buf(), TestEffects::default(), true)
+            .unwrap();
+    let db_path = live_dir.path().join(MAIL_DB);
+    let engine = core
+        .mail_db_engine()
+        .expect("live_sqlite LiveCore must mount MailDbEngine");
+    assert_eq!(engine.effective_mode(), EffectiveJournalMode::LiveWal);
+
+    let (jmode, sync_val, autockpt, jlimit): (String, i64, i64, i64) = engine
+        .write_raw(WritePriority::Foreground, |conn| {
+            let jmode: String = conn.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
+            let sync_val: i64 = conn.pragma_query_value(None, "synchronous", |r| r.get(0))?;
+            let autockpt: i64 =
+                conn.pragma_query_value(None, "wal_autocheckpoint", |r| r.get(0))?;
+            let jlimit: i64 =
+                conn.pragma_query_value(None, "journal_size_limit", |r| r.get(0))?;
+            Ok((jmode, sync_val, autockpt, jlimit))
+        })
+        .unwrap();
+    assert!(jmode.eq_ignore_ascii_case("wal"), "got journal_mode={jmode}");
+    assert_eq!(sync_val, 1, "LiveWal must set synchronous=NORMAL (1)");
+    assert_eq!(autockpt, 1000, "LiveWal must set wal_autocheckpoint=1000");
+    assert_eq!(
+        jlimit, 67_108_864,
+        "LiveWal must set journal_size_limit=67108864"
+    );
+
+    // Write + read to ensure WAL and read pool slots are active before shutdown.
+    engine
+        .write(WritePriority::Foreground, |tx| {
+            tx.execute(
+                "INSERT OR REPLACE INTO accounts (id, email, label, profile) VALUES ('acc-wal', 'wal@example.invalid', 'WAL', 'custom')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let count: i64 = engine
+        .read(ReadLane::Fast, None, |conn| {
+            Ok(conn.query_row("SELECT COUNT(*) FROM accounts WHERE id = 'acc-wal'", [], |r| r.get(0))?)
+        })
+        .unwrap();
+    assert_eq!(count, 1);
+
+    // 3. Explicit close_cached_db() (update quiescence) settles WAL -> DELETE [1, 1] with zero sidecars.
+    drop(engine);
+    core.close_cached_db();
+    assert_eq!(
+        read_sqlite_header_versions(&db_path).unwrap(),
+        [1, 1],
+        "close_cached_db must settle SQLite header back to DELETE [1, 1]"
+    );
+    assert!(!live_dir.path().join("mail.sqlite-wal").exists());
+    assert!(!live_dir.path().join("mail.sqlite-shm").exists());
+
+    // 4. Remounting re-enables LiveWal, and normal Drop of LiveCore settles back to [1, 1].
+    let remounted = core
+        .mail_db_engine()
+        .expect("mail_db_engine must remount in LiveWal");
+    assert_eq!(remounted.effective_mode(), EffectiveJournalMode::LiveWal);
+    remounted
+        .write(WritePriority::Foreground, |tx| {
+            tx.execute(
+                "INSERT OR REPLACE INTO accounts (id, email, label, profile) VALUES ('acc-wal-2', 'wal2@example.invalid', 'WAL2', 'custom')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    drop(remounted);
+    drop(core);
+
+    assert_eq!(
+        read_sqlite_header_versions(&db_path).unwrap(),
+        [1, 1],
+        "Normal LiveCore drop must settle SQLite header back to DELETE [1, 1]"
+    );
+    assert!(!live_dir.path().join("mail.sqlite-wal").exists());
+    assert!(!live_dir.path().join("mail.sqlite-shm").exists());
+}
+
+#[test]
+fn p1_w5_a_post_commit_domain_mutations_wire_fts_sync_and_recipient_index() {
+    use morrow_ipc_dispatcher::runtime_seam::DomainMutation;
+    use morrow_storage_core::{ReadLane, WritePriority};
+    use std::sync::atomic::Ordering;
+
+    let live_dir = tempfile::tempdir().unwrap();
+    let core =
+        LiveCore::new_with_settlement(live_dir.path().to_path_buf(), TestEffects::default(), true)
+            .unwrap();
+    let engine = core
+        .mail_db_engine()
+        .expect("live_sqlite LiveCore must mount MailDbEngine");
+
+    let epoch_before = core.db_cache_epoch.load(Ordering::SeqCst);
+
+    // Commit a new message and emit post-commit DomainMutation events strictly after tx.commit().
+    engine
+        .write_with_mutations(WritePriority::Foreground, |tx| {
+            tx.execute(
+                "INSERT OR REPLACE INTO accounts (id, email, label, profile) VALUES ('acc-1', 'owner@example.invalid', 'Owner', 'custom')",
+                [],
+            )?;
+            tx.execute(
+                "INSERT OR REPLACE INTO messages (id, account_id, folder_path, subject, snippet, from_addr, date_iso, list_sort_ts, unread, is_draft, text_body)
+                 VALUES ('msg-postcommit-1', 'acc-1', 'INBOX', 'PostCommitWalToken', 'Snippet', 'Zoe <zoe@example.invalid>', '2026-12-25T00:00:00Z', 1798156800000, 1, 0, 'Body for post-commit FTS wiring')",
+                [],
+            )?;
+            Ok((
+                (),
+                vec![
+                    DomainMutation::MessagesUpserted {
+                        account_id: "acc-1".to_owned(),
+                        folder: Some("INBOX".to_owned()),
+                        message_ids: vec!["msg-postcommit-1".to_owned()],
+                    },
+                    DomainMutation::DraftChanged {
+                        account_id: "acc-1".to_owned(),
+                        draft_id: "draft-postcommit-1".to_owned(),
+                        deleted: false,
+                    },
+                ],
+            ))
+        })
+        .unwrap();
+
+    assert!(
+        core.db_cache_epoch.load(Ordering::SeqCst) >= epoch_before + 2,
+        "post-commit DomainMutation must bump db_cache_epoch"
+    );
+    assert!(
+        core.with_recipient_index(|idx| idx.is_dirty()),
+        "post-commit MessagesUpserted must mark RecipientIndex dirty"
+    );
+    let dirty = core.snapshot_fts_dirty_ids();
+    assert!(
+        dirty.iter().any(|id| id == "msg-postcommit-1"),
+        "post-commit MessagesUpserted must queue message ID for FTS: {dirty:?}"
+    );
+    assert!(
+        dirty.iter().any(|id| id == "draft-postcommit-1"),
+        "post-commit DraftChanged must queue draft ID for FTS: {dirty:?}"
+    );
+
+    // Run FTS catch-up through MailDbEngine and verify message is indexed in FTS.
+    let report = core.run_fts_catch_up_slice().unwrap();
+    assert!(report.indexed >= 1, "FTS catch-up must index msg-postcommit-1: {report:?}");
+
+    let fts_hits: i64 = engine
+        .read(ReadLane::Fast, None, |conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM message_fts_doc WHERE message_id = 'msg-postcommit-1'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(fts_hits, 1);
+
+    // Sync RecipientIndex and confirm dirty flag clears and Zoe is ranked.
+    let suggestions = engine
+        .read(ReadLane::Fast, None, |conn| {
+            let db_id = super::recipient_index::read_db_identity(conn, &engine.db_path());
+            let dv: i64 = conn.pragma_query_value(None, "data_version", |r| r.get(0))?;
+            let suggestions = core.with_recipient_index(|idx| {
+                idx.sync(conn, db_id, dv).unwrap();
+                assert!(!idx.is_dirty(), "RecipientIndex dirty flag must clear after sync");
+                idx.query("zoe")
+            });
+            Ok(suggestions)
+        })
+        .unwrap();
+    assert!(
+        suggestions
+            .iter()
+            .any(|v| v["email"].as_str() == Some("zoe@example.invalid")),
+        "RecipientIndex must include post-commit sender: {suggestions:?}"
+    );
+
+    drop(engine);
+    drop(core);
+}
+
+#[test]
+fn p1_w5_a_high_concurrency_500_bg_sync_fts_ai_with_zero_sqlite_busy() {
+    use morrow_ipc_dispatcher::runtime_seam::DomainMutation;
+    use morrow_storage_core::{read_sqlite_header_versions, ReadLane, WritePriority};
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Barrier,
+    };
+
+    let live_dir = tempfile::tempdir().unwrap();
+    let core =
+        LiveCore::new_with_settlement(live_dir.path().to_path_buf(), TestEffects::default(), true)
+            .unwrap();
+    let db_path = live_dir.path().join(MAIL_DB);
+    let engine = core
+        .mail_db_engine()
+        .expect("live_sqlite LiveCore must mount MailDbEngine");
+
+    engine
+        .write(WritePriority::Foreground, |tx| {
+            tx.execute(
+                "INSERT OR REPLACE INTO accounts (id, email, label, profile) VALUES ('acc-conc', 'conc@example.invalid', 'Conc', 'custom')",
+                [],
+            )?;
+            tx.execute(
+                "INSERT OR REPLACE INTO folders (account_id, path, name, well_known) VALUES ('acc-conc', 'INBOX', 'Inbox', 'inbox')",
+                [],
+            )?;
+            tx.execute(
+                "INSERT OR REPLACE INTO messages (id, account_id, folder_path, subject, snippet, from_addr, date_iso, list_sort_ts, unread, is_draft, text_body)
+                 VALUES ('fg-target', 'acc-conc', 'INBOX', 'Foreground Target', 'Snip', 'boss@example.invalid', '2026-12-25T00:00:00Z', 1798156800000, 1, 0, 'Foreground open target body')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let busy_count = Arc::new(AtomicUsize::new(0));
+    let sync_done = Arc::new(AtomicBool::new(false));
+    let barrier = Arc::new(Barrier::new(4));
+
+    // Thread 1: Background sync inserting 500 messages in batches of 10 with post-commit DomainMutations.
+    let e_bg = Arc::clone(&engine);
+    let b_bg = Arc::clone(&barrier);
+    let busy_bg = Arc::clone(&busy_count);
+    let done_bg = Arc::clone(&sync_done);
+    let bg_sync_thread = std::thread::spawn(move || {
+        b_bg.wait();
+        for batch in 0..50 {
+            let mut ids = Vec::with_capacity(10);
+            for offset in 0..10 {
+                ids.push(format!("bg-msg-{:03}", batch * 10 + offset));
+            }
+            let ids_for_mut = ids.clone();
+            let res = e_bg.write_with_mutations(WritePriority::Background, move |tx| {
+                for (offset, id) in ids.iter().enumerate() {
+                    let ts = 1_798_156_800_000i64 + (batch * 10 + offset) as i64;
+                    tx.execute(
+                        "INSERT OR REPLACE INTO messages (id, account_id, folder_path, subject, snippet, from_addr, date_iso, list_sort_ts, unread, is_draft, text_body)
+                         VALUES (?1, 'acc-conc', 'INBOX', ?2, 'bg snip', 'sync@example.invalid', '2026-12-25T00:01:00Z', ?3, 1, 0, ?4)",
+                        rusqlite::params![
+                            id,
+                            format!("Sync Subject {id}"),
+                            ts,
+                            format!("Background sync body payload for {id}")
+                        ],
+                    )?;
+                }
+                Ok((
+                    (),
+                    vec![DomainMutation::MessagesUpserted {
+                        account_id: "acc-conc".to_owned(),
+                        folder: Some("INBOX".to_owned()),
+                        message_ids: ids_for_mut,
+                    }],
+                ))
+            });
+            if let Err(err) = res {
+                if err.code == "mail_busy" || err.message.to_ascii_lowercase().contains("busy") {
+                    busy_bg.fetch_add(1, Ordering::SeqCst);
+                }
+                panic!("background sync batch {batch} failed: {err}");
+            }
+        }
+        done_bg.store(true, Ordering::SeqCst);
+    });
+
+    // Thread 2: Cooperative FTS catch-up running concurrently with background sync.
+    let core_fts = core.clone_without_scheduler();
+    let b_fts = Arc::clone(&barrier);
+    let busy_fts = Arc::clone(&busy_count);
+    let done_fts = Arc::clone(&sync_done);
+    let fts_thread = std::thread::spawn(move || {
+        b_fts.wait();
+        for _ in 0..40 {
+            if let Err(err) = core_fts.run_fts_catch_up_slice() {
+                let s = err.to_string().to_ascii_lowercase();
+                if s.contains("busy") || s.contains("locked") {
+                    busy_fts.fetch_add(1, Ordering::SeqCst);
+                }
+                panic!("FTS catch-up failed under concurrency: {err}");
+            }
+            if done_fts.load(Ordering::SeqCst) {
+                break;
+            }
+            std::thread::yield_now();
+        }
+    });
+
+    // Thread 3: AI background lane reading messages on Pooled lane and writing metadata on Background lane.
+    let e_ai = Arc::clone(&engine);
+    let b_ai = Arc::clone(&barrier);
+    let busy_ai = Arc::clone(&busy_count);
+    let done_ai = Arc::clone(&sync_done);
+    let ai_thread = std::thread::spawn(move || {
+        b_ai.wait();
+        let mut iter = 0usize;
+        while !done_ai.load(Ordering::SeqCst) || iter < 15 {
+            let read_res = e_ai.read(ReadLane::Pooled, None, |conn| {
+                let cnt: i64 = conn.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))?;
+                Ok(cnt)
+            });
+            if let Err(err) = read_res {
+                if err.code == "mail_busy" || err.message.to_ascii_lowercase().contains("busy") {
+                    busy_ai.fetch_add(1, Ordering::SeqCst);
+                }
+                panic!("AI pooled read failed: {err}");
+            }
+            let key = format!("ai_probe_{}", iter % 8);
+            let write_res = e_ai.write(WritePriority::Background, move |tx| {
+                tx.execute(
+                    "INSERT OR REPLACE INTO mail_schema_state (key, value) VALUES (?1, 'ok')",
+                    [key],
+                )?;
+                Ok(())
+            });
+            if let Err(err) = write_res {
+                if err.code == "mail_busy" || err.message.to_ascii_lowercase().contains("busy") {
+                    busy_ai.fetch_add(1, Ordering::SeqCst);
+                }
+                panic!("AI background write failed: {err}");
+            }
+            iter += 1;
+            if iter >= 60 {
+                break;
+            }
+        }
+    });
+
+    // Thread 4 (main): Foreground open email, mark read, and draft save with 0 SQLITE_BUSY.
+    barrier.wait();
+    for step in 0..30 {
+        // Foreground open email (ReadLane::Fast)
+        let body: String = engine
+            .read(ReadLane::Fast, None, |conn| {
+                Ok(conn.query_row(
+                    "SELECT text_body FROM messages WHERE id = 'fg-target'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap_or_else(|err| {
+                if err.code == "mail_busy" || err.message.to_ascii_lowercase().contains("busy") {
+                    busy_count.fetch_add(1, Ordering::SeqCst);
+                }
+                panic!("Foreground open email failed at step {step}: {err}");
+            });
+        assert!(body.contains("Foreground open target"));
+
+        // Foreground mark-read toggle (WritePriority::Foreground)
+        let unread_val = i64::from(step % 2);
+        engine
+            .write_with_mutations(WritePriority::Foreground, move |tx| {
+                tx.execute(
+                    "UPDATE messages SET unread = ?1 WHERE id = 'fg-target'",
+                    [unread_val],
+                )?;
+                Ok((
+                    (),
+                    vec![DomainMutation::FlagsChanged {
+                        account_id: "acc-conc".to_owned(),
+                        message_ids: vec!["fg-target".to_owned()],
+                    }],
+                ))
+            })
+            .unwrap_or_else(|err| {
+                if err.code == "mail_busy" || err.message.to_ascii_lowercase().contains("busy") {
+                    busy_count.fetch_add(1, Ordering::SeqCst);
+                }
+                panic!("Foreground mark-read failed at step {step}: {err}");
+            });
+
+        // Foreground draft save (WritePriority::Foreground)
+        let draft_body = format!("Draft revision {step}");
+        engine
+            .write_with_mutations(WritePriority::Foreground, move |tx| {
+                tx.execute(
+                    "INSERT OR REPLACE INTO messages (id, account_id, folder_path, subject, snippet, from_addr, date_iso, list_sort_ts, unread, is_draft, text_body)
+                     VALUES ('fg-draft-1', 'acc-conc', 'Drafts', 'Active Draft', 'Draft snip', 'conc@example.invalid', '2026-12-25T00:02:00Z', 1798156900000, 0, 1, ?1)",
+                    [draft_body],
+                )?;
+                Ok((
+                    (),
+                    vec![DomainMutation::DraftChanged {
+                        account_id: "acc-conc".to_owned(),
+                        draft_id: "fg-draft-1".to_owned(),
+                        deleted: false,
+                    }],
+                ))
+            })
+            .unwrap_or_else(|err| {
+                if err.code == "mail_busy" || err.message.to_ascii_lowercase().contains("busy") {
+                    busy_count.fetch_add(1, Ordering::SeqCst);
+                }
+                panic!("Foreground draft save failed at step {step}: {err}");
+            });
+    }
+
+    bg_sync_thread.join().unwrap();
+    fts_thread.join().unwrap();
+    ai_thread.join().unwrap();
+
+    assert_eq!(
+        busy_count.load(Ordering::SeqCst),
+        0,
+        "Concurrent 500-message bg sync + FTS + AI + foreground ops must produce 0 SQLITE_BUSY"
+    );
+
+    let bg_persisted: i64 = engine
+        .read(ReadLane::Fast, None, |conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM messages WHERE id LIKE 'bg-msg-%'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(bg_persisted, 500, "All 500 synced messages must be persisted");
+
+    // Clean shutdown settles WAL back to DELETE [1, 1] with zero -wal/-shm sidecars.
+    drop(engine);
+    drop(core);
+    assert_eq!(read_sqlite_header_versions(&db_path).unwrap(), [1, 1]);
+    assert!(!live_dir.path().join("mail.sqlite-wal").exists());
+    assert!(!live_dir.path().join("mail.sqlite-shm").exists());
+}
+
+#[test]
+fn p1_w5_a_subprocess_hard_kill_crash_recovery_replays_wal_zero_loss() {
+    use morrow_storage_core::{
+        read_sqlite_header_versions, EffectiveJournalMode, ReadLane, WritePriority,
+    };
+
+    const CHILD_ENV: &str = "MORROW_P1_W5_A_CRASH_CHILD_DIR";
+
+    if let Ok(child_dir) = std::env::var(CHILD_ENV) {
+        let core = LiveCore::new_with_settlement(
+            PathBuf::from(&child_dir),
+            TestEffects::default(),
+            true,
+        )
+        .unwrap();
+        let engine = core.mail_db_engine().expect("LiveWal engine must mount");
+        assert_eq!(engine.effective_mode(), EffectiveJournalMode::LiveWal);
+        engine
+            .write_raw(WritePriority::Foreground, |conn| {
+                conn.pragma_update(None, "wal_autocheckpoint", 0)?;
+                Ok(())
+            })
+            .unwrap();
+        engine
+            .write(WritePriority::Foreground, |tx| {
+                tx.execute(
+                    "INSERT OR REPLACE INTO accounts (id, email, label, profile) VALUES ('acc-crash', 'crash@example.invalid', 'Crash', 'custom')",
+                    [],
+                )?;
+                for i in 0..50 {
+                    tx.execute(
+                        "INSERT OR REPLACE INTO messages (id, account_id, folder_path, subject, snippet, from_addr, date_iso, list_sort_ts, unread, is_draft, text_body)
+                         VALUES (?1, 'acc-crash', 'INBOX', ?2, 'crash snip', 'crash@example.invalid', '2026-12-25T00:05:00Z', ?3, 1, 0, 'wal crash payload')",
+                        rusqlite::params![
+                            format!("crash-msg-{i:02}"),
+                            format!("Crash Subject {i}"),
+                            1_798_157_000_000i64 + i as i64
+                        ],
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        // Simulate sudden hard crash without running Drop or clean shutdown.
+        std::process::abort();
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let status = std::process::Command::new(&exe)
+        .arg("--exact")
+        .arg("live_core::tests::p1_w5_a_subprocess_hard_kill_crash_recovery_replays_wal_zero_loss")
+        .arg("--nocapture")
+        .env(CHILD_ENV, dir.path())
+        .status()
+        .unwrap();
+    assert!(
+        !status.success(),
+        "Crash child process must terminate abnormally via abort()"
+    );
+    assert!(
+        dir.path().join("mail.sqlite-wal").exists(),
+        "Abrupt crash must leave uncommitted-checkpoint -wal sidecar for recovery test"
+    );
+
+    // Reopen via LiveCore: must verify sidecars, replay WAL with 0 data loss, and reactivate LiveWal.
+    let recovered =
+        LiveCore::new_with_settlement(dir.path().to_path_buf(), TestEffects::default(), true)
+            .unwrap();
+    let engine = recovered
+        .mail_db_engine()
+        .expect("Recovered LiveCore must remount MailDbEngine");
+    assert_eq!(engine.effective_mode(), EffectiveJournalMode::LiveWal);
+    let count: i64 = engine
+        .read(ReadLane::Fast, None, |conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM messages WHERE id LIKE 'crash-msg-%'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(
+        count, 50,
+        "All 50 committed WAL messages must survive abrupt crash and replay cleanly"
+    );
+
+    // Clean exit settles back to DELETE [1, 1] with zero sidecars.
+    let db_path = dir.path().join(MAIL_DB);
+    drop(engine);
+    drop(recovered);
+    assert_eq!(read_sqlite_header_versions(&db_path).unwrap(), [1, 1]);
+    assert!(!dir.path().join("mail.sqlite-wal").exists());
+    assert!(!dir.path().join("mail.sqlite-shm").exists());
 }

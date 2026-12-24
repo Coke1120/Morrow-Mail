@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     future::Future,
     io,
     path::{Component, Path, PathBuf},
@@ -682,57 +682,6 @@ fn validate_profile_dir(directory: &Path) -> io::Result<PathBuf> {
     Ok(directory.to_path_buf())
 }
 
-#[cfg(windows)]
-fn open_regular_profile_file(directory: &Path, filename: &str) -> io::Result<File> {
-    use cap_fs_ext::{FollowSymlinks, MetadataExt as _, OpenOptionsFollowExt};
-    use cap_std::fs::{Dir, MetadataExt as _, OpenOptions as CapOpenOptions, OpenOptionsExt as _};
-    use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_SHARE_READ, FILE_SHARE_WRITE,
-    };
-
-    if !is_allowed_readable_file(filename) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Invalid profile file",
-        ));
-    }
-    let dir_file = OpenOptions::new()
-        .read(true)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(directory)?;
-    let dir_meta = dir_file.metadata()?;
-    if !dir_meta.is_dir() || dir_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Live profile requires a regular directory without reparse points",
-        ));
-    }
-    let dir = Dir::from_std_file(dir_file);
-    let file = dir.open_with(
-        filename,
-        CapOpenOptions::new()
-            .read(true)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-            .follow(FollowSymlinks::No)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT),
-    )?;
-    let metadata = file.metadata()?;
-    if !metadata.is_file()
-        || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-        || metadata.nlink() != 1
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Live profile requires a regular file without extra links",
-        ));
-    }
-    Ok(file.into_std())
-}
-
-#[cfg(not(windows))]
 fn open_regular_profile_file(directory: &Path, filename: &str) -> io::Result<File> {
     if !is_allowed_readable_file(filename) {
         return Err(io::Error::new(
@@ -740,37 +689,24 @@ fn open_regular_profile_file(directory: &Path, filename: &str) -> io::Result<Fil
             "Invalid profile file",
         ));
     }
-    let dir_meta = fs::symlink_metadata(directory)?;
-    if !dir_meta.is_dir() || dir_meta.file_type().is_symlink() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Live profile requires a regular directory without links",
-        ));
-    }
-    let path = directory.join(filename);
-    let link_meta = fs::symlink_metadata(&path)?;
-    if link_meta.file_type().is_symlink() || !link_meta.file_type().is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Live profile requires a regular file without extra links",
-        ));
-    }
-    let file = OpenOptions::new().read(true).open(&path)?;
-    let metadata = file.metadata()?;
-    #[cfg(unix)]
-    let extra_links = {
-        use std::os::unix::fs::MetadataExt as _;
-        metadata.nlink() != 1
+    let map_err = |err: morrow_fs_guard::FsGuardError| {
+        let kind = match err.code {
+            "ENOENT" => io::ErrorKind::NotFound,
+            "EACCES" => io::ErrorKind::PermissionDenied,
+            _ => io::ErrorKind::InvalidInput,
+        };
+        io::Error::new(kind, err.message)
     };
-    #[cfg(not(unix))]
-    let extra_links = false;
-    if !metadata.is_file() || extra_links {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Live profile requires a regular file without extra links",
-        ));
+    let (canon_dir, _) = morrow_fs_guard::inspect_regular_dir(directory).map_err(map_err)?;
+    let target = canon_dir.join(filename);
+    if let Err(err) = fs::symlink_metadata(&target) {
+        if err.kind() == io::ErrorKind::NotFound {
+            return Err(err);
+        }
     }
-    Ok(file)
+    morrow_fs_guard::open_regular_file_nofollow(&target)
+        .map(|(file, _)| file)
+        .map_err(map_err)
 }
 
 pub(crate) fn is_reparse_point(meta: &fs::Metadata) -> bool {
@@ -1009,6 +945,11 @@ impl LiveProfile {
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fn smoke_clipboard_text(&self) -> Option<String> {
         self.core.smoke_clipboard_text()
+    }
+
+    #[allow(dead_code)]
+    pub fn close_cached_db(&self) {
+        self.core.close_cached_db();
     }
 
     #[cfg_attr(not(windows), allow(dead_code))]

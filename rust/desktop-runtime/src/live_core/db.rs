@@ -1824,11 +1824,21 @@ pub(crate) fn open_mail_db_rw_with_mode_and_opener(
         .map_err(|_| error_envelope("mail_db", "Mailbox busy policy failed."))?;
     conn.pragma_update(None, "trusted_schema", false)
         .map_err(|_| error_envelope("mail_db", "Mailbox security policy failed."))?;
-    ensure_delete_journal_mode(&conn, directory, MAIL_DB)
-        .map_err(|_| error_envelope("mail_db", "Mailbox journal policy failed."))?;
-    if synchronous_full {
-        conn.pragma_update(None, "synchronous", "FULL")
-            .map_err(|_| error_envelope("mail_db", "Mailbox sync policy failed."))?;
+    if mode == SidecarMode::StrictSynthetic {
+        ensure_delete_journal_mode(&conn, directory, MAIL_DB)
+            .map_err(|_| error_envelope("mail_db", "Mailbox journal policy failed."))?;
+        if synchronous_full {
+            conn.pragma_update(None, "synchronous", "FULL")
+                .map_err(|_| error_envelope("mail_db", "Mailbox sync policy failed."))?;
+        }
+    } else if synchronous_full {
+        let cur_mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap_or_default();
+        if !cur_mode.eq_ignore_ascii_case("wal") {
+            conn.pragma_update(None, "synchronous", "FULL")
+                .map_err(|_| error_envelope("mail_db", "Mailbox sync policy failed."))?;
+        }
     }
     Ok(Some(conn))
 }

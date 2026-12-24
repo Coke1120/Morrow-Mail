@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use serde_json::{json, Value};
 use std::{
     fs::{self, File, OpenOptions},
@@ -57,6 +59,16 @@ impl Drop for SingleInstanceGuard {
     }
 }
 
+fn map_fs_guard_err(err: morrow_fs_guard::FsGuardError) -> io::Error {
+    let kind = match err.code {
+        "ENOENT" => io::ErrorKind::NotFound,
+        "EACCES" => io::ErrorKind::PermissionDenied,
+        "too-large" => io::ErrorKind::InvalidData,
+        _ => io::ErrorKind::InvalidInput,
+    };
+    io::Error::new(kind, err.message)
+}
+
 fn validate_dir(profile_dir: &Path) -> io::Result<()> {
     if profile_dir.as_os_str().is_empty()
         || profile_dir
@@ -68,25 +80,9 @@ fn validate_dir(profile_dir: &Path) -> io::Result<()> {
             "Invalid profile directory for single-instance lock",
         ));
     }
-    let meta = fs::symlink_metadata(profile_dir)?;
-    if !meta.is_dir() || meta.file_type().is_symlink() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Profile directory must be a regular directory",
-        ));
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt as _;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Profile directory cannot be a reparse point",
-            ));
-        }
-    }
-    Ok(())
+    morrow_fs_guard::inspect_regular_dir(profile_dir)
+        .map(|_| ())
+        .map_err(map_fs_guard_err)
 }
 
 fn try_open_exclusive_lock(lock_path: &Path) -> io::Result<Option<File>> {
@@ -146,92 +142,28 @@ fn try_open_exclusive_lock(lock_path: &Path) -> io::Result<Option<File>> {
 
 fn write_handoff_file(profile_dir: &Path, port: u16, token: &str) -> io::Result<PathBuf> {
     let dest = profile_dir.join(HANDOFF_FILE);
-    if let Ok(meta) = fs::symlink_metadata(&dest) {
-        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Handoff file cannot be a symlink or directory",
-            ));
-        }
-    }
-    let tmp = profile_dir.join(format!("{HANDOFF_FILE}.{}.tmp", std::process::id()));
-    let _ = fs::remove_file(&tmp);
     let payload = Zeroizing::new(
         serde_json::to_vec(&json!({ "port": port, "token": token }))
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?,
     );
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.mode(0o600);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt as _;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let mut file = opts.open(&tmp)?;
-    file.write_all(&payload)?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(&tmp, &dest)?;
+    morrow_fs_guard::write_file_atomic_nofollow(profile_dir, HANDOFF_FILE, &payload)
+        .map_err(map_fs_guard_err)?;
     Ok(dest)
 }
 
 fn read_handoff_file(profile_dir: &Path) -> io::Result<(u16, Zeroizing<String>)> {
     validate_dir(profile_dir)?;
     let path = profile_dir.join(HANDOFF_FILE);
-    let meta = fs::symlink_metadata(&path)?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Invalid handoff file type",
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        if meta.nlink() != 1 || (meta.mode() & 0o077) != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "Unsafe handoff file permissions",
-            ));
-        }
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt as _;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Handoff file cannot be a reparse point",
-            ));
-        }
-    }
-
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt as _;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let file = opts.open(&path)?;
-    let fmeta = file.metadata()?;
-    if !fmeta.is_file() || fmeta.len() == 0 || fmeta.len() > MAX_HANDOFF_FILE_BYTES {
+    let raw = Zeroizing::new(
+        morrow_fs_guard::read_private_file_bounded(&path, MAX_HANDOFF_FILE_BYTES as usize)
+            .map_err(map_fs_guard_err)?,
+    );
+    if raw.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "Handoff file size out of bounds",
         ));
     }
-    let mut raw = Zeroizing::new(Vec::new());
-    file.take(MAX_HANDOFF_FILE_BYTES + 1)
-        .read_to_end(&mut raw)?;
     let parsed: Value = serde_json::from_slice(&raw)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
     let port = parsed["port"]
@@ -247,15 +179,9 @@ fn read_handoff_file(profile_dir: &Path) -> io::Result<(u16, Zeroizing<String>)>
 }
 
 fn generate_bearer_token() -> io::Result<Zeroizing<String>> {
-    let mut bytes = Zeroizing::new([0u8; 32]);
-    getrandom::getrandom(&mut *bytes)
-        .map_err(|err| io::Error::other(format!("Unable to generate instance token: {err}")))?;
-    let mut hex = Zeroizing::new(String::with_capacity(64));
-    for byte in bytes.iter() {
-        use std::fmt::Write as _;
-        let _ = write!(&mut *hex, "{byte:02x}");
-    }
-    Ok(hex)
+    morrow_fs_guard::random_hex_token(32)
+        .map(Zeroizing::new)
+        .map_err(|err| io::Error::other(format!("Unable to generate instance token: {}", err.message)))
 }
 
 fn parse_handoff_request(line: &str, expected_token: &str) -> Option<Vec<String>> {

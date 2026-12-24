@@ -1375,43 +1375,22 @@ impl<E: PlatformEffects> LiveCore<E> {
         let app_runtime = Arc::new(app_runtime::AppRuntime::new()?);
         let cancel_on_drop = Arc::new(Some(AppRuntimeCancelGuard(Arc::clone(&app_runtime))));
         let db_cache_epoch = Arc::new(AtomicU64::new(0));
+        let recipient_index = Arc::new(Mutex::new(recipient_index::RecipientIndex::default()));
         let fts_catch_up_clean = Arc::new(AtomicBool::new(false));
         let fts_resync_needed = Arc::new(AtomicBool::new(false));
         let fts_dirty_ids = Arc::new(Mutex::new(Vec::new()));
         let bg_sync_wake = Arc::new(ScheduledWake::default());
         let (mail_db_engine, engine_note) = if live_sqlite {
-            let sink_epoch = Arc::clone(&db_cache_epoch);
-            let sink_clean = Arc::clone(&fts_catch_up_clean);
-            let sink_resync = Arc::clone(&fts_resync_needed);
-            let sink_dirty = Arc::clone(&fts_dirty_ids);
-            let sink_bg_wake = Arc::clone(&bg_sync_wake);
-            let mutation_sink: DomainMutationSink = Arc::new(move |mutation: DomainMutation| {
-                // Runs strictly AFTER tx.commit() releases SQLite locks. Never triggers UI observers under a DB lock.
-                sink_epoch.fetch_add(1, Ordering::SeqCst);
-                let dirty_ids: &[String] = match &mutation {
-                    DomainMutation::MessagesUpserted { message_ids, .. }
-                    | DomainMutation::FlagsChanged { message_ids, .. }
-                    | DomainMutation::MessagesDeleted { message_ids, .. } => message_ids,
-                    DomainMutation::DraftChanged { .. } | DomainMutation::FoldersChanged { .. } => &[],
-                };
-                if !dirty_ids.is_empty() {
-                    let mut guard = match sink_dirty.lock() {
-                        Ok(g) => g,
-                        Err(p) => p.into_inner(),
-                    };
-                    for id in dirty_ids {
-                        if !id.is_empty() && !guard.contains(id) {
-                            guard.push(id.clone());
-                        }
-                    }
-                    drop(guard);
-                    sink_resync.store(true, Ordering::SeqCst);
-                    sink_clean.store(false, Ordering::SeqCst);
-                    sink_bg_wake.notify();
-                }
-            });
+            let mutation_sink = Self::build_domain_mutation_sink(
+                Arc::clone(&db_cache_epoch),
+                Arc::clone(&recipient_index),
+                Arc::clone(&fts_catch_up_clean),
+                Arc::clone(&fts_resync_needed),
+                Arc::clone(&fts_dirty_ids),
+                Arc::clone(&bg_sync_wake),
+            );
             let cfg = MailDbConfig::new(&directory, MAIL_DB)
-                .with_policy(JournalPolicy::LiveDeleteFallback)
+                .with_policy(JournalPolicy::LiveWal)
                 .with_mutation_sink(mutation_sink);
             match MailDbEngine::open(cfg) {
                 Ok(engine) => (Some(Arc::new(engine)), None),
@@ -1463,7 +1442,7 @@ impl<E: PlatformEffects> LiveCore<E> {
             fast_db_cache: Arc::new(Mutex::new(fast_db_cache)),
             slow_db_pool: Arc::new(slow_db_pool),
             db_cache_epoch,
-            recipient_index: Arc::new(Mutex::new(recipient_index::RecipientIndex::default())),
+            recipient_index,
             query_interrupts: Arc::new(QueryInterrupts::default()),
             active_spokes: Arc::new(AtomicUsize::new(0)),
             foreground_mail_activity: Arc::new(AtomicUsize::new(0)),
@@ -1702,7 +1681,7 @@ impl<E: PlatformEffects> LiveCore<E> {
             return None;
         }
         let cfg = MailDbConfig::new(&self.directory, MAIL_DB)
-            .with_policy(JournalPolicy::LiveDeleteFallback)
+            .with_policy(JournalPolicy::LiveWal)
             .with_mutation_sink(self.domain_mutation_sink());
         let opened = match MailDbEngine::open(cfg) {
             Ok(engine) => Arc::new(engine),
@@ -1741,28 +1720,49 @@ impl<E: PlatformEffects> LiveCore<E> {
             .map(MailDbEngine::into_storage_handle)
     }
 
-    /// Returns a post-commit [`DomainMutationSink`] that invalidates read caches and queues
-    /// FTS updates strictly outside SQLite write locks.
-    pub fn domain_mutation_sink(&self) -> DomainMutationSink {
-        let sink_epoch = Arc::clone(&self.db_cache_epoch);
-        let sink_clean = Arc::clone(&self.fts_catch_up_clean);
-        let sink_resync = Arc::clone(&self.fts_resync_needed);
-        let sink_dirty = Arc::clone(&self.fts_dirty_ids);
-        let sink_bg_wake = Arc::clone(&self.bg_sync_wake);
+    /// Builds a post-commit [`DomainMutationSink`] that invalidates read caches,
+    /// marks `RecipientIndex` dirty, and queues `fts_sync` updates strictly outside
+    /// SQLite write locks (never holding a DB lock across `.await` or UI observers).
+    fn build_domain_mutation_sink(
+        sink_epoch: Arc<AtomicU64>,
+        sink_recipients: Arc<Mutex<recipient_index::RecipientIndex>>,
+        sink_clean: Arc<AtomicBool>,
+        sink_resync: Arc<AtomicBool>,
+        sink_dirty: Arc<Mutex<Vec<String>>>,
+        sink_bg_wake: Arc<ScheduledWake>,
+    ) -> DomainMutationSink {
         Arc::new(move |mutation: DomainMutation| {
+            // Runs strictly AFTER tx.commit() releases SQLite locks.
+            // Never triggers UI observers or awaits under a DB lock.
             sink_epoch.fetch_add(1, Ordering::SeqCst);
-            let dirty_ids: &[String] = match &mutation {
+            {
+                let mut idx = match sink_recipients.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                idx.on_domain_mutation(&mutation);
+            }
+            let (dirty_ids, needs_full_resync): (Vec<String>, bool) = match &mutation {
                 DomainMutation::MessagesUpserted { message_ids, .. }
                 | DomainMutation::FlagsChanged { message_ids, .. }
-                | DomainMutation::MessagesDeleted { message_ids, .. } => message_ids,
-                DomainMutation::DraftChanged { .. } | DomainMutation::FoldersChanged { .. } => &[],
+                | DomainMutation::MessagesDeleted { message_ids, .. } => {
+                    (message_ids.clone(), message_ids.is_empty())
+                }
+                DomainMutation::DraftChanged { draft_id, .. } => {
+                    if draft_id.is_empty() {
+                        (Vec::new(), true)
+                    } else {
+                        (vec![draft_id.clone()], false)
+                    }
+                }
+                DomainMutation::FoldersChanged { .. } => (Vec::new(), true),
             };
             if !dirty_ids.is_empty() {
                 let mut guard = match sink_dirty.lock() {
                     Ok(g) => g,
                     Err(p) => p.into_inner(),
                 };
-                for id in dirty_ids {
+                for id in &dirty_ids {
                     if !id.is_empty() && !guard.contains(id) {
                         guard.push(id.clone());
                     }
@@ -1771,8 +1771,25 @@ impl<E: PlatformEffects> LiveCore<E> {
                 sink_resync.store(true, Ordering::SeqCst);
                 sink_clean.store(false, Ordering::SeqCst);
                 sink_bg_wake.notify();
+            } else if needs_full_resync {
+                sink_resync.store(true, Ordering::SeqCst);
+                sink_clean.store(false, Ordering::SeqCst);
+                sink_bg_wake.notify();
             }
         })
+    }
+
+    /// Returns a post-commit [`DomainMutationSink`] that invalidates read caches,
+    /// notifies `RecipientIndex`, and queues FTS updates strictly outside SQLite write locks.
+    pub fn domain_mutation_sink(&self) -> DomainMutationSink {
+        Self::build_domain_mutation_sink(
+            Arc::clone(&self.db_cache_epoch),
+            Arc::clone(&self.recipient_index),
+            Arc::clone(&self.fts_catch_up_clean),
+            Arc::clone(&self.fts_resync_needed),
+            Arc::clone(&self.fts_dirty_ids),
+            Arc::clone(&self.bg_sync_wake),
+        )
     }
 
     pub(crate) fn ensure_updater_thread(&self) {
@@ -2452,16 +2469,12 @@ impl<E: PlatformEffects> LiveCore<E> {
         let _active_guard = async_ipc::ActiveSpokeGuard::enter(&self.active_spokes);
         self.fts_resync_needed.store(false, Ordering::SeqCst);
         let first_dirty = self.take_fts_dirty_ids();
-        let (mut report, first_opened) = match self.with_effects(|effects| {
-            fts_sync::catch_up_slice_for_core(
-                effects,
-                &self.directory,
-                fts_sync::CATCH_UP_BATCH_LIMIT,
-                fts_sync::CATCH_UP_SLICE_BUDGET,
-                self.sidecar_mode,
-                &first_dirty,
-            )
-        }) {
+        let (mut report, first_opened) = match fts_sync::catch_up_slice_on_core(
+            self,
+            fts_sync::CATCH_UP_BATCH_LIMIT,
+            fts_sync::CATCH_UP_SLICE_BUDGET,
+            &first_dirty,
+        ) {
             Ok(res) => res,
             Err(err) => {
                 self.push_fts_dirty_ids(&first_dirty);
@@ -2487,16 +2500,12 @@ impl<E: PlatformEffects> LiveCore<E> {
                     break;
                 }
                 let extra_dirty = self.take_fts_dirty_ids();
-                let (extra, extra_opened) = match self.with_effects(|effects| {
-                    fts_sync::catch_up_slice_for_core(
-                        effects,
-                        &self.directory,
-                        fts_sync::CATCH_UP_BATCH_LIMIT,
-                        fts_sync::CATCH_UP_SLICE_BUDGET,
-                        self.sidecar_mode,
-                        &extra_dirty,
-                    )
-                }) {
+                let (extra, extra_opened) = match fts_sync::catch_up_slice_on_core(
+                    self,
+                    fts_sync::CATCH_UP_BATCH_LIMIT,
+                    fts_sync::CATCH_UP_SLICE_BUDGET,
+                    &extra_dirty,
+                ) {
                     Ok(res) => res,
                     Err(err) => {
                         self.push_fts_dirty_ids(&extra_dirty);
