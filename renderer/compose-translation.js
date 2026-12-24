@@ -168,6 +168,7 @@ window.morrowComposeTranslation = (() => {
       const motion = typeof window !== "undefined" ? window.morrowMotion : null;
       if (motion?.openModal) motion.openModal(dialog);
       else if (!dialog.open) dialog.showModal();
+      attachActiveListeners();
       sourceLang.focus();
       void prepare();
       return true;
@@ -230,6 +231,7 @@ window.morrowComposeTranslation = (() => {
     }
 
     function close(options = {}) {
+      detachActiveListeners();
       const item = review;
       review = null;
       captured = null;
@@ -253,6 +255,36 @@ window.morrowComposeTranslation = (() => {
 
     function invalidate() {
       if (review && review.phase !== "stale" && !stillCurrent(review)) retire(review, stale);
+    }
+
+    let editorObserver = null;
+    let selectionChangeAttached = false;
+
+    function handleSelectionChange() {
+      const selection = document.getSelection();
+      if (review && review.phase !== "stale" && selection?.rangeCount && editor.contains(selection.anchorNode) &&
+          !selection.isCollapsed && !selectionMatches(review.range)) retire(review, stale);
+    }
+
+    function attachActiveListeners() {
+      if (editorObserver) editorObserver.disconnect();
+      else if (typeof MutationObserver === "function") editorObserver = new MutationObserver(invalidate);
+      editorObserver?.observe(editor, { subtree: true, childList: true, characterData: true, attributes: true });
+      if (!selectionChangeAttached) {
+        document.addEventListener("selectionchange", handleSelectionChange);
+        selectionChangeAttached = true;
+      }
+    }
+
+    function detachActiveListeners() {
+      if (editorObserver) {
+        editorObserver.disconnect();
+        editorObserver = null;
+      }
+      if (selectionChangeAttached) {
+        document.removeEventListener("selectionchange", handleSelectionChange);
+        selectionChangeAttached = false;
+      }
     }
 
     function triggerFromToolbar() {
@@ -322,13 +354,8 @@ window.morrowComposeTranslation = (() => {
     replace.addEventListener("click", apply);
     $("compose-translation-cancel").addEventListener("click", () => { void close(); });
     dialog.addEventListener("cancel", event => { event.preventDefault(); void close(); });
-    dialog.addEventListener("close", () => { if (!dialog.open) { if (review) void close({ immediate: true }); else clearFields(); } });
+    dialog.addEventListener("close", () => { if (!dialog.open) { if (review) void close({ immediate: true }); else { detachActiveListeners(); clearFields(); } } });
     $("compose")?.addEventListener("close", () => { hideContextAction(); void close({ immediate: true }); });
-    document.addEventListener("selectionchange", () => {
-      const selection = document.getSelection();
-      if (review && review.phase !== "stale" && selection?.rangeCount && editor.contains(selection.anchorNode) &&
-          !selection.isCollapsed && !selectionMatches(review.range)) retire(review, stale);
-    });
     window.addEventListener("focus", async () => {
       invalidate();
       const item = review, token = item?.token;
@@ -338,7 +365,6 @@ window.morrowComposeTranslation = (() => {
         if (review === item && item.token === token && result?.ok !== true) retire(item, result?.message || stale);
       } catch { if (review === item && item.token === token) retire(item, stale); }
     });
-    new MutationObserver(invalidate).observe(editor, { subtree: true, childList: true, characterData: true, attributes: true });
     controls = { capture, open, current(token, phase) {
       return !!review && dialog.open && review.token === token && review.phase === phase && stillCurrent(review)
         && review.sourceLanguage === sourceLang.value && review.targetLanguage === targetLang.value;

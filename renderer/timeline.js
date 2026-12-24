@@ -19,7 +19,7 @@
     let source = null, defaults = null, prepared = null, jobId = null, stored = null, serial = 0, listSerial = 0;
     let working = false, starting = false, earlyProgress = null, cancelRequested = false, cancelling = false, preparationFailed = false;
     let origin = null, selected = new Map(), candidates = [], searchSerial = 0, evidenceSerial = 0, sourceTrigger = null;
-    let pendingEmail = null;
+    let pendingEmail = null, accountsUpdatedTimer = null;
     const caseMode = () => node("timeline-mode").value === "case";
     function createCenterLoader(labelText) {
       const pending = document.createElement("div");
@@ -488,15 +488,28 @@
       catch (error) { cancelling = false; buttons(); throw error; }
     }
     function dismissed() {
-      serial++; prepared = null; source = null; sourceToken = null; pendingEmail = null; listSerial++;
-      searchSerial++; evidenceSerial++; node("timeline-source").hidden = true;
+      const hadStored = !!stored;
+      serial++; prepared = null; source = null; sourceToken = null; pendingEmail = null; stored = null; listSerial++;
+      searchSerial++; evidenceSerial++;
+      if (accountsUpdatedTimer !== null) {
+        clearTimeout(accountsUpdatedTimer);
+        accountsUpdatedTimer = null;
+      }
+      node("timeline-source").hidden = true;
+      node("timeline-source-content").replaceChildren();
+      node("timeline-result").replaceChildren();
+      node("timeline-exports").hidden = true;
+      node("timeline-export-confirm").checked = false;
       setBusyOverlay("");
       const searchBtn = node("timeline-search-button");
       if (searchBtn) {
         searchBtn.classList.remove("is-loading");
         searchBtn.setAttribute("aria-busy", "false");
       }
-      if (!starting && !jobId) working = false;
+      if (!starting && !jobId) {
+        working = false;
+        if (hadStored) node("timeline-form").hidden = false;
+      }
       if (starting || jobId) cancel().catch(report);
       buttons();
     }
@@ -654,8 +667,8 @@
       finally { if (serial === current) { working = false; buttons(); } }
     });
     api.on("timeline:progress", value => progress(value).catch(report));
-    let accountsUpdatedTimer = null;
     function handleAccountsUpdated() {
+      if (!dialog.open) return;
       // This notification also carries sync progress and cosmetic account updates.
       // Only the host can compare incarnation, credentials and frozen source data.
       const current = serial, snapshot = sourceToken;
