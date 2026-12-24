@@ -6,9 +6,7 @@ use morrow_fs_guard::sqlite::{
     open_sqlite_guarded, verify_sqlite_sidecars, SqliteOpenOptions, SqliteSidecarMode,
     DEFAULT_DELETE_PENDING_RETRY_BUDGET,
 };
-use morrow_fs_guard::{
-    ensure_clean_dir_chain, open_regular_file_nofollow, strip_windows_verbatim_str as fs_strip_windows_verbatim_str,
-};
+use morrow_fs_guard::{ensure_clean_dir_chain, open_regular_file_nofollow};
 use rusqlite::{
     functions::FunctionFlags, params, Connection, ErrorCode, OptionalExtension, TransactionBehavior,
 };
@@ -229,9 +227,10 @@ pub(crate) fn check_regular_single_link(meta: &fs::Metadata) -> Result<(), Store
     Ok(())
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn strip_windows_verbatim_str(raw: &str) -> PathBuf {
-    fs_strip_windows_verbatim_str(raw).map_or_else(|| PathBuf::from(raw), PathBuf::from)
+    morrow_fs_guard::strip_windows_verbatim_str(raw)
+        .map_or_else(|| PathBuf::from(raw), PathBuf::from)
 }
 
 pub(crate) fn canonical_dir_for_sqlite(dir: &Path) -> Result<PathBuf, StoreError> {
