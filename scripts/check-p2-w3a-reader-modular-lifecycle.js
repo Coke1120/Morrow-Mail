@@ -393,3 +393,142 @@ test("centralized Reader teardown across view switch, folder switch, account rem
   assert.equal(fx.run("readerController.remoteAllowed.size()"), 0, "removing last account must clear remoteAllowed");
   assert.equal(fx.run("readerController.activeObserverCount()"), 0, "removing last account must disconnect all observers");
 });
+
+test("showPrimary Mail -> Calendar -> Mail restores real Find/Links sub-controllers & Sticky Observer, and cancels in-flight openMessage", async (t) => {
+  const fx = createRendererFixture(t, "main");
+  // Enable CSS Custom Highlight API, layout rects, and dynamic <dialog> support in JSDOM for real Find/Links controllers
+  fx.window.CSS = { ...(fx.window.CSS || {}), highlights: new Map() };
+  fx.window.Highlight = class MockHighlight {
+    constructor(...ranges) {
+      this.ranges = ranges;
+    }
+  };
+  fx.window.HTMLElement.prototype.getClientRects = () => [{ width: 100, height: 20 }];
+  if (fx.window.HTMLDialogElement) {
+    fx.window.HTMLDialogElement.prototype.showModal = function () {
+      this.open = true;
+      this.setAttribute("open", "");
+    };
+    fx.window.HTMLDialogElement.prototype.close = function () {
+      if (!this.open) return;
+      this.open = false;
+      this.removeAttribute("open");
+      this.dispatchEvent(new fx.window.Event("close"));
+    };
+  }
+  const findButtonByText = (label) => Array.from(fx.document.querySelectorAll("#reader button"))
+    .find((btn) => btn.textContent.trim() === label);
+
+  // (a) Same state.email across Mail -> Calendar -> Mail must restore real Find, Links, and Sticky Observer
+  fx.run(`
+    state.email = {
+      id: "msg-roundtrip-1",
+      accountId: "acct-1",
+      folderId: "INBOX",
+      bodyEpoch: 1,
+      subject: "Quarterly report",
+      from: "Alice <alice@fixture.invalid>",
+      htmlBody: '<p>Quarterly report summary <a href="https://example.invalid/q4">View Q4</a></p>',
+      textBody: "Quarterly report summary https://example.invalid/q4",
+      bodyComplete: true,
+    };
+    renderReader(false);
+  `);
+  assert.ok(findButtonByText("Find in this email"), "initial render must mount Find in this email trigger");
+  assert.ok(findButtonByText("Links in this email"), "initial render must mount Links in this email trigger");
+  assert.ok(fx.run("readerController.activeObserverCount()") >= 1, "initial render must attach sticky ResizeObserver");
+
+  fx.run(`showPrimary("calendar", "calendar-panel")`);
+  assert.equal(fx.run("readerController.activeObserverCount()"), 0, "leaving Mail must disconnect sticky ResizeObserver");
+  assert.equal(fx.run("$('reader').morrowReaderSignature"), null, "teardown must clear morrowReaderSignature");
+  assert.equal(fx.run("$('reader').morrowReaderContentSignature"), null, "teardown must clear morrowReaderContentSignature");
+
+  fx.run(`showPrimary("mail", "shell")`);
+  const findBtn = findButtonByText("Find in this email");
+  const linksBtn = findButtonByText("Links in this email");
+  assert.ok(findBtn, "returning to Mail must restore Find in this email trigger");
+  assert.ok(linksBtn, "returning to Mail must restore Links in this email trigger");
+  assert.ok(fx.run("readerController.activeObserverCount()") >= 1, "returning to Mail must re-attach sticky ResizeObserver");
+
+  // Verify the restored Find & Links controls are genuinely wired and interactive
+  findBtn.click();
+  assert.ok(
+    fx.document.querySelector('#reader [aria-label="Find in this email"]'),
+    "restored Find in this email trigger must open live Find panel",
+  );
+  linksBtn.click();
+  assert.ok(
+    fx.document.body.textContent.includes("https://example.invalid/q4")
+      || fx.document.body.textContent.includes("example.invalid"),
+    "restored Links in this email trigger must inspect live links",
+  );
+
+  // (b) In-flight openMessage interrupted by leaving Mail -> returning to Mail must not leave stuck loading state
+  let resolveOpenEmail = null;
+  fx.setInvokeHandler(async (channel) => {
+    if (channel === "mail:openEmail") {
+      return new Promise((resolve) => {
+        resolveOpenEmail = resolve;
+      });
+    }
+    if (channel === "mail:listFromCache" || channel === "mail:listFromNetwork") {
+      return { success: true, data: { emails: [], total: 0, offset: 0, hasMoreInCache: false } };
+    }
+    return { success: true, data: null };
+  });
+
+  fx.run(`
+    state.email = null;
+    state.thread = [];
+    state.emails = [{
+      id: "msg-inflight-1",
+      accountId: "acct-1",
+      folderId: "INBOX",
+      bodyEpoch: 1,
+      subject: "Slow remote body",
+      from: "Bob <bob@fixture.invalid>",
+      bodyComplete: false,
+    }];
+    renderReader(false);
+    globalThis.__inflightOpenPromise = openMessage("msg-inflight-1", false);
+  `);
+
+  assert.equal(fx.run("pendingOpenId"), "msg-inflight-1", "in-flight openMessage must set pendingOpenId");
+  assert.equal(fx.run("pendingOpenBody"), true, "in-flight openMessage must set pendingOpenBody");
+  assert.equal(fx.document.getElementById("reader").getAttribute("aria-busy"), "true", "in-flight openMessage must mark reader aria-busy");
+  assert.ok(fx.document.querySelector("#reader > .body-pending"), "in-flight openMessage must render .body-pending loader");
+
+  fx.run(`showPrimary("calendar", "calendar-panel")`);
+  assert.equal(fx.run("pendingOpenId"), "", "leaving Mail must clear pendingOpenId");
+  assert.equal(fx.run("pendingOpenBody"), false, "leaving Mail must clear pendingOpenBody");
+  assert.equal(fx.run("pendingOpenTimer"), null, "leaving Mail must clear pendingOpenTimer");
+  assert.equal(fx.run("pendingMarkRead"), null, "leaving Mail must clear pendingMarkRead");
+  assert.equal(fx.document.getElementById("reader").getAttribute("aria-busy"), null, "leaving Mail must clear aria-busy");
+  assert.equal(fx.document.querySelector("#reader > .body-pending"), null, "leaving Mail must clear .body-pending");
+
+  fx.run(`showPrimary("mail", "shell")`);
+  assert.equal(fx.document.getElementById("reader").getAttribute("aria-busy"), null, "returning to Mail must not restore aria-busy");
+  assert.equal(fx.document.querySelector("#reader > .body-pending"), null, "returning to Mail must not leave .body-pending");
+
+  assert.equal(typeof resolveOpenEmail, "function", "mail:openEmail must have been invoked");
+  resolveOpenEmail({
+    success: true,
+    data: {
+      email: {
+        id: "msg-inflight-1",
+        accountId: "acct-1",
+        folderId: "INBOX",
+        bodyEpoch: 1,
+        subject: "Slow remote body",
+        from: "Bob <bob@fixture.invalid>",
+        textBody: "Late body",
+        bodyComplete: true,
+      },
+    },
+  });
+  await fx.run("globalThis.__inflightOpenPromise");
+  assert.equal(fx.run("pendingOpenId"), "", "late openMessage settle must keep pendingOpenId empty");
+  assert.equal(fx.run("pendingOpenBody"), false, "late openMessage settle must keep pendingOpenBody false");
+  assert.equal(fx.run("state.email"), null, "late openMessage settle must not clobber state.email");
+  assert.equal(fx.document.querySelector("#reader > .body-pending"), null, "late openMessage settle must not leave .body-pending");
+});

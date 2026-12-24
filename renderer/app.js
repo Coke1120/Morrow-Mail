@@ -237,14 +237,14 @@ function remoteAllowedIdentity(email) {
 }
 
 function isRemoteAllowed(email) {
-  if (readerController) return readerController.remoteAllowed.isAllowed(email, remoteAllowedIdentity);
+  if (typeof readerController !== "undefined" && readerController) return readerController.remoteAllowed.isAllowed(email, remoteAllowedIdentity);
   const identity = remoteAllowedIdentity(email);
   if (!identity) return false;
   return remoteAllowedStore.has(identity.key);
 }
 
 function allowRemoteImages(email) {
-  if (readerController) return readerController.remoteAllowed.allow(email, remoteAllowedIdentity);
+  if (typeof readerController !== "undefined" && readerController) return readerController.remoteAllowed.allow(email, remoteAllowedIdentity);
   const identity = remoteAllowedIdentity(email);
   if (!identity) return false;
   setBoundedEntry(remoteAllowedStore, identity.key, {
@@ -256,7 +256,7 @@ function allowRemoteImages(email) {
 }
 
 function purgeRemoteAllowedForAccount(accountId) {
-  if (readerController) {
+  if (typeof readerController !== "undefined" && readerController) {
     readerController.remoteAllowed.purgeAccount(accountId);
     return;
   }
@@ -267,7 +267,7 @@ function purgeRemoteAllowedForAccount(accountId) {
 }
 
 function pruneRemoteAllowedForAccounts(accounts) {
-  if (readerController) {
+  if (typeof readerController !== "undefined" && readerController) {
     readerController.remoteAllowed.pruneAccounts(accounts);
     return;
   }
@@ -14193,7 +14193,13 @@ function syncReaderStickyMetrics(pane, immediate = false) {
 function teardownReaderLifecycle(options = {}) {
   const pane = options.pane !== undefined ? options.pane : $("reader");
   const preserveComposePreview = options.preserveComposePreview !== false;
-  if (readerController) {
+  if (pane) {
+    pane.morrowReaderSignature = null;
+    pane.morrowReaderContentSignature = null;
+    pane.morrowReaderTornDown = true;
+    pane.removeAttribute?.("aria-busy");
+  }
+  if (typeof readerController !== "undefined" && readerController) {
     return readerController.teardown({
       pane,
       closePreview: closeAttachmentPreview,
@@ -14409,6 +14415,7 @@ function renderReader(focus, onlyChanged = false, refreshPosition = false) {
   if (!sameMessage) pane.scrollTop = 0;
   pane.morrowReaderSignature = signature;
   pane.morrowReaderContentSignature = contentSignature;
+  pane.morrowReaderTornDown = false;
   pane.removeAttribute("aria-busy");
   const email = state.email;
   syncReaderLocalTime(email);
@@ -14419,7 +14426,7 @@ function renderReader(focus, onlyChanged = false, refreshPosition = false) {
   window.morrowReaderFind?.clear();
   window.morrowReaderLinks?.clear();
   window.morrowReaderTableColumns?.clear?.();
-  if (!sameMessage) readerController?.disconnectStickyObserver?.(pane);
+  if (!sameMessage && typeof readerController !== "undefined") readerController?.disconnectStickyObserver?.(pane);
   const motion = motionApi();
   if (motion?.reset && typeof pane.querySelectorAll === "function") {
     for (const active of pane.querySelectorAll("[data-motion]")) motion.reset(active);
@@ -15758,7 +15765,7 @@ function attachmentGhost(label, aria, onClick) {
 }
 
 function revokeAttachmentPreviewUrl() {
-  if (attachmentPreviewController) {
+  if (typeof attachmentPreviewController !== "undefined" && attachmentPreviewController) {
     attachmentPreviewController.revokeAllUrls();
     if (attachmentPreviewUrl) attachmentPreviewUrl = "";
     return;
@@ -15888,7 +15895,7 @@ function clearAttachmentPreview() {
     attachmentPreviewAbort.abort();
     attachmentPreviewAbort = null;
   }
-  attachmentPreviewController?.reset?.();
+  if (typeof attachmentPreviewController !== "undefined") attachmentPreviewController?.reset?.();
   const img = $("attachment-preview-image");
   if (img) {
     img.onload = null;
@@ -15999,7 +16006,7 @@ function showAttachmentPreviewShell(file, kind, email) {
 }
 
 function rememberPreviewUrl(url) {
-  if (attachmentPreviewController) {
+  if (typeof attachmentPreviewController !== "undefined" && attachmentPreviewController) {
     attachmentPreviewUrl = attachmentPreviewController.rememberUrl(url);
     return;
   }
@@ -16064,10 +16071,10 @@ async function previewAttachment(email, file, composeBytes, draftPdf, source) {
     attachmentPreviewAbort.abort();
     attachmentPreviewAbort = null;
   }
-  attachmentPreviewController?.reset?.();
+  if (typeof attachmentPreviewController !== "undefined") attachmentPreviewController?.reset?.();
   cancelAttachmentTask(attachmentPreviewRequest);
   attachmentPreviewRequest = null;
-  const controller = attachmentPreviewController
+  const controller = typeof attachmentPreviewController !== "undefined" && attachmentPreviewController
     ? attachmentPreviewController.beginAbortController()
     : new AbortController();
   attachmentPreviewAbort = controller;
@@ -16163,10 +16170,10 @@ async function previewAttachment(email, file, composeBytes, draftPdf, source) {
     return;
   }
   if (isImage) {
-    const url = attachmentPreviewController
+    const url = typeof attachmentPreviewController !== "undefined" && attachmentPreviewController
       ? attachmentPreviewController.createBlobUrl(bytes, previewMime(file, kind))
       : URL.createObjectURL(new Blob([bytes], { type: previewMime(file, kind) }));
-    if (attachmentPreviewController) attachmentPreviewUrl = url;
+    if (typeof attachmentPreviewController !== "undefined" && attachmentPreviewController) attachmentPreviewUrl = url;
     else rememberPreviewUrl(url);
     const img = $("attachment-preview-image");
     if (!img) return;
@@ -21431,7 +21438,9 @@ async function selectOutbox() {
   ++mailboxNavigationGen;
   cancelCrossMailboxMoveOnNavigation();
   invalidateReaderOpen();
-  teardownReaderLifecycle({ pane: $("reader"), preserveComposePreview: true, bumpCancel: true });
+  if (typeof teardownReaderLifecycle === "function") {
+    teardownReaderLifecycle({ pane: $("reader"), preserveComposePreview: true, bumpCancel: true });
+  }
   state.outbox = true;
   state.senderFilter = "";
   clearSnoozeExpiryTimer();
@@ -21481,7 +21490,9 @@ async function selectAggregateMail(view, historyContext = null) {
   cancelCrossMailboxMoveOnNavigation();
   const wasBusy = invalidateReaderOpenWasBusy();
   if (!staying) {
-    teardownReaderLifecycle({ pane: $("reader"), preserveComposePreview: true, bumpCancel: true });
+    if (typeof teardownReaderLifecycle === "function") {
+      teardownReaderLifecycle({ pane: $("reader"), preserveComposePreview: true, bumpCancel: true });
+    }
     state.senderFilter = "";
     state.email = null;
     state.thread = [];
@@ -21544,7 +21555,9 @@ async function selectFolder(accountId, folderId, reveal = null) {
   const navigation = ++mailboxNavigationGen;
   cancelCrossMailboxMoveOnNavigation();
   invalidateReaderOpen();
-  teardownReaderLifecycle({ pane: $("reader"), preserveComposePreview: true, bumpCancel: true });
+  if (typeof teardownReaderLifecycle === "function") {
+    teardownReaderLifecycle({ pane: $("reader"), preserveComposePreview: true, bumpCancel: true });
+  }
   const previous = state.accountId;
   searchReturnOutbox = false;
   clearSearchDateRange();
@@ -22170,7 +22183,7 @@ function paintReaderPending(email) {
   window.morrowReaderFind?.clear();
   window.morrowReaderLinks?.clear();
   window.morrowReaderTableColumns?.clear?.();
-  readerController?.disconnectStickyObserver?.(pane);
+  if (typeof readerController !== "undefined") readerController?.disconnectStickyObserver?.(pane);
   if (!pane) return;
   pane.morrowReaderSignature = null;
   pane.morrowReaderContentSignature = null;
@@ -22246,7 +22259,7 @@ async function openMessage(emailId, focus, full = false, keepUnread = false, nav
     window.morrowReaderFind?.clear();
     window.morrowReaderLinks?.clear();
     window.morrowReaderTableColumns?.clear?.();
-    readerController?.disconnectStickyObserver?.($("reader"));
+    if (typeof readerController !== "undefined") readerController?.disconnectStickyObserver?.($("reader"));
   }
   const previousPendingOpenId = pendingOpenId;
   pendingOpenId = emailId;
@@ -22464,7 +22477,9 @@ async function applySearch() {
   const navigation = ++mailboxNavigationGen;
   cancelCrossMailboxMoveOnNavigation();
   invalidateReaderOpen();
-  teardownReaderLifecycle({ pane: $("reader"), preserveComposePreview: true, bumpCancel: true });
+  if (typeof teardownReaderLifecycle === "function") {
+    teardownReaderLifecycle({ pane: $("reader"), preserveComposePreview: true, bumpCancel: true });
+  }
   const wasOutbox = state.outbox;
   if (query) {
     state.senderFilter = "";
@@ -26888,7 +26903,7 @@ function showReaderOpenError(message, emailId, accountId = state.accountId) {
 async function loadReaderWindowSeed(seed) {
   const messageId = seed && seed.messageId;
   const accountId = seed && seed.accountId;
-  const seedGuard = readerController
+  const seedGuard = typeof readerController !== "undefined" && readerController
     ? readerController.beginSeed(() => ++openGen, () => openGen, typeof window !== "undefined" ? window.morrowCancelClient : null)
     : (() => {
       const gen = ++openGen;
@@ -28629,12 +28644,14 @@ function resetRemovedAccountUiState(removedId) {
     window.morrowCancelClient?.bumpAll?.(["list", "message_body", "search", "sender_history"]);
   }
   const remaining = Array.isArray(state.accounts) ? state.accounts : [];
-  teardownReaderLifecycle({
-    pane: $("reader"),
-    preserveComposePreview: mailAccounts().length > 0,
-    disconnectAllObservers: !remaining.length,
-    bumpCancel: false,
-  });
+  if (typeof teardownReaderLifecycle === "function") {
+    teardownReaderLifecycle({
+      pane: $("reader"),
+      preserveComposePreview: mailAccounts().length > 0,
+      disconnectAllObservers: !remaining.length,
+      bumpCancel: false,
+    });
+  }
   clearRecipientSuggestCache();
   hideRecipientSuggest();
   if (!mailAccounts().length) {
@@ -38287,14 +38304,25 @@ function showPrimary(view, id) {
   }
   if (view === "agent" || view === "brain") refreshAiSetupState();
   const swap = state.view !== view;
+  const readerPane = typeof $ === "function" ? $("reader") : null;
   if (swap) {
     if (state.view === "mail" && view !== "mail") {
-      teardownReaderLifecycle({
-        pane: $("reader"),
-        preserveComposePreview: true,
-        disconnectAllObservers: true,
-        bumpCancel: true,
-      });
+      const wasBusy = typeof invalidateReaderOpenWasBusy === "function"
+        ? invalidateReaderOpenWasBusy()
+        : (typeof invalidateReaderOpen === "function" ? (invalidateReaderOpen(), false) : false);
+      if (typeof teardownReaderLifecycle === "function") {
+        teardownReaderLifecycle({
+          pane: readerPane,
+          preserveComposePreview: true,
+          disconnectAllObservers: true,
+          bumpCancel: true,
+        });
+      }
+      if (wasBusy) {
+        readerPane?.removeAttribute?.("aria-busy");
+        readerPane?.querySelector?.(":scope > .body-pending")?.remove?.();
+        if (typeof renderList === "function") renderList();
+      }
     }
     if (state.view === "templates") window.morrowMailTemplates?.cancelPending?.();
     cancelCrossMailboxMoveOnNavigation();
@@ -38320,6 +38348,18 @@ function showPrimary(view, id) {
   } else {
     const node = $(id);
     if (node) node.hidden = false;
+  }
+  if (swap && view === "mail" && typeof renderReader === "function") {
+    const needsReaderRestore = Boolean(
+      state.email
+      || readerPane?.morrowReaderTornDown
+      || readerPane?.getAttribute?.("aria-busy") === "true"
+      || readerPane?.querySelector?.(":scope > .body-pending"),
+    );
+    if (needsReaderRestore) {
+      if (readerPane) readerPane.morrowReaderTornDown = false;
+      renderReader(false);
+    }
   }
   if (legacyFeatures) {
     paintFeatureCatalog();
