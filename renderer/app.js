@@ -14194,9 +14194,15 @@ function teardownReaderLifecycle(options = {}) {
   const pane = options.pane !== undefined ? options.pane : $("reader");
   const preserveComposePreview = options.preserveComposePreview !== false;
   if (pane) {
+    const hadMountedReader = Boolean(
+      options.markTornDown
+      || pane.morrowReaderContentSignature
+      || pane.getAttribute?.("aria-busy") === "true"
+      || pane.querySelector?.(":scope > .body, :scope > .body-pending"),
+    );
     pane.morrowReaderSignature = null;
     pane.morrowReaderContentSignature = null;
-    pane.morrowReaderTornDown = true;
+    if (hadMountedReader) pane.morrowReaderTornDown = true;
     pane.removeAttribute?.("aria-busy");
   }
   if (typeof readerController !== "undefined" && readerController) {
@@ -38316,6 +38322,7 @@ function showPrimary(view, id) {
           preserveComposePreview: true,
           disconnectAllObservers: true,
           bumpCancel: true,
+          markTornDown: wasBusy || Boolean(state.email),
         });
       }
       if (wasBusy) {

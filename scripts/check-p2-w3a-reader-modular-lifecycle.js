@@ -531,4 +531,28 @@ test("showPrimary Mail -> Calendar -> Mail restores real Find/Links sub-controll
   assert.equal(fx.run("pendingOpenBody"), false, "late openMessage settle must keep pendingOpenBody false");
   assert.equal(fx.run("state.email"), null, "late openMessage settle must not clobber state.email");
   assert.equal(fx.document.querySelector("#reader > .body-pending"), null, "late openMessage settle must not leave .body-pending");
+
+  // (c) Empty-state Mail -> Calendar -> Mail must not set morrowReaderTornDown or trigger redundant renderReader(false)
+  fx.run(`
+    state.email = null;
+    state.thread = [];
+    const reader = $("reader");
+    reader.morrowReaderSignature = null;
+    reader.morrowReaderContentSignature = null;
+    reader.morrowReaderTornDown = false;
+    reader.removeAttribute("aria-busy");
+    reader.innerHTML = "";
+    globalThis.__emptyReturnRenderCount = 0;
+    const origRenderReader = renderReader;
+    renderReader = function (...args) {
+      globalThis.__emptyReturnRenderCount += 1;
+      return origRenderReader.apply(this, args);
+    };
+    showPrimary("calendar", "calendar-panel");
+    globalThis.__tornDownAfterEmptyLeave = Boolean(reader.morrowReaderTornDown);
+    showPrimary("mail", "shell");
+    renderReader = origRenderReader;
+  `);
+  assert.equal(fx.run("globalThis.__tornDownAfterEmptyLeave"), false, "empty-state leave must not set morrowReaderTornDown");
+  assert.equal(fx.run("globalThis.__emptyReturnRenderCount"), 0, "empty-state Mail return must not call renderReader(false)");
 });
