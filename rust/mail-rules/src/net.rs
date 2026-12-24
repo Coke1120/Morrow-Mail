@@ -39,33 +39,139 @@ fn shared_tls_config() -> Result<Arc<rustls::ClientConfig>, ApiError> {
         .map_err(|_| ApiError::new("provider", "TLS configuration failed."))
 }
 
-fn shared_tokio_runtime() -> Result<&'static tokio::runtime::Runtime, ApiError> {
-    static HTTP_RUNTIME: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
-    HTTP_RUNTIME
+fn shared_http_reactor() -> Result<&'static tokio::runtime::Handle, ApiError> {
+    static HTTP_REACTOR: OnceLock<Result<tokio::runtime::Handle, String>> = OnceLock::new();
+    HTTP_REACTOR
         .get_or_init(|| {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|e| e.to_string())
+            let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+            std::thread::Builder::new()
+                .name("morrow-rules-http-reactor".to_owned())
+                .spawn(move || {
+                    let rt = match tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    {
+                        Ok(rt) => rt,
+                        Err(e) => {
+                            let _ = ready_tx.send(Err(e.to_string()));
+                            return;
+                        }
+                    };
+                    let handle = rt.handle().clone();
+                    if ready_tx.send(Ok(handle)).is_err() {
+                        return;
+                    }
+                    rt.block_on(std::future::pending::<()>());
+                })
+                .map_err(|e| e.to_string())?;
+            ready_rx
+                .recv()
+                .map_err(|_| "HTTP reactor thread exited before ready.".to_owned())?
         })
         .as_ref()
         .map_err(|_| ApiError::new("provider", "Async runtime error."))
+}
+
+fn run_http_future<T, F>(fut: F) -> Result<T, ApiError>
+where
+    F: std::future::Future<Output = Result<T, ApiError>> + Send + 'static,
+    T: Send + 'static,
+{
+    let handle = shared_http_reactor()?;
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    handle.spawn(async move {
+        let out = fut.await;
+        let _ = tx.send(out);
+    });
+    rx.recv()
+        .map_err(|_| ApiError::new("provider", "Async runtime error.").retryable(true))?
 }
 
 async fn resolve_host_with_timeout(
     host: &str,
     port: u16,
     timeout: Duration,
-) -> Result<SocketAddr, ApiError> {
-    let mut addrs = tokio::time::timeout(timeout, tokio::net::lookup_host((host, port)))
-        .await
-        .map_err(|_| ApiError::new("provider", "Provider DNS lookup timed out.").retryable(true))?
-        .map_err(|_| {
-            ApiError::new("provider", "Could not resolve provider host.").retryable(true)
-        })?;
-    addrs
-        .next()
-        .ok_or_else(|| ApiError::new("provider", "Could not resolve provider host.").retryable(true))
+) -> Result<Vec<SocketAddr>, ApiError> {
+    let addrs: Vec<SocketAddr> =
+        tokio::time::timeout(timeout, tokio::net::lookup_host((host, port)))
+            .await
+            .map_err(|_| {
+                ApiError::new("provider", "Provider DNS lookup timed out.").retryable(true)
+            })?
+            .map_err(|_| {
+                ApiError::new("provider", "Could not resolve provider host.").retryable(true)
+            })?
+            .collect();
+    if addrs.is_empty() {
+        return Err(
+            ApiError::new("provider", "Could not resolve provider host.").retryable(true),
+        );
+    }
+    Ok(addrs)
+}
+
+async fn connect_any_with_timeout(
+    addrs: &[SocketAddr],
+    total_timeout: Duration,
+) -> Result<tokio::net::TcpStream, ApiError> {
+    let deadline = tokio::time::Instant::now() + total_timeout;
+    let mut saw_timeout = false;
+    for (idx, &addr) in addrs.iter().enumerate() {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            saw_timeout = true;
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        let remaining_addrs = (addrs.len() - idx) as u32;
+        let per_addr = remaining
+            .checked_div(remaining_addrs)
+            .unwrap_or(remaining)
+            .max(Duration::from_millis(1).min(remaining));
+        match tokio::time::timeout(per_addr, tokio::net::TcpStream::connect(addr)).await {
+            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Err(_)) => continue,
+            Err(_) => {
+                saw_timeout = true;
+                continue;
+            }
+        }
+    }
+    if saw_timeout {
+        Err(ApiError::new("provider", "Provider connection timed out.").retryable(true))
+    } else {
+        Err(ApiError::new("provider", "Could not connect to provider.").retryable(true))
+    }
+}
+
+fn validate_oauth_profile_dir(dir: &Path) -> Result<bool, ApiError> {
+    let dir_meta = match std::fs::symlink_metadata(dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(_) => {
+            return Err(ApiError::new(
+                "oauth_not_ready",
+                "Google Desktop OAuth configuration is unavailable.",
+            ))
+        }
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return Err(ApiError::new(
+            "oauth_not_ready",
+            "Google Desktop OAuth configuration directory is unsafe.",
+        ));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if (dir_meta.file_attributes() & 0x0400) != 0 {
+            return Err(ApiError::new(
+                "oauth_not_ready",
+                "Google Desktop OAuth configuration directory is unsafe.",
+            ));
+        }
+    }
+    Ok(true)
 }
 
 fn read_bounded_oauth_file(path: &Path) -> Result<String, ApiError> {
@@ -112,11 +218,16 @@ fn read_bounded_oauth_file(path: &Path) -> Result<String, ApiError> {
     {
         use std::os::unix::fs::OpenOptionsExt;
         #[cfg(target_os = "macos")]
-        opts.custom_flags(0x0100);
+        opts.custom_flags(0x0100 | 0x0004);
         #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
-        opts.custom_flags(0o400000);
+        opts.custom_flags(0o400000 | 0o4000);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        opts.custom_flags(0o100000);
+        opts.custom_flags(0o100000 | 0o4000);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(0x0020_0000);
     }
     let file = opts.open(path).map_err(|_| {
         ApiError::new(
@@ -141,6 +252,19 @@ fn read_bounded_oauth_file(path: &Path) -> Result<String, ApiError> {
     {
         use std::os::unix::fs::MetadataExt;
         if fmeta.nlink() != 1 || fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() {
+            return Err(ApiError::new(
+                "oauth_not_ready",
+                "Google Desktop OAuth configuration changed during open.",
+            ));
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if (fmeta.file_attributes() & 0x0400) != 0
+            || fmeta.creation_time() != lmeta.creation_time()
+            || fmeta.file_size() != lmeta.file_size()
+        {
             return Err(ApiError::new(
                 "oauth_not_ready",
                 "Google Desktop OAuth configuration changed during open.",
@@ -328,15 +452,19 @@ pub fn load_google_client(
     {
         json_str
     } else if let Some(dir) = profile_dir {
-        let imported = dir.join("google-oauth.json");
-        match std::fs::symlink_metadata(&imported) {
-            Ok(_) => read_bounded_oauth_file(&imported)?,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(_) => {
-                return Err(ApiError::new(
-                    "oauth_not_ready",
-                    "Google Desktop OAuth configuration is unavailable.",
-                ))
+        if !validate_oauth_profile_dir(dir)? {
+            String::new()
+        } else {
+            let imported = dir.join("google-oauth.json");
+            match std::fs::symlink_metadata(&imported) {
+                Ok(_) => read_bounded_oauth_file(&imported)?,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+                Err(_) => {
+                    return Err(ApiError::new(
+                        "oauth_not_ready",
+                        "Google Desktop OAuth configuration is unavailable.",
+                    ))
+                }
             }
         }
     } else {
@@ -645,6 +773,61 @@ fn build_http1_request(
     Ok(req)
 }
 
+fn parse_https_authority(host_port: &str) -> Result<(String, u16, String), ApiError> {
+    if host_port.is_empty() {
+        return Err(ApiError::new("invalid", "Invalid provider host."));
+    }
+    if let Some(after_open) = host_port.strip_prefix('[') {
+        let Some((ipv6_raw, suffix)) = after_open.split_once(']') else {
+            return Err(ApiError::new("invalid", "Invalid provider host."));
+        };
+        if ipv6_raw.contains('%') || ipv6_raw.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(ApiError::new("invalid", "Invalid provider host."));
+        }
+        let port = if suffix.is_empty() {
+            443u16
+        } else if let Some(port_str) = suffix.strip_prefix(':') {
+            port_str
+                .parse::<u16>()
+                .ok()
+                .filter(|&n| n != 0)
+                .ok_or_else(|| ApiError::new("invalid", "Invalid provider port."))?
+        } else {
+            return Err(ApiError::new("invalid", "Invalid provider host."));
+        };
+        let authority = format!("[{ipv6_raw}]");
+        let host_header = if port == 443 {
+            authority
+        } else {
+            format!("{authority}:{port}")
+        };
+        return Ok((ipv6_raw.to_owned(), port, host_header));
+    }
+    if host_port.contains('[') || host_port.contains(']') {
+        return Err(ApiError::new("invalid", "Invalid provider host."));
+    }
+    let (host, port) = match host_port.split_once(':') {
+        Some((h, p)) => {
+            if h.is_empty() {
+                return Err(ApiError::new("invalid", "Invalid provider host."));
+            }
+            let parsed = p
+                .parse::<u16>()
+                .ok()
+                .filter(|&n| n != 0)
+                .ok_or_else(|| ApiError::new("invalid", "Invalid provider port."))?;
+            (h, parsed)
+        }
+        None => (host_port, 443u16),
+    };
+    let host_header = if port == 443 {
+        host.to_owned()
+    } else {
+        format!("{host}:{port}")
+    };
+    Ok((host.to_owned(), port, host_header))
+}
+
 pub fn http_request(
     url: &str,
     method: &str,
@@ -699,31 +882,17 @@ pub fn http_request(
         .strip_prefix("https://")
         .ok_or_else(|| ApiError::new("invalid", "Provider URLs must use HTTPS."))?;
     let (host_port, raw_path) = rest.split_once('/').unwrap_or((rest, ""));
-    let (host, port) = match host_port.split_once(':') {
-        Some((h, p)) => {
-            let parsed = p
-                .parse::<u16>()
-                .ok()
-                .filter(|&n| n != 0)
-                .ok_or_else(|| ApiError::new("invalid", "Invalid provider port."))?;
-            (h, parsed)
-        }
-        None => (host_port, 443u16),
-    };
+    let (host, port, host_header) = parse_https_authority(host_port)?;
     let path = format!("/{raw_path}");
-    let req = build_http1_request(method, host, &path, headers, body, true)?;
+    let req = build_http1_request(method, &host_header, &path, headers, body, true)?;
 
     let tls_config = shared_tls_config()?;
-    let rt = shared_tokio_runtime()?;
-    rt.block_on(async {
+    run_http_future(async move {
         let connector = tokio_rustls::TlsConnector::from(tls_config);
-        let server_name = rustls::pki_types::ServerName::try_from(host.to_owned())
+        let server_name = rustls::pki_types::ServerName::try_from(host.clone())
             .map_err(|_| ApiError::new("invalid", "Invalid provider host."))?;
-        let addr = resolve_host_with_timeout(host, port, HTTP_TIMEOUT).await?;
-        let tcp = tokio::time::timeout(HTTP_TIMEOUT, tokio::net::TcpStream::connect(addr))
-            .await
-            .map_err(|_| ApiError::new("provider", "Provider connection timed out.").retryable(true))?
-            .map_err(|_| ApiError::new("provider", "Could not connect to provider.").retryable(true))?;
+        let addrs = resolve_host_with_timeout(&host, port, HTTP_TIMEOUT).await?;
+        let tcp = connect_any_with_timeout(&addrs, HTTP_TIMEOUT).await?;
         let mut tls = tokio::time::timeout(HTTP_TIMEOUT, connector.connect(server_name, tcp))
             .await
             .map_err(|_| ApiError::new("provider", "TLS handshake timed out.").retryable(true))?
@@ -740,7 +909,9 @@ pub fn http_request(
         })
         .await
         .map_err(|_| ApiError::new("provider", "Provider request timed out.").retryable(true))?
-        .map_err(|_| ApiError::new("provider", "Provider connection closed unexpectedly.").retryable(true))
+        .map_err(|_| {
+            ApiError::new("provider", "Provider connection closed unexpectedly.").retryable(true)
+        })
         .and_then(|raw| {
             if raw.len() > MAX_HTTP_RESPONSE_BYTES {
                 return Err(ApiError::new(
@@ -773,14 +944,62 @@ fn parse_http_bytes(raw: &[u8]) -> Result<ApiResponse, ApiError> {
             ApiError::new("provider", "Malformed HTTP status from provider.").retryable(true),
         );
     }
-    let is_chunked = head.lines().any(|l| {
-        let lower = l.to_ascii_lowercase();
-        lower.starts_with("transfer-encoding:") && lower.contains("chunked")
+    let is_chunked = head.lines().skip(1).any(|line| {
+        let Some((name, value)) = line.split_once(':') else {
+            return false;
+        };
+        name.trim().eq_ignore_ascii_case("transfer-encoding")
+            && value
+                .split(',')
+                .any(|token| token.trim().eq_ignore_ascii_case("chunked"))
     });
     let body_bytes = if is_chunked {
         decode_chunked_bytes(body_raw)?
     } else {
-        body_raw.to_vec()
+        let mut expected_len: Option<usize> = None;
+        for line in head.lines().skip(1) {
+            let Some((name, value)) = line.split_once(':') else {
+                continue;
+            };
+            if !name.trim().eq_ignore_ascii_case("content-length") {
+                continue;
+            }
+            for part in value.split(',') {
+                let trimmed = part.trim();
+                if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(ApiError::new(
+                        "provider",
+                        "Malformed HTTP Content-Length header from provider.",
+                    ));
+                }
+                let parsed = trimmed.parse::<usize>().map_err(|_| {
+                    ApiError::new(
+                        "provider",
+                        "Malformed HTTP Content-Length header from provider.",
+                    )
+                })?;
+                if let Some(prev) = expected_len {
+                    if prev != parsed {
+                        return Err(ApiError::new(
+                            "provider",
+                            "Conflicting HTTP Content-Length headers from provider.",
+                        ));
+                    }
+                } else {
+                    expected_len = Some(parsed);
+                }
+            }
+        }
+        if let Some(expected) = expected_len {
+            if body_raw.len() < expected {
+                return Err(
+                    ApiError::new("provider", "Truncated HTTP response body.").retryable(true),
+                );
+            }
+            body_raw[..expected].to_vec()
+        } else {
+            body_raw.to_vec()
+        }
     };
     let body = String::from_utf8_lossy(&body_bytes).into_owned();
     Ok(ApiResponse { status, body })
@@ -1568,23 +1787,147 @@ pub(crate) mod tests {
         let cfg2 = shared_tls_config().expect("tls config should be cached");
         assert!(Arc::ptr_eq(&cfg1, &cfg2));
 
-        let rt1 = shared_tokio_runtime().expect("tokio runtime should initialize");
-        let rt2 = shared_tokio_runtime().expect("tokio runtime should be cached");
-        assert!(std::ptr::eq(rt1, rt2));
+        let h1 = shared_http_reactor().expect("http reactor should initialize");
+        let h2 = shared_http_reactor().expect("http reactor should be cached");
+        assert!(std::ptr::eq(h1, h2));
 
-        let resolved = rt1
-            .block_on(resolve_host_with_timeout("127.0.0.1", 443, HTTP_TIMEOUT))
+        let resolved = run_http_future(resolve_host_with_timeout("127.0.0.1", 443, HTTP_TIMEOUT))
             .expect("numeric loopback host should resolve");
-        assert_eq!(resolved, SocketAddr::from((Ipv4Addr::LOCALHOST, 443)));
+        assert_eq!(resolved, vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 443))]);
 
-        let err = rt1
-            .block_on(resolve_host_with_timeout(
-                "nonexistent.invalid",
-                443,
-                Duration::from_nanos(1),
-            ))
-            .expect_err("zero/tiny timeout or invalid host must fail closed");
+        let err = run_http_future(resolve_host_with_timeout(
+            "nonexistent.invalid",
+            443,
+            Duration::from_nanos(1),
+        ))
+        .expect_err("zero/tiny timeout or invalid host must fail closed");
         assert_eq!(err.code, "provider");
         assert!(err.retryable);
+    }
+
+    #[test]
+    fn w18_repro_nested_tokio_content_length_ipv6_and_profile_dir_symlink() {
+        // 1. Nested Tokio runtime must not panic when calling https http_request or run_http_future.
+        let outer = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let nested_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            outer.block_on(async {
+                let addrs = run_http_future(resolve_host_with_timeout(
+                    "127.0.0.1",
+                    443,
+                    HTTP_TIMEOUT,
+                ))
+                .expect("run_http_future inside outer Tokio runtime must succeed");
+                assert_eq!(addrs, vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 443))]);
+                http_request("https://127.0.0.1:1/test", "GET", &[], None)
+            })
+        }));
+        assert!(
+            nested_res.is_ok(),
+            "http_request inside outer Tokio runtime must not panic"
+        );
+
+        // 2. Multi-IP failover: closed port first, live loopback listener second.
+        let closed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let closed_addr = closed.local_addr().unwrap();
+        drop(closed);
+        let live = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let live_addr = live.local_addr().unwrap();
+        let stream = run_http_future(async move {
+            connect_any_with_timeout(&[closed_addr, live_addr], Duration::from_secs(5)).await
+        })
+        .expect("connect_any_with_timeout must fail over to second reachable address");
+        assert_eq!(stream.peer_addr().unwrap(), live_addr);
+
+        // 3. Authority parsing: bracketed IPv6, zone ID rejection, and non-443 Host: host:port.
+        assert_eq!(
+            parse_https_authority("graph.microsoft.com").unwrap(),
+            (
+                "graph.microsoft.com".to_owned(),
+                443,
+                "graph.microsoft.com".to_owned()
+            )
+        );
+        assert_eq!(
+            parse_https_authority("example.test:8443").unwrap(),
+            (
+                "example.test".to_owned(),
+                8443,
+                "example.test:8443".to_owned()
+            )
+        );
+        assert_eq!(
+            parse_https_authority("[::1]").unwrap(),
+            ("::1".to_owned(), 443, "[::1]".to_owned())
+        );
+        assert_eq!(
+            parse_https_authority("[::1]:8443").unwrap(),
+            ("::1".to_owned(), 8443, "[::1]:8443".to_owned())
+        );
+        assert!(parse_https_authority("[fe80::1%eth0]:443").is_err());
+        assert!(parse_https_authority("[::1]:0").is_err());
+
+        let ipv6_err = http_request("https://[::1]:1/v1", "GET", &[], None).unwrap_err();
+        assert_ne!(
+            ipv6_err.message, "Invalid provider port.",
+            "bracketed IPv6 authority should parse cleanly"
+        );
+
+        // 4. Content-Length truncation, conflict, invalid value, exact slicing & TE token parsing.
+        let trunc = b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n{\"partial";
+        let err = parse_http_bytes(trunc).expect_err("truncated body must error");
+        assert_eq!(err.code, "provider");
+        assert_eq!(err.message, "Truncated HTTP response body.");
+        assert!(err.retryable);
+
+        let conflict =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 4\r\n\r\n{}";
+        let err_conflict = parse_http_bytes(conflict).expect_err("conflicting CL must error");
+        assert!(!err_conflict.retryable);
+
+        let invalid_cl = b"HTTP/1.1 200 OK\r\nContent-Length: nope\r\n\r\n{}";
+        assert!(!parse_http_bytes(invalid_cl).unwrap_err().retryable);
+
+        let exact_slice = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}TRAILING";
+        let sliced = parse_http_bytes(exact_slice).expect("matching duplicate CL should slice");
+        assert_eq!(sliced.body, "{}");
+
+        let not_chunked =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: notchunked\r\nContent-Length: 2\r\n\r\n{}";
+        let ok = parse_http_bytes(not_chunked).expect("notchunked should not invoke chunk decoder");
+        assert_eq!(ok.body, "{}");
+
+        let multi_te =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n";
+        let te_ok = parse_http_bytes(multi_te).expect("comma-separated chunked token must decode");
+        assert_eq!(te_ok.body, "{}");
+
+        // 5. Symlinked profile_dir must be rejected by load_google_client.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let base = std::env::temp_dir().join(format!("morrow-w18-prof-{nanos}"));
+            let real_dir = base.join("real");
+            let link_dir = base.join("link");
+            std::fs::create_dir_all(&real_dir).unwrap();
+            std::fs::write(
+                real_dir.join("google-oauth.json"),
+                br#"{"installed":{"client_id":"a.apps.googleusercontent.com","client_secret":"s"}}"#,
+            )
+            .unwrap();
+            symlink(&real_dir, &link_dir).unwrap();
+            assert!(
+                load_google_client(Some(&link_dir)).is_err(),
+                "symlinked profile_dir must be rejected"
+            );
+            let _ = std::fs::remove_dir_all(&base);
+        }
     }
 }
