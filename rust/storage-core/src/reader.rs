@@ -66,6 +66,9 @@ struct CheckedOutReader<'a> {
 
 impl Drop for CheckedOutReader<'_> {
     fn drop(&mut self) {
+        // Deregister the cancel callback BEFORE returning the connection to the pool
+        // so a concurrent cancel of the old token cannot interrupt the next borrower.
+        let _ = self._cancel_guard.take();
         let conn = self.conn.take();
         self.pool.checkin(self.lane, conn, self.interrupt_id);
     }
@@ -170,6 +173,25 @@ impl ReadPool {
 
         let interrupt_id = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.shutting_down {
+                drop(state);
+                drop(cancel_guard);
+                drop(conn);
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                match lane {
+                    ReadLane::Fast => {
+                        guard.fast_in_use = false;
+                    }
+                    ReadLane::Pooled => {
+                        guard.pooled_in_use = guard.pooled_in_use.saturating_sub(1);
+                    }
+                }
+                self.cv.notify_all();
+                return Err(StorageError::new(
+                    "mail_closed",
+                    "Storage engine is shutting down.",
+                ));
+            }
             let id = state.next_interrupt_id;
             state.next_interrupt_id = state.next_interrupt_id.wrapping_add(1).max(1);
             state.active_interrupts.push((id, interrupt));
@@ -207,7 +229,23 @@ impl ReadPool {
                 }
                 drop(state);
                 match self.open_readonly_conn(self.fast_cache_kib) {
-                    Ok(conn) => return Ok(conn),
+                    Ok(conn) => {
+                        let shutting_down = {
+                            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.shutting_down
+                        };
+                        if shutting_down {
+                            drop(conn);
+                            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.fast_in_use = false;
+                            self.cv.notify_all();
+                            return Err(StorageError::new(
+                                "mail_closed",
+                                "Storage engine is shutting down.",
+                            ));
+                        }
+                        return Ok(conn);
+                    }
                     Err(err) => {
                         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
                         guard.fast_in_use = false;
@@ -256,7 +294,23 @@ impl ReadPool {
                 state.pooled_in_use += 1;
                 drop(state);
                 match self.open_readonly_conn(self.pooled_cache_kib) {
-                    Ok(conn) => return Ok(conn),
+                    Ok(conn) => {
+                        let shutting_down = {
+                            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.shutting_down
+                        };
+                        if shutting_down {
+                            drop(conn);
+                            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.pooled_in_use = guard.pooled_in_use.saturating_sub(1);
+                            self.cv.notify_all();
+                            return Err(StorageError::new(
+                                "mail_closed",
+                                "Storage engine is shutting down.",
+                            ));
+                        }
+                        return Ok(conn);
+                    }
                     Err(err) => {
                         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
                         guard.pooled_in_use = guard.pooled_in_use.saturating_sub(1);
@@ -275,8 +329,7 @@ impl ReadPool {
     }
 
     fn checkin(&self, lane: ReadLane, conn: Option<Connection>, interrupt_id: u64) {
-        let mut drop_conn = None;
-        {
+        let shutting_down_drop = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(pos) = state
                 .active_interrupts
@@ -285,30 +338,45 @@ impl ReadPool {
             {
                 state.active_interrupts.swap_remove(pos);
             }
+            if state.shutting_down {
+                Some(conn)
+            } else {
+                match lane {
+                    ReadLane::Fast => {
+                        state.fast_in_use = false;
+                        state.fast_conn = conn;
+                    }
+                    ReadLane::Pooled => {
+                        state.pooled_in_use = state.pooled_in_use.saturating_sub(1);
+                        if let Some(c) = conn {
+                            state.pooled_idle.push_back(IdleConn {
+                                conn: c,
+                                last_used: Instant::now(),
+                            });
+                        }
+                    }
+                }
+                self.cv.notify_all();
+                None
+            }
+        };
+
+        if let Some(conn_to_drop) = shutting_down_drop {
+            // Drop the RO SQLite handle outside the mutex BEFORE decrementing
+            // in-use counters and waking close_all(), preventing races with
+            // settle_wal_to_delete().
+            drop(conn_to_drop);
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             match lane {
                 ReadLane::Fast => {
                     state.fast_in_use = false;
-                    if state.shutting_down {
-                        drop_conn = conn;
-                    } else {
-                        state.fast_conn = conn;
-                    }
                 }
                 ReadLane::Pooled => {
                     state.pooled_in_use = state.pooled_in_use.saturating_sub(1);
-                    if state.shutting_down {
-                        drop_conn = conn;
-                    } else if let Some(c) = conn {
-                        state.pooled_idle.push_back(IdleConn {
-                            conn: c,
-                            last_used: Instant::now(),
-                        });
-                    }
                 }
             }
             self.cv.notify_all();
         }
-        drop(drop_conn);
     }
 
     fn drain_expired_locked(state: &mut ReadPoolState, ttl: Duration) -> Vec<Connection> {

@@ -1,8 +1,8 @@
-use std::fs::{self, File};
+use std::fs;
 use std::io::Read;
 use std::path::Path;
 
-use morrow_fs_guard::is_unc_or_network_path;
+use morrow_fs_guard::{is_unc_or_network_path, open_regular_file_nofollow};
 use morrow_fs_guard::sqlite::SqliteSidecarMode;
 use rusqlite::Connection;
 
@@ -166,7 +166,7 @@ pub fn estimate_wal_frames(db_path: &Path, page_size: u64) -> u64 {
 
 /// Reads SQLite header format version bytes `[18, 19]` (`[1, 1]` = DELETE, `[2, 2]` = WAL).
 pub fn read_sqlite_header_versions(db_path: &Path) -> Result<[u8; 2], StorageError> {
-    let mut file = File::open(db_path)
+    let (mut file, _) = open_regular_file_nofollow(db_path)
         .map_err(|e| StorageError::new("mail_db", format!("Failed to read SQLite header: {e}")))?;
     let mut header = [0u8; 20];
     file.read_exact(&mut header)

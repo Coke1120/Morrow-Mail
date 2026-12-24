@@ -802,4 +802,99 @@ mod tests {
         assert!(!dir.path().join("mail.sqlite-wal").exists());
         assert!(!dir.path().join("mail.sqlite-shm").exists());
     }
+
+    #[test]
+    fn checked_out_reader_deregisters_cancel_guard_before_checkin() {
+        let dir = TestDir::new("cancel-guard-drop-order");
+        let engine = MailDbEngine::open(MailDbConfig::new(dir.path(), "mail.sqlite")).unwrap();
+        engine
+            .write_raw(WritePriority::Foreground, |conn| {
+                conn.execute_batch("CREATE TABLE t(id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1);")?;
+                Ok(())
+            })
+            .unwrap();
+
+        let old_cancel = CancelToken::new_root();
+        let v1: i64 = engine
+            .read(ReadLane::Fast, Some(&old_cancel), |conn| {
+                Ok(conn.query_row("SELECT id FROM t", [], |r| r.get(0))?)
+            })
+            .unwrap();
+        assert_eq!(v1, 1);
+
+        // Borrow the exact same Fast connection again, then fire the old token while
+        // the new read is active. Because CheckedOutReader drops its CancelCallbackGuard
+        // before checkin(), cancelling old_cancel must NOT interrupt the new borrower.
+        let v2: i64 = engine
+            .read(ReadLane::Fast, None, |conn| {
+                old_cancel.cancel();
+                Ok(conn.query_row("SELECT id FROM t", [], |r| r.get(0))?)
+            })
+            .unwrap();
+        assert_eq!(v2, 1);
+
+        let report = engine.shutdown().unwrap();
+        assert!(report.settled_to_delete);
+    }
+
+    #[test]
+    fn shutdown_waits_for_reader_handle_drop_before_settling_wal() {
+        let dir = TestDir::new("shutdown-reader-drop-order");
+        let engine = Arc::new(MailDbEngine::open(MailDbConfig::new(dir.path(), "mail.sqlite")).unwrap());
+        engine
+            .write_raw(WritePriority::Foreground, |conn| {
+                conn.execute_batch("CREATE TABLE t(id INTEGER PRIMARY KEY); INSERT INTO t VALUES (42);")?;
+                Ok(())
+            })
+            .unwrap();
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+        let reader_engine = Arc::clone(&engine);
+        let reader_handle = std::thread::spawn(move || {
+            reader_engine.read(ReadLane::Pooled, None, |conn| {
+                let val: i64 = conn.query_row("SELECT id FROM t", [], |r| r.get(0))?;
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                Ok(val)
+            })
+        });
+
+        entered_rx.recv().unwrap();
+
+        let shutdown_engine = Arc::clone(&engine);
+        let shutdown_handle = std::thread::spawn(move || shutdown_engine.shutdown());
+
+        // Give shutdown time to mark shutting_down = true and enter close_all() wait.
+        std::thread::sleep(Duration::from_millis(40));
+        release_tx.send(()).unwrap();
+
+        assert_eq!(reader_handle.join().unwrap().unwrap(), 42);
+        let report = shutdown_handle.join().unwrap().unwrap();
+        assert!(
+            report.settled_to_delete,
+            "shutdown must settle WAL to DELETE after reader handle is dropped"
+        );
+        assert_eq!(read_sqlite_header_versions(&dir.path().join("mail.sqlite")).unwrap(), [1, 1]);
+        assert!(!dir.path().join("mail.sqlite-wal").exists());
+        assert!(!dir.path().join("mail.sqlite-shm").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_sqlite_header_versions_rejects_symlink() {
+        let dir = TestDir::new("header-symlink-reject");
+        let engine = MailDbEngine::open(MailDbConfig::new(dir.path(), "mail.sqlite")).unwrap();
+        let _ = engine.shutdown().unwrap();
+
+        let real_db = dir.path().join("mail.sqlite");
+        assert_eq!(read_sqlite_header_versions(&real_db).unwrap(), [1, 1]);
+
+        let link_path = dir.path().join("mail-link.sqlite");
+        std::os::unix::fs::symlink(&real_db, &link_path).unwrap();
+        let err = read_sqlite_header_versions(&link_path)
+            .expect_err("read_sqlite_header_versions must reject symlink targets via O_NOFOLLOW");
+        assert_eq!(err.code, "mail_db");
+    }
 }
