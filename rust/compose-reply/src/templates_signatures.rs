@@ -2,10 +2,11 @@
 
 use crate::identity;
 use crate::storage::{
-    fail, new_uuid, now_ms, ok, open_mail_ro_if_present, open_mail_rw,
-    open_templates_rw_if_present, profile_dir, random_hex, table_exists,
+    fail, new_uuid, now_ms, ok, open_templates_rw_if_present, profile_dir, random_hex,
+    table_exists, with_mail_read_if_present, with_mail_write,
 };
 use morrow_ipc_dispatcher::spoke::SpokeHost;
+use morrow_storage_core::WritePriority;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::borrow::Cow;
@@ -529,72 +530,77 @@ fn account_exists(conn: &Connection, account_id: &str) -> bool {
 }
 
 pub fn handle_list_templates(host: &mut dyn SpokeHost, payload: &Value) -> Value {
-    let profile = match profile_dir(host) {
-        Ok(p) => p,
-        Err(err) => return err,
-    };
-    let Some(conn) = (match open_mail_ro_if_present(profile) {
-        Ok(c) => c,
-        Err(err) => return err,
-    }) else {
-        return fail(
+    match with_mail_read_if_present(host, |conn| {
+        let Some(account_id) = payload.get("accountId").and_then(Value::as_str) else {
+            return Ok(fail(
+                "template_mailbox",
+                "Choose a connected mailbox for templates.",
+            ));
+        };
+        if !account_exists(conn, account_id) {
+            return Ok(fail(
+                "template_mailbox",
+                "Choose a connected mailbox for templates.",
+            ));
+        }
+        if !table_exists(conn, "mail_templates") {
+            return Ok(ok(json!([])));
+        }
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT id, name, subject, html_body FROM mail_templates
+             WHERE account_id COLLATE BINARY = ?1 ORDER BY name COLLATE NOCASE, id",
+        ) else {
+            return Ok(fail("mail_db", "Templates query failed."));
+        };
+        let rows = stmt
+            .query_map([account_id], |row| {
+                Ok(json!({
+                    "id": row.get::<_, String>(0)?,
+                    "name": row.get::<_, String>(1)?,
+                    "subject": row.get::<_, String>(2)?,
+                    "htmlBody": row.get::<_, String>(3)?,
+                }))
+            })
+            .and_then(|mapped| mapped.collect::<rusqlite::Result<Vec<_>>>());
+        Ok(match rows {
+            Ok(items) => ok(json!(items)),
+            Err(_) => fail("mail_db", "Templates query failed."),
+        })
+    }) {
+        Ok(Some(v)) => v,
+        Ok(None) => fail(
             "mail_not_ready",
             "Local mail is still opening. Try again when the mailbox is ready.",
-        );
-    };
-    let Some(account_id) = payload.get("accountId").and_then(Value::as_str) else {
-        return fail(
-            "template_mailbox",
-            "Choose a connected mailbox for templates.",
-        );
-    };
-    if !account_exists(&conn, account_id) {
-        return fail(
-            "template_mailbox",
-            "Choose a connected mailbox for templates.",
-        );
-    }
-    if !table_exists(&conn, "mail_templates") {
-        return ok(json!([]));
-    }
-    let Ok(mut stmt) = conn.prepare(
-        "SELECT id, name, subject, html_body FROM mail_templates
-         WHERE account_id COLLATE BINARY = ?1 ORDER BY name COLLATE NOCASE, id",
-    ) else {
-        return fail("mail_db", "Templates query failed.");
-    };
-    let rows = stmt
-        .query_map([account_id], |row| {
-            Ok(json!({
-                "id": row.get::<_, String>(0)?,
-                "name": row.get::<_, String>(1)?,
-                "subject": row.get::<_, String>(2)?,
-                "htmlBody": row.get::<_, String>(3)?,
-            }))
-        })
-        .and_then(|mapped| mapped.collect::<rusqlite::Result<Vec<_>>>());
-    match rows {
-        Ok(items) => ok(json!(items)),
-        Err(_) => fail("mail_db", "Templates query failed."),
+        ),
+        Err(err) => err,
     }
 }
 
 pub fn handle_save_template(host: &mut dyn SpokeHost, payload: &Value) -> Value {
     let profile = match profile_dir(host) {
-        Ok(p) => p,
+        Ok(p) => p.to_path_buf(),
         Err(err) => return err,
     };
-    let mut conn = match open_mail_rw(profile) {
-        Ok(c) => c,
-        Err(err) => return err,
-    };
+    let payload_owned = payload.clone();
+    match with_mail_write(host, WritePriority::Foreground, move |conn| {
+        Ok(handle_save_template_inner(&profile, conn, &payload_owned))
+    }) {
+        Ok(v) | Err(v) => v,
+    }
+}
+
+fn handle_save_template_inner(
+    profile: &Path,
+    conn: &mut Connection,
+    payload: &Value,
+) -> Value {
     let Some(account_id) = payload.get("accountId").and_then(Value::as_str) else {
         return fail(
             "template_mailbox",
             "Choose a connected mailbox for templates.",
         );
     };
-    if !account_exists(&conn, account_id) {
+    if !account_exists(conn, account_id) {
         return fail(
             "template_mailbox",
             "Choose a connected mailbox for templates.",
@@ -637,8 +643,7 @@ pub fn handle_save_template(host: &mut dyn SpokeHost, payload: &Value) -> Value 
             "Remove unsupported formatting and try saving again.",
         );
     }
-    let saved = match save_template_tx(&mut conn, account_id, id, trimmed_name, subject, html_body)
-    {
+    let saved = match save_template_tx(conn, account_id, id, trimmed_name, subject, html_body) {
         Ok(v) => v,
         Err(err) => return err,
     };
@@ -715,20 +720,29 @@ fn save_template_tx(
 
 pub fn handle_delete_template(host: &mut dyn SpokeHost, payload: &Value) -> Value {
     let profile = match profile_dir(host) {
-        Ok(p) => p,
+        Ok(p) => p.to_path_buf(),
         Err(err) => return err,
     };
-    let mut conn = match open_mail_rw(profile) {
-        Ok(c) => c,
-        Err(err) => return err,
-    };
+    let payload_owned = payload.clone();
+    match with_mail_write(host, WritePriority::Foreground, move |conn| {
+        Ok(handle_delete_template_inner(&profile, conn, &payload_owned))
+    }) {
+        Ok(v) | Err(v) => v,
+    }
+}
+
+fn handle_delete_template_inner(
+    profile: &Path,
+    conn: &mut Connection,
+    payload: &Value,
+) -> Value {
     let Some(account_id) = payload.get("accountId").and_then(Value::as_str) else {
         return fail(
             "template_mailbox",
             "Choose a connected mailbox for templates.",
         );
     };
-    if !account_exists(&conn, account_id) {
+    if !account_exists(conn, account_id) {
         return fail(
             "template_mailbox",
             "Choose a connected mailbox for templates.",
@@ -856,10 +870,9 @@ fn optional_str_field<'a>(payload: &'a Value, key: &str) -> Result<&'a str, ()> 
 }
 
 pub fn handle_list_signatures(host: &mut dyn SpokeHost, payload: &Value) -> Value {
-    let profile = match profile_dir(host) {
-        Ok(p) => p,
-        Err(err) => return err,
-    };
+    if let Err(err) = profile_dir(host) {
+        return err;
+    }
     let Ok(account_id) = optional_str_field(payload, "accountId") else {
         return fail("invalid", "Invalid account ID.");
     };
@@ -867,96 +880,96 @@ pub fn handle_list_signatures(host: &mut dyn SpokeHost, payload: &Value) -> Valu
         return fail("invalid", "Invalid account ID.");
     }
     let account_id = account_id.to_owned();
-    let Some(conn) = (match open_mail_ro_if_present(profile) {
-        Ok(c) => c,
-        Err(err) => return err,
-    }) else {
-        return empty_signatures_pack();
-    };
-    let has_signatures = table_exists(&conn, "signatures");
-    let rows: Vec<SignatureRow> = if !has_signatures {
-        Vec::new()
-    } else if account_id.is_empty() {
-        conn.prepare(
-            "SELECT id, account_id, name, body_text, body_html FROM signatures ORDER BY created_at ASC, id ASC",
-        )
-        .and_then(|mut st| {
-            st.query_map([], |row| {
-                Ok(SignatureRow {
-                    id: row.get(0)?,
-                    account_id: row.get(1)?,
-                    name: row.get(2)?,
-                    body_text: row.get(3)?,
-                    body_html: row.get(4)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()
-        })
-        .unwrap_or_default()
-    } else {
-        conn.prepare(
-            "SELECT id, account_id, name, body_text, body_html FROM signatures WHERE account_id = ?1 ORDER BY created_at ASC, id ASC",
-        )
-        .and_then(|mut st| {
-            st.query_map([&account_id], |row| {
-                Ok(SignatureRow {
-                    id: row.get(0)?,
-                    account_id: row.get(1)?,
-                    name: row.get(2)?,
-                    body_text: row.get(3)?,
-                    body_html: row.get(4)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()
-        })
-        .unwrap_or_default()
-    };
+    match with_mail_read_if_present(host, |conn| {
+        let has_signatures = table_exists(conn, "signatures");
+        let rows: Vec<SignatureRow> = if !has_signatures {
+            Vec::new()
+        } else if account_id.is_empty() {
+            conn.prepare(
+                "SELECT id, account_id, name, body_text, body_html FROM signatures ORDER BY created_at ASC, id ASC",
+            )
+            .and_then(|mut st| {
+                st.query_map([], |row| {
+                    Ok(SignatureRow {
+                        id: row.get(0)?,
+                        account_id: row.get(1)?,
+                        name: row.get(2)?,
+                        body_text: row.get(3)?,
+                        body_html: row.get(4)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .unwrap_or_default()
+        } else {
+            conn.prepare(
+                "SELECT id, account_id, name, body_text, body_html FROM signatures WHERE account_id = ?1 ORDER BY created_at ASC, id ASC",
+            )
+            .and_then(|mut st| {
+                st.query_map([&account_id], |row| {
+                    Ok(SignatureRow {
+                        id: row.get(0)?,
+                        account_id: row.get(1)?,
+                        name: row.get(2)?,
+                        body_text: row.get(3)?,
+                        body_html: row.get(4)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .unwrap_or_default()
+        };
 
-    let mut per = BTreeMap::<String, String>::new();
-    if has_signatures {
-        if let Ok(mut st) = conn.prepare(
-            "SELECT id, account_id FROM signatures WHERE is_default = 1 ORDER BY account_id ASC",
-        ) {
-            if let Ok(mapped) = st.query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            }) {
-                for (sig_id, acct) in mapped.flatten() {
-                    per.insert(acct, sig_id);
+        let mut per = BTreeMap::<String, String>::new();
+        if has_signatures {
+            if let Ok(mut st) = conn.prepare(
+                "SELECT id, account_id FROM signatures WHERE is_default = 1 ORDER BY account_id ASC",
+            ) {
+                if let Ok(mapped) = st.query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                }) {
+                    for (sig_id, acct) in mapped.flatten() {
+                        per.insert(acct, sig_id);
+                    }
                 }
             }
         }
-    }
 
-    let mut by_domain = BTreeMap::<String, BTreeMap<String, String>>::new();
-    if table_exists(&conn, "signature_domains") {
-        if let Ok(mut st) = conn.prepare(
-            "SELECT account_id, domain, signature_id FROM signature_domains ORDER BY account_id ASC, domain ASC",
-        ) {
-            if let Ok(mapped) = st.query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            }) {
-                for (acct, domain, sig_id) in mapped.flatten() {
-                    by_domain.entry(acct).or_default().insert(domain, sig_id);
+        let mut by_domain = BTreeMap::<String, BTreeMap<String, String>>::new();
+        if table_exists(conn, "signature_domains") {
+            if let Ok(mut st) = conn.prepare(
+                "SELECT account_id, domain, signature_id FROM signature_domains ORDER BY account_id ASC, domain ASC",
+            ) {
+                if let Ok(mapped) = st.query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                }) {
+                    for (acct, domain, sig_id) in mapped.flatten() {
+                        by_domain.entry(acct).or_default().insert(domain, sig_id);
+                    }
                 }
             }
         }
-    }
 
-    let default_id = if account_id.is_empty() {
-        Value::Null
-    } else {
-        per.get(&account_id).map_or(Value::Null, |id| json!(id))
-    };
-    ok(json!({
-        "signatures": rows.iter().map(public_signature).collect::<Vec<_>>(),
-        "defaultSignatureId": default_id,
-        "defaultSignaturePerAccount": per,
-        "signatureByDomainPerAccount": by_domain,
-    }))
+        let default_id = if account_id.is_empty() {
+            Value::Null
+        } else {
+            per.get(&account_id).map_or(Value::Null, |id| json!(id))
+        };
+        Ok(ok(json!({
+            "signatures": rows.iter().map(public_signature).collect::<Vec<_>>(),
+            "defaultSignatureId": default_id,
+            "defaultSignaturePerAccount": per,
+            "signatureByDomainPerAccount": by_domain,
+        })))
+    }) {
+        Ok(Some(v)) => v,
+        Ok(None) => empty_signatures_pack(),
+        Err(err) => err,
+    }
 }
 
 fn normalize_domain_keys(value: &Value) -> Result<Vec<String>, &'static str> {
@@ -982,14 +995,15 @@ fn normalize_domain_keys(value: &Value) -> Result<Vec<String>, &'static str> {
 }
 
 pub fn handle_upsert_signature(host: &mut dyn SpokeHost, payload: &Value) -> Value {
-    let profile = match profile_dir(host) {
-        Ok(p) => p,
-        Err(err) => return err,
-    };
-    let mut conn = match open_mail_rw(profile) {
-        Ok(c) => c,
-        Err(err) => return err,
-    };
+    let payload_owned = payload.clone();
+    match with_mail_write(host, WritePriority::Foreground, move |conn| {
+        Ok(handle_upsert_signature_inner(conn, &payload_owned))
+    }) {
+        Ok(v) | Err(v) => v,
+    }
+}
+
+fn handle_upsert_signature_inner(conn: &mut Connection, payload: &Value) -> Value {
     let Ok(requested_acct) = optional_str_field(payload, "accountId") else {
         return fail("invalid", "Invalid account ID.");
     };
@@ -1210,14 +1224,15 @@ pub fn handle_upsert_signature(host: &mut dyn SpokeHost, payload: &Value) -> Val
 }
 
 pub fn handle_delete_signature(host: &mut dyn SpokeHost, payload: &Value) -> Value {
-    let profile = match profile_dir(host) {
-        Ok(p) => p,
-        Err(err) => return err,
-    };
-    let mut conn = match open_mail_rw(profile) {
-        Ok(c) => c,
-        Err(err) => return err,
-    };
+    let payload_owned = payload.clone();
+    match with_mail_write(host, WritePriority::Foreground, move |conn| {
+        Ok(handle_delete_signature_inner(conn, &payload_owned))
+    }) {
+        Ok(v) | Err(v) => v,
+    }
+}
+
+fn handle_delete_signature_inner(conn: &mut Connection, payload: &Value) -> Value {
     let Ok(id) = optional_str_field(payload, "id") else {
         return fail("invalid", "Invalid signature ID.");
     };

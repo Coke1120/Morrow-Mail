@@ -12,12 +12,14 @@ use crate::{
         ImportFileRecord, ImportJobRecord, ImportSnapshot, LocalStore, StoreError, ACCOUNT_ID,
     },
 };
+use morrow_fs_guard::sqlite::{open_sqlite_guarded, SqliteOpenOptions, SqliteSidecarMode};
 use morrow_ipc_dispatcher::{
     domain::{error_envelope, wrap_live_result},
     event_bus::DocumentId,
     spoke::SpokeHost,
     Window,
 };
+use morrow_storage_core::{MailDbEngine, ReadLane};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransferFetchRequest {
@@ -96,7 +98,7 @@ impl TransferTransport for OfflineTransferTransport {
         }
     }
 }
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -1108,28 +1110,30 @@ fn handle_transfer_to_local(
         })?;
 
     let profile_dir = require_profile_dir(host)?;
-    let (source, source_key, resolved_gmail_id) = {
-        let Some(mail_db) = open_readonly_mail_db(&profile_dir).map_err(|err| {
-            if err.code == "local_archive" {
-                err
-            } else {
-                HandlerError::new(
-                    "email-gone",
-                    "That server message is no longer in this mailbox.",
-                )
-            }
-        })?
-        else {
-            return Err(HandlerError::new(
+    let (source, source_key, resolved_gmail_id) = with_mail_read_if_present(host, |mail_db| {
+        Ok((|| -> Result<_, HandlerError> {
+            let source = lookup_transfer_source(mail_db, account_id, email_id)?;
+            let source_key = compute_transfer_source_key(mail_db, &source)?;
+            let resolved_gmail_id = resolve_transfer_gmail_id(mail_db, &source)?;
+            Ok((source, source_key, resolved_gmail_id))
+        })())
+    })
+    .map_err(|err| {
+        if err.code == "local_archive" {
+            err
+        } else {
+            HandlerError::new(
                 "email-gone",
                 "That server message is no longer in this mailbox.",
-            ));
-        };
-        let source = lookup_transfer_source(&mail_db, account_id, email_id)?;
-        let source_key = compute_transfer_source_key(&mail_db, &source)?;
-        let resolved_gmail_id = resolve_transfer_gmail_id(&mail_db, &source)?;
-        (source, source_key, resolved_gmail_id)
-    };
+            )
+        }
+    })?
+    .ok_or_else(|| {
+        HandlerError::new(
+            "email-gone",
+            "That server message is no longer in this mailbox.",
+        )
+    })??;
     let move_mode = mode == "move";
 
     let (prior_source, mut receipt, mut mutated) = {
@@ -1446,9 +1450,10 @@ pub fn dispatch_export_eml_with_transport(
                 document: transport.export_document(),
             };
             match action {
-                Some("saveSingle") => handle_save_eml(&scope, payload, transport),
-                Some("reviewBatch") => handle_review_eml_batch(&scope, payload, transport),
+                Some("saveSingle") => handle_save_eml(host, &scope, payload, transport),
+                Some("reviewBatch") => handle_review_eml_batch(host, &scope, payload, transport),
                 Some("chooseBatchFolder" | "exportBatchItem") => handle_eml_batch(
+                    host,
                     &scope,
                     payload,
                     action == Some("chooseBatchFolder"),
@@ -1462,6 +1467,7 @@ pub fn dispatch_export_eml_with_transport(
 }
 
 fn load_eml_item(
+    host: &dyn SpokeHost,
     profile: &Path,
     account: &str,
     email: &str,
@@ -1482,17 +1488,18 @@ fn load_eml_item(
             RAW_LIMIT,
         )
     } else {
-        let db = open_eml_mail_db(profile, transport)?;
-        let source = lookup_transfer_source(&db, account, email)?;
-        let (label, subject, from): (String, String, String) = db.query_row(
-            "SELECT COALESCE(NULLIF(a.label, ''), a.email), m.subject, m.from_addr
-             FROM messages m JOIN accounts a ON a.id = m.account_id
-             WHERE m.id = ?1 AND a.id = ?2",
-            params![email, account],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )?;
-        let max_bytes = transfer_eml_limit(&source);
-        (label, subject, from, source.date_iso, None, max_bytes)
+        with_eml_mail_read(host, profile, transport, |db| {
+            let source = lookup_transfer_source(db, account, email)?;
+            let (label, subject, from): (String, String, String) = db.query_row(
+                "SELECT COALESCE(NULLIF(a.label, ''), a.email), m.subject, m.from_addr
+                 FROM messages m JOIN accounts a ON a.id = m.account_id
+                 WHERE m.id = ?1 AND a.id = ?2",
+                params![email, account],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            let max_bytes = transfer_eml_limit(&source);
+            Ok((label, subject, from, source.date_iso, None, max_bytes))
+        })?
     };
     Ok(EmlItem {
         account_id: account.to_owned(),
@@ -1506,10 +1513,15 @@ fn load_eml_item(
     })
 }
 
-fn open_eml_mail_db(
+fn with_eml_mail_read<T, F>(
+    host: &dyn SpokeHost,
     profile: &Path,
     transport: &dyn TransferTransport,
-) -> Result<Connection, HandlerError> {
+    f: F,
+) -> Result<T, HandlerError>
+where
+    F: FnOnce(&Connection) -> Result<T, HandlerError>,
+{
     check_dir_no_symlink(profile)?;
     transport.verify_regular_dir(profile).map_err(eml_error)?;
     for name in ["mail.sqlite-wal", "mail.sqlite-shm", "mail.sqlite-journal"] {
@@ -1529,7 +1541,7 @@ fn open_eml_mail_db(
     if path.exists() {
         check_eml_path(&path, None, transport)?;
     }
-    open_readonly_mail_db(profile)?
+    with_mail_read_if_present(host, f)?
         .ok_or_else(|| eml_error("That server message is no longer available."))
 }
 
@@ -1542,6 +1554,7 @@ fn transfer_eml_limit(source: &TransferSourceRow) -> usize {
 }
 
 fn fetch_eml(
+    host: &dyn SpokeHost,
     profile: &Path,
     account: &str,
     email: &str,
@@ -1563,12 +1576,11 @@ fn fetch_eml(
         }
         (store.raw(email)?, RAW_LIMIT, SourceHint::default())
     } else {
-        let (source, gmail_id) = {
-            let db = open_eml_mail_db(profile, transport)?;
-            let source = lookup_transfer_source(&db, account, email)?;
-            let gmail_id = resolve_transfer_gmail_id(&db, &source)?;
-            (source, gmail_id)
-        };
+        let (source, gmail_id) = with_eml_mail_read(host, profile, transport, |db| {
+            let source = lookup_transfer_source(db, account, email)?;
+            let gmail_id = resolve_transfer_gmail_id(db, &source)?;
+            Ok((source, gmail_id))
+        })?;
         let max_bytes = transfer_eml_limit(&source);
         let raw = transport
             .fetch_raw(&TransferFetchRequest {
@@ -1613,6 +1625,7 @@ fn fetch_eml(
 }
 
 fn handle_review_eml_batch(
+    host: &dyn SpokeHost,
     scope: &EmlScope,
     payload: &Value,
     transport: &dyn TransferTransport,
@@ -1629,7 +1642,7 @@ fn handle_review_eml_batch(
             if !seen.insert((account, email)) {
                 return Err(eml_error("The selected messages must be unique."));
             }
-            load_eml_item(&scope.profile, account, email, transport)
+            load_eml_item(host, &scope.profile, account, email, transport)
         })
         .collect::<Result<Vec<_>, _>>()?;
     let total: usize = items.iter().filter_map(|item| item.cached_size).sum();
@@ -1652,6 +1665,7 @@ fn handle_review_eml_batch(
 }
 
 fn handle_eml_batch(
+    host: &dyn SpokeHost,
     scope: &EmlScope,
     payload: &Value,
     choose_folder: bool,
@@ -1688,7 +1702,7 @@ fn handle_eml_batch(
             .ok_or_else(|| eml_error("Unknown export item."))?;
         (directory, index, session.items[index].clone())
     };
-    let raw = fetch_eml(&scope.profile, &item.account_id, &item.email_id, transport)?;
+    let raw = fetch_eml(host, &scope.profile, &item.account_id, &item.email_id, transport)?;
     let path = write_eml_batch_item(
         &directory,
         &export::sanitize_eml_stem(&item.subject),
@@ -1888,6 +1902,7 @@ fn create_private_staged_dir(path: &Path) -> std::io::Result<()> {
 }
 
 fn handle_save_eml(
+    host: &dyn SpokeHost,
     scope: &EmlScope,
     payload: &Value,
     transport: &mut dyn TransferTransport,
@@ -1902,7 +1917,7 @@ fn handle_save_eml(
     let Some(dest_path) = dest.filter(|_| !eml_cancelled(payload)) else {
         return Ok(json!({ "cancelled": true }));
     };
-    let raw = fetch_eml(&scope.profile, account, email, transport)?;
+    let raw = fetch_eml(host, &scope.profile, account, email, transport)?;
 
     let target = Path::new(dest_path);
     ensure_safe_path_shape(target).map_err(|_| {
@@ -2237,44 +2252,46 @@ fn handle_incomplete_body_target(host: &dyn SpokeHost, payload: &Value) -> Handl
     else {
         return Ok(Value::Null);
     };
-    let profile_dir = require_profile_dir(host)?;
-    let Some(mail_db) = open_readonly_mail_db(&profile_dir)? else {
+    let Some(result) = with_mail_read_if_present(host, |mail_db| {
+        let account_exists: Option<i64> = mail_db
+            .query_row(
+                "SELECT 1 FROM accounts WHERE id = ?1",
+                params![account_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if account_exists.is_none() {
+            return Ok(Value::Null);
+        }
+        let has_retry_blocked = table_has_column(mail_db, "messages", "body_retry_blocked")?;
+        let sql = if has_retry_blocked {
+            "SELECT id FROM messages
+             WHERE account_id = ?1 AND uid > 0
+               AND COALESCE(is_draft, 0) = 0
+               AND COALESCE(draft_pending, 0) = 0
+               AND COALESCE(body_complete, 0) != 1
+               AND COALESCE(body_retry_blocked, 0) = 0
+             ORDER BY list_sort_ts DESC, id DESC LIMIT 1"
+        } else {
+            "SELECT id FROM messages
+             WHERE account_id = ?1 AND uid > 0
+               AND COALESCE(is_draft, 0) = 0
+               AND COALESCE(draft_pending, 0) = 0
+               AND COALESCE(body_complete, 0) != 1
+             ORDER BY list_sort_ts DESC, id DESC LIMIT 1"
+        };
+        let message_id: Option<String> = mail_db
+            .query_row(sql, params![account_id], |row| row.get(0))
+            .optional()?;
+        Ok(match message_id {
+            Some(id) => json!({ "accountId": account_id, "messageId": id }),
+            None => Value::Null,
+        })
+    })?
+    else {
         return Ok(Value::Null);
     };
-    let account_exists: Option<i64> = mail_db
-        .query_row(
-            "SELECT 1 FROM accounts WHERE id = ?1",
-            params![account_id],
-            |row| row.get(0),
-        )
-        .optional()?;
-    if account_exists.is_none() {
-        return Ok(Value::Null);
-    }
-    let has_retry_blocked = table_has_column(&mail_db, "messages", "body_retry_blocked")?;
-    let sql = if has_retry_blocked {
-        "SELECT id FROM messages
-         WHERE account_id = ?1 AND uid > 0
-           AND COALESCE(is_draft, 0) = 0
-           AND COALESCE(draft_pending, 0) = 0
-           AND COALESCE(body_complete, 0) != 1
-           AND COALESCE(body_retry_blocked, 0) = 0
-         ORDER BY list_sort_ts DESC, id DESC LIMIT 1"
-    } else {
-        "SELECT id FROM messages
-         WHERE account_id = ?1 AND uid > 0
-           AND COALESCE(is_draft, 0) = 0
-           AND COALESCE(draft_pending, 0) = 0
-           AND COALESCE(body_complete, 0) != 1
-         ORDER BY list_sort_ts DESC, id DESC LIMIT 1"
-    };
-    let message_id: Option<String> = mail_db
-        .query_row(sql, params![account_id], |row| row.get(0))
-        .optional()?;
-    Ok(match message_id {
-        Some(id) => json!({ "accountId": account_id, "messageId": id }),
-        None => Value::Null,
-    })
+    Ok(result)
 }
 
 fn run_eml_import(
@@ -2979,6 +2996,41 @@ impl Drop for StagedDirGuard {
     }
 }
 
+fn map_storage_error(err: morrow_storage_core::StorageError) -> HandlerError {
+    match err.code {
+        "mail_shutdown" | "mail_closed" | "mail_cancelled" => {
+            HandlerError::new(err.code, err.message)
+        }
+        "mail_db" | "mail_busy" => HandlerError::new("local_archive", err.to_string()),
+        other => HandlerError::new(other, err.message),
+    }
+}
+
+fn with_mail_read_if_present<T, F>(
+    host: &dyn SpokeHost,
+    f: F,
+) -> Result<Option<T>, HandlerError>
+where
+    F: FnOnce(&Connection) -> Result<T, HandlerError>,
+{
+    if let Some(engine) = host
+        .storage_handle()
+        .as_ref()
+        .and_then(MailDbEngine::from_storage_handle)
+    {
+        let cancel = host.request_cancel_token();
+        let out = engine
+            .read(ReadLane::Pooled, cancel.as_ref(), |conn| Ok(f(conn)))
+            .map_err(map_storage_error)??;
+        return Ok(Some(out));
+    }
+    let profile_dir = require_profile_dir(host)?;
+    let Some(mail_db) = open_readonly_mail_db(&profile_dir)? else {
+        return Ok(None);
+    };
+    f(&mail_db).map(Some)
+}
+
 fn open_readonly_mail_db(profile_dir: &Path) -> Result<Option<Connection>, HandlerError> {
     check_dir_no_symlink(profile_dir)?;
     let safe_dir = canonical_dir_for_sqlite(profile_dir)?;
@@ -2990,15 +3042,9 @@ fn open_readonly_mail_db(profile_dir: &Path) -> Result<Option<Connection>, Handl
         Err(err) => return Err(HandlerError::new("local_archive", err.to_string())),
     }
     let _ = open_existing_regular_nofollow(&mail_db_path)?;
-    let mail_db = Connection::open_with_flags(
-        &mail_db_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY
-            | OpenFlags::SQLITE_OPEN_NOFOLLOW
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    mail_db.busy_timeout(Duration::from_millis(5_000))?;
-    mail_db.pragma_update(None, "trusted_schema", "OFF")?;
-    mail_db.pragma_update(None, "temp_store", "MEMORY")?;
+    let opts = SqliteOpenOptions::read_only(SqliteSidecarMode::LiveSqlite, 5_000);
+    let mail_db = open_sqlite_guarded(&safe_dir, "mail.sqlite", &opts)
+        .map_err(|err| HandlerError::new("local_archive", err.message))?;
     Ok(Some(mail_db))
 }
 

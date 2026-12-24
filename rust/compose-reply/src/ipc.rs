@@ -151,20 +151,22 @@ fn check_reader_scope(host: &dyn SpokeHost, channel: &str, payload: &Value) -> R
                     else {
                         return Err(deny("invalid", "Action does not belong to this reader."));
                     };
-                    let Some(profile) = host.profile_dir() else {
-                        return Err(deny("invalid", "Action does not belong to this reader."));
+                    let db_rfc: Option<String> = match crate::storage::with_mail_read_if_present(
+                        host,
+                        |conn| {
+                            Ok(conn
+                                .query_row(
+                                    "SELECT rfc_message_id FROM messages WHERE id = ?1 AND account_id = ?2",
+                                    rusqlite::params![seed_msg, seed_acc],
+                                    |r| r.get::<_, Option<String>>(0),
+                                )
+                                .ok()
+                                .flatten())
+                        },
+                    ) {
+                        Ok(Some(rfc)) => rfc,
+                        _ => return Err(deny("invalid", "Action does not belong to this reader.")),
                     };
-                    let Ok(Some(conn)) = crate::storage::open_mail_ro_if_present(profile) else {
-                        return Err(deny("invalid", "Action does not belong to this reader."));
-                    };
-                    let db_rfc: Option<String> = conn
-                        .query_row(
-                            "SELECT rfc_message_id FROM messages WHERE id = ?1 AND account_id = ?2",
-                            rusqlite::params![seed_msg, seed_acc],
-                            |r| r.get(0),
-                        )
-                        .ok()
-                        .flatten();
                     db_rfc
                         .as_deref()
                         .and_then(|raw| {

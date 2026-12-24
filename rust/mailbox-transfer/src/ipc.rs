@@ -11,6 +11,7 @@ use crate::ops::{
     handle_cross_mailbox_move_with_transport, handle_folder_management,
     handle_list_provider_folders, handle_modify_message_labels, handle_move_folder,
     handle_move_provider_folder, handle_move_provider_message, handle_rename_provider_folder,
+    with_host_context,
 };
 pub use crate::ops::{
     CrossMailboxImapTransport, ImapConnectRequest, ImapStream, ImapStreamSession, OpError,
@@ -128,7 +129,7 @@ pub fn dispatch_cross_mailbox_with_transport(
         ))));
     };
     let mut emitted = Vec::<(String, Value)>::new();
-    let result = {
+    let result = with_host_context(host, || {
         let read_secret = |account: &str| host.read_secret(account);
         let mut emit = |ev_channel: &str, ev_payload: Value| {
             emitted.push((ev_channel.to_string(), ev_payload));
@@ -149,7 +150,7 @@ pub fn dispatch_cross_mailbox_with_transport(
             ),
             _ => unreachable!(),
         }
-    };
+    });
     for (ev_channel, ev_payload) in emitted {
         host.emit_event(&ev_channel, ev_payload);
     }
@@ -166,7 +167,7 @@ fn dispatch_profile(host: &mut dyn SpokeHost, channel: &str, payload: &Value) ->
         )));
     };
     let mut emitted = Vec::<(String, Value)>::new();
-    let result = {
+    let result = with_host_context(host, || {
         let read_secret = |account: &str| host.read_secret(account);
         let mut emit = |ev_channel: &str, ev_payload: Value| {
             emitted.push((ev_channel.to_string(), ev_payload));
@@ -202,7 +203,7 @@ fn dispatch_profile(host: &mut dyn SpokeHost, channel: &str, payload: &Value) ->
             }
             _ => unreachable!(),
         }
-    };
+    });
     for (ev_channel, ev_payload) in emitted {
         host.emit_event(&ev_channel, ev_payload);
     }

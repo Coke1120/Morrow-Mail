@@ -5,9 +5,9 @@ use crate::identity;
 use crate::storage::{
     append_morrowj1_record, fail, folder_by_well_known, get_account, get_message,
     insert_message_row, json_string_array, list_accounts, load_settings, map_message_row,
-    message_select_sql, now_iso, now_ms, ok, open_local_ro, open_mail_rw, parse_timestamp_ms,
+    message_select_sql, now_iso, now_ms, ok, open_local_ro, parse_timestamp_ms,
     profile_dir, random_hex, rfc_message_id, sha256_hex, strip_html_plain, table_exists,
-    AccountRow, MessageRow, ATTACHMENT_CAP, LOCAL_ACCOUNT_ID,
+    with_mail_read, with_mail_write, AccountRow, MessageRow, ATTACHMENT_CAP, LOCAL_ACCOUNT_ID,
 };
 use crate::storage::{
     col_or_null, followup_message_select_sql, get_followup_message, load_followup_settings,
@@ -15,6 +15,7 @@ use crate::storage::{
 };
 use morrow_ipc_dispatcher::spoke::SpokeHost;
 use morrow_mail_rules::confirmed_writes::MutationState;
+use morrow_storage_core::WritePriority;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -81,7 +82,7 @@ pub fn handle_review_forward_originals(host: &mut dyn SpokeHost, payload: &Value
     else {
         return fail("invalid", "Choose at least two messages.");
     };
-    if let Err(err) = open_mail_rw(profile) {
+    if let Err(err) = with_mail_read(host, |_| Ok(())) {
         return err;
     }
     let local_conn = match open_local_ro(profile) {
@@ -100,12 +101,35 @@ pub fn handle_review_forward_originals(host: &mut dyn SpokeHost, payload: &Value
 
 pub fn handle_stage_forward_originals(host: &mut dyn SpokeHost, payload: &Value) -> Value {
     let profile = match profile_dir(host) {
-        Ok(p) => p,
+        Ok(p) => p.to_path_buf(),
         Err(err) => return err,
     };
     if payload.get("accountId").and_then(Value::as_str) != Some(LOCAL_ACCOUNT_ID) {
         return fail("invalid", "Choose messages from Local Folders.");
     }
+    if payload
+        .get("sources")
+        .is_none_or(|v| !v.as_array().is_some_and(|a| a.len() >= 2))
+    {
+        return fail("invalid", "Choose at least two messages.");
+    }
+    let payload_owned = payload.clone();
+    match with_mail_write(host, WritePriority::Foreground, move |mail_conn| {
+        Ok(handle_stage_forward_originals_inner(
+            &profile,
+            mail_conn,
+            &payload_owned,
+        ))
+    }) {
+        Ok(v) | Err(v) => v,
+    }
+}
+
+fn handle_stage_forward_originals_inner(
+    profile: &Path,
+    mail_conn: &mut Connection,
+    payload: &Value,
+) -> Value {
     let Some(sources) = payload
         .get("sources")
         .filter(|v| v.as_array().is_some_and(|a| a.len() >= 2))
@@ -113,10 +137,6 @@ pub fn handle_stage_forward_originals(host: &mut dyn SpokeHost, payload: &Value)
         return fail("invalid", "Choose at least two messages.");
     };
     let proof = payload.get("proof").and_then(Value::as_str).unwrap_or("");
-    let mut mail_conn = match open_mail_rw(profile) {
-        Ok(c) => c,
-        Err(err) => return err,
-    };
     let local_conn = match open_local_ro(profile) {
         Ok(c) => c,
         Err(err) => return err,
@@ -186,13 +206,22 @@ pub fn handle_stage_forward_originals(host: &mut dyn SpokeHost, payload: &Value)
 
 pub fn handle_prepare_forward(host: &mut dyn SpokeHost, payload: &Value) -> Value {
     let profile = match profile_dir(host) {
-        Ok(p) => p,
+        Ok(p) => p.to_path_buf(),
         Err(err) => return err,
     };
-    let mut mail_conn = match open_mail_rw(profile) {
-        Ok(c) => c,
-        Err(err) => return err,
-    };
+    let payload_owned = payload.clone();
+    match with_mail_write(host, WritePriority::Foreground, move |mail_conn| {
+        Ok(handle_prepare_forward_inner(&profile, mail_conn, &payload_owned))
+    }) {
+        Ok(v) | Err(v) => v,
+    }
+}
+
+fn handle_prepare_forward_inner(
+    profile: &Path,
+    mail_conn: &mut Connection,
+    payload: &Value,
+) -> Value {
     let email_id = payload.get("emailId").and_then(Value::as_str).unwrap_or("");
     if email_id.is_empty() {
         return fail(
@@ -234,7 +263,7 @@ pub fn handle_prepare_forward(host: &mut dyn SpokeHost, payload: &Value) -> Valu
             .unwrap_or_default();
         (LOCAL_ACCOUNT_ID.to_owned(), list, true)
     } else {
-        let Some(row) = get_message(&mail_conn, email_id) else {
+        let Some(row) = get_message(mail_conn, email_id) else {
             return fail(
                     "forward_prepare",
                     "That message is no longer available. The forward was not opened. Retry from the original message; nothing was sent.",
@@ -430,13 +459,38 @@ fn has_control_chars(s: &str) -> bool {
 
 pub fn handle_dsn_redraft(host: &mut dyn SpokeHost, payload: &Value) -> Value {
     let profile = match profile_dir(host) {
-        Ok(p) => p,
+        Ok(p) => p.to_path_buf(),
         Err(err) => return err,
     };
-    let conn = match open_mail_rw(profile) {
-        Ok(c) => c,
+    let payload_owned = payload.clone();
+    let (reply, event) = match with_mail_write(host, WritePriority::Foreground, move |conn| {
+        Ok(handle_dsn_redraft_inner(&profile, conn, &payload_owned))
+    }) {
+        Ok(res) => res,
         Err(err) => return err,
     };
+    if let Some((channel, event_payload)) = event {
+        host.emit_event(channel, event_payload);
+    }
+    reply
+}
+
+fn handle_dsn_redraft_inner(
+    profile: &Path,
+    conn: &mut Connection,
+    payload: &Value,
+) -> (Value, Option<(&'static str, Value)>) {
+    let mut emitted = None;
+    let reply = handle_dsn_redraft_body(profile, conn, payload, &mut emitted);
+    (reply, emitted)
+}
+
+fn handle_dsn_redraft_body(
+    profile: &Path,
+    conn: &Connection,
+    payload: &Value,
+    emitted: &mut Option<(&'static str, Value)>,
+) -> Value {
     let action = payload.get("action").and_then(Value::as_str).unwrap_or("");
     let saving = action == "save";
     let (Some(account_id), Some(email_id)) = (
@@ -456,14 +510,14 @@ pub fn handle_dsn_redraft(host: &mut dyn SpokeHost, payload: &Value) -> Value {
     }
     let manual = |msg: &str| fail("dsn_manual", msg);
 
-    let Some(account) = get_account(&conn, account_id) else {
+    let Some(account) = get_account(conn, account_id) else {
         return manual("This report is no longer available in the original Inbox. Reopen it after syncing the mailbox.");
     };
-    let Some(report) = get_message(&conn, email_id) else {
+    let Some(report) = get_message(conn, email_id) else {
         return manual("This report is no longer available in the original Inbox. Reopen it after syncing the mailbox.");
     };
     let inbox_path =
-        folder_by_well_known(&conn, &account.id, "inbox").unwrap_or_else(|| "INBOX".to_owned());
+        folder_by_well_known(conn, &account.id, "inbox").unwrap_or_else(|| "INBOX".to_owned());
     let evidence: Value = report
         .dsn_redraft_json
         .as_deref()
@@ -513,12 +567,12 @@ pub fn handle_dsn_redraft(host: &mut dyn SpokeHost, payload: &Value) -> Value {
         return manual("The report does not establish one permanent invalid address and one original Message-ID. If its download is incomplete, retry it. Otherwise, review the delivery failure manually.");
     }
 
-    let Some(sent_path) = folder_by_well_known(&conn, &account.id, "sentitems")
-        .or_else(|| folder_by_well_known(&conn, &account.id, "sent"))
+    let Some(sent_path) = folder_by_well_known(conn, &account.id, "sentitems")
+        .or_else(|| folder_by_well_known(conn, &account.id, "sent"))
     else {
         return manual("A unique original could not be verified in this mailbox’s Sent folder. Sync Sent or review the report manually.");
     };
-    let originals = find_sent_by_rfc(&conn, &account.id, &sent_path, orig_rfc_id);
+    let originals = find_sent_by_rfc(conn, &account.id, &sent_path, orig_rfc_id);
     if originals.len() != 1 {
         return manual("A unique original could not be verified in this mailbox’s Sent folder. Sync Sent or review the report manually.");
     }
@@ -605,7 +659,7 @@ pub fn handle_dsn_redraft(host: &mut dyn SpokeHost, payload: &Value) -> Value {
     {
         return manual("The report was addressed to a different mailbox. Review the delivery failure manually.");
     }
-    let Some(drafts_path) = folder_by_well_known(&conn, &account.id, "drafts") else {
+    let Some(drafts_path) = folder_by_well_known(conn, &account.id, "drafts") else {
         return manual(
             "This mailbox has no verified Drafts folder. Sync its folders before trying again.",
         );
@@ -644,7 +698,7 @@ pub fn handle_dsn_redraft(host: &mut dyn SpokeHost, payload: &Value) -> Value {
         .unwrap_or_default(),
     );
 
-    if let Some(existing) = get_message(&conn, &draft_id) {
+    if let Some(existing) = get_message(conn, &draft_id) {
         if existing.account_id != account.id
             || existing.folder_path != drafts_path
             || existing.is_draft == 0
@@ -743,7 +797,7 @@ pub fn handle_dsn_redraft(host: &mut dyn SpokeHost, payload: &Value) -> Value {
     ) {
         return err;
     }
-    if insert_message_row(&conn, &rec).is_err() {
+    if insert_message_row(conn, &rec).is_err() {
         return fail(
             "dsn_save",
             "The corrected draft could not be saved on this computer. Try again from the Inbox reader.",
@@ -758,10 +812,10 @@ pub fn handle_dsn_redraft(host: &mut dyn SpokeHost, payload: &Value) -> Value {
         MutationState::Confirmed,
         Some(draft_id.clone()),
     );
-    host.emit_event(
+    *emitted = Some((
         "mail:emailsUpdated",
         json!({ "accountId": account.id, "folderId": drafts_path }),
-    );
+    ));
     ok(json!({ "accountId": account.id, "draftId": draft_id }))
 }
 
@@ -827,24 +881,34 @@ fn save_followup_settings_from_ipc(profile: &Path, patch: &Value) -> Result<Foll
 
 pub fn handle_sent_followups(host: &mut dyn SpokeHost, payload: &Value) -> Value {
     let profile = match profile_dir(host) {
-        Ok(p) => p,
+        Ok(p) => p.to_path_buf(),
         Err(err) => return err,
     };
     let action = payload.get("action").and_then(Value::as_str).unwrap_or("");
     match action {
-        "getSettings" => return ok(json!(load_followup_settings(profile))),
+        "getSettings" => return ok(json!(load_followup_settings(&profile))),
         "saveSettings" => {
-            return match save_followup_settings_from_ipc(profile, &payload["settings"]) {
+            return match save_followup_settings_from_ipc(&profile, &payload["settings"]) {
                 Ok(settings) => ok(json!(settings)),
                 Err(error) => error,
             }
         }
         _ => {}
     }
-    let mut conn = match open_mail_rw(profile) {
-        Ok(c) => c,
-        Err(err) => return err,
-    };
+    let payload_owned = payload.clone();
+    match with_mail_write(host, WritePriority::Foreground, move |conn| {
+        Ok(handle_sent_followups_inner(&profile, conn, &payload_owned))
+    }) {
+        Ok(v) | Err(v) => v,
+    }
+}
+
+fn handle_sent_followups_inner(
+    profile: &Path,
+    conn: &mut Connection,
+    payload: &Value,
+) -> Value {
+    let action = payload.get("action").and_then(Value::as_str).unwrap_or("");
     let now = now_ms();
     if matches!(action, "list" | "overview")
         && conn
@@ -859,32 +923,32 @@ pub fn handle_sent_followups(host: &mut dyn SpokeHost, payload: &Value) -> Value
     }
     match action {
         "list" => {
-            let sent = query_sent_followups(&conn, now);
+            let sent = query_sent_followups(conn, now);
             if payload["includePersonal"] == true {
-                ok(json!({ "sent": sent, "personal": query_personal_followups(&conn, now) }))
+                ok(json!({ "sent": sent, "personal": query_personal_followups(conn, now) }))
             } else {
                 ok(Value::Array(sent))
             }
         }
         "overview" => {
-            let accounts: Vec<Value> = list_accounts(&conn)
+            let accounts: Vec<Value> = list_accounts(conn)
                 .into_iter()
                 .filter(connected)
                 .map(|a| json!({ "id": a.id, "label": mailbox_label(Some(&a)) }))
                 .collect();
-            let sent = query_sent_followups(&conn, now);
-            let personal = query_personal_followups(&conn, now);
-            let history = query_followup_history(&conn, now - RECEIPT_AGE_MS);
+            let sent = query_sent_followups(conn, now);
+            let personal = query_personal_followups(conn, now);
+            let history = query_followup_history(conn, now - RECEIPT_AGE_MS);
             let settings = load_followup_settings(profile);
             let mut data = json!({
                 "accounts": accounts, "sent": sent, "personal": personal, "history": history,
             });
-            update_followup_ownership(&conn, profile, &settings, now, None, &mut data);
+            update_followup_ownership(conn, profile, &settings, now, None, &mut data);
             ok(data)
         }
-        "closeThread" => close_followup_thread(&mut conn, profile, payload, now),
-        "openThread" | "inspectThread" => inspect_followup_thread(&conn, profile, action, payload),
-        _ => handle_account_followup_action(&conn, profile, action, payload, now),
+        "closeThread" => close_followup_thread(conn, profile, payload, now),
+        "openThread" | "inspectThread" => inspect_followup_thread(conn, profile, action, payload),
+        _ => handle_account_followup_action(conn, profile, action, payload, now),
     }
 }
 
