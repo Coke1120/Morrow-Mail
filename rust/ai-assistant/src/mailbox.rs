@@ -1,10 +1,13 @@
-use crate::store::{address_in, open_regular_file_nofollow};
+use crate::store::address_in;
+use morrow_fs_guard::sqlite::{
+    open_sqlite_guarded, SqliteOpenOptions, SqliteSidecarMode, DEFAULT_DELETE_PENDING_RETRY_BUDGET,
+};
+use morrow_ipc_dispatcher::spoke::SpokeHost;
+use morrow_storage_core::{MailDbEngine, ReadLane, StorageError, WritePriority};
 use rusqlite::{params, params_from_iter, types::Value as SqlValue, Connection, OpenFlags};
 use std::{
     collections::{HashMap, HashSet},
-    fs, io,
     path::Path,
-    time::Duration,
 };
 
 const MAIL_DB: &str = "mail.sqlite";
@@ -25,137 +28,56 @@ pub struct MailboxMessage {
     pub sent: bool,
 }
 
-fn is_safe_regular_file(meta: &fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return false;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt as _;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return false;
-        }
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        if meta.nlink() != 1 {
-            return false;
-        }
-    }
-    true
-}
-
-fn is_sharing_violation(err: &io::Error) -> bool {
-    #[cfg(windows)]
-    {
-        err.raw_os_error() == Some(32)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = err;
-        false
-    }
-}
-
-fn open_regular_file_with_retry(path: &Path) -> io::Result<fs::File> {
-    for attempt in 0..15 {
-        match open_regular_file_nofollow(path) {
-            Ok(file) => return Ok(file),
-            Err(err) if is_sharing_violation(&err) && attempt + 1 < 15 => {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Err(err) => return Err(err),
-        }
-    }
-    unreachable!("bounded retry loop always returns")
-}
-
-fn strip_windows_verbatim(path: std::path::PathBuf) -> std::path::PathBuf {
-    #[cfg(windows)]
-    if let Some(raw) = path.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
-        if !raw.starts_with(r"UNC\") {
-            return std::path::PathBuf::from(raw);
-        }
-    }
-    path
-}
-
-fn check_db_sidecars(profile_dir: &Path) -> Option<()> {
-    for suffix in [".journal", ".journal.pending"] {
-        let sidecar = profile_dir.join(format!("{MAIL_DB}{suffix}"));
-        match open_regular_file_with_retry(&sidecar) {
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Ok(file) if file.metadata().is_ok_and(|m| m.len() == 0) => {}
-            _ => return None,
-        }
-    }
-    for suffix in [".live", ".tmp"] {
-        let sidecar = profile_dir.join(format!("{MAIL_DB}{suffix}"));
-        match fs::symlink_metadata(&sidecar) {
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            _ => return None,
-        }
-    }
-    for suffix in ["-journal", "-wal", "-shm"] {
-        let sidecar = profile_dir.join(format!("{MAIL_DB}{suffix}"));
-        match fs::symlink_metadata(&sidecar) {
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Ok(meta) if is_safe_regular_file(&meta) => {}
-            _ => return None,
-        }
-    }
-    Some(())
-}
-
 fn open_validated_mail_db(profile_dir: &Path, read_write: bool) -> Option<Connection> {
-    let dir_meta = fs::symlink_metadata(profile_dir).ok()?;
-    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
-        return None;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt as _;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (dir_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return None;
+    let opts = if read_write {
+        SqliteOpenOptions {
+            mode: SqliteSidecarMode::LiveSqlite,
+            flags: OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            busy_timeout_ms: 5_000,
+            cache_size_kib: None,
+            delete_pending_retry_budget: DEFAULT_DELETE_PENDING_RETRY_BUDGET,
         }
-    }
-    check_db_sidecars(profile_dir)?;
-    let db_path = profile_dir.join(MAIL_DB);
-    let file = open_regular_file_with_retry(&db_path).ok()?;
-    drop(file);
-    let canon_db = strip_windows_verbatim(fs::canonicalize(&db_path).ok()?);
-    let mode_flag = if read_write {
-        OpenFlags::SQLITE_OPEN_READ_WRITE
     } else {
-        OpenFlags::SQLITE_OPEN_READ_ONLY
+        SqliteOpenOptions::read_only(SqliteSidecarMode::LiveSqlite, 5_000)
+            .with_cache_size_kib(-16_384)
     };
-    let db = Connection::open_with_flags(
-        &canon_db,
-        mode_flag | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )
-    .ok()?;
-    db.busy_timeout(Duration::from_millis(5_000)).ok()?;
-    db.pragma_update(None, "temp_store", "MEMORY").ok()?;
-    db.pragma_update(None, "trusted_schema", false).ok()?;
-    if read_write {
-        let wal_exists = profile_dir.join(format!("{MAIL_DB}-wal")).exists();
-        let current_mode: String = db
-            .pragma_query_value(None, "journal_mode", |row| row.get(0))
-            .unwrap_or_default();
-        if !current_mode.eq_ignore_ascii_case("delete") || wal_exists {
-            let _ = db.pragma_update(None, "journal_mode", "DELETE");
-        }
-    } else {
-        let _ = db.pragma_update(None, "cache_size", -16_384_i64);
-    }
-    Some(db)
+    open_sqlite_guarded(profile_dir, MAIL_DB, &opts).ok()
 }
 
 fn open_readonly_mail_db(profile_dir: &Path) -> Option<Connection> {
     open_validated_mail_db(profile_dir, false)
+}
+
+#[allow(dead_code)]
+pub fn with_mail_db_read<T, F>(
+    host: Option<&dyn SpokeHost>,
+    profile_dir: &Path,
+    f: F,
+) -> Option<T>
+where
+    F: FnOnce(&Connection) -> Option<T>,
+{
+    if let Some(engine) = host
+        .and_then(SpokeHost::storage_handle)
+        .and_then(|h| MailDbEngine::from_storage_handle(&h))
+    {
+        let cancel = host.and_then(SpokeHost::request_cancel_token);
+        let mut out = None;
+        if engine
+            .read(ReadLane::Pooled, cancel.as_ref(), |conn| {
+                out = f(conn);
+                Ok(())
+            })
+            .is_ok()
+        {
+            return out;
+        }
+        return None;
+    }
+    let db = open_readonly_mail_db(profile_dir)?;
+    f(&db)
 }
 
 pub fn has_accounts(profile_dir: &Path) -> bool {
@@ -780,6 +702,37 @@ pub fn move_message_local(
     account_id: &str,
     target_folder_path: &str,
 ) -> Result<(), String> {
+    move_message_local_with_host(None, profile_dir, message_id, account_id, target_folder_path)
+}
+
+pub fn move_message_local_with_host(
+    host: Option<&dyn SpokeHost>,
+    profile_dir: &Path,
+    message_id: &str,
+    account_id: &str,
+    target_folder_path: &str,
+) -> Result<(), String> {
+    if let Some(engine) = host
+        .and_then(SpokeHost::storage_handle)
+        .and_then(|h| MailDbEngine::from_storage_handle(&h))
+    {
+        let msg_id = message_id.to_owned();
+        let acct_id = account_id.to_owned();
+        let folder = target_folder_path.to_owned();
+        let changed = engine
+            .write(WritePriority::Foreground, move |tx| {
+                tx.execute(
+                    "UPDATE main.messages SET folder_path = ?1 WHERE id COLLATE BINARY = ?2 AND account_id COLLATE BINARY = ?3",
+                    params![folder, msg_id, acct_id],
+                )
+                .map_err(|e| StorageError::new("mail_db", e.to_string()))
+            })
+            .map_err(|e| e.message)?;
+        if changed == 0 {
+            return Err("The target email is no longer in this mailbox.".into());
+        }
+        return Ok(());
+    }
     let mut db = open_validated_mail_db(profile_dir, true)
         .ok_or_else(|| "The mailbox database is unavailable.".to_owned())?;
     let tx = db.transaction().map_err(|e| e.to_string())?;
@@ -1237,6 +1190,7 @@ fn is_excluded_non_inbox(folder_path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::time::Instant;
     use tempfile::TempDir;
 
@@ -1748,8 +1702,8 @@ mod tests {
     }
 
     #[test]
-    fn w6_open_validated_mail_db_rw_skips_delete_pragma_under_shared_reader_and_converts_wal() {
-        use std::time::Instant;
+    fn w6_open_validated_mail_db_rw_skips_delete_pragma_under_shared_reader_and_preserves_wal() {
+        use std::time::{Duration, Instant};
 
         let dir = TempDir::new().unwrap();
         let db_path = dir.path().join(MAIL_DB);
@@ -1763,8 +1717,7 @@ mod tests {
                 .unwrap();
         }
 
-        // Hold a SHARED read lock on mail.sqlite; unconditional PRAGMA journal_mode = DELETE
-        // would stall waiting for the 5s busy_timeout, whereas read-only probe returns fast.
+        // Hold a SHARED read lock on mail.sqlite; guarded open must not force PRAGMA journal_mode = DELETE.
         let reader =
             Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
         reader.execute_batch("BEGIN DEFERRED;").unwrap();
@@ -1787,7 +1740,7 @@ mod tests {
         drop(rw);
         drop(reader);
 
-        // Verify a WAL-mode database is still converted back to DELETE when opened read-write.
+        // Verify a WAL-mode database is preserved without wild PRAGMA journal_mode = DELETE.
         let wal_dir = TempDir::new().unwrap();
         let wal_db_path = wal_dir.path().join(MAIL_DB);
         {
@@ -1805,9 +1758,82 @@ mod tests {
             .pragma_query_value(None, "journal_mode", |r| r.get(0))
             .unwrap();
         assert!(
-            mode_after.eq_ignore_ascii_case("delete"),
-            "WAL mail.sqlite must convert back to DELETE, got {mode_after}"
+            mode_after.eq_ignore_ascii_case("wal"),
+            "WAL mail.sqlite must stay WAL (managed by MailDbEngine), got {mode_after}"
         );
+    }
+
+    #[test]
+    fn p1_w4c_move_message_local_routes_through_mail_db_engine() {
+        use morrow_ipc_dispatcher::{runtime_seam::StorageHandle, Window};
+        use morrow_storage_core::{JournalPolicy, MailDbConfig};
+        use std::sync::Arc;
+
+        struct EngineHost {
+            dir: std::path::PathBuf,
+            engine: Arc<MailDbEngine>,
+        }
+        impl SpokeHost for EngineHost {
+            fn profile_dir(&self) -> Option<&Path> {
+                Some(&self.dir)
+            }
+            fn window(&self) -> Window {
+                Window::Main
+            }
+            fn reader_seed(&self) -> Option<&serde_json::Value> {
+                None
+            }
+            fn emit_event(&mut self, _channel: &str, _payload: serde_json::Value) {}
+            fn read_secret(&self, _account: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn write_secret(&mut self, _account: &str, _secret_json: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn delete_secret(&mut self, _account: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
+            fn storage_handle(&self) -> Option<StorageHandle> {
+                Some(Arc::clone(&self.engine).into_storage_handle())
+            }
+        }
+
+        let dir = TempDir::new().unwrap();
+        let engine = Arc::new(
+            MailDbEngine::open(
+                MailDbConfig::new(dir.path(), MAIL_DB)
+                    .with_policy(JournalPolicy::LiveDeleteFallback),
+            )
+            .unwrap(),
+        );
+        engine
+            .write_raw(WritePriority::Foreground, |conn| {
+                conn.execute_batch(
+                    "CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL);
+                     INSERT INTO messages (id, account_id, folder_path) VALUES ('m1', 'a1', 'INBOX');",
+                )
+                .map_err(|e| StorageError::new("test", e.to_string()))
+            })
+            .unwrap();
+
+        let host = EngineHost {
+            dir: dir.path().to_path_buf(),
+            engine: Arc::clone(&engine),
+        };
+        move_message_local_with_host(Some(&host), dir.path(), "m1", "a1", "Archive").unwrap();
+
+        let folder: String = with_mail_db_read(Some(&host), dir.path(), |conn| {
+            conn.query_row(
+                "SELECT folder_path FROM main.messages WHERE id = 'm1'",
+                [],
+                |r| r.get(0),
+            )
+            .ok()
+        })
+        .unwrap();
+        assert_eq!(folder, "Archive");
+        engine.shutdown().unwrap();
     }
 
     #[test]

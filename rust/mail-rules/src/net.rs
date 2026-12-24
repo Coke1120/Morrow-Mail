@@ -72,12 +72,24 @@ fn shared_http_reactor() -> Result<&'static tokio::runtime::Handle, ApiError> {
         .map_err(|_| ApiError::new("provider", "Async runtime error."))
 }
 
-fn run_http_future<T, F>(fut: F) -> Result<T, ApiError>
+fn resolve_http_runtime_handle(
+    host: Option<&dyn SpokeHost>,
+) -> Result<tokio::runtime::Handle, ApiError> {
+    if let Some(shared) = host
+        .and_then(SpokeHost::runtime_handle)
+        .and_then(|rh| rh.downcast_ref::<tokio::runtime::Handle>().cloned())
+    {
+        return Ok(shared);
+    }
+    shared_http_reactor().cloned()
+}
+
+fn run_http_future_on_host<T, F>(host: Option<&dyn SpokeHost>, fut: F) -> Result<T, ApiError>
 where
     F: std::future::Future<Output = Result<T, ApiError>> + Send + 'static,
     T: Send + 'static,
 {
-    let handle = shared_http_reactor()?;
+    let handle = resolve_http_runtime_handle(host)?;
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     handle.spawn(async move {
         let out = fut.await;
@@ -85,6 +97,15 @@ where
     });
     rx.recv()
         .map_err(|_| ApiError::new("provider", "Async runtime error.").retryable(true))?
+}
+
+#[cfg(test)]
+fn run_http_future<T, F>(fut: F) -> Result<T, ApiError>
+where
+    F: std::future::Future<Output = Result<T, ApiError>> + Send + 'static,
+    T: Send + 'static,
+{
+    run_http_future_on_host(None, fut)
 }
 
 async fn resolve_host_with_timeout(
@@ -834,6 +855,16 @@ pub fn http_request(
     headers: &[(&str, &str)],
     body: Option<&str>,
 ) -> Result<ApiResponse, ApiError> {
+    http_request_with_host(None, url, method, headers, body)
+}
+
+pub fn http_request_with_host(
+    spoke_host: Option<&dyn SpokeHost>,
+    url: &str,
+    method: &str,
+    headers: &[(&str, &str)],
+    body: Option<&str>,
+) -> Result<ApiResponse, ApiError> {
     if url
         .chars()
         .any(|c| c.is_whitespace() || c.is_control() || c == '#')
@@ -887,7 +918,7 @@ pub fn http_request(
     let req = build_http1_request(method, &host_header, &path, headers, body, true)?;
 
     let tls_config = shared_tls_config()?;
-    run_http_future(async move {
+    run_http_future_on_host(spoke_host, async move {
         let connector = tokio_rustls::TlsConnector::from(tls_config);
         let server_name = rustls::pki_types::ServerName::try_from(host.clone())
             .map_err(|_| ApiError::new("invalid", "Invalid provider host."))?;
@@ -1142,7 +1173,7 @@ fn api_json_with_overrides(
         if body_str.is_some() {
             hdrs.push(("Content-Type", "application/json"));
         }
-        let resp = http_request(url, method, &hdrs, body_str.as_deref())?;
+        let resp = http_request_with_host(Some(host), url, method, &hdrs, body_str.as_deref())?;
         if resp.status == 401 && is_get && !refreshed_401 {
             refreshed_401 = true;
             grant = refresh_and_save(
@@ -1277,7 +1308,8 @@ fn refresh_and_save(
         }
     }
     let body = form_encode(&form_pairs);
-    let resp = http_request(
+    let resp = http_request_with_host(
+        Some(host),
         &token_url,
         "POST",
         &[("Content-Type", "application/x-www-form-urlencoded")],

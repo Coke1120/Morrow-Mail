@@ -1,6 +1,11 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use morrow_fs_guard::sqlite::{
+    open_sqlite_guarded, SqliteOpenOptions, SqliteSidecarMode, DEFAULT_DELETE_PENDING_RETRY_BUDGET,
+};
+use morrow_ipc_dispatcher::cancel::CancelToken;
+use morrow_storage_core::{MailDbEngine, ReadLane, StorageError, WritePriority};
 use rusqlite::{params, params_from_iter, Connection, OpenFlags, OptionalExtension};
 use serde_json::{json, Value};
 
@@ -290,60 +295,83 @@ pub(crate) fn query_data_version(conn: &Connection) -> Result<i64, TimelineError
 }
 
 pub fn open_timeline_db_readonly(profile_dir: &Path) -> Result<Connection, TimelineError> {
-    let db_path = verify_db_sidecars_and_path(profile_dir)?;
-    let conn = Connection::open_with_flags(
-        &db_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX
-            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )
-    .map_err(|_| TimelineError::new("timeline-failed", "Mailbox database could not be opened."))?;
-    conn.busy_timeout(std::time::Duration::from_millis(5_000))
-        .map_err(|_| {
-            TimelineError::new("timeline-failed", "Mailbox database configuration failed.")
-        })?;
-    let _ = conn.pragma_update(None, "temp_store", "MEMORY");
-    conn.pragma_update(None, "trusted_schema", false)
-        .map_err(|_| {
-            TimelineError::new("timeline-failed", "Mailbox database configuration failed.")
-        })?;
-    let _ = conn.pragma_update(None, "cache_size", -16_384_i64);
-    Ok(conn)
+    let opts = SqliteOpenOptions::read_only(SqliteSidecarMode::LiveSqlite, 5_000)
+        .with_cache_size_kib(-16_384);
+    open_sqlite_guarded(profile_dir, "mail.sqlite", &opts)
+        .map_err(|_| TimelineError::new("timeline-failed", "Mailbox database could not be opened."))
 }
 
 pub(crate) fn open_timeline_db_unmigrated_with_path(
     profile_dir: &Path,
 ) -> Result<(Connection, PathBuf), TimelineError> {
     let db_path = verify_db_sidecars_and_path(profile_dir)?;
-    let wal_exists = std::fs::symlink_metadata(profile_dir.join("mail.sqlite-wal")).is_ok();
-    let conn = Connection::open_with_flags(
-        &db_path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE
+    let opts = SqliteOpenOptions {
+        mode: SqliteSidecarMode::LiveSqlite,
+        flags: OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_NO_MUTEX
             | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )
-    .map_err(|_| TimelineError::new("timeline-failed", "Mailbox database could not be opened."))?;
-    conn.busy_timeout(std::time::Duration::from_millis(5_000))
-        .map_err(|_| {
-            TimelineError::new("timeline-failed", "Mailbox database configuration failed.")
-        })?;
-    let _ = conn.pragma_update(None, "temp_store", "MEMORY");
-    conn.pragma_update(None, "trusted_schema", false)
-        .map_err(|_| {
-            TimelineError::new("timeline-failed", "Mailbox database configuration failed.")
-        })?;
-    let current_mode: String = conn
-        .pragma_query_value(None, "journal_mode", |row| row.get(0))
-        .map_err(|_| {
-            TimelineError::new("timeline-failed", "Mailbox database configuration failed.")
-        })?;
-    if !current_mode.eq_ignore_ascii_case("delete") || wal_exists {
-        conn.pragma_update(None, "journal_mode", "DELETE")
+        busy_timeout_ms: 5_000,
+        cache_size_kib: None,
+        delete_pending_retry_budget: DEFAULT_DELETE_PENDING_RETRY_BUDGET,
+    };
+    let conn = open_sqlite_guarded(profile_dir, "mail.sqlite", &opts).map_err(|_| {
+        TimelineError::new("timeline-failed", "Mailbox database could not be opened.")
+    })?;
+    Ok((conn, db_path))
+}
+
+pub(crate) fn with_timeline_db_read<T, F>(
+    engine: Option<&MailDbEngine>,
+    cancel: Option<&CancelToken>,
+    profile_dir: &Path,
+    f: F,
+) -> Result<T, TimelineError>
+where
+    F: FnOnce(&Connection) -> Result<T, TimelineError>,
+{
+    if let Some(engine) = engine {
+        let mut out: Option<Result<T, TimelineError>> = None;
+        engine
+            .read(ReadLane::Pooled, cancel, |conn| {
+                out = Some(f(conn));
+                Ok(())
+            })
             .map_err(|_| {
-                TimelineError::new("timeline-failed", "Mailbox database configuration failed.")
+                TimelineError::new("timeline-failed", "Mailbox database could not be opened.")
+            })?;
+        return out.unwrap_or_else(|| {
+            Err(TimelineError::new(
+                "timeline-failed",
+                "Mailbox database could not be opened.",
+            ))
+        });
+    }
+    let conn = open_timeline_db_readonly(profile_dir)?;
+    f(&conn)
+}
+
+pub(crate) fn with_timeline_db_write<T, F>(
+    engine: Option<&MailDbEngine>,
+    profile_dir: &Path,
+    priority: WritePriority,
+    f: F,
+) -> Result<T, TimelineError>
+where
+    T: Send + 'static,
+    F: FnOnce(&Connection) -> Result<T, TimelineError> + Send + 'static,
+{
+    if let Some(engine) = engine {
+        return engine
+            .write_raw(priority, move |conn| match f(conn) {
+                Ok(v) => Ok(Ok(v)),
+                Err(tl_err) => Ok(Err(tl_err)),
+            })
+            .map_err(|_: StorageError| {
+                TimelineError::new("timeline-failed", "Mailbox database write failed.")
             })?;
     }
-    Ok((conn, db_path))
+    let conn = open_timeline_db_unmigrated(profile_dir)?;
+    f(&conn)
 }
 
 pub fn open_timeline_db_unmigrated(profile_dir: &Path) -> Result<Connection, TimelineError> {
@@ -1744,7 +1772,7 @@ mod tests {
         let mode: String = rw
             .query_row("PRAGMA journal_mode", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(mode.to_ascii_lowercase(), "delete");
+        assert_eq!(mode.to_ascii_lowercase(), "wal");
         drop(rw);
 
         std::fs::write(dir.join("mail.sqlite.live"), b"active").unwrap();
@@ -2310,18 +2338,18 @@ mod tests {
         writer_lock.execute_batch("ROLLBACK;").unwrap();
         drop(writer_lock);
 
-        // WAL-mode DB must still be converted back to DELETE when no reader holds a lock.
+        // WAL-mode DB must be preserved without wild PRAGMA journal_mode = DELETE.
         {
             let writer = Connection::open(&db_path).unwrap();
             writer.pragma_update(None, "journal_mode", "WAL").unwrap();
         }
-        let converted = open_timeline_db_unmigrated(&dir).unwrap();
-        let mode: String = converted
+        let opened_wal = open_timeline_db_unmigrated(&dir).unwrap();
+        let mode: String = opened_wal
             .query_row("PRAGMA journal_mode", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(mode.to_ascii_lowercase(), "delete");
+        assert_eq!(mode.to_ascii_lowercase(), "wal");
 
-        drop(converted);
+        drop(opened_wal);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

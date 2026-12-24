@@ -9,7 +9,11 @@ use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
     Engine,
 };
+use morrow_fs_guard::sqlite::{
+    open_sqlite_guarded, SqliteOpenOptions, SqliteSidecarMode, DEFAULT_DELETE_PENDING_RETRY_BUDGET,
+};
 use morrow_ipc_dispatcher::{spoke::SpokeHost, Window};
+use morrow_storage_core::{MailDbEngine, ReadLane, StorageError, WritePriority};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde_json::{json, Value};
 
@@ -660,196 +664,69 @@ fn sync_reader_navigation(rt: &mut ProfileRuntime, role: WindowRole, seed_key: O
     }
 }
 
-fn is_safe_regular_single_link(meta: &fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        if meta.nlink() != 1 {
-            return false;
-        }
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt as _;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return false;
-        }
-    }
-    true
-}
-
-fn is_dir_no_symlink(meta: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt as _;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return false;
-        }
-    }
-    !meta.file_type().is_symlink() && meta.is_dir()
-}
-
-fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
+#[allow(dead_code)]
+pub(crate) fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
     fs_nofollow::strip_windows_verbatim(path)
 }
 
-fn canonical_mail_dir(dir: &Path) -> Result<PathBuf, Error> {
-    let dir_meta = fs::symlink_metadata(dir)
-        .map_err(|_| err("mail_db", "Mailbox directory is unavailable."))?;
-    if !is_dir_no_symlink(&dir_meta) {
-        return Err(err(
-            "mail_db",
-            "Mailbox directory must be a regular folder.",
-        ));
-    }
-    let canon =
-        fs::canonicalize(dir).map_err(|_| err("mail_db", "Mailbox directory is unavailable."))?;
-    Ok(strip_windows_verbatim(canon))
-}
-
-fn open_regular_mail_file_with_retry(path: &Path) -> Result<(), Error> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt as _;
-        const FILE_READ_ATTRIBUTES: u32 = 0x0080;
-        const GENERIC_READ: u32 = 0x8000_0000;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        const ERROR_SHARING_VIOLATION: i32 = 32;
-
-        fs_nofollow::ensure_clean_absolute_path(path)?;
-        let lmeta = fs::symlink_metadata(path)
-            .map_err(|_| err("mail_db", "Mailbox database is unavailable."))?;
-        if !is_safe_regular_single_link(&lmeta) {
-            return Err(err("mail_db", "Mailbox database must be a regular file."));
-        }
-        for attempt in 0..15 {
-            match fs::OpenOptions::new()
-                .read(true)
-                .access_mode(GENERIC_READ | FILE_READ_ATTRIBUTES)
-                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-                .open(path)
-            {
-                Ok(file) => {
-                    let info = winapi_util::file::information(&file).map_err(|_| {
-                        err("mail_db", "Mailbox database could not be opened safely.")
-                    })?;
-                    if (info.file_attributes()
-                        & u64::from(FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY))
-                        != 0
-                        || info.number_of_links() != 1
-                        || info.file_size() != lmeta.len()
-                    {
-                        return Err(err(
-                            "mail_db",
-                            "Mailbox database could not be opened safely.",
-                        ));
-                    }
-                    return Ok(());
-                }
-                Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) && attempt + 1 < 15 => {
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                }
-                Err(_) => {
-                    return Err(err(
-                        "mail_db",
-                        "Mailbox database could not be opened safely.",
-                    ));
-                }
-            }
-        }
-        return Err(err(
-            "mail_db",
-            "Mailbox database could not be opened safely.",
-        ));
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = fs_nofollow::open_regular_file_nofollow(path)
-            .map_err(|_| err("mail_db", "Mailbox database could not be opened safely."))?;
-        Ok(())
-    }
-}
-
-fn check_db_sidecars(directory: &Path) -> Result<(), Error> {
-    for (suffix, require_empty) in [
-        (".journal", true),
-        (".journal.pending", true),
-        (".live", false),
-        (".tmp", false),
-    ] {
-        let candidate = directory.join(format!("mail.sqlite{suffix}"));
-        match fs::symlink_metadata(&candidate) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Ok(meta) if require_empty && is_safe_regular_single_link(&meta) && meta.len() == 0 => {}
-            Ok(_) => {
-                return Err(err(
-                    "mail_sidecar",
-                    "Use a checkpointed mailbox without active SQLite sidecars.",
-                ));
-            }
-            Err(_) => {
-                return Err(err("mail_db", "Mailbox sidecar check failed."));
-            }
-        }
-    }
-    for suffix in ["-journal", "-wal", "-shm"] {
-        let candidate = directory.join(format!("mail.sqlite{suffix}"));
-        match fs::symlink_metadata(&candidate) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Ok(meta) if is_safe_regular_single_link(&meta) => {}
-            Ok(_) => {
-                return Err(err(
-                    "mail_sidecar",
-                    "Use a checkpointed mailbox without active SQLite sidecars.",
-                ));
-            }
-            Err(_) => {
-                return Err(err("mail_db", "Mailbox sidecar check failed."));
-            }
-        }
-    }
-    Ok(())
+fn storage_engine(host: &dyn SpokeHost) -> Option<Arc<MailDbEngine>> {
+    host.storage_handle()
+        .and_then(|handle| MailDbEngine::from_storage_handle(&handle))
 }
 
 fn open_mail_readonly(profile_dir: Option<&Path>) -> Result<Option<Connection>, Error> {
     let Some(dir) = profile_dir else {
         return Ok(None);
     };
-    let canon_dir = match fs::symlink_metadata(dir) {
+    match fs::symlink_metadata(dir) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        _ => canonical_mail_dir(dir)?,
-    };
-    let db_path = canon_dir.join("mail.sqlite");
-    match fs::symlink_metadata(&db_path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(err("mail_db", "Mailbox database is unavailable.")),
-        Ok(meta) if !is_safe_regular_single_link(&meta) => {
-            return Err(err("mail_db", "Mailbox database must be a regular file."));
-        }
-        Ok(_) => {}
+        _ => {}
     }
-    check_db_sidecars(&canon_dir)?;
-    open_regular_mail_file_with_retry(&db_path)?;
-    let conn = Connection::open_with_flags(
-        &db_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX
-            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )
-    .map_err(|_| err("mail_db", "Mailbox database could not be opened."))?;
-    conn.busy_timeout(std::time::Duration::from_millis(5_000))
-        .map_err(|_| err("mail_db", "Mailbox database configuration failed."))?;
-    let _ = conn.pragma_update(None, "temp_store", "MEMORY");
-    conn.pragma_update(None, "trusted_schema", false)
-        .map_err(|_| err("mail_db", "Mailbox database configuration failed."))?;
-    Ok(Some(conn))
+    let db_path = dir.join("mail.sqlite");
+    if matches!(
+        fs::symlink_metadata(&db_path),
+        Err(ref e) if e.kind() == std::io::ErrorKind::NotFound
+    ) {
+        return Ok(None);
+    }
+    let opts = SqliteOpenOptions::read_only(SqliteSidecarMode::LiveSqlite, 5_000)
+        .with_cache_size_kib(-16_384);
+    open_sqlite_guarded(dir, "mail.sqlite", &opts)
+        .map(Some)
+        .map_err(|_| err("mail_db", "Mailbox database could not be opened."))
+}
+
+fn with_mail_readonly_opt<T, F>(host: &dyn SpokeHost, f: F) -> Result<T, Error>
+where
+    F: FnOnce(Option<&Connection>) -> Result<T, Error>,
+{
+    if let Some(engine) = storage_engine(host) {
+        let cancel = host.request_cancel_token();
+        let mut out: Option<Result<T, Error>> = None;
+        engine
+            .read(ReadLane::Pooled, cancel.as_ref(), |conn| {
+                out = Some(f(Some(conn)));
+                Ok(())
+            })
+            .map_err(|_| err("mail_db", "Mailbox database could not be opened."))?;
+        return out.unwrap_or_else(|| Err(err("mail_db", "Mailbox database could not be opened.")));
+    }
+    let conn = open_mail_readonly(host.profile_dir())?;
+    f(conn.as_ref())
+}
+
+fn with_mail_readonly_required<T, F>(
+    host: &dyn SpokeHost,
+    missing_err: fn() -> Error,
+    f: F,
+) -> Result<T, Error>
+where
+    F: FnOnce(&Connection) -> Result<T, Error>,
+{
+    with_mail_readonly_opt(host, |conn| {
+        let c = conn.ok_or_else(missing_err)?;
+        f(c)
+    })
 }
 
 #[cfg(test)]
@@ -1347,29 +1224,6 @@ fn decode_upload_bytes(payload: &Value) -> Result<Vec<u8>, Error> {
     Ok(bytes)
 }
 
-fn ensure_delete_journal_mode(conn: &Connection, wal_path: Option<&Path>) -> Result<(), Error> {
-    let current_mode: String = conn
-        .pragma_query_value(None, "journal_mode", |row| row.get(0))
-        .map_err(|_| err("mail_db", "Mailbox database configuration failed."))?;
-    if !current_mode.eq_ignore_ascii_case("delete") {
-        conn.pragma_update(None, "journal_mode", "DELETE")
-            .map_err(|_| err("mail_db", "Mailbox database configuration failed."))?;
-        let after_mode: String = conn
-            .pragma_query_value(None, "journal_mode", |row| row.get(0))
-            .map_err(|_| err("mail_db", "Mailbox database configuration failed."))?;
-        if !after_mode.eq_ignore_ascii_case("delete") {
-            return Err(err("mail_db", "Mailbox database configuration failed."));
-        }
-    }
-    if let Some(path) = wal_path {
-        match fs::symlink_metadata(path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            _ => return Err(err("mail_db", "Mailbox database configuration failed.")),
-        }
-    }
-    Ok(())
-}
-
 pub fn handle_upload_attachment(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value, Error> {
     if !matches!(host.window(), Window::Main | Window::Compose) {
         return Err(err("invalid", "Unsupported window."));
@@ -1393,46 +1247,58 @@ pub fn handle_upload_attachment(host: &mut dyn SpokeHost, payload: &Value) -> Re
     let storage_url = format!("local:{id}");
 
     let mut persisted_to_db = false;
-    if let Some(dir) = host.profile_dir() {
+    if let Some(engine) = storage_engine(host) {
+        let blob_id = id.clone();
+        let blob_name = filename.clone();
+        let blob_mime = mime.clone();
+        let blob_bytes = bytes.clone();
+        engine
+            .write(WritePriority::Foreground, move |tx| {
+                tx.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS blobs (id TEXT PRIMARY KEY, filename TEXT NOT NULL, mime TEXT NOT NULL, data BLOB NOT NULL);",
+                )
+                .map_err(|_| StorageError::new("mail_db", "Could not prepare attachment storage."))?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO blobs (id, filename, mime, data) VALUES (?1, ?2, ?3, ?4)",
+                    params![&blob_id, &blob_name, &blob_mime, &blob_bytes],
+                )
+                .map_err(|_| StorageError::new("mail_db", "Could not save uploaded attachment."))?;
+                Ok(())
+            })
+            .map_err(|_| err("mail_db", "Could not save uploaded attachment."))?;
+        persisted_to_db = true;
+    } else if let Some(dir) = host.profile_dir() {
         let dir_missing = matches!(
             fs::symlink_metadata(dir),
             Err(ref e) if e.kind() == std::io::ErrorKind::NotFound
         );
         if !dir_missing {
-            let canon_dir = canonical_mail_dir(dir)?;
-            let db_path = canon_dir.join("mail.sqlite");
-            match fs::symlink_metadata(&db_path) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => return Err(err("mail_db", "Mailbox database is unavailable.")),
-                Ok(meta) => {
-                    if !is_safe_regular_single_link(&meta) {
-                        return Err(err("mail_db", "Mailbox database cannot be a symlink."));
-                    }
-                    check_db_sidecars(&canon_dir)?;
-                    open_regular_mail_file_with_retry(&db_path)?;
-                    let conn = Connection::open_with_flags(
-                        &db_path,
-                        OpenFlags::SQLITE_OPEN_READ_WRITE
-                            | OpenFlags::SQLITE_OPEN_NO_MUTEX
-                            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-                    )
+            let db_path = dir.join("mail.sqlite");
+            if !matches!(
+                fs::symlink_metadata(&db_path),
+                Err(ref e) if e.kind() == std::io::ErrorKind::NotFound
+            ) {
+                let rw_opts = SqliteOpenOptions {
+                    mode: SqliteSidecarMode::LiveSqlite,
+                    flags: OpenFlags::SQLITE_OPEN_READ_WRITE
+                        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                        | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+                    busy_timeout_ms: 5_000,
+                    cache_size_kib: None,
+                    delete_pending_retry_budget: DEFAULT_DELETE_PENDING_RETRY_BUDGET,
+                };
+                let conn = open_sqlite_guarded(dir, "mail.sqlite", &rw_opts)
                     .map_err(|_| err("mail_db", "Mailbox database could not be opened."))?;
-                    conn.busy_timeout(std::time::Duration::from_millis(5_000))
-                        .map_err(|_| err("mail_db", "Mailbox database configuration failed."))?;
-                    conn.pragma_update(None, "trusted_schema", false)
-                        .map_err(|_| err("mail_db", "Mailbox database configuration failed."))?;
-                    ensure_delete_journal_mode(&conn, Some(&canon_dir.join("mail.sqlite-wal")))?;
-                    conn.execute_batch(
-                        "CREATE TABLE IF NOT EXISTS blobs (id TEXT PRIMARY KEY, filename TEXT NOT NULL, mime TEXT NOT NULL, data BLOB NOT NULL);",
-                    )
-                    .map_err(|_| err("mail_db", "Could not prepare attachment storage."))?;
-                    conn.execute(
-                        "INSERT OR REPLACE INTO blobs (id, filename, mime, data) VALUES (?1, ?2, ?3, ?4)",
-                        params![&id, &filename, &mime, &bytes],
-                    )
-                    .map_err(|_| err("mail_db", "Could not save uploaded attachment."))?;
-                    persisted_to_db = true;
-                }
+                conn.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS blobs (id TEXT PRIMARY KEY, filename TEXT NOT NULL, mime TEXT NOT NULL, data BLOB NOT NULL);",
+                )
+                .map_err(|_| err("mail_db", "Could not prepare attachment storage."))?;
+                conn.execute(
+                    "INSERT OR REPLACE INTO blobs (id, filename, mime, data) VALUES (?1, ?2, ?3, ?4)",
+                    params![&id, &filename, &mime, &bytes],
+                )
+                .map_err(|_| err("mail_db", "Could not save uploaded attachment."))?;
+                persisted_to_db = true;
             }
         }
     }
@@ -1508,25 +1374,30 @@ pub fn handle_fetch_attachment_bytes(
     let rt = runtime_for_profile(host.profile_dir());
     let mut guard = RequestGuard::acquire(Arc::clone(&rt), role, payload)?;
 
-    let conn = open_mail_readonly(host.profile_dir())?;
     if email_id.is_empty() {
         // Direct storageUrl reads are never permitted on Window::Reader (enforced above).
         if let Some(storage_url) = payload.get("storageUrl").and_then(Value::as_str) {
             if let Some(blob_id) = storage_url.strip_prefix("local:") {
-                if let Some(c) = &conn {
-                    if table_exists(c, "blobs") {
-                        if let Ok(Some(data)) = c
-                            .query_row(
-                                "SELECT data FROM main.blobs WHERE id COLLATE BINARY = ?1",
-                                [blob_id],
-                                |r| r.get::<_, Vec<u8>>(0),
-                            )
-                            .optional()
-                        {
-                            guard.check_cancelled()?;
-                            return Ok(crate::encode_ipc_bytes(&data));
+                let db_blob: Option<Vec<u8>> = with_mail_readonly_opt(host, |conn| {
+                    if let Some(c) = conn {
+                        if table_exists(c, "blobs") {
+                            if let Ok(Some(data)) = c
+                                .query_row(
+                                    "SELECT data FROM main.blobs WHERE id COLLATE BINARY = ?1",
+                                    [blob_id],
+                                    |r| r.get::<_, Vec<u8>>(0),
+                                )
+                                .optional()
+                            {
+                                return Ok(Some(data));
+                            }
                         }
                     }
+                    Ok(None)
+                })?;
+                if let Some(data) = db_blob {
+                    guard.check_cancelled()?;
+                    return Ok(crate::encode_ipc_bytes(&data));
                 }
                 let lock = rt.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(entry) = lock.uploads.get(storage_url) {
@@ -1538,28 +1409,32 @@ pub fn handle_fetch_attachment_bytes(
         return Err(err("not-found", "That attachment is no longer available."));
     }
 
-    let c = conn.ok_or_else(|| err("not-found", "Mailbox cache is unavailable."))?;
     let account_filter = payload.get("accountId").and_then(Value::as_str);
-    let snap = load_message_snapshot(&c, account_filter, &email_id)?
-        .ok_or_else(|| err("not-found", "That attachment is no longer available."))?;
-    guard.account_id = Some(snap.account_id.clone());
-
-    let files = requests::select(
-        payload,
-        &Value::String(snap.account_id.clone()),
-        &snap.attachments,
-        false,
-    )?
-    .ok_or_else(|| err("not-found", "That attachment is no longer available."))?;
-    let selected = files
-        .first()
-        .ok_or_else(|| err("not-found", "That attachment is no longer available."))?;
     let max_bytes = payload
         .get("maxBytes")
         .and_then(Value::as_u64)
         .map_or(FILE_BYTES, |v| (v as usize).min(FILE_BYTES));
-
-    let bytes = resolve_file_bytes(&rt, Some(&c), &snap, selected, max_bytes, false)?;
+    let (account_id, bytes) = with_mail_readonly_required(
+        host,
+        || err("not-found", "Mailbox cache is unavailable."),
+        |c| {
+            let snap = load_message_snapshot(c, account_filter, &email_id)?
+                .ok_or_else(|| err("not-found", "That attachment is no longer available."))?;
+            let files = requests::select(
+                payload,
+                &Value::String(snap.account_id.clone()),
+                &snap.attachments,
+                false,
+            )?
+            .ok_or_else(|| err("not-found", "That attachment is no longer available."))?;
+            let selected = files
+                .first()
+                .ok_or_else(|| err("not-found", "That attachment is no longer available."))?;
+            let bytes = resolve_file_bytes(&rt, Some(c), &snap, selected, max_bytes, false)?;
+            Ok((snap.account_id, bytes))
+        },
+    )?;
+    guard.account_id = Some(account_id);
     guard.check_cancelled()?;
     guard.emit_progress(host, "ready", json!({ "loaded": bytes.len() }));
     Ok(crate::encode_ipc_bytes(&bytes))
@@ -1617,42 +1492,45 @@ pub fn handle_preview_attached_message(
         .as_str()
         .filter(|s| !s.is_empty())
         .ok_or_else(|| err("not-found", "That attachment is no longer available."))?;
-    let c = open_mail_readonly(host.profile_dir())?
-        .ok_or_else(|| err("not-found", "That attachment is no longer available."))?;
-    let snap = load_message_snapshot(&c, Some(account_id), email_id)?
-        .ok_or_else(|| err("not-found", "That attachment is no longer available."))?;
-    guard.account_id = Some(snap.account_id.clone());
-
-    let files = requests::select(
-        payload,
-        &Value::String(snap.account_id.clone()),
-        &snap.attachments,
-        false,
-    )?
-    .ok_or_else(|| err("not-found", "That attachment is no longer available."))?;
-    let selected = files
-        .first()
-        .ok_or_else(|| err("not-found", "That attachment is no longer available."))?;
-    if !eml_preview::matches(selected) {
-        return Err(err(
-            "invalid",
-            "Select an attached email in the message reader.",
-        ));
-    }
-    if let Some(sz) = selected.get("size").and_then(Value::as_u64) {
-        if sz as usize > eml_preview::MAX_BYTES {
-            return Err(eml_preview::too_large());
-        }
-    }
-
-    let raw = resolve_file_bytes(&rt, Some(&c), &snap, selected, eml_preview::MAX_BYTES, true)
-        .map_err(|e| {
-            if e.code == "too-large" {
-                eml_preview::too_large()
-            } else {
-                e
+    let (account_id_found, raw) = with_mail_readonly_required(
+        host,
+        || err("not-found", "That attachment is no longer available."),
+        |c| {
+            let snap = load_message_snapshot(c, Some(account_id), email_id)?
+                .ok_or_else(|| err("not-found", "That attachment is no longer available."))?;
+            let files = requests::select(
+                payload,
+                &Value::String(snap.account_id.clone()),
+                &snap.attachments,
+                false,
+            )?
+            .ok_or_else(|| err("not-found", "That attachment is no longer available."))?;
+            let selected = files
+                .first()
+                .ok_or_else(|| err("not-found", "That attachment is no longer available."))?;
+            if !eml_preview::matches(selected) {
+                return Err(err(
+                    "invalid",
+                    "Select an attached email in the message reader.",
+                ));
             }
-        })?;
+            if let Some(sz) = selected.get("size").and_then(Value::as_u64) {
+                if sz as usize > eml_preview::MAX_BYTES {
+                    return Err(eml_preview::too_large());
+                }
+            }
+            let raw = resolve_file_bytes(&rt, Some(c), &snap, selected, eml_preview::MAX_BYTES, true)
+                .map_err(|e| {
+                    if e.code == "too-large" {
+                        eml_preview::too_large()
+                    } else {
+                        e
+                    }
+                })?;
+            Ok((snap.account_id, raw))
+        },
+    )?;
+    guard.account_id = Some(account_id_found);
     guard.check_cancelled()?;
     guard.emit_progress(host, "ready", json!({ "loaded": raw.len() }));
     let preview = eml_preview::parse(&raw)?;
@@ -1691,11 +1569,15 @@ pub fn handle_download_attachment(
         .as_str()
         .filter(|s| !s.is_empty())
         .ok_or_else(|| err("not-found", "That attachment is no longer available."))?;
-    let c = open_mail_readonly(host.profile_dir())?
-        .ok_or_else(|| err("not-found", "That attachment is no longer available."))?;
     let account_filter = payload.get("accountId").and_then(Value::as_str);
-    let snap = load_message_snapshot(&c, account_filter, email_id)?
-        .ok_or_else(|| err("not-found", "That attachment is no longer available."))?;
+    let snap = with_mail_readonly_required(
+        host,
+        || err("not-found", "That attachment is no longer available."),
+        |c| {
+            load_message_snapshot(c, account_filter, email_id)?
+                .ok_or_else(|| err("not-found", "That attachment is no longer available."))
+        },
+    )?;
     guard.account_id = Some(snap.account_id.clone());
 
     let files = requests::select(
@@ -1765,7 +1647,11 @@ pub fn handle_download_attachment(
     }
 
     guard.check_cancelled()?;
-    let bytes = resolve_file_bytes(&rt, Some(&c), &snap, selected, FILE_BYTES, false)?;
+    let bytes = with_mail_readonly_required(
+        host,
+        || err("not-found", "That attachment is no longer available."),
+        |c| resolve_file_bytes(&rt, Some(c), &snap, selected, FILE_BYTES, false),
+    )?;
     guard.check_cancelled()?;
 
     guard.emit_progress(host, "waitingToSave", json!({}));
@@ -1885,11 +1771,15 @@ pub fn handle_download_attachments_zip(
         .as_str()
         .filter(|s| !s.is_empty())
         .ok_or_else(|| err("not-found", "That attachment is no longer available."))?;
-    let c = open_mail_readonly(host.profile_dir())?
-        .ok_or_else(|| err("not-found", "That attachment is no longer available."))?;
     let account_filter = payload.get("accountId").and_then(Value::as_str);
-    let snap = load_message_snapshot(&c, account_filter, email_id)?
-        .ok_or_else(|| err("not-found", "That attachment is no longer available."))?;
+    let snap = with_mail_readonly_required(
+        host,
+        || err("not-found", "That attachment is no longer available."),
+        |c| {
+            load_message_snapshot(c, account_filter, email_id)?
+                .ok_or_else(|| err("not-found", "That attachment is no longer available."))
+        },
+    )?;
     guard.account_id = Some(snap.account_id.clone());
 
     let files = requests::select(
@@ -1942,7 +1832,12 @@ pub fn handle_download_attachments_zip(
             let mut lock = rt.lock().unwrap_or_else(|e| e.into_inner());
             lock.cache.hit(&part_key, now_epoch_ms()).is_some()
         };
-        let data = resolve_file_bytes(&rt, Some(&c), &snap, file, limit, false).map_err(|e| {
+        let data = with_mail_readonly_required(
+            host,
+            || err("not-found", "That attachment is no longer available."),
+            |c| resolve_file_bytes(&rt, Some(c), &snap, file, limit, false),
+        )
+        .map_err(|e| {
             if e.code == "too-large" {
                 budget.map_read_too_large(size_val)
             } else {
@@ -2081,11 +1976,15 @@ pub fn handle_open_attachment_externally(
         .as_str()
         .filter(|s| !s.is_empty())
         .ok_or_else(|| err("not-found", "That attachment is no longer available."))?;
-    let c = open_mail_readonly(host.profile_dir())?
-        .ok_or_else(|| err("not-found", "That attachment is no longer available."))?;
     let account_filter = payload.get("accountId").and_then(Value::as_str);
-    let snap = load_message_snapshot(&c, account_filter, email_id)?
-        .ok_or_else(|| err("not-found", "That attachment is no longer available."))?;
+    let snap = with_mail_readonly_required(
+        host,
+        || err("not-found", "That attachment is no longer available."),
+        |c| {
+            load_message_snapshot(c, account_filter, email_id)?
+                .ok_or_else(|| err("not-found", "That attachment is no longer available."))
+        },
+    )?;
     guard.account_id = Some(snap.account_id.clone());
 
     let files = requests::select(
@@ -2104,7 +2003,11 @@ pub fn handle_open_attachment_externally(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or("attachment");
 
-    let bytes = resolve_file_bytes(&rt, Some(&c), &snap, selected, FILE_BYTES, false)?;
+    let bytes = with_mail_readonly_required(
+        host,
+        || err("not-found", "That attachment is no longer available."),
+        |c| resolve_file_bytes(&rt, Some(c), &snap, selected, FILE_BYTES, false),
+    )?;
     guard.check_cancelled()?;
 
     let base_tmp = resolve_external_open_base(payload, cfg!(test));
@@ -2365,8 +2268,9 @@ fn capture_save_list_entry(host: &dyn SpokeHost, payload: &Value) -> Result<Save
             .map_err(|_| unavailable())?
             .ok_or_else(unavailable)?
     } else {
-        let c = open_mail_readonly(host.profile_dir())?.ok_or_else(unavailable)?;
-        load_message_snapshot(&c, Some(account_id), email_id)?.ok_or_else(unavailable)?
+        with_mail_readonly_required(host, unavailable, |c| {
+            load_message_snapshot(c, Some(account_id), email_id)?.ok_or_else(unavailable)
+        })?
     };
     if !folder_id.is_empty() && snap.folder_path != folder_id {
         return Err(unavailable());
@@ -2509,50 +2413,52 @@ fn save_list_retry(
         let has_remote = session.entries.iter().any(|e| e.account_id != LOCAL_ACCOUNT_ID);
         (has_remote, SaveSessionBusyGuard::new(Arc::clone(rt), role))
     };
-    let conn = if has_remote {
-        open_mail_readonly(host.profile_dir())?
-    } else {
-        None
-    };
-    let mut lock = rt.lock().unwrap_or_else(|e| e.into_inner());
-    let win = lock.window_mut(role);
-    let session = win
-        .save_session
-        .as_mut()
-        .ok_or_else(|| err("invalid-review", "Add attachments to the save list first."))?;
-    if session.retry_stage != Some(RetryStage::Results) {
+    let mut run_retry = |conn: Option<&Connection>| -> Result<Value, Error> {
+        let mut lock = rt.lock().unwrap_or_else(|e| e.into_inner());
+        let win = lock.window_mut(role);
+        let session = win
+            .save_session
+            .as_mut()
+            .ok_or_else(|| err("invalid-review", "Add attachments to the save list first."))?;
+        if session.retry_stage != Some(RetryStage::Results) {
+            session.busy = false;
+            busy_guard.disarm();
+            return Err(err(
+                "invalid-review",
+                "There are no failed files to review.",
+            ));
+        }
+        session.retry_stage = Some(RetryStage::Review);
+        let mut schema = MailSchemaCache::default();
+        let mut unavailable = 0usize;
+        let mut keep = Vec::with_capacity(session.entries.len());
+        for entry in session.entries.drain(..) {
+            if verify_entry_current(host, conn, &mut schema, &entry).is_some() {
+                keep.push(entry);
+            } else {
+                unavailable += 1;
+            }
+        }
+        session.entries = keep;
+        session.entry_index.clear();
+        for (idx, item) in session.entries.iter().enumerate() {
+            session.entry_index.insert(item.id.clone(), idx);
+        }
+        if session.entries.is_empty() {
+            // Reset session once all retry candidates are unavailable so add/prepare/retry do not deadlock in Review.
+            win.save_session = None;
+            busy_guard.disarm();
+            return Ok(json!({ "items": [], "unavailable": unavailable }));
+        }
         session.busy = false;
         busy_guard.disarm();
-        return Err(err(
-            "invalid-review",
-            "There are no failed files to review.",
-        ));
+        Ok(json!({ "items": session.display_list(), "unavailable": unavailable }))
+    };
+    if has_remote {
+        with_mail_readonly_opt(host, run_retry)
+    } else {
+        run_retry(None)
     }
-    session.retry_stage = Some(RetryStage::Review);
-    let mut schema = MailSchemaCache::default();
-    let mut unavailable = 0usize;
-    let mut keep = Vec::with_capacity(session.entries.len());
-    for entry in session.entries.drain(..) {
-        if verify_entry_current(host, conn.as_ref(), &mut schema, &entry).is_some() {
-            keep.push(entry);
-        } else {
-            unavailable += 1;
-        }
-    }
-    session.entries = keep;
-    session.entry_index.clear();
-    for (idx, item) in session.entries.iter().enumerate() {
-        session.entry_index.insert(item.id.clone(), idx);
-    }
-    if session.entries.is_empty() {
-        // Reset session once all retry candidates are unavailable so add/prepare/retry do not deadlock in Review.
-        win.save_session = None;
-        busy_guard.disarm();
-        return Ok(json!({ "items": [], "unavailable": unavailable }));
-    }
-    session.busy = false;
-    busy_guard.disarm();
-    Ok(json!({ "items": session.display_list(), "unavailable": unavailable }))
 }
 
 fn save_list_prepare(
@@ -2599,12 +2505,11 @@ fn save_list_prepare(
             )
         })?;
 
-    let mail_conn = if has_remote {
-        open_mail_readonly(host.profile_dir())?
-    } else {
-        None
-    };
-    let (snapshot_sources, verified_entry_ids): (Vec<Value>, Vec<String>) = {
+    enum PrepareOutcome {
+        Unavailable(Value),
+        Ready(Vec<Value>, Vec<String>),
+    }
+    let mut run_prepare = |mail_conn: Option<&Connection>| -> Result<PrepareOutcome, Error> {
         let mut lock = rt.lock().unwrap_or_else(|e| e.into_inner());
         let win = lock.window_mut(role);
         let session = win
@@ -2615,7 +2520,7 @@ fn save_list_prepare(
         let mut unavailable = 0usize;
         let mut keep = Vec::with_capacity(session.entries.len());
         for entry in session.entries.drain(..) {
-            if verify_entry_current(host, mail_conn.as_ref(), &mut schema, &entry).is_some() {
+            if verify_entry_current(host, mail_conn, &mut schema, &entry).is_some() {
                 keep.push(entry);
             } else {
                 unavailable += 1;
@@ -2634,10 +2539,10 @@ fn save_list_prepare(
                 session.busy = false;
             }
             busy_guard.disarm();
-            return Ok(json!({
+            return Ok(PrepareOutcome::Unavailable(json!({
                 "items": items,
                 "unavailable": unavailable,
-            }));
+            })));
         }
         let sources = session
             .entries
@@ -2652,7 +2557,15 @@ fn save_list_prepare(
             })
             .collect();
         let ids = session.entries.iter().map(|e| e.id.clone()).collect();
-        (sources, ids)
+        Ok(PrepareOutcome::Ready(sources, ids))
+    };
+    let (snapshot_sources, verified_entry_ids): (Vec<Value>, Vec<String>) = match if has_remote {
+        with_mail_readonly_opt(host, &mut run_prepare)?
+    } else {
+        run_prepare(None)?
+    } {
+        PrepareOutcome::Unavailable(reply) => return Ok(reply),
+        PrepareOutcome::Ready(sources, ids) => (sources, ids),
     };
 
     let dir_path = Path::new(dir_str);
@@ -2798,7 +2711,12 @@ fn save_list_save(
         (plan, SaveSessionBusyGuard::new(Arc::clone(rt), role))
     };
 
-    let conn = open_mail_readonly_if_needed(host.profile_dir(), &plan.sources);
+    let has_remote_sources = plan.sources.iter().any(|e| e.account_id != LOCAL_ACCOUNT_ID);
+    let fallback_conn = if has_remote_sources && storage_engine(host).is_none() {
+        Some(open_mail_readonly_if_needed(host.profile_dir(), &plan.sources))
+    } else {
+        None
+    };
     let mut schema = MailSchemaCache::default();
     let mut budget = TransferBudget::default();
     let mut outcomes = Vec::with_capacity(plan.sources.len());
@@ -2815,31 +2733,15 @@ fn save_list_save(
                 });
             save_list::check_directory(&plan.directory, current_dir.as_ref())?;
 
-            let mail_conn: Option<&Connection> = if entry.account_id == LOCAL_ACCOUNT_ID {
-                None
-            } else {
-                let c = conn.as_ref().map_err(|_| {
+            let size_val = entry.size.map(|s| json!(s)).unwrap_or(Value::Null);
+            let max_bytes = budget.read_limit(&size_val)?;
+            let data = if entry.account_id == LOCAL_ACCOUNT_ID {
+                let _snap = verify_entry_current(host, None, &mut schema, entry).ok_or_else(|| {
                     err(
                         "source-unavailable",
                         "The source attachment changed or is unavailable.",
                     )
                 })?;
-                Some(c.as_ref().ok_or_else(|| {
-                    err(
-                        "source-unavailable",
-                        "The source attachment changed or is unavailable.",
-                    )
-                })?)
-            };
-            let snap = verify_entry_current(host, mail_conn, &mut schema, entry).ok_or_else(|| {
-                err(
-                    "source-unavailable",
-                    "The source attachment changed or is unavailable.",
-                )
-            })?;
-            let size_val = entry.size.map(|s| json!(s)).unwrap_or(Value::Null);
-            let max_bytes = budget.read_limit(&size_val)?;
-            let data = if entry.account_id == LOCAL_ACCOUNT_ID {
                 host.read_local_archive_attachment(
                     &entry.email_id,
                     &entry.attachment_id,
@@ -2860,48 +2762,85 @@ fn save_list_save(
                     }
                 })?
             } else {
-                let c_ref = mail_conn.ok_or_else(|| {
-                    err(
-                        "source-unavailable",
-                        "The source attachment changed or is unavailable.",
+                let mut read_remote = |c_ref: &Connection| -> Result<Vec<u8>, Error> {
+                    let snap =
+                        verify_entry_current(host, Some(c_ref), &mut schema, entry).ok_or_else(
+                            || {
+                                err(
+                                    "source-unavailable",
+                                    "The source attachment changed or is unavailable.",
+                                )
+                            },
+                        )?;
+                    let sel = json!({ "accountId": entry.account_id, "emailId": entry.email_id, "attachmentId": entry.attachment_id });
+                    let files = requests::select(
+                        &sel,
+                        &Value::String(entry.account_id.clone()),
+                        &snap.attachments,
+                        false,
+                    )?
+                    .ok_or_else(|| {
+                        err(
+                            "source-unavailable",
+                            "The source attachment changed or is unavailable.",
+                        )
+                    })?;
+                    let file_val = files.first().ok_or_else(|| {
+                        err(
+                            "source-unavailable",
+                            "The source attachment changed or is unavailable.",
+                        )
+                    })?;
+                    resolve_file_bytes_with_schema(
+                        rt,
+                        Some(c_ref),
+                        &mut schema,
+                        &snap,
+                        file_val,
+                        max_bytes,
+                        false,
                     )
-                })?;
-                let sel = json!({ "accountId": entry.account_id, "emailId": entry.email_id, "attachmentId": entry.attachment_id });
-                let files = requests::select(
-                    &sel,
-                    &Value::String(entry.account_id.clone()),
-                    &snap.attachments,
-                    false,
-                )?
-                .ok_or_else(|| {
-                    err(
-                        "source-unavailable",
-                        "The source attachment changed or is unavailable.",
-                    )
-                })?;
-                let file_val = files.first().ok_or_else(|| {
-                    err(
-                        "source-unavailable",
-                        "The source attachment changed or is unavailable.",
-                    )
-                })?;
-                resolve_file_bytes_with_schema(
-                    rt,
-                    Some(c_ref),
-                    &mut schema,
-                    &snap,
-                    file_val,
-                    max_bytes,
-                    false,
-                )
-                .map_err(|e| {
+                    .map_err(|e| {
                         if e.code == "too-large" {
                             budget.map_read_too_large(&size_val)
                         } else {
                             e
                         }
-                    },
-                )?
+                    })
+                };
+                if let Some(engine) = storage_engine(host) {
+                    let cancel = host.request_cancel_token();
+                    let mut out: Option<Result<Vec<u8>, Error>> = None;
+                    engine
+                        .read(ReadLane::Pooled, cancel.as_ref(), |c_ref| {
+                            out = Some(read_remote(c_ref));
+                            Ok(())
+                        })
+                        .map_err(|_| {
+                            err(
+                                "source-unavailable",
+                                "The source attachment changed or is unavailable.",
+                            )
+                        })?;
+                    out.unwrap_or_else(|| {
+                        Err(err(
+                            "source-unavailable",
+                            "The source attachment changed or is unavailable.",
+                        ))
+                    })?
+                } else {
+                    let c_ref = fallback_conn
+                        .as_ref()
+                        .and_then(|res| res.as_ref().ok())
+                        .and_then(|opt| opt.as_ref())
+                        .ok_or_else(|| {
+                            err(
+                                "source-unavailable",
+                                "The source attachment changed or is unavailable.",
+                            )
+                        })?;
+                    read_remote(c_ref)?
+                }
             };
             budget.charge(data.len())?;
 
@@ -4675,12 +4614,15 @@ mod tests {
     }
 
     #[test]
-    fn w6_rust3_upload_pragma_probe_avoids_busy_timeout_under_shared_reader() {
+    fn w6_rust3_upload_skips_delete_pragma_under_shared_reader_and_routes_through_engine() {
+        use morrow_ipc_dispatcher::runtime_seam::StorageHandle;
+        use morrow_storage_core::{JournalPolicy, MailDbConfig};
+
         let dir = TempDirGuard::new("w6-rust3-upload-pragma-probe");
         let canon_dir = fs::canonicalize(&dir.0).unwrap();
         let db_path = canon_dir.join("mail.sqlite");
         let init = Connection::open(&db_path).unwrap();
-        init.pragma_update(None, "journal_mode", "DELETE").unwrap();
+        init.pragma_update(None, "journal_mode", "WAL").unwrap();
         init.execute_batch(
             "CREATE TABLE blobs (id TEXT PRIMARY KEY, filename TEXT NOT NULL, mime TEXT NOT NULL, data BLOB NOT NULL);",
         )
@@ -4700,45 +4642,10 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM blobs", [], |r| r.get(0))
             .unwrap();
 
-        let writer = Connection::open_with_flags(
-            &db_path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX
-                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )
-        .unwrap();
-        writer
-            .busy_timeout(std::time::Duration::from_millis(5_000))
-            .unwrap();
-        writer.pragma_update(None, "trusted_schema", false).unwrap();
-
-        let started = Instant::now();
-        let res = ensure_delete_journal_mode(&writer, Some(&db_path.with_file_name("mail.sqlite-wal")));
-        let elapsed = started.elapsed();
-
-        assert!(
-            res.is_ok(),
-            "ensure_delete_journal_mode should succeed when DB is already DELETE under SHARED lock, got: {res:?}"
-        );
-        assert!(
-            elapsed < std::time::Duration::from_secs(1),
-            "ensure_delete_journal_mode should complete in < 1s under SHARED reader, took {elapsed:?}"
-        );
-
-        drop(writer);
-        reader.execute_batch("COMMIT;").unwrap();
-        drop(reader);
-
-        // Also verify non-DELETE mode is switched back to DELETE by handle_upload_attachment.
-        let switcher = Connection::open(&db_path).unwrap();
-        switcher
-            .pragma_update(None, "journal_mode", "TRUNCATE")
-            .unwrap();
-        drop(switcher);
-
         let mut host = OpenTestHost {
             profile: dir.0.clone(),
         };
+        let started = Instant::now();
         let uploaded = handle_upload_attachment(
             &mut host,
             &json!({
@@ -4748,76 +4655,88 @@ mod tests {
             }),
         )
         .unwrap();
+        let elapsed = started.elapsed();
         assert_eq!(uploaded["size"], 5);
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "handle_upload_attachment stalled under SHARED reader: {elapsed:?}"
+        );
+        reader.execute_batch("COMMIT;").unwrap();
+        drop(reader);
+
         let verify = Connection::open(&db_path).unwrap();
         let mode: String = verify
             .pragma_query_value(None, "journal_mode", |r| r.get(0))
             .unwrap();
         assert!(
-            mode.eq_ignore_ascii_case("delete"),
-            "expected DELETE journal_mode after upload, got {mode}"
+            mode.eq_ignore_ascii_case("wal"),
+            "WAL mode must be preserved without wild PRAGMA journal_mode = DELETE, got {mode}"
         );
-    }
+        drop(verify);
 
-    #[test]
-    fn w19_rust2_ensure_delete_journal_mode_rejects_stuck_wal_mode() {
-        let dir = TempDirGuard::new("w19-rust2-stuck-wal");
-        let canon_dir = fs::canonicalize(&dir.0).unwrap();
-        let db_path = canon_dir.join("mail.sqlite");
-        let wal_path = canon_dir.join("mail.sqlite-wal");
+        // Verify MailDbEngine routing via SpokeHost::storage_handle() for upload + fetch.
+        struct EngineAttachmentHost {
+            profile: PathBuf,
+            engine: Arc<MailDbEngine>,
+        }
+        impl SpokeHost for EngineAttachmentHost {
+            fn profile_dir(&self) -> Option<&Path> {
+                Some(&self.profile)
+            }
+            fn window(&self) -> Window {
+                Window::Main
+            }
+            fn reader_seed(&self) -> Option<&Value> {
+                None
+            }
+            fn emit_event(&mut self, _channel: &str, _payload: Value) {}
+            fn read_secret(&self, _account: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn write_secret(&mut self, _account: &str, _secret_json: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn delete_secret(&mut self, _account: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
+            fn storage_handle(&self) -> Option<StorageHandle> {
+                Some(Arc::clone(&self.engine).into_storage_handle())
+            }
+        }
 
-        let init = Connection::open(&db_path).unwrap();
-        init.pragma_update(None, "journal_mode", "WAL").unwrap();
-        init.execute_batch(
-            "CREATE TABLE blobs (id TEXT PRIMARY KEY, filename TEXT NOT NULL, mime TEXT NOT NULL, data BLOB NOT NULL);
-             INSERT INTO blobs (id, filename, mime, data) VALUES ('a', 'a.txt', 'text/plain', X'6869');",
+        let engine_dir = TempDirGuard::new("p1-w4c-upload-engine");
+        let engine = Arc::new(
+            MailDbEngine::open(
+                MailDbConfig::new(&engine_dir.0, "mail.sqlite")
+                    .with_policy(JournalPolicy::LiveDeleteFallback),
+            )
+            .unwrap(),
+        );
+        let mut engine_host = EngineAttachmentHost {
+            profile: engine_dir.0.clone(),
+            engine: Arc::clone(&engine),
+        };
+        let res = handle_upload_attachment(
+            &mut engine_host,
+            &json!({
+                "filename": "via-engine.txt",
+                "mimeType": "text/plain",
+                "fileBytes": STANDARD.encode(b"engine-bytes"),
+            }),
         )
         .unwrap();
-        drop(init);
-
-        // Hold an active reader in WAL mode so PRAGMA journal_mode = DELETE stays in WAL.
-        let reader = Connection::open_with_flags(
-            &db_path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX
-                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        let storage_url = res["storageUrl"].as_str().unwrap().to_owned();
+        let fetched = handle_fetch_attachment_bytes(
+            &mut engine_host,
+            &json!({ "storageUrl": storage_url }),
         )
         .unwrap();
-        reader.execute_batch("BEGIN;").unwrap();
-        let _count: i64 = reader
-            .query_row("SELECT COUNT(*) FROM blobs", [], |r| r.get(0))
+        let decoded = STANDARD
+            .decode(fetched["data"].as_str().unwrap())
             .unwrap();
-
-        let writer = Connection::open_with_flags(
-            &db_path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX
-                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )
-        .unwrap();
-        writer
-            .busy_timeout(std::time::Duration::from_millis(200))
-            .unwrap();
-
-        let err = ensure_delete_journal_mode(&writer, Some(&wal_path)).unwrap_err();
-        assert_eq!(err.code, "mail_db");
-
-        // Release the WAL reader and confirm settlement into DELETE mode with WAL removed.
-        reader.execute_batch("COMMIT;").unwrap();
-        drop(reader);
-
-        ensure_delete_journal_mode(&writer, Some(&wal_path)).unwrap();
-        let settled_mode: String = writer
-            .pragma_query_value(None, "journal_mode", |r| r.get(0))
-            .unwrap();
-        assert!(settled_mode.eq_ignore_ascii_case("delete"));
-        assert!(!wal_path.exists());
-
-        // Even when journal_mode reports DELETE, a residual -wal sidecar must be rejected.
-        fs::write(&wal_path, b"stale-wal").unwrap();
-        let wal_err = ensure_delete_journal_mode(&writer, Some(&wal_path)).unwrap_err();
-        assert_eq!(wal_err.code, "mail_db");
-        drop(writer);
+        assert_eq!(decoded, b"engine-bytes");
+        engine.shutdown().unwrap();
     }
 
     #[test]
