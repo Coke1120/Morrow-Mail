@@ -9,10 +9,9 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsE
 #[cfg(windows)]
 use std::os::windows::fs::OpenOptionsExt;
 
-use crate::identity::{
-    entry_identity_from_meta, file_identity_from_meta, file_identity_from_open_file, EntryIdentity,
-    FileIdentity,
-};
+#[cfg(not(windows))]
+use crate::identity::{entry_identity_from_meta, file_identity_from_meta};
+use crate::identity::{file_identity_from_open_file, EntryIdentity, FileIdentity};
 #[cfg(windows)]
 use crate::identity::{
     open_nofollow_attributes_handle, windows_entry_identity, windows_file_identity,
@@ -983,8 +982,10 @@ mod tests {
         let (path_a, id_a) = write_file_nofollow(dir.path(), "tmp-a", b"aaa", true).unwrap();
         let guard = TempFileGuard::new(path_a.clone(), id_a);
         // Simulate external replacement at the same path with a different inode/identity.
-        fs::remove_file(&path_a).unwrap();
+        // Create `tmp-b` while `tmp-a` still exists so filesystems that aggressively
+        // reuse freed inodes cannot hand `tmp-b` the same inode as `tmp-a`.
         let (path_b, _) = write_file_nofollow(dir.path(), "tmp-b", b"bbb", true).unwrap();
+        fs::remove_file(&path_a).unwrap();
         fs::rename(&path_b, &path_a).unwrap();
         drop(guard);
         // Replacement file must survive because identity did not match!
