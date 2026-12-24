@@ -1,8 +1,15 @@
 #![forbid(unsafe_code)]
 
 use crate::credential_commit::{AccountIdentity, LoginType};
+use morrow_fs_guard::sqlite::{
+    open_sqlite_guarded, SqliteOpenOptions, SqliteSidecarMode, DEFAULT_DELETE_PENDING_RETRY_BUDGET,
+};
+use morrow_fs_guard::{read_regular_file_bounded, stat_regular_nofollow};
 use morrow_ipc_dispatcher::recipients::validate_bare_email;
+use morrow_ipc_dispatcher::runtime_seam::HttpProfile;
+use morrow_ipc_dispatcher::spoke::SpokeHost;
 use morrow_mail_client::redacted_diag::RedactedError;
+use morrow_storage_core::{MailDbEngine, ReadLane, StorageError, WritePriority};
 use rusqlite::{
     params, Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior,
 };
@@ -13,6 +20,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::Path;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const MAIL_DB_PREPARED_STATEMENT_CACHE_CAPACITY: usize = 64;
@@ -199,12 +207,19 @@ fn apply_nofollow_flags(opts: &mut OpenOptions) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
+        // O_NOFOLLOW | O_NONBLOCK prevents symlink traversal and FIFO open hangs.
         #[cfg(target_os = "macos")]
-        opts.custom_flags(0x0100);
+        opts.custom_flags(0x0100 | 0x0004);
         #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
-        opts.custom_flags(0o400000);
+        opts.custom_flags(0o400000 | 0o4000);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        opts.custom_flags(0o100000);
+        opts.custom_flags(0o100000 | 0o4000);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT
+        opts.custom_flags(0x0020_0000);
     }
     let _ = opts;
 }
@@ -222,6 +237,9 @@ pub fn check_regular_file_metadata(
             if max_bytes.is_some_and(|cap| meta.len() > cap) {
                 return Err("File exceeds size limit.");
             }
+            if stat_regular_nofollow(path).is_err() {
+                return Err("Refusing symlink, non-regular, or multi-link file.");
+            }
             Ok(Some(meta))
         }
         Err(err) if allow_missing && err.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -230,32 +248,13 @@ pub fn check_regular_file_metadata(
 }
 
 pub fn read_bounded_regular_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, &'static str> {
-    let lmeta = check_regular_file_metadata(path, false, Some(max_bytes as u64))?
-        .ok_or("Missing regular file.")?;
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    apply_nofollow_flags(&mut opts);
-    let file = opts.open(path).map_err(|_| "Could not open file.")?;
-    let fmeta = file.metadata().map_err(|_| "Could not stat open file.")?;
-    if !fmeta.is_file() || !check_single_link(&fmeta) {
-        return Err("Refusing non-regular or multi-link open file.");
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() {
-            return Err("File changed during open.");
+    read_regular_file_bounded(path, max_bytes).map_err(|err| {
+        if err.code == "file_too_large" {
+            "File exceeds size limit."
+        } else {
+            "Could not read file."
         }
-    }
-    let _ = lmeta;
-    let mut buf = Vec::new();
-    file.take((max_bytes as u64).saturating_add(1))
-        .read_to_end(&mut buf)
-        .map_err(|_| "Could not read file.")?;
-    if buf.len() > max_bytes {
-        return Err("File exceeds size limit.");
-    }
-    Ok(buf)
+    })
 }
 
 fn open_append_regular_file(path: &Path) -> Result<File, &'static str> {
@@ -275,6 +274,9 @@ fn open_append_regular_file(path: &Path) -> Result<File, &'static str> {
         .metadata()
         .map_err(|_| "Could not stat journal file.")?;
     if !fmeta.is_file() || !check_single_link(&fmeta) {
+        return Err("Refusing unsafe journal file.");
+    }
+    if morrow_fs_guard::file_identity_from_open_file(&file, &fmeta).is_err() {
         return Err("Refusing unsafe journal file.");
     }
     Ok(file)
@@ -305,38 +307,21 @@ fn open_mail_db_with_flags(
             "Local mail is still opening. Try again when the mailbox is ready.",
         ));
     }
-    for suffix in ["-wal", "-shm", "-journal"] {
-        let sidecar = dir.join(format!("mail.sqlite{suffix}"));
-        check_regular_file_metadata(&sidecar, true, None)
-            .map_err(|_| fail("mail_db", "Mailbox database sidecar path is unsafe."))?;
-    }
-    let canon_dir = fs::canonicalize(dir)
-        .map_err(|_| fail("mail_db", "Local mail directory could not be resolved."))?;
-    let canon_db_path = canon_dir.join("mail.sqlite");
     let mode_flag = if readonly {
         OpenFlags::SQLITE_OPEN_READ_ONLY
     } else {
         OpenFlags::SQLITE_OPEN_READ_WRITE
     };
-    let conn = Connection::open_with_flags(
-        &canon_db_path,
-        mode_flag | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )
-    .map_err(|_| fail("mail_db", "Mailbox database could not be opened."))?;
+    let opts = SqliteOpenOptions {
+        mode: SqliteSidecarMode::LiveSqlite,
+        flags: mode_flag | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        busy_timeout_ms: 5_000,
+        cache_size_kib: None,
+        delete_pending_retry_budget: DEFAULT_DELETE_PENDING_RETRY_BUDGET,
+    };
+    let conn = open_sqlite_guarded(dir, "mail.sqlite", &opts)
+        .map_err(|_| fail("mail_db", "Mailbox database could not be opened."))?;
     conn.set_prepared_statement_cache_capacity(MAIL_DB_PREPARED_STATEMENT_CACHE_CAPACITY);
-    conn.busy_timeout(Duration::from_millis(5_000))
-        .map_err(|_| fail("mail_db", "Mailbox database busy policy failed."))?;
-    conn.pragma_update(None, "trusted_schema", false)
-        .map_err(|_| fail("mail_db", "Mailbox database security policy failed."))?;
-    if !readonly {
-        let mode: String = conn
-            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
-            .unwrap_or_default();
-        if !mode.eq_ignore_ascii_case("delete") || dir.join("mail.sqlite-wal").exists() {
-            conn.pragma_update(None, "journal_mode", "DELETE")
-                .map_err(|_| fail("mail_db", "Mailbox database journal policy failed."))?;
-        }
-    }
     Ok(conn)
 }
 
@@ -346,6 +331,179 @@ pub fn open_mail_db(profile_dir: Option<&Path>) -> Result<Connection, Value> {
 
 pub fn open_mail_db_readonly(profile_dir: Option<&Path>) -> Result<Connection, Value> {
     open_mail_db_with_flags(profile_dir, true)
+}
+
+/// Extracts the shared [`MailDbEngine`] from a `SpokeHost`, if wired by `desktop-runtime`.
+pub fn host_mail_db_engine(host: &dyn SpokeHost) -> Option<Arc<MailDbEngine>> {
+    host.storage_handle()
+        .and_then(|handle| MailDbEngine::from_storage_handle(&handle))
+}
+
+/// Derives the SQLite [`WritePriority`] from the host's [`QoSLane`], falling back to
+/// `default_foreground` when the host does not specify a lane.
+pub fn host_write_priority(host: &dyn SpokeHost, default_foreground: bool) -> WritePriority {
+    match host.qos_lane() {
+        Some(lane) if lane.is_foreground() => WritePriority::Foreground,
+        Some(_) => WritePriority::Background,
+        None if default_foreground => WritePriority::Foreground,
+        None => WritePriority::Background,
+    }
+}
+
+pub fn map_storage_error_value(err: StorageError) -> Value {
+    match err.code {
+        "mail_cancelled" => fail("cancelled", "Request was cancelled."),
+        "mail_not_ready" | "mail_shutdown" | "mail_closed" => fail(
+            "mail_not_ready",
+            "Local mail is still opening. Try again when the mailbox is ready.",
+        ),
+        _ => fail("mail_db", "Mailbox database is unavailable."),
+    }
+}
+
+/// Executes a read-only closure against `mail.sqlite`, preferring the host's shared
+/// [`MailDbEngine`] read pool and falling back to a guarded direct read-only open.
+pub fn with_host_mail_db_read<T, F>(
+    host: &dyn SpokeHost,
+    lane: ReadLane,
+    f: F,
+) -> Result<T, Value>
+where
+    F: FnOnce(&Connection) -> Result<T, Value>,
+{
+    if let Some(engine) = host_mail_db_engine(host) {
+        let cancel = host.request_cancel_token();
+        return engine
+            .read(lane, cancel.as_ref(), |conn| Ok(f(conn)))
+            .map_err(map_storage_error_value)?;
+    }
+    let conn = open_mail_db_readonly(host.profile_dir())?;
+    f(&conn)
+}
+
+/// Executes a write closure against `mail.sqlite`, preferring the host's shared
+/// [`MailDbEngine`] Single-Writer Actor with explicit [`WritePriority`] and falling back
+/// to a guarded direct read-write open.
+pub fn with_host_mail_db_write<T, F>(
+    host: &dyn SpokeHost,
+    priority: WritePriority,
+    f: F,
+) -> Result<T, Value>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut Connection) -> Result<T, Value> + Send + 'static,
+{
+    if let Some(engine) = host_mail_db_engine(host) {
+        return engine
+            .write_raw(priority, move |conn| Ok(f(conn)))
+            .map_err(map_storage_error_value)?;
+    }
+    let mut conn = open_mail_db(host.profile_dir())?;
+    f(&mut conn)
+}
+
+/// Returns `true` when `url` uses an explicit `https://` scheme (case-insensitive).
+pub fn is_https_url(url: &str) -> bool {
+    url.trim_start()
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"https://"))
+}
+
+/// Process-local fallback Tokio runtime handle used only when `SpokeHost` does not
+/// supply a shared `AppRuntime` handle (e.g., standalone unit/parity tests).
+pub fn shared_fallback_runtime_handle() -> Result<&'static tokio::runtime::Handle, String> {
+    static FALLBACK_RT: OnceLock<Result<tokio::runtime::Handle, String>> = OnceLock::new();
+    FALLBACK_RT
+        .get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<Result<tokio::runtime::Handle, String>>(1);
+            std::thread::Builder::new()
+                .name("morrow-mail-engine-rt".to_owned())
+                .spawn(move || {
+                    let rt = match tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    {
+                        Ok(rt) => rt,
+                        Err(_) => {
+                            let _ = tx.send(Err("Could not start network runtime.".to_owned()));
+                            return;
+                        }
+                    };
+                    let handle = rt.handle().clone();
+                    let _ = tx.send(Ok(handle));
+                    rt.block_on(std::future::pending::<()>());
+                })
+                .map_err(|_| "Could not start network runtime.".to_owned())?;
+            rx.recv()
+                .map_err(|_| "Could not start network runtime.".to_owned())?
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+/// Resolves the shared `AppRuntime` [`tokio::runtime::Handle`] from `host`, falling back
+/// to [`shared_fallback_runtime_handle`] when no host runtime is wired.
+pub fn resolve_runtime_handle(
+    host: Option<&dyn SpokeHost>,
+) -> Result<tokio::runtime::Handle, String> {
+    if let Some(shared) = host
+        .and_then(SpokeHost::runtime_handle)
+        .and_then(|rh| rh.downcast_ref::<tokio::runtime::Handle>().cloned())
+    {
+        return Ok(shared);
+    }
+    shared_fallback_runtime_handle().cloned()
+}
+
+/// Drives `fut` to completion on `handle`.
+pub fn block_on_runtime<F: std::future::Future>(
+    handle: &tokio::runtime::Handle,
+    fut: F,
+) -> F::Output {
+    handle.block_on(fut)
+}
+
+/// Process-local fallback HTTP client (`Policy::none()`, permits loopback `http://` for
+/// local/test endpoints when `StandardNoRedirect` `.https_only(true)` cannot be used).
+pub fn shared_fallback_http_client() -> Result<&'static reqwest::Client, String> {
+    static FALLBACK_HTTP: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    FALLBACK_HTTP
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(20))
+                .timeout(Duration::from_secs(30))
+                .redirect(reqwest::redirect::Policy::none())
+                .pool_idle_timeout(Duration::from_secs(15))
+                .pool_max_idle_per_host(4)
+                .build()
+                .map_err(|_| "HTTP client setup failed.".to_owned())
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+/// Resolves a pooled `reqwest::Client` for `url`:
+/// - For `https://` URLs, prefers the host's shared `HttpProfile::StandardNoRedirect`
+///   (`https_only(true)` + `Policy::none()`) pool when wired.
+/// - For `http://` local/test endpoints or when no host pool is wired, falls back to the
+///   process-local `Policy::none()` client.
+pub fn resolve_http_client_for_url(
+    host: Option<&dyn SpokeHost>,
+    url: &str,
+) -> Result<reqwest::Client, String> {
+    if is_https_url(url) {
+        if let Some(shared) = host
+            .and_then(|h| h.http_client_handle(HttpProfile::StandardNoRedirect))
+            .and_then(|h| {
+                h.downcast_ref::<reqwest::Client>(HttpProfile::StandardNoRedirect)
+                    .cloned()
+            })
+        {
+            return Ok(shared);
+        }
+    }
+    shared_fallback_http_client().cloned()
 }
 
 pub fn table_exists(db: &Connection, name: &str) -> bool {
@@ -6306,6 +6464,195 @@ mod tests {
         assert_eq!(err["value"]["success"], false);
         assert_eq!(err["value"]["error"]["code"], "storage");
         drop(ro);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p1_w4_a_http_client_gates_standard_no_redirect_to_https_with_loopback_http_fallback() {
+        use morrow_ipc_dispatcher::runtime_seam::HttpClientHandle;
+        use morrow_ipc_dispatcher::Window;
+        use std::io::Write as _;
+        use std::net::TcpListener;
+
+        struct HttpsOnlyHost {
+            client: Arc<reqwest::Client>,
+        }
+
+        impl SpokeHost for HttpsOnlyHost {
+            fn profile_dir(&self) -> Option<&Path> {
+                None
+            }
+            fn window(&self) -> Window {
+                Window::Main
+            }
+            fn reader_seed(&self) -> Option<&Value> {
+                None
+            }
+            fn emit_event(&mut self, _channel: &str, _payload: Value) {}
+            fn read_secret(&self, _account: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn write_secret(&mut self, _account: &str, _secret_json: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn delete_secret(&mut self, _account: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
+            fn http_client_handle(&self, profile: HttpProfile) -> Option<HttpClientHandle> {
+                if profile == HttpProfile::StandardNoRedirect {
+                    Some(HttpClientHandle::new(profile, Arc::clone(&self.client)))
+                } else {
+                    None
+                }
+            }
+        }
+
+        let https_only = Arc::new(
+            reqwest::Client::builder()
+                .https_only(true)
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap(),
+        );
+        let host = HttpsOnlyHost {
+            client: Arc::clone(&https_only),
+        };
+
+        let rt = resolve_runtime_handle(Some(&host)).unwrap();
+
+        // 1. HTTPS URL selects the host's https_only(true) StandardNoRedirect client.
+        let https_client = resolve_http_client_for_url(Some(&host), "HTTPS://example.com/api").unwrap();
+        let rejected = block_on_runtime(&rt, https_client.get("http://127.0.0.1:1/fail").send());
+        assert!(
+            rejected.is_err(),
+            "StandardNoRedirect https_only client must reject plain http:// URLs"
+        );
+
+        // 2. Local http://127.0.0.1 URL selects the safe Policy::none() fallback and succeeds.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req_buf = [0u8; 512];
+                let _ = std::io::Read::read(&mut stream, &mut req_buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                );
+            }
+        });
+        let http_url = format!("http://127.0.0.1:{}/ping", addr.port());
+        let fallback_client = resolve_http_client_for_url(Some(&host), &http_url).unwrap();
+        let status = block_on_runtime(&rt, async {
+            let resp = fallback_client.get(&http_url).send().await.unwrap();
+            let code = resp.status().as_u16();
+            let text = resp.text().await.unwrap();
+            (code, text)
+        });
+        server.join().unwrap();
+        assert_eq!(status, (200, "ok".to_owned()));
+    }
+
+    #[test]
+    fn p1_w4_a_host_mail_db_routes_dual_priority_and_preserves_wal() {
+        use morrow_ipc_dispatcher::runtime_seam::StorageHandle;
+        use morrow_ipc_dispatcher::Window;
+        use morrow_storage_core::{EffectiveJournalMode, JournalPolicy, MailDbConfig};
+
+        struct StorageHost {
+            dir: std::path::PathBuf,
+            engine: Arc<MailDbEngine>,
+        }
+
+        impl SpokeHost for StorageHost {
+            fn profile_dir(&self) -> Option<&Path> {
+                Some(&self.dir)
+            }
+            fn window(&self) -> Window {
+                Window::Main
+            }
+            fn reader_seed(&self) -> Option<&Value> {
+                None
+            }
+            fn emit_event(&mut self, _channel: &str, _payload: Value) {}
+            fn read_secret(&self, _account: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn write_secret(&mut self, _account: &str, _secret_json: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn delete_secret(&mut self, _account: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
+            fn storage_handle(&self) -> Option<StorageHandle> {
+                Some(Arc::clone(&self.engine).into_storage_handle())
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "morrow-p1-w4-a-engine-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = Arc::new(
+            MailDbEngine::open(
+                MailDbConfig::new(&dir, "mail.sqlite").with_policy(JournalPolicy::LiveWal),
+            )
+            .unwrap(),
+        );
+        let host = StorageHost {
+            dir: dir.clone(),
+            engine: Arc::clone(&engine),
+        };
+
+        with_host_mail_db_write(&host, WritePriority::Foreground, |conn| {
+            conn.execute_batch("CREATE TABLE kv(k TEXT PRIMARY KEY, v TEXT NOT NULL);")
+                .map_err(|_| fail("mail_db", "ddl failed"))?;
+            conn.execute("INSERT INTO kv(k, v) VALUES ('fg', '1')", [])
+                .map_err(|_| fail("mail_db", "fg insert failed"))?;
+            Ok(())
+        })
+        .unwrap();
+
+        with_host_mail_db_write(&host, WritePriority::Background, |conn| {
+            conn.execute("INSERT INTO kv(k, v) VALUES ('bg', '2')", [])
+                .map_err(|_| fail("mail_db", "bg insert failed"))?;
+            Ok(())
+        })
+        .unwrap();
+
+        let count: i64 = with_host_mail_db_read(&host, ReadLane::Fast, |conn| {
+            conn.query_row("SELECT COUNT(*) FROM kv", [], |r| r.get(0))
+                .map_err(|_| fail("mail_db", "count failed"))
+        })
+        .unwrap();
+        assert_eq!(count, 2);
+
+        let pre_stats = engine.stats();
+        assert!(pre_stats.readers.fast_open);
+
+        // Direct fallback open_mail_db must NOT force journal_mode back to DELETE.
+        if pre_stats.effective_mode == EffectiveJournalMode::LiveWal {
+            let direct = open_mail_db(Some(&dir)).unwrap();
+            let mode: String = direct
+                .pragma_query_value(None, "journal_mode", |r| r.get(0))
+                .unwrap_or_default();
+            assert!(
+                mode.eq_ignore_ascii_case("wal"),
+                "open_mail_db must not force journal_mode=DELETE on WAL db; got {mode}"
+            );
+            drop(direct);
+        }
+
+        // Join writer thread before asserting writer stats to avoid fetch_add timing race.
+        let _ = engine.shutdown();
+        let stats = engine.stats();
+        assert_eq!(stats.writer.foreground_completed, 1);
+        assert_eq!(stats.writer.background_completed, 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

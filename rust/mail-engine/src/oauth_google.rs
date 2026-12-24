@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use crate::storage::{
-    check_regular_file_metadata, fail, random_hex, read_bounded_regular_file, try_random_hex,
+    check_regular_file_metadata, fail, read_bounded_regular_file, try_random_hex,
     AccountRecord,
 };
 use morrow_ipc_dispatcher::spoke::SpokeHost;
@@ -357,37 +357,21 @@ pub fn import_google_desktop_json(profile_dir: Option<&Path>, raw: &str) -> Resu
     if let Err(msg) = parse_google_desktop_json(normalized) {
         return Err(fail("invalid_google_oauth", &msg));
     }
-    if let Some(parent) = dest.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let tmp = dest.with_file_name(format!(
-        "google-oauth.{}.{}.tmp",
-        std::process::id(),
-        random_hex(4)
-    ));
-    let write_res = (|| -> std::io::Result<()> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut file = fs::OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .mode(0o600)
-                .open(&tmp)?;
-            use std::io::Write;
-            file.write_all(normalized.as_bytes())?;
-            file.write_all(b"\n")?;
-            file.sync_data()?;
-        }
-        #[cfg(not(unix))]
-        {
-            fs::write(&tmp, format!("{normalized}\n"))?;
-        }
-        fs::rename(&tmp, &dest)?;
-        Ok(())
-    })();
-    if write_res.is_err() {
-        let _ = fs::remove_file(&tmp);
+    let Some(parent) = dest.parent() else {
+        return Err(fail(
+            "invalid_google_oauth",
+            "Profile storage is unavailable.",
+        ));
+    };
+    let Some(filename) = dest.file_name().and_then(|n| n.to_str()) else {
+        return Err(fail(
+            "invalid_google_oauth",
+            "Profile storage is unavailable.",
+        ));
+    };
+    let _ = fs::create_dir_all(parent);
+    let content = format!("{normalized}\n");
+    if morrow_fs_guard::write_file_atomic_nofollow(parent, filename, content.as_bytes()).is_err() {
         return Err(fail(
             "invalid_google_oauth",
             "Could not save the imported Google OAuth client.",
@@ -398,11 +382,28 @@ pub fn import_google_desktop_json(profile_dir: Option<&Path>, raw: &str) -> Resu
 
 pub fn clear_imported_google_desktop_json(profile_dir: Option<&Path>) -> Result<Value, Value> {
     if let Some(dest) = imported_google_oauth_path(profile_dir) {
-        if dest.exists() && fs::remove_file(&dest).is_err() {
-            return Err(fail(
-                "invalid_google_oauth",
-                "Could not remove the imported Google OAuth client.",
-            ));
+        match fs::symlink_metadata(&dest) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(_) => {
+                let ident = morrow_fs_guard::stat_regular_nofollow(&dest).map_err(|_| {
+                    fail(
+                        "invalid_google_oauth",
+                        "Could not remove the imported Google OAuth client.",
+                    )
+                })?;
+                if morrow_fs_guard::remove_matching_regular_file(&dest, &ident).is_err() {
+                    return Err(fail(
+                        "invalid_google_oauth",
+                        "Could not remove the imported Google OAuth client.",
+                    ));
+                }
+            }
+            Err(_) => {
+                return Err(fail(
+                    "invalid_google_oauth",
+                    "Could not remove the imported Google OAuth client.",
+                ));
+            }
         }
     }
     Ok(google_oauth_status(profile_dir))
