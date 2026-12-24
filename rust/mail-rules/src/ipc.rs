@@ -519,7 +519,7 @@ fn imap_vacation(
             ));
         }
     };
-    if vacation_identity_for_host(host, account).ok().flatten() != before {
+    if vacation_identity_for_host(host, account).ok() != Some(before.clone()) {
         return fail(
             "conflict",
             "This mailbox connection changed. Refresh settings.",
@@ -556,7 +556,7 @@ fn imap_vacation(
         Err(err) => return fail_api(err),
     };
     if revision_of(&again.script) != req_body["revision"].as_str().unwrap_or("")
-        || vacation_identity_for_host(host, account).ok().flatten() != before
+        || vacation_identity_for_host(host, account).ok() != Some(before.clone())
     {
         return fail(
             "conflict",
@@ -577,7 +577,7 @@ fn imap_vacation(
         Ok(s) => s,
         Err(err) => return fail_api(err),
     };
-    if vacation_identity_for_host(host, account).ok().flatten() != before {
+    if vacation_identity_for_host(host, account).ok() != Some(before) {
         return fail(
             "conflict",
             "This mailbox connection changed. Refresh provider settings to check the result.",
@@ -2794,5 +2794,142 @@ mod tests {
             "malicious ruleId must not issue outbound HTTP requests: {:?}",
             *seen_requests.lock().unwrap()
         );
+    }
+
+    #[test]
+    fn p1_w4c_mail_db_engine_fresh_db_list_save_delete_inbox_rules() {
+        use morrow_ipc_dispatcher::runtime_seam::StorageHandle;
+        use morrow_storage_core::{JournalPolicy, MailDbConfig, MailDbEngine};
+
+        struct EngineHost {
+            dir: PathBuf,
+            engine: Arc<MailDbEngine>,
+        }
+
+        impl SpokeHost for EngineHost {
+            fn profile_dir(&self) -> Option<&Path> {
+                Some(&self.dir)
+            }
+            fn window(&self) -> Window {
+                Window::Main
+            }
+            fn reader_seed(&self) -> Option<&Value> {
+                None
+            }
+            fn emit_event(&mut self, _event: &str, _payload: Value) {}
+            fn read_secret(&self, _account: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn write_secret(&mut self, _account: &str, _secret_json: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn delete_secret(&mut self, _account: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
+            fn storage_handle(&self) -> Option<StorageHandle> {
+                Some(Arc::clone(&self.engine).into_storage_handle())
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "morrow-mail-rules-engine-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("mail.sqlite");
+        {
+            let db = Connection::open(&db_path).unwrap();
+            db.execute_batch(
+                "CREATE TABLE accounts (
+                    id TEXT PRIMARY KEY, email TEXT, username TEXT, profile TEXT,
+                    imap_host TEXT, imap_port INTEGER, imap_tls INTEGER,
+                    smtp_host TEXT, smtp_port INTEGER, smtp_tls INTEGER,
+                    created_at INTEGER
+                 );
+                 CREATE TABLE folders (
+                    account_id TEXT, path TEXT, name TEXT, well_known TEXT, uid_cursor INTEGER
+                 );
+                 INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, created_at)
+                 VALUES ('imap-fresh', 'u@example.test', 'u@example.test', 'custom', '127.0.0.1', 993, 1, '127.0.0.1', 465, 1, 100);
+                 INSERT INTO folders (account_id, path, name, well_known, uid_cursor)
+                 VALUES ('imap-fresh', 'Archive', 'Archive', 'archive', 1);",
+            )
+            .unwrap();
+        }
+        let engine = Arc::new(
+            MailDbEngine::open(
+                MailDbConfig::new(&dir, "mail.sqlite")
+                    .with_policy(JournalPolicy::LiveDeleteFallback),
+            )
+            .unwrap(),
+        );
+        let mut host = EngineHost {
+            dir: dir.clone(),
+            engine,
+        };
+
+        // Listing rules on a fresh DB without inbox_rules/blocked_sender_rules tables must succeed via readonly MailDbEngine.
+        let listed = dispatch(
+            &mut host,
+            "mail:listInboxRules",
+            &json!({ "accountId": "imap-fresh" }),
+        )
+        .unwrap();
+        assert_eq!(listed["value"]["success"], true, "{listed}");
+        assert_eq!(listed["value"]["data"]["api"], true, "{listed}");
+        assert_eq!(listed["value"]["data"]["rules"].as_array().unwrap().len(), 0);
+
+        // Save rule via MailDbEngine writer creates the table and persists the rule.
+        let saved = dispatch(
+            &mut host,
+            "mail:saveInboxRule",
+            &json!({
+                "accountId": "imap-fresh",
+                "rule": {
+                    "name": "Archive News",
+                    "match": { "from": "news@example.test" },
+                    "actions": { "moveToId": "Archive" }
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(saved["value"]["success"], true, "{saved}");
+        let rule_id = saved["value"]["data"]["id"].as_str().unwrap().to_owned();
+
+        let listed2 = dispatch(
+            &mut host,
+            "mail:listInboxRules",
+            &json!({ "accountId": "imap-fresh" }),
+        )
+        .unwrap();
+        assert_eq!(
+            listed2["value"]["data"]["rules"].as_array().unwrap().len(),
+            1
+        );
+
+        // Delete rule via MailDbEngine writer removes it cleanly.
+        let deleted = dispatch(
+            &mut host,
+            "mail:deleteInboxRule",
+            &json!({ "accountId": "imap-fresh", "ruleId": rule_id }),
+        )
+        .unwrap();
+        assert_eq!(deleted["value"]["success"], true, "{deleted}");
+
+        let listed3 = dispatch(
+            &mut host,
+            "mail:listInboxRules",
+            &json!({ "accountId": "imap-fresh" }),
+        )
+        .unwrap();
+        assert_eq!(
+            listed3["value"]["data"]["rules"].as_array().unwrap().len(),
+            0
+        );
+
+        drop(host);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -3863,8 +3863,14 @@ async fn call_model_with_retry<T>(
     for attempt in 0..2 {
         usage.check_active()?;
         {
-            let mut lg = live_guard.lock().unwrap_or_else(|e| e.into_inner());
-            lg.check_live(entry)?;
+            let lg_arc = Arc::clone(live_guard);
+            let entry_clone = entry.clone();
+            tokio::task::spawn_blocking(move || {
+                let mut lg = lg_arc.lock().unwrap_or_else(|e| e.into_inner());
+                lg.check_live(&entry_clone)
+            })
+            .await
+            .map_err(|_| TimelineError::new("timeline-failed", "Live manifest check failed."))??;
         }
 
         let messages = build_msgs(attempt > 0, retry_cat)?;

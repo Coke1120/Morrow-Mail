@@ -157,8 +157,22 @@ pub fn open_mail_db(profile_dir: Option<&Path>) -> Result<Connection, ApiError> 
         cache_size_kib: None,
         delete_pending_retry_budget: DEFAULT_DELETE_PENDING_RETRY_BUDGET,
     };
-    open_sqlite_guarded(dir, "mail.sqlite", &opts)
-        .map_err(|_| ApiError::new("mail_db", "Mailbox database could not be opened."))
+    open_sqlite_guarded(dir, "mail.sqlite", &opts).map_err(|e| {
+        let code = match e.code {
+            "mail_sidecar" | "mail_journal" | "mail_db" => e.code,
+            _ => "mail_db",
+        };
+        ApiError::new(code, "Mailbox database could not be opened.")
+    })
+}
+
+fn table_exists(db: &Connection, table: &str) -> bool {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = ?1)",
+        [table],
+        |row| row.get::<_, i64>(0),
+    )
+    .is_ok_and(|v| v != 0)
 }
 
 pub fn with_mail_db_read<T, F>(host: &dyn SpokeHost, f: F) -> Result<T, ApiError>
@@ -953,7 +967,9 @@ pub fn list_blocked_sender_rules_map(
     db: &Connection,
     account_id: &str,
 ) -> Result<HashMap<String, String>, ApiError> {
-    ensure_blocked_sender_rules_table(db)?;
+    if !table_exists(db, "blocked_sender_rules") {
+        return Ok(HashMap::new());
+    }
     let mut stmt = db
         .prepare("SELECT rule_id, sender_email FROM blocked_sender_rules WHERE account_id = ?1")
         .map_err(|_| ApiError::new("mail_db", "Blocked sender rules query failed."))?;
@@ -1183,7 +1199,9 @@ fn decode_local_rule(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
 }
 
 pub fn list_local_rules(db: &Connection, account_id: &str) -> Result<Vec<Value>, ApiError> {
-    ensure_inbox_rules_table(db)?;
+    if !table_exists(db, "inbox_rules") {
+        return Ok(Vec::new());
+    }
     let blocked_map = list_blocked_sender_rules_map(db, account_id)?;
     let mut stmt = db
         .prepare(

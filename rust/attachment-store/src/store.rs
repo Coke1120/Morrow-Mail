@@ -674,6 +674,14 @@ fn storage_engine(host: &dyn SpokeHost) -> Option<Arc<MailDbEngine>> {
         .and_then(|handle| MailDbEngine::from_storage_handle(&handle))
 }
 
+fn map_mail_guard_err(e: morrow_fs_guard::FsGuardError) -> Error {
+    let code = match e.code {
+        "mail_sidecar" | "mail_journal" | "mail_db" => e.code,
+        _ => "mail_db",
+    };
+    err(code, "Mailbox database could not be opened.")
+}
+
 fn open_mail_readonly(profile_dir: Option<&Path>) -> Result<Option<Connection>, Error> {
     let Some(dir) = profile_dir else {
         return Ok(None);
@@ -693,7 +701,7 @@ fn open_mail_readonly(profile_dir: Option<&Path>) -> Result<Option<Connection>, 
         .with_cache_size_kib(-16_384);
     open_sqlite_guarded(dir, "mail.sqlite", &opts)
         .map(Some)
-        .map_err(|_| err("mail_db", "Mailbox database could not be opened."))
+        .map_err(map_mail_guard_err)
 }
 
 fn with_mail_readonly_opt<T, F>(host: &dyn SpokeHost, f: F) -> Result<T, Error>
@@ -708,7 +716,13 @@ where
                 out = Some(f(Some(conn)));
                 Ok(())
             })
-            .map_err(|_| err("mail_db", "Mailbox database could not be opened."))?;
+            .map_err(|e| {
+                if e.code == "mail_cancelled" {
+                    err("cancelled", "cancelled")
+                } else {
+                    err("mail_db", "Mailbox database could not be opened.")
+                }
+            })?;
         return out.unwrap_or_else(|| Err(err("mail_db", "Mailbox database could not be opened.")));
     }
     let conn = open_mail_readonly(host.profile_dir())?;
@@ -1288,7 +1302,7 @@ pub fn handle_upload_attachment(host: &mut dyn SpokeHost, payload: &Value) -> Re
                     delete_pending_retry_budget: DEFAULT_DELETE_PENDING_RETRY_BUDGET,
                 };
                 let conn = open_sqlite_guarded(dir, "mail.sqlite", &rw_opts)
-                    .map_err(|_| err("mail_db", "Mailbox database could not be opened."))?;
+                    .map_err(map_mail_guard_err)?;
                 conn.execute_batch(
                     "CREATE TABLE IF NOT EXISTS blobs (id TEXT PRIMARY KEY, filename TEXT NOT NULL, mime TEXT NOT NULL, data BLOB NOT NULL);",
                 )
@@ -2734,7 +2748,6 @@ fn save_list_save(
             save_list::check_directory(&plan.directory, current_dir.as_ref())?;
 
             let size_val = entry.size.map(|s| json!(s)).unwrap_or(Value::Null);
-            let max_bytes = budget.read_limit(&size_val)?;
             let data = if entry.account_id == LOCAL_ACCOUNT_ID {
                 let _snap = verify_entry_current(host, None, &mut schema, entry).ok_or_else(|| {
                     err(
@@ -2742,6 +2755,7 @@ fn save_list_save(
                         "The source attachment changed or is unavailable.",
                     )
                 })?;
+                let max_bytes = budget.read_limit(&size_val)?;
                 host.read_local_archive_attachment(
                     &entry.email_id,
                     &entry.attachment_id,
@@ -2772,6 +2786,7 @@ fn save_list_save(
                                 )
                             },
                         )?;
+                    let max_bytes = budget.read_limit(&size_val)?;
                     let sel = json!({ "accountId": entry.account_id, "emailId": entry.email_id, "attachmentId": entry.attachment_id });
                     let files = requests::select(
                         &sel,

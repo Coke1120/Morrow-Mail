@@ -50,7 +50,6 @@ fn open_readonly_mail_db(profile_dir: &Path) -> Option<Connection> {
     open_validated_mail_db(profile_dir, false)
 }
 
-#[allow(dead_code)]
 pub fn with_mail_db_read<T, F>(
     host: Option<&dyn SpokeHost>,
     profile_dir: &Path,
@@ -80,28 +79,37 @@ where
     f(&db)
 }
 
+#[cfg(test)]
 pub fn has_accounts(profile_dir: &Path) -> bool {
-    let Some(db) = open_readonly_mail_db(profile_dir) else {
-        return false;
-    };
-    db.query_row("SELECT EXISTS(SELECT 1 FROM main.accounts)", [], |row| {
-        row.get::<_, i64>(0)
-    })
-    .is_ok_and(|v| v != 0)
+    has_accounts_with_host(None, profile_dir)
 }
 
-pub fn account_emails(profile_dir: &Path) -> Vec<(String, String)> {
-    let Some(db) = open_readonly_mail_db(profile_dir) else {
-        return Vec::new();
-    };
-    let Ok(mut stmt) = db.prepare("SELECT id, email FROM main.accounts ORDER BY id") else {
-        return Vec::new();
-    };
-    stmt.query_map([], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+pub fn has_accounts_with_host(host: Option<&dyn SpokeHost>, profile_dir: &Path) -> bool {
+    with_mail_db_read(host, profile_dir, |db| {
+        Some(
+            db.query_row("SELECT EXISTS(SELECT 1 FROM main.accounts)", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .is_ok_and(|v| v != 0),
+        )
     })
-    .ok()
-    .map(|rows| rows.filter_map(Result::ok).collect())
+    .unwrap_or(false)
+}
+
+pub fn account_emails_with_host(
+    host: Option<&dyn SpokeHost>,
+    profile_dir: &Path,
+) -> Vec<(String, String)> {
+    with_mail_db_read(host, profile_dir, |db| {
+        let mut stmt = db
+            .prepare("SELECT id, email FROM main.accounts ORDER BY id")
+            .ok()?;
+        stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .ok()
+        .map(|rows| rows.filter_map(Result::ok).collect())
+    })
     .unwrap_or_default()
 }
 
@@ -362,21 +370,35 @@ fn non_junk_folder_where_clause(db: &Connection, mcols: &HashSet<String>) -> Str
     clauses.join(" AND ")
 }
 
-pub fn message_by_id(profile_dir: &Path, message_id: &str) -> Option<MailboxMessage> {
-    let db = open_readonly_mail_db(profile_dir)?;
-    let mcols = table_cols(&db, "messages");
-    let select_cols = mailbox_select_columns(&mcols);
-    let sql = format!(
-        "SELECT {select_cols}
-         FROM main.messages m
-         WHERE m.id COLLATE BINARY = ?1
-         LIMIT 1"
-    );
-    let mut stmt = db.prepare(&sql).ok()?;
-    stmt.query_row(params![message_id], map_mailbox_row).ok()
+pub fn message_by_id_with_host(
+    host: Option<&dyn SpokeHost>,
+    profile_dir: &Path,
+    message_id: &str,
+) -> Option<MailboxMessage> {
+    with_mail_db_read(host, profile_dir, |db| {
+        let mcols = table_cols(db, "messages");
+        let select_cols = mailbox_select_columns(&mcols);
+        let sql = format!(
+            "SELECT {select_cols}
+             FROM main.messages m
+             WHERE m.id COLLATE BINARY = ?1
+             LIMIT 1"
+        );
+        let mut stmt = db.prepare(&sql).ok()?;
+        stmt.query_row(params![message_id], map_mailbox_row).ok()
+    })
 }
 
+#[cfg(test)]
 pub fn messages_by_ids(profile_dir: &Path, ids: &[&str]) -> HashMap<String, MailboxMessage> {
+    messages_by_ids_with_host(None, profile_dir, ids)
+}
+
+pub fn messages_by_ids_with_host(
+    host: Option<&dyn SpokeHost>,
+    profile_dir: &Path,
+    ids: &[&str],
+) -> HashMap<String, MailboxMessage> {
     if ids.is_empty() {
         return HashMap::new();
     }
@@ -390,36 +412,57 @@ pub fn messages_by_ids(profile_dir: &Path, ids: &[&str]) -> HashMap<String, Mail
     if unique_ids.is_empty() {
         return HashMap::new();
     }
-    let Some(db) = open_readonly_mail_db(profile_dir) else {
-        return HashMap::new();
-    };
-    let mcols = table_cols(&db, "messages");
-    let select_cols = mailbox_select_columns(&mcols);
-    let mut out = HashMap::with_capacity(unique_ids.len());
-    for chunk in unique_ids.chunks(200) {
-        let placeholders = vec!["?"; chunk.len()].join(", ");
-        let sql = format!(
-            "SELECT {select_cols}
-             FROM main.messages m
-             WHERE m.id COLLATE BINARY IN ({placeholders})"
-        );
-        let Ok(mut stmt) = db.prepare(&sql) else {
-            continue;
-        };
-        if let Ok(rows) = stmt.query_map(params_from_iter(chunk.iter().copied()), map_mailbox_row) {
-            for msg in rows.filter_map(Result::ok) {
-                out.entry(msg.id.clone()).or_insert(msg);
-            }
-        };
-    }
-    out
+    with_mail_db_read(host, profile_dir, |db| {
+        let mcols = table_cols(db, "messages");
+        let select_cols = mailbox_select_columns(&mcols);
+        let mut out = HashMap::with_capacity(unique_ids.len());
+        for chunk in unique_ids.chunks(200) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = format!(
+                "SELECT {select_cols}
+                 FROM main.messages m
+                 WHERE m.id COLLATE BINARY IN ({placeholders})"
+            );
+            let Ok(mut stmt) = db.prepare(&sql) else {
+                continue;
+            };
+            if let Ok(rows) =
+                stmt.query_map(params_from_iter(chunk.iter().copied()), map_mailbox_row)
+            {
+                for msg in rows.filter_map(Result::ok) {
+                    out.entry(msg.id.clone()).or_insert(msg);
+                }
+            };
+        }
+        Some(out)
+    })
+    .unwrap_or_default()
 }
 
+#[cfg(test)]
 pub fn inbox_messages(profile_dir: &Path, limit: usize) -> Vec<MailboxMessage> {
-    inbox_messages_for_account(profile_dir, None, limit)
+    inbox_messages_for_account_with_host(None, profile_dir, None, limit)
 }
 
+pub fn inbox_messages_with_host(
+    host: Option<&dyn SpokeHost>,
+    profile_dir: &Path,
+    limit: usize,
+) -> Vec<MailboxMessage> {
+    inbox_messages_for_account_with_host(host, profile_dir, None, limit)
+}
+
+#[cfg(test)]
 pub fn inbox_messages_for_account(
+    profile_dir: &Path,
+    account_id: Option<&str>,
+    limit: usize,
+) -> Vec<MailboxMessage> {
+    inbox_messages_for_account_with_host(None, profile_dir, account_id, limit)
+}
+
+pub fn inbox_messages_for_account_with_host(
+    host: Option<&dyn SpokeHost>,
     profile_dir: &Path,
     account_id: Option<&str>,
     limit: usize,
@@ -437,48 +480,45 @@ pub fn inbox_messages_for_account(
         }
         None => None,
     };
-    let Some(db) = open_readonly_mail_db(profile_dir) else {
-        return Vec::new();
-    };
-    let mcols = table_cols(&db, "messages");
-    let select_cols = mailbox_select_columns(&mcols);
-    let where_sql = inbox_where_clause(&db, &mcols);
-    let order_by = if mcols.contains("list_sort_ts") {
-        "m.list_sort_ts DESC, m.id COLLATE BINARY DESC"
-    } else {
-        "m.date_iso DESC, m.id COLLATE BINARY DESC"
-    };
-    let mut bindings: Vec<SqlValue> = Vec::new();
-    let acct_clause = if let Some(acc) = account_filter {
-        bindings.push(acc.to_owned().into());
-        " AND m.account_id COLLATE BINARY = ?"
-    } else {
-        ""
-    };
-    let max_rows = i64::try_from(limit.saturating_mul(2).max(24)).unwrap_or(64);
-    bindings.push(max_rows.into());
-    let sql = format!(
-        "SELECT {select_cols}
-         FROM main.messages m
-         WHERE {where_sql}{acct_clause}
-         ORDER BY {order_by}
-         LIMIT ?"
-    );
-    let Ok(mut stmt) = db.prepare(&sql) else {
-        return Vec::new();
-    };
-    stmt.query_map(params_from_iter(bindings.iter()), map_mailbox_row)
-        .ok()
-        .map(|rows| {
-            rows.filter_map(Result::ok)
-                .filter(|m| {
-                    !is_excluded_non_inbox(&m.folder_path)
-                        && account_filter.is_none_or(|acc| m.account_id == acc)
-                })
-                .take(limit)
-                .collect()
-        })
-        .unwrap_or_default()
+    with_mail_db_read(host, profile_dir, |db| {
+        let mcols = table_cols(db, "messages");
+        let select_cols = mailbox_select_columns(&mcols);
+        let where_sql = inbox_where_clause(db, &mcols);
+        let order_by = if mcols.contains("list_sort_ts") {
+            "m.list_sort_ts DESC, m.id COLLATE BINARY DESC"
+        } else {
+            "m.date_iso DESC, m.id COLLATE BINARY DESC"
+        };
+        let mut bindings: Vec<SqlValue> = Vec::new();
+        let acct_clause = if let Some(acc) = account_filter {
+            bindings.push(acc.to_owned().into());
+            " AND m.account_id COLLATE BINARY = ?"
+        } else {
+            ""
+        };
+        let max_rows = i64::try_from(limit.saturating_mul(2).max(24)).unwrap_or(64);
+        bindings.push(max_rows.into());
+        let sql = format!(
+            "SELECT {select_cols}
+             FROM main.messages m
+             WHERE {where_sql}{acct_clause}
+             ORDER BY {order_by}
+             LIMIT ?"
+        );
+        let mut stmt = db.prepare(&sql).ok()?;
+        stmt.query_map(params_from_iter(bindings.iter()), map_mailbox_row)
+            .ok()
+            .map(|rows| {
+                rows.filter_map(Result::ok)
+                    .filter(|m| {
+                        !is_excluded_non_inbox(&m.folder_path)
+                            && account_filter.is_none_or(|acc| m.account_id == acc)
+                    })
+                    .take(limit)
+                    .collect()
+            })
+    })
+    .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -487,10 +527,21 @@ pub fn search_inbox_messages(
     terms: &[String],
     limit: usize,
 ) -> Vec<MailboxMessage> {
-    search_inbox_messages_for_account(profile_dir, None, terms, limit)
+    search_inbox_messages_for_account_with_host(None, profile_dir, None, terms, limit)
 }
 
+#[cfg(test)]
 pub fn search_inbox_messages_for_account(
+    profile_dir: &Path,
+    account_id: Option<&str>,
+    terms: &[String],
+    limit: usize,
+) -> Vec<MailboxMessage> {
+    search_inbox_messages_for_account_with_host(None, profile_dir, account_id, terms, limit)
+}
+
+pub fn search_inbox_messages_for_account_with_host(
+    host: Option<&dyn SpokeHost>,
     profile_dir: &Path,
     account_id: Option<&str>,
     terms: &[String],
@@ -509,200 +560,210 @@ pub fn search_inbox_messages_for_account(
         }
         None => None,
     };
-    let Some(db) = open_readonly_mail_db(profile_dir) else {
-        return Vec::new();
-    };
-    let mcols = table_cols(&db, "messages");
-    let mut cleaned = Vec::new();
-    let mut seen = HashSet::new();
-    for raw in terms {
-        let tok = raw.trim().to_ascii_lowercase();
-        if tok.chars().count() >= 2 && seen.insert(tok.clone()) {
-            cleaned.push(tok);
-            if cleaned.len() >= 6 {
-                break;
+    with_mail_db_read(host, profile_dir, |db| {
+        let mcols = table_cols(db, "messages");
+        let mut cleaned = Vec::new();
+        let mut seen = HashSet::new();
+        for raw in terms {
+            let tok = raw.trim().to_ascii_lowercase();
+            if tok.chars().count() >= 2 && seen.insert(tok.clone()) {
+                cleaned.push(tok);
+                if cleaned.len() >= 6 {
+                    break;
+                }
             }
         }
-    }
-    if cleaned.is_empty() {
-        return Vec::new();
-    }
-
-    let mut search_cols = Vec::new();
-    for col in ["from_display_name", "from_addr", "from_address", "subject"] {
-        if mcols.contains(col) {
-            search_cols.push(col);
+        if cleaned.is_empty() {
+            return Some(Vec::new());
         }
-    }
-    if search_cols.is_empty() {
-        return Vec::new();
-    }
 
-    let mut bindings: Vec<SqlValue> = Vec::new();
-    let acct_clause = if let Some(acc) = account_filter {
-        bindings.push(acc.to_owned().into());
-        " AND m.account_id COLLATE BINARY = ?"
-    } else {
-        ""
-    };
-    let mut term_preds = Vec::new();
-    for tok in &cleaned {
-        let mut col_preds = Vec::new();
-        for col in &search_cols {
-            bindings.push(tok.clone().into());
-            col_preds.push(format!("instr(lower(COALESCE(m.{col}, '')), ?) > 0"));
+        let mut search_cols = Vec::new();
+        for col in ["from_display_name", "from_addr", "from_address", "subject"] {
+            if mcols.contains(col) {
+                search_cols.push(col);
+            }
         }
-        term_preds.push(format!("({})", col_preds.join(" OR ")));
-    }
-    let max_rows = i64::try_from(limit.saturating_mul(2).max(16)).unwrap_or(64);
-    bindings.push(max_rows.into());
+        if search_cols.is_empty() {
+            return Some(Vec::new());
+        }
 
-    let select_cols = mailbox_select_columns(&mcols);
-    let where_sql = inbox_where_clause(&db, &mcols);
-    let order_by = if mcols.contains("list_sort_ts") {
-        "m.list_sort_ts DESC, m.id COLLATE BINARY DESC"
-    } else {
-        "m.date_iso DESC, m.id COLLATE BINARY DESC"
-    };
-    let sql = format!(
-        "SELECT {select_cols}
-         FROM main.messages m
-         WHERE {where_sql}{acct_clause}
-           AND ({})
-         ORDER BY {order_by}
-         LIMIT ?",
-        term_preds.join(" OR ")
-    );
-    let Ok(mut stmt) = db.prepare(&sql) else {
-        return Vec::new();
-    };
-    stmt.query_map(params_from_iter(bindings.iter()), map_mailbox_row)
-        .ok()
-        .map(|rows| {
-            rows.filter_map(Result::ok)
-                .filter(|m| {
-                    !is_excluded_non_inbox(&m.folder_path)
-                        && account_filter.is_none_or(|acc| m.account_id == acc)
-                })
-                .take(limit)
-                .collect()
-        })
-        .unwrap_or_default()
+        let mut bindings: Vec<SqlValue> = Vec::new();
+        let acct_clause = if let Some(acc) = account_filter {
+            bindings.push(acc.to_owned().into());
+            " AND m.account_id COLLATE BINARY = ?"
+        } else {
+            ""
+        };
+        let mut term_preds = Vec::new();
+        for tok in &cleaned {
+            let mut col_preds = Vec::new();
+            for col in &search_cols {
+                bindings.push(tok.clone().into());
+                col_preds.push(format!("instr(lower(COALESCE(m.{col}, '')), ?) > 0"));
+            }
+            term_preds.push(format!("({})", col_preds.join(" OR ")));
+        }
+        let max_rows = i64::try_from(limit.saturating_mul(2).max(16)).unwrap_or(64);
+        bindings.push(max_rows.into());
+
+        let select_cols = mailbox_select_columns(&mcols);
+        let where_sql = inbox_where_clause(db, &mcols);
+        let order_by = if mcols.contains("list_sort_ts") {
+            "m.list_sort_ts DESC, m.id COLLATE BINARY DESC"
+        } else {
+            "m.date_iso DESC, m.id COLLATE BINARY DESC"
+        };
+        let sql = format!(
+            "SELECT {select_cols}
+             FROM main.messages m
+             WHERE {where_sql}{acct_clause}
+               AND ({})
+             ORDER BY {order_by}
+             LIMIT ?",
+            term_preds.join(" OR ")
+        );
+        let mut stmt = db.prepare(&sql).ok()?;
+        stmt.query_map(params_from_iter(bindings.iter()), map_mailbox_row)
+            .ok()
+            .map(|rows| {
+                rows.filter_map(Result::ok)
+                    .filter(|m| {
+                        !is_excluded_non_inbox(&m.folder_path)
+                            && account_filter.is_none_or(|acc| m.account_id == acc)
+                    })
+                    .take(limit)
+                    .collect()
+            })
+    })
+    .unwrap_or_default()
 }
 
+#[cfg(test)]
 pub fn profile_sample(profile_dir: &Path, limit: usize) -> Vec<MailboxMessage> {
+    profile_sample_with_host(None, profile_dir, limit)
+}
+
+pub fn profile_sample_with_host(
+    host: Option<&dyn SpokeHost>,
+    profile_dir: &Path,
+    limit: usize,
+) -> Vec<MailboxMessage> {
     if limit == 0 {
         return Vec::new();
     }
-    let Some(db) = open_readonly_mail_db(profile_dir) else {
-        return Vec::new();
-    };
-    let mcols = table_cols(&db, "messages");
-    let select_cols = mailbox_select_columns(&mcols);
-    let mut where_parts = Vec::new();
-    if mcols.contains("is_draft") {
-        where_parts.push("COALESCE(m.is_draft, 0) = 0".to_owned());
-    }
-    where_parts.push(non_junk_folder_where_clause(&db, &mcols));
-    let where_clause = where_parts.join(" AND ");
-    let order_by = if mcols.contains("list_sort_ts") {
-        "m.list_sort_ts DESC, m.id COLLATE BINARY DESC"
-    } else {
-        "m.date_iso DESC, m.id COLLATE BINARY DESC"
-    };
-    let sql = format!(
-        "SELECT {select_cols}
-         FROM main.messages m
-         WHERE {where_clause}
-         ORDER BY {order_by}
-         LIMIT ?1"
-    );
-    let Ok(mut stmt) = db.prepare(&sql) else {
-        return Vec::new();
-    };
-    let max_rows = i64::try_from(limit).unwrap_or(16);
-    stmt.query_map(params![max_rows], map_mailbox_row)
-        .ok()
-        .map(|rows| {
-            rows.filter_map(Result::ok)
-                .filter(|m| !is_excluded_person_folder(&m.folder_path))
-                .collect()
-        })
-        .unwrap_or_default()
+    with_mail_db_read(host, profile_dir, |db| {
+        let mcols = table_cols(db, "messages");
+        let select_cols = mailbox_select_columns(&mcols);
+        let mut where_parts = Vec::new();
+        if mcols.contains("is_draft") {
+            where_parts.push("COALESCE(m.is_draft, 0) = 0".to_owned());
+        }
+        where_parts.push(non_junk_folder_where_clause(db, &mcols));
+        let where_clause = where_parts.join(" AND ");
+        let order_by = if mcols.contains("list_sort_ts") {
+            "m.list_sort_ts DESC, m.id COLLATE BINARY DESC"
+        } else {
+            "m.date_iso DESC, m.id COLLATE BINARY DESC"
+        };
+        let sql = format!(
+            "SELECT {select_cols}
+             FROM main.messages m
+             WHERE {where_clause}
+             ORDER BY {order_by}
+             LIMIT ?1"
+        );
+        let mut stmt = db.prepare(&sql).ok()?;
+        let max_rows = i64::try_from(limit).unwrap_or(16);
+        stmt.query_map(params![max_rows], map_mailbox_row)
+            .ok()
+            .map(|rows| {
+                rows.filter_map(Result::ok)
+                    .filter(|m| !is_excluded_person_folder(&m.folder_path))
+                    .collect()
+            })
+    })
+    .unwrap_or_default()
 }
 
-pub fn find_folder(profile_dir: &Path, account_id: &str, label_name: &str) -> Option<String> {
-    let db = open_readonly_mail_db(profile_dir)?;
+pub fn find_folder_with_host(
+    host: Option<&dyn SpokeHost>,
+    profile_dir: &Path,
+    account_id: &str,
+    label_name: &str,
+) -> Option<String> {
     let wanted = label_name.trim().to_ascii_lowercase();
     if wanted.is_empty() {
         return None;
     }
-    let mut stmt = db
-        .prepare(
-            "SELECT COALESCE(path, ''), COALESCE(name, '') FROM main.folders WHERE account_id COLLATE BINARY = ?1",
-        )
-        .ok()?;
-    let rows = stmt
-        .query_map(params![account_id], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })
-        .ok()?;
-    for (p, n) in rows.filter_map(Result::ok) {
-        if p.trim().to_ascii_lowercase() == wanted || n.trim().to_ascii_lowercase() == wanted {
-            let resolved = if !p.trim().is_empty() { p } else { n };
-            return Some(resolved);
+    with_mail_db_read(host, profile_dir, |db| {
+        let mut stmt = db
+            .prepare(
+                "SELECT COALESCE(path, ''), COALESCE(name, '') FROM main.folders WHERE account_id COLLATE BINARY = ?1",
+            )
+            .ok()?;
+        let rows = stmt
+            .query_map(params![account_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .ok()?;
+        for (p, n) in rows.filter_map(Result::ok) {
+            if p.trim().to_ascii_lowercase() == wanted || n.trim().to_ascii_lowercase() == wanted {
+                let resolved = if !p.trim().is_empty() { p } else { n };
+                return Some(resolved);
+            }
         }
-    }
-    None
+        None
+    })
 }
 
+#[cfg(test)]
 pub fn lookup_mail_action(profile_dir: &Path, action_id: &str) -> Option<(String, Option<String>)> {
+    lookup_mail_action_with_host(None, profile_dir, action_id)
+}
+
+pub fn lookup_mail_action_with_host(
+    host: Option<&dyn SpokeHost>,
+    profile_dir: &Path,
+    action_id: &str,
+) -> Option<(String, Option<String>)> {
     let id = action_id.trim();
     if id.is_empty() {
         return None;
     }
-    let db = open_readonly_mail_db(profile_dir)?;
-    if !table_exists(&db, "mail_actions") {
-        return None;
-    }
-    let cols = table_cols(&db, "mail_actions");
-    if !cols.contains("id") || !cols.contains("phase") || !cols.contains("receipt") {
-        return None;
-    }
-    let err_expr = if cols.contains("error") {
-        "error"
-    } else {
-        "NULL"
-    };
-    let sql = format!(
-        "SELECT COALESCE(phase, ''), receipt, {err_expr} FROM main.mail_actions WHERE id COLLATE BINARY = ?1"
-    );
-    let (phase, receipt, error) = db
-        .query_row(&sql, params![id], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, Option<String>>(1)?,
-                row.get::<_, Option<String>>(2)?,
-            ))
-        })
-        .ok()?;
-    if phase != "closed" {
-        return None;
-    }
-    let receipt = receipt
-        .map(|r| r.trim().to_owned())
-        .filter(|r| !r.is_empty())?;
-    let error = error.map(|e| e.trim().to_owned()).filter(|e| !e.is_empty());
-    Some((receipt, error))
-}
-
-pub fn move_message_local(
-    profile_dir: &Path,
-    message_id: &str,
-    account_id: &str,
-    target_folder_path: &str,
-) -> Result<(), String> {
-    move_message_local_with_host(None, profile_dir, message_id, account_id, target_folder_path)
+    with_mail_db_read(host, profile_dir, |db| {
+        if !table_exists(db, "mail_actions") {
+            return None;
+        }
+        let cols = table_cols(db, "mail_actions");
+        if !cols.contains("id") || !cols.contains("phase") || !cols.contains("receipt") {
+            return None;
+        }
+        let err_expr = if cols.contains("error") {
+            "error"
+        } else {
+            "NULL"
+        };
+        let sql = format!(
+            "SELECT COALESCE(phase, ''), receipt, {err_expr} FROM main.mail_actions WHERE id COLLATE BINARY = ?1"
+        );
+        let (phase, receipt, error) = db
+            .query_row(&sql, params![id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            })
+            .ok()?;
+        if phase != "closed" {
+            return None;
+        }
+        let receipt = receipt
+            .map(|r| r.trim().to_owned())
+            .filter(|r| !r.is_empty())?;
+        let error = error.map(|e| e.trim().to_owned()).filter(|e| !e.is_empty());
+        Some((receipt, error))
+    })
 }
 
 pub fn move_message_local_with_host(
@@ -813,15 +874,36 @@ fn map_person_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PersonCandidate> 
     })
 }
 
+#[cfg(test)]
 pub fn person_messages(
     profile_dir: &Path,
     person_email: &str,
     limit: usize,
 ) -> Vec<MailboxMessage> {
-    person_messages_for_account(profile_dir, None, person_email, limit)
+    person_messages_for_account_with_host(None, profile_dir, None, person_email, limit)
 }
 
+pub fn person_messages_with_host(
+    host: Option<&dyn SpokeHost>,
+    profile_dir: &Path,
+    person_email: &str,
+    limit: usize,
+) -> Vec<MailboxMessage> {
+    person_messages_for_account_with_host(host, profile_dir, None, person_email, limit)
+}
+
+#[cfg(test)]
 pub fn person_messages_for_account(
+    profile_dir: &Path,
+    account_id: Option<&str>,
+    person_email: &str,
+    limit: usize,
+) -> Vec<MailboxMessage> {
+    person_messages_for_account_with_host(None, profile_dir, account_id, person_email, limit)
+}
+
+pub fn person_messages_for_account_with_host(
+    host: Option<&dyn SpokeHost>,
     profile_dir: &Path,
     account_id: Option<&str>,
     person_email: &str,
@@ -849,11 +931,26 @@ pub fn person_messages_for_account(
     if needle.is_empty() {
         return Vec::new();
     }
-    let Some(db) = open_readonly_mail_db(profile_dir) else {
-        return Vec::new();
-    };
-    let cols = table_cols(&db, "messages");
-    let has_fts = table_exists(&db, "message_fts");
+    with_mail_db_read(host, profile_dir, |db| {
+        Some(person_messages_for_account_on_conn(
+            db,
+            account_filter,
+            &needle,
+            limit,
+        ))
+    })
+    .unwrap_or_default()
+}
+
+fn person_messages_for_account_on_conn(
+    db: &Connection,
+    account_filter: Option<&str>,
+    needle: &str,
+    limit: usize,
+) -> Vec<MailboxMessage> {
+    let needle = needle.to_owned();
+    let cols = table_cols(db, "messages");
+    let has_fts = table_exists(db, "message_fts");
 
     // Project strictly head columns (col < 20 when available) to avoid SQLite overflow chains.
     let has_att_expr = if cols.contains("has_attachments") {
@@ -900,7 +997,7 @@ pub fn person_messages_for_account(
          COALESCE(m.date_iso, ''), COALESCE(m.unread, 0), {has_att_expr},
          {to_expr}, {cc_expr}, {sort_expr}, {disp_expr}, {bare_expr}"
     );
-    let folder_filter = non_junk_folder_where_clause(&db, &cols);
+    let folder_filter = non_junk_folder_where_clause(db, &cols);
     let candidate_limit = i64::try_from(limit.saturating_mul(4).max(64)).unwrap_or(128);
 
     if !has_fts {

@@ -196,117 +196,33 @@ fn validate_oauth_profile_dir(dir: &Path) -> Result<bool, ApiError> {
 }
 
 fn read_bounded_oauth_file(path: &Path) -> Result<String, ApiError> {
-    let lmeta = std::fs::symlink_metadata(path).map_err(|_| {
-        ApiError::new(
+    if matches!(
+        std::fs::symlink_metadata(path),
+        Err(ref e) if e.kind() == std::io::ErrorKind::NotFound
+    ) {
+        return Err(ApiError::new(
             "oauth_not_ready",
             "Google Desktop OAuth configuration is unavailable.",
         )
-        .retryable(true)
-    })?;
-    if lmeta.file_type().is_symlink()
-        || !lmeta.is_file()
-        || lmeta.len() > MAX_OAUTH_JSON_BYTES as u64
-    {
-        return Err(ApiError::new(
-            "oauth_not_ready",
-            "Google Desktop OAuth configuration path is unsafe.",
-        ));
+        .retryable(true));
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if lmeta.nlink() != 1 {
-            return Err(ApiError::new(
+    let buf = morrow_fs_guard::read_regular_file_bounded(path, MAX_OAUTH_JSON_BYTES).map_err(
+        |e| {
+            let api = ApiError::new(
                 "oauth_not_ready",
-                "Google Desktop OAuth configuration path has extra links.",
-            ));
-        }
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if (lmeta.file_attributes() & 0x0400) != 0 {
-            return Err(ApiError::new(
-                "oauth_not_ready",
-                "Google Desktop OAuth configuration path is unsafe.",
-            ));
-        }
-    }
-
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        #[cfg(target_os = "macos")]
-        opts.custom_flags(0x0100 | 0x0004);
-        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
-        opts.custom_flags(0o400000 | 0o4000);
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        opts.custom_flags(0o100000 | 0o4000);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        opts.custom_flags(0x0020_0000);
-    }
-    let file = opts.open(path).map_err(|_| {
-        ApiError::new(
-            "oauth_not_ready",
-            "Google Desktop OAuth configuration is unavailable.",
-        )
-        .retryable(true)
-    })?;
-    let fmeta = file.metadata().map_err(|_| {
-        ApiError::new(
-            "oauth_not_ready",
-            "Google Desktop OAuth configuration is unavailable.",
-        )
-    })?;
-    if !fmeta.is_file() {
-        return Err(ApiError::new(
-            "oauth_not_ready",
-            "Google Desktop OAuth configuration path is unsafe.",
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if fmeta.nlink() != 1 || fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() {
-            return Err(ApiError::new(
-                "oauth_not_ready",
-                "Google Desktop OAuth configuration changed during open.",
-            ));
-        }
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if (fmeta.file_attributes() & 0x0400) != 0
-            || fmeta.creation_time() != lmeta.creation_time()
-            || fmeta.file_size() != lmeta.file_size()
-        {
-            return Err(ApiError::new(
-                "oauth_not_ready",
-                "Google Desktop OAuth configuration changed during open.",
-            ));
-        }
-    }
-    let mut buf = Vec::new();
-    file.take((MAX_OAUTH_JSON_BYTES as u64).saturating_add(1))
-        .read_to_end(&mut buf)
-        .map_err(|_| {
-            ApiError::new(
-                "oauth_not_ready",
-                "Google Desktop OAuth configuration could not be read.",
-            )
-        })?;
-    if buf.len() > MAX_OAUTH_JSON_BYTES {
-        return Err(ApiError::new(
-            "oauth_not_ready",
-            "Google Desktop OAuth configuration exceeded size limit.",
-        ));
-    }
+                if e.code == "too-large" {
+                    "Google Desktop OAuth configuration exceeded size limit."
+                } else {
+                    "Google Desktop OAuth configuration path is unsafe."
+                },
+            );
+            if e.transient {
+                api.retryable(true)
+            } else {
+                api
+            }
+        },
+    )?;
     String::from_utf8(buf).map_err(|_| {
         ApiError::new(
             "oauth_not_ready",
