@@ -2,19 +2,28 @@
 
 use crate::headers::cached_name_matches;
 use crate::identity;
+use morrow_fs_guard::sqlite::{
+    open_sqlite_guarded, verify_sqlite_sidecars, SqliteOpenOptions, SqliteSidecarMode,
+    DEFAULT_DELETE_PENDING_RETRY_BUDGET,
+};
+use morrow_fs_guard::{
+    ensure_clean_dir_chain, file_identity_from_open_file, random_hex_token,
+    read_regular_file_bounded, stat_regular_nofollow, write_file_atomic_nofollow,
+};
 use morrow_ipc_dispatcher::spoke::SpokeHost;
 use morrow_mail_rules::confirmed_writes::{IntentRecord, MutationState};
+use morrow_storage_core::{MailDbEngine, ReadLane, WritePriority};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row};
 use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const ATTACHMENT_CAP: u64 = 25 * 1024 * 1024;
 pub const LOCAL_ACCOUNT_ID: &str = "__morrow_local__";
@@ -25,11 +34,9 @@ const SETTINGS_FILE: &str = "settings.json";
 const JOURNAL_FILE: &str = "mail-writes.morrowj1";
 const SQLITE_BUSY_TIMEOUT_MS: u64 = 5_000;
 const PREPARED_STATEMENT_CACHE_CAPACITY: usize = 32;
-const MAX_VERIFIED_JOURNAL_DBS: usize = 64;
 const MAX_CACHED_TABLE_SCHEMAS: usize = 128;
 
 static NONCE: AtomicU64 = AtomicU64::new(1);
-static VERIFIED_DELETE_JOURNAL_DBS: OnceLock<Mutex<HashSet<DbFileIdentity>>> = OnceLock::new();
 type TableColumnCache = HashMap<(DbFileIdentity, i64, String), Arc<HashSet<String>>>;
 static TABLE_COLUMN_CACHE: OnceLock<Mutex<TableColumnCache>> = OnceLock::new();
 #[cfg(test)]
@@ -73,39 +80,6 @@ impl DbFileIdentity {
             let _ = meta;
             Self { path }
         }
-    }
-}
-
-fn ensure_delete_journal_mode(conn: &Connection, identity: &DbFileIdentity, wal_sidecar: &Path) {
-    let wal_exists = wal_sidecar.exists();
-    if !wal_exists {
-        let cache = VERIFIED_DELETE_JOURNAL_DBS.get_or_init(|| Mutex::new(HashSet::new()));
-        let guard = cache.lock().unwrap_or_else(|err| err.into_inner());
-        if guard.contains(identity) {
-            return;
-        }
-    }
-
-    let current_mode: String = conn
-        .pragma_query_value(None, "journal_mode", |row| row.get(0))
-        .unwrap_or_default();
-    let is_delete = if current_mode.eq_ignore_ascii_case("delete") && !wal_exists {
-        true
-    } else {
-        conn.pragma_update(None, "journal_mode", "DELETE").is_ok()
-            && conn
-                .pragma_query_value(None, "journal_mode", |row| row.get::<_, String>(0))
-                .map(|mode| mode.eq_ignore_ascii_case("delete"))
-                .unwrap_or(false)
-    };
-
-    if is_delete && !wal_sidecar.exists() {
-        let cache = VERIFIED_DELETE_JOURNAL_DBS.get_or_init(|| Mutex::new(HashSet::new()));
-        let mut guard = cache.lock().unwrap_or_else(|err| err.into_inner());
-        if guard.len() >= MAX_VERIFIED_JOURNAL_DBS {
-            guard.clear();
-        }
-        guard.insert(identity.clone());
     }
 }
 
@@ -161,6 +135,12 @@ fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
 }
 
 pub fn random_hex(bytes: usize) -> String {
+    if bytes == 0 {
+        return String::new();
+    }
+    if let Ok(token) = random_hex_token(bytes) {
+        return token;
+    }
     let seq = NONCE.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
     let nanos = SystemTime::now()
@@ -348,219 +328,217 @@ pub fn profile_dir(host: &dyn SpokeHost) -> Result<&Path, Value> {
     })
 }
 
-fn is_reparse_point(meta: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        meta.file_attributes() & 0x0400 != 0
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = meta;
-        false
-    }
-}
-
-fn ensure_safe_profile_dir(profile: &Path) -> Result<(), Value> {
-    let meta = fs::symlink_metadata(profile)
-        .map_err(|_| fail("unsafe_path", "Profile directory metadata check failed."))?;
-    if !meta.is_dir() || meta.file_type().is_symlink() || is_reparse_point(&meta) {
-        return Err(fail(
-            "unsafe_path",
-            "Refusing symlink or non-directory profile path.",
-        ));
-    }
-    Ok(())
-}
-
-fn ensure_safe_regular_file_meta(
-    path: &Path,
-    allow_missing: bool,
-) -> Result<Option<fs::Metadata>, Value> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || is_reparse_point(&meta) || !meta.is_file() {
-                return Err(fail("unsafe_path", "Refusing symlink or non-regular file."));
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                if meta.nlink() != 1 {
-                    return Err(fail("unsafe_path", "Refusing multi-link file."));
-                }
-            }
-            Ok(Some(meta))
-        }
-        Err(err) if allow_missing && err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(_) => Err(fail("unsafe_path", "Path metadata check failed.")),
-    }
-}
-
-fn ensure_safe_regular_file(path: &Path, allow_missing: bool) -> Result<bool, Value> {
-    Ok(ensure_safe_regular_file_meta(path, allow_missing)?.is_some())
-}
-
-#[cfg(windows)]
-fn strip_windows_verbatim(path: std::path::PathBuf) -> std::path::PathBuf {
-    let raw = path.to_string_lossy();
-    if let Some(stripped) = raw.strip_prefix(r"\\?\UNC\") {
-        std::path::PathBuf::from(format!(r"\\{stripped}"))
-    } else if let Some(stripped) = raw.strip_prefix(r"\\?\") {
-        std::path::PathBuf::from(stripped)
-    } else {
-        path
-    }
-}
-
-#[cfg(not(windows))]
-fn strip_windows_verbatim(path: std::path::PathBuf) -> std::path::PathBuf {
-    path
-}
-
 fn check_db_and_sidecars(
     profile: &Path,
     db_name: &str,
     allow_missing: bool,
-) -> Result<Option<(PathBuf, DbFileIdentity, PathBuf)>, Value> {
-    ensure_safe_profile_dir(profile)?;
-    let db_path = profile.join(db_name);
-    let Some(meta) = ensure_safe_regular_file_meta(&db_path, allow_missing)? else {
+) -> Result<Option<PathBuf>, Value> {
+    let canon_dir = verify_sqlite_sidecars(
+        profile,
+        db_name,
+        SqliteSidecarMode::LiveSqlite,
+        DEFAULT_DELETE_PENDING_RETRY_BUDGET,
+    )
+    .map_err(|err| match err.code {
+        "mail_sidecar" | "mail_journal" => fail(err.code, &err.message),
+        _ => fail("unsafe_path", "Database directory or sidecar check failed."),
+    })?;
+    let canon_db = canon_dir.join(db_name);
+    match fs::symlink_metadata(&canon_db) {
+        Err(err) if allow_missing && err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(fail("unsafe_path", "Path metadata check failed.")),
+        Ok(_) => {
+            stat_regular_nofollow(&canon_db)
+                .map_err(|_| fail("unsafe_path", "Refusing symlink, non-regular, or multi-link file."))?;
+            Ok(Some(canon_dir))
+        }
+    }
+}
+
+pub fn mail_engine_from_host(host: &dyn SpokeHost) -> Option<Arc<MailDbEngine>> {
+    host.storage_handle()
+        .as_ref()
+        .and_then(MailDbEngine::from_storage_handle)
+}
+
+fn map_storage_error(err: morrow_storage_core::StorageError) -> Value {
+    match err.code {
+        "mail_shutdown" | "mail_closed" | "mail_cancelled" => fail(err.code, &err.message),
+        "mail_db" | "mail_busy" => fail("mail_db", "Local mail database could not be opened."),
+        other => fail(other, &err.message),
+    }
+}
+
+pub fn with_mail_write<T, F>(
+    host: &dyn SpokeHost,
+    priority: WritePriority,
+    f: F,
+) -> Result<T, Value>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut Connection) -> Result<T, Value> + Send + 'static,
+{
+    if let Some(engine) = mail_engine_from_host(host) {
+        return engine
+            .write_raw(priority, move |conn| {
+                conn.set_prepared_statement_cache_capacity(PREPARED_STATEMENT_CACHE_CAPACITY);
+                let prev_fk = conn
+                    .query_row("PRAGMA foreign_keys", [], |row| row.get::<_, i64>(0))
+                    .ok()
+                    .unwrap_or(0)
+                    != 0;
+                if prev_fk {
+                    let _ = conn.pragma_update(None, "foreign_keys", false);
+                }
+                let res = f(conn);
+                if prev_fk {
+                    let _ = conn.pragma_update(None, "foreign_keys", true);
+                }
+                Ok(res)
+            })
+            .map_err(map_storage_error)?;
+    }
+    let profile = profile_dir(host)?;
+    let mut conn = open_mail_rw(profile)?;
+    f(&mut conn)
+}
+
+pub fn with_mail_read<T, F>(host: &dyn SpokeHost, f: F) -> Result<T, Value>
+where
+    F: FnOnce(&Connection) -> Result<T, Value>,
+{
+    if let Some(engine) = mail_engine_from_host(host) {
+        let cancel = host.request_cancel_token();
+        return engine
+            .read(ReadLane::Pooled, cancel.as_ref(), |conn| {
+                conn.set_prepared_statement_cache_capacity(PREPARED_STATEMENT_CACHE_CAPACITY);
+                Ok(f(conn))
+            })
+            .map_err(map_storage_error)?;
+    }
+    let profile = profile_dir(host)?;
+    let Some(conn) = open_mail_ro_if_present(profile)? else {
+        return Err(fail(
+            "mail_not_ready",
+            "Local mail is still opening. Try again when the mailbox is ready.",
+        ));
+    };
+    f(&conn)
+}
+
+pub fn with_mail_read_if_present<T, F>(host: &dyn SpokeHost, f: F) -> Result<Option<T>, Value>
+where
+    F: FnOnce(&Connection) -> Result<T, Value>,
+{
+    if let Some(engine) = mail_engine_from_host(host) {
+        let cancel = host.request_cancel_token();
+        let out = engine
+            .read(ReadLane::Pooled, cancel.as_ref(), |conn| {
+                conn.set_prepared_statement_cache_capacity(PREPARED_STATEMENT_CACHE_CAPACITY);
+                Ok(f(conn))
+            })
+            .map_err(map_storage_error)??;
+        return Ok(Some(out));
+    }
+    let profile = profile_dir(host)?;
+    let Some(conn) = open_mail_ro_if_present(profile)? else {
         return Ok(None);
     };
-    for suffix in ["-wal", "-shm", "-journal"] {
-        let sidecar = profile.join(format!("{db_name}{suffix}"));
-        ensure_safe_regular_file(&sidecar, true)?;
-    }
-    let canon_dir = fs::canonicalize(profile)
-        .map(strip_windows_verbatim)
-        .map_err(|_| fail("unsafe_path", "Database directory could not be resolved."))?;
-    let canon_db = canon_dir.join(db_name);
-    let wal_sidecar = canon_dir.join(format!("{db_name}-wal"));
-    let identity = DbFileIdentity::from_path_and_meta(canon_db.clone(), &meta);
-    Ok(Some((canon_db, identity, wal_sidecar)))
+    f(&conn).map(Some)
 }
 
 pub fn open_mail_rw(profile: &Path) -> Result<Connection, Value> {
-    let (canon_db, identity, wal_sidecar) = match check_db_and_sidecars(profile, MAIL_DB, true) {
-        Ok(Some(found)) => found,
+    let canon_dir = match check_db_and_sidecars(profile, MAIL_DB, true) {
+        Ok(Some(dir)) => dir,
         Ok(None) => {
             return Err(fail(
                 "mail_not_ready",
                 "Local mail is still opening. Try again when the mailbox is ready.",
             ));
         }
-        Err(_) => {
+        Err(err) => {
+            if matches!(
+                err.pointer("/value/error/code").and_then(Value::as_str),
+                Some("mail_sidecar" | "mail_journal")
+            ) {
+                return Err(err);
+            }
             return Err(fail("mail_db", "Local mail database path is unsafe."));
         }
     };
-    let conn = Connection::open_with_flags(
-        &canon_db,
-        OpenFlags::SQLITE_OPEN_READ_WRITE
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX
-            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )
-    .map_err(|_| fail("mail_db", "Local mail database could not be opened."))?;
+    let mut opts =
+        SqliteOpenOptions::read_write_create(SqliteSidecarMode::LiveSqlite, SQLITE_BUSY_TIMEOUT_MS);
+    opts.flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let conn = open_sqlite_guarded(&canon_dir, MAIL_DB, &opts).map_err(|err| match err.code {
+        "mail_sidecar" | "mail_journal" => fail(err.code, &err.message),
+        _ => fail("mail_db", "Local mail database could not be opened."),
+    })?;
     conn.set_prepared_statement_cache_capacity(PREPARED_STATEMENT_CACHE_CAPACITY);
-    let _ = conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS));
     let _ = conn.pragma_update(None, "foreign_keys", false);
-    let _ = conn.pragma_update(None, "temp_store", "MEMORY");
-    let _ = conn.pragma_update(None, "trusted_schema", false);
-    ensure_delete_journal_mode(&conn, &identity, &wal_sidecar);
     Ok(conn)
 }
 
 pub fn open_mail_ro_if_present(profile: &Path) -> Result<Option<Connection>, Value> {
-    let (canon_db, _, _) = match check_db_and_sidecars(profile, MAIL_DB, true) {
-        Ok(Some(found)) => found,
+    let canon_dir = match check_db_and_sidecars(profile, MAIL_DB, true) {
+        Ok(Some(dir)) => dir,
         Ok(None) => return Ok(None),
-        Err(_) => {
+        Err(err) => {
+            if matches!(
+                err.pointer("/value/error/code").and_then(Value::as_str),
+                Some("mail_sidecar" | "mail_journal")
+            ) {
+                return Err(err);
+            }
             return Err(fail("mail_db", "Local mail database path is unsafe."));
         }
     };
-    let conn = Connection::open_with_flags(
-        &canon_db,
-        OpenFlags::SQLITE_OPEN_READ_ONLY
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX
-            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )
-    .map_err(|_| fail("mail_db", "Local mail database could not be opened."))?;
+    let opts = SqliteOpenOptions::read_only(SqliteSidecarMode::LiveSqlite, SQLITE_BUSY_TIMEOUT_MS);
+    let conn = open_sqlite_guarded(&canon_dir, MAIL_DB, &opts).map_err(|err| match err.code {
+        "mail_sidecar" | "mail_journal" => fail(err.code, &err.message),
+        _ => fail("mail_db", "Local mail database could not be opened."),
+    })?;
     conn.set_prepared_statement_cache_capacity(PREPARED_STATEMENT_CACHE_CAPACITY);
-    let _ = conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS));
-    let _ = conn.pragma_update(None, "temp_store", "MEMORY");
-    let _ = conn.pragma_update(None, "trusted_schema", false);
     Ok(Some(conn))
 }
 
 pub fn open_templates_rw_if_present(profile: &Path) -> Option<Connection> {
-    let Ok(Some((canon_db, identity, wal_sidecar))) =
-        check_db_and_sidecars(profile, TEMPLATES_DB, true)
-    else {
-        return None;
-    };
-    let conn = Connection::open_with_flags(
-        &canon_db,
-        OpenFlags::SQLITE_OPEN_READ_WRITE
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX
-            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )
-    .ok()?;
+    let canon_dir = check_db_and_sidecars(profile, TEMPLATES_DB, true).ok()??;
+    let mut opts =
+        SqliteOpenOptions::read_write_create(SqliteSidecarMode::LiveSqlite, SQLITE_BUSY_TIMEOUT_MS);
+    opts.flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let conn = open_sqlite_guarded(&canon_dir, TEMPLATES_DB, &opts).ok()?;
     conn.set_prepared_statement_cache_capacity(PREPARED_STATEMENT_CACHE_CAPACITY);
-    let _ = conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS));
-    let _ = conn.pragma_update(None, "temp_store", "MEMORY");
-    let _ = conn.pragma_update(None, "trusted_schema", false);
-    ensure_delete_journal_mode(&conn, &identity, &wal_sidecar);
     Some(conn)
 }
 
 pub fn open_local_ro(profile: &Path) -> Result<Connection, Value> {
-    let Ok(Some((canon_db, _, _))) = check_db_and_sidecars(profile, LOCAL_FOLDERS_DB, false) else {
+    let Ok(Some(canon_dir)) = check_db_and_sidecars(profile, LOCAL_FOLDERS_DB, false) else {
         return Err(fail(
             "local_archive",
             "Local Folders database is unavailable.",
         ));
     };
-    let conn = Connection::open_with_flags(
-        &canon_db,
-        OpenFlags::SQLITE_OPEN_READ_ONLY
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX
-            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )
-    .map_err(|_| {
+    let opts = SqliteOpenOptions::read_only(SqliteSidecarMode::LiveSqlite, SQLITE_BUSY_TIMEOUT_MS);
+    let conn = open_sqlite_guarded(&canon_dir, LOCAL_FOLDERS_DB, &opts).map_err(|_| {
         fail(
             "local_archive",
             "Local Folders database could not be opened.",
         )
     })?;
     conn.set_prepared_statement_cache_capacity(PREPARED_STATEMENT_CACHE_CAPACITY);
-    let _ = conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS));
-    let _ = conn.pragma_update(None, "temp_store", "MEMORY");
-    let _ = conn.pragma_update(None, "trusted_schema", false);
     Ok(conn)
 }
 
 pub fn load_settings(profile: &Path) -> Value {
-    const SETTINGS_CAP: u64 = 1024 * 1024;
+    const SETTINGS_CAP: usize = 1024 * 1024;
     let parsed = (|| -> Option<Value> {
-        ensure_safe_profile_dir(profile).ok()?;
-        let path = profile.join(SETTINGS_FILE);
-        ensure_safe_regular_file(&path, false).ok()?;
-        let file = private_followup_options().read(true).open(&path).ok()?;
-        let metadata = file.metadata().ok()?;
-        if !metadata.is_file() || is_reparse_point(&metadata) || metadata.len() > SETTINGS_CAP {
-            return None;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if metadata.nlink() != 1 {
-                return None;
-            }
-        }
-        let mut bytes = Vec::new();
-        file.take(SETTINGS_CAP + 1).read_to_end(&mut bytes).ok()?;
-        (bytes.len() as u64 <= SETTINGS_CAP)
-            .then(|| serde_json::from_slice(&bytes).ok())
-            .flatten()
+        let canon_dir = ensure_clean_dir_chain(profile).ok()?;
+        let bytes = read_regular_file_bounded(&canon_dir.join(SETTINGS_FILE), SETTINGS_CAP).ok()?;
+        serde_json::from_slice(&bytes).ok()
     })()
     .unwrap_or_default();
     let brain = parsed.get("brainCompose").unwrap_or(&parsed);
@@ -587,12 +565,18 @@ pub fn append_morrowj1_record(
     let frame = record
         .encode_morrowj1()
         .map_err(|err| fail(err.code, err.message))?;
-    ensure_safe_profile_dir(profile)
+    let canon_dir = ensure_clean_dir_chain(profile)
         .map_err(|_| fail("journal_write", "MORROWJ1 profile path is unsafe."))?;
-    let journal_path = profile.join(JOURNAL_FILE);
-    ensure_safe_regular_file(&journal_path, true)
-        .map_err(|_| fail("journal_write", "MORROWJ1 journal path is unsafe."))?;
-    let mut file = private_followup_options()
+    let journal_path = canon_dir.join(JOURNAL_FILE);
+    let pre_id = match fs::symlink_metadata(&journal_path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(_) => return Err(fail("journal_write", "MORROWJ1 journal path is unsafe.")),
+        Ok(_) => Some(
+            stat_regular_nofollow(&journal_path)
+                .map_err(|_| fail("journal_write", "MORROWJ1 journal path is unsafe."))?,
+        ),
+    };
+    let mut file = private_append_options()
         .create(true)
         .append(true)
         .open(&journal_path)
@@ -600,14 +584,14 @@ pub fn append_morrowj1_record(
     let metadata = file
         .metadata()
         .map_err(|_| fail("journal_write", "Could not verify MORROWJ1 journal metadata."))?;
-    if !metadata.is_file() || is_reparse_point(&metadata) {
-        return Err(fail("journal_write", "MORROWJ1 journal path is unsafe."));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if metadata.nlink() != 1 {
-            return Err(fail("journal_write", "MORROWJ1 journal path is unsafe."));
+    let open_id = file_identity_from_open_file(&file, &metadata)
+        .map_err(|_| fail("journal_write", "MORROWJ1 journal path is unsafe."))?;
+    if let Some(expected) = pre_id {
+        if open_id != expected {
+            return Err(fail(
+                "journal_write",
+                "MORROWJ1 journal path changed during open.",
+            ));
         }
     }
     file.write_all(&frame)
@@ -1590,13 +1574,12 @@ fn normalize_followup_settings(value: &Value) -> FollowupSettings {
     }
 }
 
-fn private_followup_options() -> OpenOptions {
+fn private_append_options() -> OpenOptions {
     let mut options = OpenOptions::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
-        // O_NOFOLLOW and O_NONBLOCK also reject symlink/FIFO swaps at open.
         #[cfg(any(
             target_os = "macos",
             target_os = "ios",
@@ -1624,31 +1607,13 @@ fn private_followup_options() -> OpenOptions {
 
 pub fn load_followup_settings(profile_dir: &Path) -> FollowupSettings {
     let value = (|| {
-        ensure_safe_profile_dir(profile_dir).ok()?;
-        let path = profile_dir.join(FOLLOWUP_SETTINGS_FILE);
-        ensure_safe_regular_file(&path, false).ok()?;
-        let file = private_followup_options().read(true).open(path).ok()?;
-        let metadata = file.metadata().ok()?;
-        if !metadata.is_file()
-            || is_reparse_point(&metadata)
-            || metadata.len() > FOLLOWUP_SETTINGS_CAP
-        {
-            return None;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if metadata.nlink() != 1 {
-                return None;
-            }
-        }
-        let mut bytes = Vec::new();
-        file.take(FOLLOWUP_SETTINGS_CAP + 1)
-            .read_to_end(&mut bytes)
-            .ok()?;
-        (bytes.len() as u64 <= FOLLOWUP_SETTINGS_CAP)
-            .then(|| serde_json::from_slice(&bytes).ok())
-            .flatten()
+        let canon_dir = ensure_clean_dir_chain(profile_dir).ok()?;
+        let bytes = read_regular_file_bounded(
+            &canon_dir.join(FOLLOWUP_SETTINGS_FILE),
+            FOLLOWUP_SETTINGS_CAP as usize,
+        )
+        .ok()?;
+        serde_json::from_slice(&bytes).ok()
     })()
     .unwrap_or(Value::Null);
     normalize_followup_settings(&value)
@@ -1710,44 +1675,28 @@ pub fn save_followup_settings(
         return Err(invalid());
     }
 
-    let path = profile_dir.join(FOLLOWUP_SETTINGS_FILE);
-    ensure_safe_regular_file(&path, true)?;
     let write_error = || fail("followup_settings", "Could not save follow-up settings.");
     let bytes = serde_json::to_vec(&settings).map_err(|_| write_error())?;
-    // The name only avoids collisions. Exclusive creation establishes ownership of the file.
-    for _ in 0..2 {
-        let temp = profile_dir.join(format!(
-            ".followup-settings-{}-{}.tmp",
-            std::process::id(),
-            NONCE.fetch_add(1, Ordering::Relaxed)
-        ));
-        let mut file = match private_followup_options()
-            .write(true)
-            .create_new(true)
-            .open(&temp)
-        {
-            Ok(file) => file,
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(_) => return Err(write_error()),
-        };
-        let flushed = file.write_all(&bytes).and_then(|()| file.sync_all());
-        drop(file);
-        if flushed.and_then(|()| fs::rename(&temp, &path)).is_err() {
-            let _ = fs::remove_file(temp);
-            return Err(write_error());
-        }
-        if settings != previous {
-            *revision = revision.wrapping_add(1);
-        }
-        return Ok(settings);
+    let canon_dir = ensure_clean_dir_chain(profile_dir)
+        .map_err(|_| fail("unsafe_path", "Refusing symlink or non-directory profile path."))?;
+    write_file_atomic_nofollow(&canon_dir, FOLLOWUP_SETTINGS_FILE, &bytes)
+        .map_err(|err| {
+            if err.code == "destination-changed" {
+                fail("unsafe_path", "Refusing symlink, non-regular, or multi-link file.")
+            } else {
+                write_error()
+            }
+        })?;
+    if settings != previous {
+        *revision = revision.wrapping_add(1);
     }
-    Err(write_error())
+    Ok(settings)
 }
 
 #[cfg(test)]
 mod w4_rs1_storage_tests {
     use super::*;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     fn unique_test_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -1812,8 +1761,8 @@ mod w4_rs1_storage_tests {
     }
 
     #[test]
-    fn open_rw_converts_wal_back_to_delete_for_mail_and_templates() {
-        let dir = unique_test_dir("wal-to-delete");
+    fn open_rw_preserves_wal_without_forcing_delete_mode() {
+        let dir = unique_test_dir("wal-preserved");
         for name in [MAIL_DB, TEMPLATES_DB] {
             let db_path = dir.join(name);
             let setup = Connection::open(&db_path).unwrap();
@@ -1828,8 +1777,8 @@ mod w4_rs1_storage_tests {
             .pragma_query_value(None, "journal_mode", |r| r.get(0))
             .unwrap();
         assert!(
-            mail_mode.eq_ignore_ascii_case("delete"),
-            "mail.sqlite must be converted back to DELETE, got {mail_mode}"
+            mail_mode.eq_ignore_ascii_case("wal"),
+            "mail.sqlite must not force DELETE mode, got {mail_mode}"
         );
         drop(mail_conn);
 
@@ -1838,8 +1787,8 @@ mod w4_rs1_storage_tests {
             .pragma_query_value(None, "journal_mode", |r| r.get(0))
             .unwrap();
         assert!(
-            tpl_mode.eq_ignore_ascii_case("delete"),
-            "templates.sqlite must be converted back to DELETE, got {tpl_mode}"
+            tpl_mode.eq_ignore_ascii_case("wal"),
+            "templates.sqlite must not force DELETE mode, got {tpl_mode}"
         );
         drop(tpl_conn);
 
@@ -1850,6 +1799,7 @@ mod w4_rs1_storage_tests {
 #[cfg(test)]
 mod w7_rust3_storage_tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn parse_iso_utc_ms_supports_offsets_calendar_days_and_ascii_fraction() {

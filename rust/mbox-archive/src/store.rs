@@ -2,6 +2,11 @@ use crate::{
     export,
     mime::{new_uuid, sha256_hex, ParsedArchive},
 };
+use morrow_fs_guard::sqlite::{
+    open_sqlite_guarded, verify_sqlite_sidecars, SqliteOpenOptions, SqliteSidecarMode,
+    DEFAULT_DELETE_PENDING_RETRY_BUDGET,
+};
+use morrow_fs_guard::{ensure_clean_dir_chain, open_regular_file_nofollow};
 use rusqlite::{
     functions::FunctionFlags, params, Connection, ErrorCode, OptionalExtension, TransactionBehavior,
 };
@@ -222,80 +227,24 @@ pub(crate) fn check_regular_single_link(meta: &fs::Metadata) -> Result<(), Store
     Ok(())
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn strip_windows_verbatim_str(raw: &str) -> PathBuf {
-    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
-        PathBuf::from(format!(r"\\{rest}"))
-    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
-        PathBuf::from(rest)
-    } else {
-        PathBuf::from(raw)
-    }
+    morrow_fs_guard::strip_windows_verbatim_str(raw)
+        .map_or_else(|| PathBuf::from(raw), PathBuf::from)
 }
 
 pub(crate) fn canonical_dir_for_sqlite(dir: &Path) -> Result<PathBuf, StoreError> {
-    let canon =
-        fs::canonicalize(dir).map_err(|e| StoreError::new("local_archive", e.to_string()))?;
-    #[cfg(windows)]
-    let clean = if let Some(raw) = canon.to_str() {
-        strip_windows_verbatim_str(raw)
-    } else {
-        canon
-    };
-    #[cfg(not(windows))]
-    let clean = canon;
-    let meta = fs::symlink_metadata(&clean)
-        .map_err(|_| StoreError::new("local_archive", "Archive directory is unavailable."))?;
-    if meta.file_type().is_symlink() || is_reparse_point(&meta) || !meta.is_dir() {
-        return Err(StoreError::new(
-            "local_archive",
-            "Refusing a symbolic link directory.",
-        ));
-    }
-    Ok(clean)
+    ensure_clean_dir_chain(dir).map_err(|err| StoreError::new("local_archive", err.message))
 }
 
 pub(crate) fn open_existing_regular_nofollow(
     path: &Path,
 ) -> Result<(fs::File, fs::Metadata), StoreError> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| StoreError::new("local_archive", "Invalid archive path."))?;
-    check_dir_no_symlink(parent)?;
-    let lmeta = fs::symlink_metadata(path)
-        .map_err(|_| StoreError::new("local_archive", "Archive file is unavailable."))?;
-    check_regular_single_link(&lmeta)?;
-
-    let mut opts = fs::OpenOptions::new();
-    opts.read(true);
-    apply_o_nofollow(&mut opts);
-    let file = opts.open(path).map_err(|_| {
-        StoreError::new("local_archive", "Archive file could not be opened safely.")
-    })?;
+    let (file, _) = open_regular_file_nofollow(path)
+        .map_err(|err| StoreError::new("local_archive", err.message))?;
     let fmeta = file
         .metadata()
         .map_err(|_| StoreError::new("local_archive", "Archive file metadata unavailable."))?;
-    check_regular_single_link(&fmeta)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() {
-            return Err(StoreError::new(
-                "local_archive",
-                "The archive path changed while opening.",
-            ));
-        }
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if fmeta.creation_time() != lmeta.creation_time() || fmeta.len() != lmeta.len() {
-            return Err(StoreError::new(
-                "local_archive",
-                "The archive path changed while opening.",
-            ));
-        }
-    }
     Ok((file, fmeta))
 }
 
@@ -322,15 +271,14 @@ fn ensure_delete_journal_mode(conn: &Connection, wal_path: &Path) -> Result<(), 
 }
 
 pub(crate) fn check_sqlite_sidecars(dir: &Path, filename: &str) -> Result<(), StoreError> {
-    for suffix in ["-wal", "-shm", "-journal"] {
-        let sidecar = dir.join(format!("{filename}{suffix}"));
-        match fs::symlink_metadata(&sidecar) {
-            Ok(meta) => check_regular_single_link(&meta)?,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(StoreError::new("local_archive", err.to_string())),
-        }
-    }
-    Ok(())
+    verify_sqlite_sidecars(
+        dir,
+        filename,
+        SqliteSidecarMode::LiveSqlite,
+        DEFAULT_DELETE_PENDING_RETRY_BUDGET,
+    )
+    .map(|_| ())
+    .map_err(|err| StoreError::new("local_archive", err.message))
 }
 
 impl LocalStore {
@@ -366,14 +314,9 @@ impl LocalStore {
             Err(err) => return Err(StoreError::new("local_archive", err.to_string())),
         }
 
-        let conn = Connection::open_with_flags(
-            &db_path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
-                | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )?;
-        conn.busy_timeout(std::time::Duration::from_millis(5_000))?;
-        conn.pragma_update(None, "trusted_schema", "OFF")?;
+        let opts = SqliteOpenOptions::read_only(SqliteSidecarMode::LiveSqlite, 5_000);
+        let conn = open_sqlite_guarded(&safe_dir, "local-folders.sqlite", &opts)
+            .map_err(|err| StoreError::new("local_archive", err.message))?;
         register_functions(&conn)?;
         let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
         if version > 1 {
@@ -449,13 +392,9 @@ impl LocalStore {
             Err(err) => return Err(StoreError::new("local_archive", err.to_string())),
         };
 
-        let mut conn = Connection::open_with_flags(
-            &db_path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
-                | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
-                | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )?;
-        conn.busy_timeout(std::time::Duration::from_millis(5_000))?;
+        let opts = SqliteOpenOptions::read_write_create(SqliteSidecarMode::LiveSqlite, 5_000);
+        let mut conn = open_sqlite_guarded(&safe_dir, "local-folders.sqlite", &opts)
+            .map_err(|err| StoreError::new("local_archive", err.message))?;
         let post_meta = fs::symlink_metadata(&db_path)
             .map_err(|e| StoreError::new("local_archive", e.to_string()))?;
         check_regular_single_link(&post_meta)?;
@@ -464,7 +403,6 @@ impl LocalStore {
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600));
         }
-        conn.pragma_update(None, "trusted_schema", "OFF")?;
         let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
         if version > 1 {
             return Err(StoreError::new(

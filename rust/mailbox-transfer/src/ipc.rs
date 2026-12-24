@@ -11,6 +11,7 @@ use crate::ops::{
     handle_cross_mailbox_move_with_transport, handle_folder_management,
     handle_list_provider_folders, handle_modify_message_labels, handle_move_folder,
     handle_move_provider_folder, handle_move_provider_message, handle_rename_provider_folder,
+    with_host_context,
 };
 pub use crate::ops::{
     CrossMailboxImapTransport, ImapConnectRequest, ImapStream, ImapStreamSession, OpError,
@@ -128,7 +129,7 @@ pub fn dispatch_cross_mailbox_with_transport(
         ))));
     };
     let mut emitted = Vec::<(String, Value)>::new();
-    let result = {
+    let result = with_host_context(host, || {
         let read_secret = |account: &str| host.read_secret(account);
         let mut emit = |ev_channel: &str, ev_payload: Value| {
             emitted.push((ev_channel.to_string(), ev_payload));
@@ -149,7 +150,7 @@ pub fn dispatch_cross_mailbox_with_transport(
             ),
             _ => unreachable!(),
         }
-    };
+    });
     for (ev_channel, ev_payload) in emitted {
         host.emit_event(&ev_channel, ev_payload);
     }
@@ -166,7 +167,7 @@ fn dispatch_profile(host: &mut dyn SpokeHost, channel: &str, payload: &Value) ->
         )));
     };
     let mut emitted = Vec::<(String, Value)>::new();
-    let result = {
+    let result = with_host_context(host, || {
         let read_secret = |account: &str| host.read_secret(account);
         let mut emit = |ev_channel: &str, ev_payload: Value| {
             emitted.push((ev_channel.to_string(), ev_payload));
@@ -202,7 +203,7 @@ fn dispatch_profile(host: &mut dyn SpokeHost, channel: &str, payload: &Value) ->
             }
             _ => unreachable!(),
         }
-    };
+    });
     for (ev_channel, ev_payload) in emitted {
         host.emit_event(&ev_channel, ev_payload);
     }
@@ -3499,5 +3500,92 @@ mod tests {
         assert_eq!(settled_op2["phase"], "paused", "{settled_op2}");
         assert_eq!(settled_op2["canUndo"], true, "{settled_op2}");
         assert!(provider.force_refresh_calls.load(Ordering::SeqCst) >= 1);
+    }
+
+    #[test]
+    fn w4b_live_mail_db_engine_with_host_context_and_app_runtime() {
+        use morrow_ipc_dispatcher::runtime_seam::{RuntimeHandle, StorageHandle};
+        use morrow_storage_core::{MailDbConfig, MailDbEngine};
+        use std::sync::Arc;
+
+        struct LiveEngineHost {
+            base: TestHost,
+            storage: StorageHandle,
+            runtime: RuntimeHandle,
+        }
+
+        impl SpokeHost for LiveEngineHost {
+            fn profile_dir(&self) -> Option<&Path> {
+                self.base.profile_dir()
+            }
+            fn window(&self) -> Window {
+                self.base.window()
+            }
+            fn reader_seed(&self) -> Option<&Value> {
+                self.base.reader_seed()
+            }
+            fn emit_event(&mut self, channel: &str, payload: Value) {
+                self.base.emit_event(channel, payload);
+            }
+            fn read_secret(&self, account: &str) -> Result<Option<String>, String> {
+                self.base.read_secret(account)
+            }
+            fn write_secret(&mut self, account: &str, secret_json: &str) -> Result<(), String> {
+                self.base.write_secret(account, secret_json)
+            }
+            fn delete_secret(&mut self, account: &str) -> Result<bool, String> {
+                self.base.delete_secret(account)
+            }
+            fn diagnostics_note(&mut self, stage: &str, message: &str) {
+                self.base.diagnostics_note(stage, message);
+            }
+            fn storage_handle(&self) -> Option<StorageHandle> {
+                Some(self.storage.clone())
+            }
+            fn runtime_handle(&self) -> Option<RuntimeHandle> {
+                Some(self.runtime.clone())
+            }
+        }
+
+        let base = TestHost::new("w4b-live-engine");
+        let engine = Arc::new(
+            MailDbEngine::open(MailDbConfig::new(&base.dir, "mail.sqlite"))
+                .expect("MailDbEngine should open"),
+        );
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let host = LiveEngineHost {
+            base,
+            storage: Arc::clone(&engine).into_storage_handle(),
+            runtime: RuntimeHandle::new(Arc::new(rt.handle().clone())),
+        };
+
+        let live_res = crate::ops::with_host_context(&host, || {
+            crate::ops::handle_list_provider_folders(
+                &host.base.dir,
+                &json!({ "accountId": "src" }),
+                &|k| host.read_secret(k),
+            )
+        });
+        assert!(
+            live_res.is_ok(),
+            "live listProviderFolders via MailDbEngine should read account without DB error: {live_res:?}"
+        );
+
+        engine.shutdown().expect("MailDbEngine shutdown");
+        let stats = engine.stats();
+        assert!(stats.is_shut_down);
+
+        let after_shutdown = crate::ops::with_host_context(&host, || {
+            crate::ops::handle_list_provider_folders(
+                &host.base.dir,
+                &json!({ "accountId": "src" }),
+                &|k| host.read_secret(k),
+            )
+        });
+        let err = after_shutdown.expect_err("post-shutdown read must fail via MailDbEngine");
+        assert_eq!(err.code, "mail_shutdown", "unexpected error: {err:?}");
     }
 }
