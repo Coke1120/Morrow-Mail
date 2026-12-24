@@ -1,5 +1,6 @@
 pub(crate) mod ai_draft_write;
 pub(crate) mod ai_summary_translate;
+pub mod app_runtime;
 pub mod async_ipc;
 pub(crate) mod bot_backend;
 pub mod db;
@@ -12,10 +13,12 @@ pub mod recipient_index;
 pub(crate) mod skill_scheduler;
 pub mod updater;
 
+#[cfg(test)]
+use std::fs::OpenOptions;
 use std::{
     collections::{HashMap, VecDeque},
-    fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
+    fs::{self, File},
+    io::{self, Read},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -27,11 +30,14 @@ use std::{
 
 use morrow_attachment_store::body_progress::BodyProgress;
 use morrow_ipc_dispatcher::{
+    cancel::CancelToken,
     domain,
+    runtime_seam::{DomainMutation, DomainMutationSink, StorageHandle},
     session::{IpcSession, WindowKey},
     spoke::SpokeHost,
     Window,
 };
+use morrow_storage_core::{JournalPolicy, MailDbConfig, MailDbEngine};
 use morrow_mail_engine::transport::{IdleSignal, ImapIdleCancelHandle};
 use morrow_receipt_pdf::{document, local_link, preview};
 use morrow_secrets_store::{
@@ -64,8 +70,6 @@ pub const MAX_SETTINGS_BYTES: u64 = 64 * 1024;
 pub const MAX_STATE_BYTES: u64 = 16 * 1024;
 pub const MAX_CHECKLISTS_BYTES: u64 = 128 * 1024;
 pub const LOCAL_LINK_UNAVAILABLE: &str = "That local message link is unavailable.";
-
-static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub struct ClipboardOutputWrapper;
 
@@ -1172,7 +1176,15 @@ impl Drop for ActiveQueryGuard<'_> {
 #[derive(Debug, PartialEq, Eq)]
 enum SettingsFileStamp {
     Missing,
-    Regular(morrow_attachment_store::saved_location::FileIdentity),
+    Regular(morrow_fs_guard::FileIdentity),
+}
+
+struct AppRuntimeCancelGuard(Arc<app_runtime::AppRuntime>);
+
+impl Drop for AppRuntimeCancelGuard {
+    fn drop(&mut self) {
+        self.0.cancel_tree().cancel_all();
+    }
 }
 
 #[derive(Debug)]
@@ -1204,6 +1216,10 @@ pub struct LiveCore<E: PlatformEffects> {
     pub(crate) settings_lock: Arc<Mutex<Option<SettingsCacheEntry>>>,
     pub(crate) checklists_lock: Arc<Mutex<()>>,
     pub(crate) window_state_lock: Arc<Mutex<()>>,
+    /// Declared before worker thread guards so dropping the primary `LiveCore`
+    /// cancels the root `CancelTree` first, then joins worker threads, then
+    /// shuts down `mail_db_engine` and drains `app_runtime`.
+    cancel_on_drop: Arc<Option<AppRuntimeCancelGuard>>,
     scheduled_thread: Arc<Option<ScheduledThreadGuard>>,
     pub(crate) sync_coordinator: Arc<SyncCoordinator>,
     pub(crate) foreground_opens: Arc<ForegroundOpenTracker>,
@@ -1222,6 +1238,8 @@ pub struct LiveCore<E: PlatformEffects> {
     updater_thread: Arc<Mutex<Option<UpdaterThreadGuard>>>,
     pub(crate) ai_http_client: Arc<Mutex<Option<ai_draft_write::SharedAiHttp>>>,
     pub(crate) bot_controller: Option<Arc<morrow_bot_server::runtime_bridge::ListenerController>>,
+    pub(crate) mail_db_engine: Option<Arc<MailDbEngine>>,
+    pub(crate) app_runtime: Arc<app_runtime::AppRuntime>,
     pub(crate) sidecar_mode: db::SidecarMode,
     pub(crate) live_sqlite: bool,
     #[cfg(test)]
@@ -1253,6 +1271,7 @@ impl<E: PlatformEffects> Clone for LiveCore<E> {
             settings_lock: Arc::clone(&self.settings_lock),
             checklists_lock: Arc::clone(&self.checklists_lock),
             window_state_lock: Arc::clone(&self.window_state_lock),
+            cancel_on_drop: Arc::clone(&self.cancel_on_drop),
             scheduled_thread: Arc::clone(&self.scheduled_thread),
             sync_coordinator: Arc::clone(&self.sync_coordinator),
             foreground_opens: Arc::clone(&self.foreground_opens),
@@ -1271,6 +1290,8 @@ impl<E: PlatformEffects> Clone for LiveCore<E> {
             updater_thread: Arc::clone(&self.updater_thread),
             ai_http_client: Arc::clone(&self.ai_http_client),
             bot_controller: self.bot_controller.clone(),
+            mail_db_engine: self.mail_db_engine.clone(),
+            app_runtime: Arc::clone(&self.app_runtime),
             sidecar_mode: self.sidecar_mode,
             live_sqlite: self.live_sqlite,
             #[cfg(test)]
@@ -1351,6 +1372,57 @@ impl<E: PlatformEffects> LiveCore<E> {
         let body_session = morrow_mail_engine::storage::random_hex(16);
         let now_ms = now_epoch_ms();
         let body_started_at = i64::try_from(now_ms).unwrap_or(i64::MAX);
+        let app_runtime = Arc::new(app_runtime::AppRuntime::new()?);
+        let cancel_on_drop = Arc::new(Some(AppRuntimeCancelGuard(Arc::clone(&app_runtime))));
+        let db_cache_epoch = Arc::new(AtomicU64::new(0));
+        let fts_catch_up_clean = Arc::new(AtomicBool::new(false));
+        let fts_resync_needed = Arc::new(AtomicBool::new(false));
+        let fts_dirty_ids = Arc::new(Mutex::new(Vec::new()));
+        let bg_sync_wake = Arc::new(ScheduledWake::default());
+        let (mail_db_engine, engine_note) = if live_sqlite {
+            let sink_epoch = Arc::clone(&db_cache_epoch);
+            let sink_clean = Arc::clone(&fts_catch_up_clean);
+            let sink_resync = Arc::clone(&fts_resync_needed);
+            let sink_dirty = Arc::clone(&fts_dirty_ids);
+            let sink_bg_wake = Arc::clone(&bg_sync_wake);
+            let mutation_sink: DomainMutationSink = Arc::new(move |mutation: DomainMutation| {
+                // Runs strictly AFTER tx.commit() releases SQLite locks. Never triggers UI observers under a DB lock.
+                sink_epoch.fetch_add(1, Ordering::SeqCst);
+                let dirty_ids: &[String] = match &mutation {
+                    DomainMutation::MessagesUpserted { message_ids, .. }
+                    | DomainMutation::FlagsChanged { message_ids, .. }
+                    | DomainMutation::MessagesDeleted { message_ids, .. } => message_ids,
+                    DomainMutation::DraftChanged { .. } | DomainMutation::FoldersChanged { .. } => &[],
+                };
+                if !dirty_ids.is_empty() {
+                    let mut guard = match sink_dirty.lock() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    for id in dirty_ids {
+                        if !id.is_empty() && !guard.contains(id) {
+                            guard.push(id.clone());
+                        }
+                    }
+                    drop(guard);
+                    sink_resync.store(true, Ordering::SeqCst);
+                    sink_clean.store(false, Ordering::SeqCst);
+                    sink_bg_wake.notify();
+                }
+            });
+            let cfg = MailDbConfig::new(&directory, MAIL_DB)
+                .with_policy(JournalPolicy::LiveDeleteFallback)
+                .with_mutation_sink(mutation_sink);
+            match MailDbEngine::open(cfg) {
+                Ok(engine) => (Some(Arc::new(engine)), None),
+                Err(err) => (
+                    None,
+                    Some(format!("MailDbEngine open fallback ({}): {}", err.code, err.message)),
+                ),
+            }
+        } else {
+            (None, None)
+        };
         let bot_controller = (live_sqlite && !sandboxed)
             .then(|| Arc::new(morrow_bot_server::runtime_bridge::ListenerController::new()));
         let mut core = Self {
@@ -1390,28 +1462,29 @@ impl<E: PlatformEffects> LiveCore<E> {
             debug_lines: Arc::new(Mutex::new(Vec::new())),
             fast_db_cache: Arc::new(Mutex::new(fast_db_cache)),
             slow_db_pool: Arc::new(slow_db_pool),
-            db_cache_epoch: Arc::new(AtomicU64::new(0)),
+            db_cache_epoch,
             recipient_index: Arc::new(Mutex::new(recipient_index::RecipientIndex::default())),
             query_interrupts: Arc::new(QueryInterrupts::default()),
             active_spokes: Arc::new(AtomicUsize::new(0)),
             foreground_mail_activity: Arc::new(AtomicUsize::new(0)),
             event_wake: Arc::new(Mutex::new(None)),
             fts_sync_gate: Arc::new(Mutex::new(())),
-            fts_catch_up_clean: Arc::new(AtomicBool::new(false)),
-            fts_resync_needed: Arc::new(AtomicBool::new(false)),
-            fts_dirty_ids: Arc::new(Mutex::new(Vec::new())),
+            fts_catch_up_clean,
+            fts_resync_needed,
+            fts_dirty_ids,
             scheduled_wake: Arc::new(ScheduledWake::default()),
             scheduled_send_gate: Arc::new(Mutex::new(())),
             settings_lock: Arc::new(Mutex::new(None)),
             checklists_lock: Arc::new(Mutex::new(())),
             window_state_lock: Arc::new(Mutex::new(())),
+            cancel_on_drop,
             scheduled_thread: Arc::new(None),
             sync_coordinator: Arc::new(SyncCoordinator::default()),
             foreground_opens: Arc::new(ForegroundOpenTracker::default()),
             action_publish: Arc::new(ActionPublishCoordinator::default()),
             action_wake: Arc::new(ScheduledWake::default()),
             action_thread: Arc::new(None),
-            bg_sync_wake: Arc::new(ScheduledWake::default()),
+            bg_sync_wake,
             idle_signal: IdleSignal::new(),
             idle_cancel: ImapIdleCancelHandle::default(),
             bg_sync_thread: Arc::new(None),
@@ -1423,11 +1496,16 @@ impl<E: PlatformEffects> LiveCore<E> {
             updater_thread: Arc::new(Mutex::new(None)),
             ai_http_client: Arc::new(Mutex::new(None)),
             bot_controller,
+            mail_db_engine,
+            app_runtime,
             sidecar_mode,
             live_sqlite,
             #[cfg(test)]
             live_draft_worker_override: Arc::new(AtomicBool::new(false)),
         };
+        if let Some(note) = engine_note {
+            core.push_debug_line("storage.engine", &note);
+        }
         if let Some(note) = settlement_note {
             core.push_debug_line("storage.replay", &note);
         }
@@ -1566,6 +1644,7 @@ impl<E: PlatformEffects> LiveCore<E> {
             settings_lock: Arc::clone(&self.settings_lock),
             checklists_lock: Arc::clone(&self.checklists_lock),
             window_state_lock: Arc::clone(&self.window_state_lock),
+            cancel_on_drop: Arc::new(None),
             scheduled_thread: Arc::new(None),
             sync_coordinator: Arc::clone(&self.sync_coordinator),
             foreground_opens: Arc::clone(&self.foreground_opens),
@@ -1584,11 +1663,69 @@ impl<E: PlatformEffects> LiveCore<E> {
             updater_thread: Arc::new(Mutex::new(None)),
             ai_http_client: Arc::clone(&self.ai_http_client),
             bot_controller: None,
+            mail_db_engine: self.mail_db_engine.clone(),
+            app_runtime: Arc::clone(&self.app_runtime),
             sidecar_mode: self.sidecar_mode,
             live_sqlite: self.live_sqlite,
             #[cfg(test)]
             live_draft_worker_override: Arc::clone(&self.live_draft_worker_override),
         }
+    }
+
+    /// Returns the shared process-wide [`app_runtime::AppRuntime`].
+    pub fn app_runtime(&self) -> &Arc<app_runtime::AppRuntime> {
+        &self.app_runtime
+    }
+
+    /// Returns the root `AppRoot` [`CancelToken`].
+    pub fn root_cancel_token(&self) -> CancelToken {
+        self.app_runtime.root_cancel_token()
+    }
+
+    /// Returns the mounted [`MailDbEngine`] (present when `live_sqlite` is enabled).
+    pub fn mail_db_engine(&self) -> Option<&Arc<MailDbEngine>> {
+        self.mail_db_engine.as_ref()
+    }
+
+    /// Returns a type-erased [`StorageHandle`] for `SpokeHost` consumers when mounted.
+    pub fn storage_handle(&self) -> Option<StorageHandle> {
+        self.mail_db_engine
+            .as_ref()
+            .map(|engine| Arc::clone(engine).into_storage_handle())
+    }
+
+    /// Returns a post-commit [`DomainMutationSink`] that invalidates read caches and queues
+    /// FTS updates strictly outside SQLite write locks.
+    pub fn domain_mutation_sink(&self) -> DomainMutationSink {
+        let sink_epoch = Arc::clone(&self.db_cache_epoch);
+        let sink_clean = Arc::clone(&self.fts_catch_up_clean);
+        let sink_resync = Arc::clone(&self.fts_resync_needed);
+        let sink_dirty = Arc::clone(&self.fts_dirty_ids);
+        let sink_bg_wake = Arc::clone(&self.bg_sync_wake);
+        Arc::new(move |mutation: DomainMutation| {
+            sink_epoch.fetch_add(1, Ordering::SeqCst);
+            let dirty_ids: &[String] = match &mutation {
+                DomainMutation::MessagesUpserted { message_ids, .. }
+                | DomainMutation::FlagsChanged { message_ids, .. }
+                | DomainMutation::MessagesDeleted { message_ids, .. } => message_ids,
+                DomainMutation::DraftChanged { .. } | DomainMutation::FoldersChanged { .. } => &[],
+            };
+            if !dirty_ids.is_empty() {
+                let mut guard = match sink_dirty.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                for id in dirty_ids {
+                    if !id.is_empty() && !guard.contains(id) {
+                        guard.push(id.clone());
+                    }
+                }
+                drop(guard);
+                sink_resync.store(true, Ordering::SeqCst);
+                sink_clean.store(false, Ordering::SeqCst);
+                sink_bg_wake.notify();
+            }
+        })
     }
 
     pub(crate) fn ensure_updater_thread(&self) {
@@ -1848,6 +1985,7 @@ impl<E: PlatformEffects> LiveCore<E> {
     }
 
     pub fn close_window(&self, key: WindowKey) -> bool {
+        self.app_runtime.cancel_tree().cancel_window(key);
         ai_draft_write::cancel_window_drafts(self, key);
         ai_summary_translate::cancel_window_tasks(self, key);
         if matches!(key, WindowKey::Reader(_)) {
@@ -2530,6 +2668,7 @@ impl<E: PlatformEffects> LiveCore<E> {
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
             if let Some(account_id) = removed_id {
+                self.app_runtime.cancel_tree().cancel_account(account_id);
                 ai_summary_translate::invalidate_account_ai_tasks(self, account_id);
             }
         }
@@ -2655,7 +2794,7 @@ impl<E: PlatformEffects> LiveCore<E> {
             }
             Err(_) => return None,
         }
-        let identity = morrow_attachment_store::fs_nofollow::stat_regular_nofollow(&path).ok()?;
+        let identity = morrow_fs_guard::stat_regular_nofollow(&path).ok()?;
         if identity.size > MAX_SETTINGS_BYTES {
             return None;
         }
@@ -2781,55 +2920,11 @@ impl<E: PlatformEffects> LiveCore<E> {
             ));
         }
         let dir = self.with_effects(|effects| effects.validate_profile_dir(&self.directory))?;
-        let dir_meta = fs::symlink_metadata(&dir)?;
-        if !dir_meta.is_dir() || updater::is_reparse_or_symlink_meta(&dir_meta) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Profile directory must be a regular directory",
-            ));
-        }
-        let dest = dir.join(filename);
-        check_regular_dest_nofollow(&dest)?;
-        let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_name = format!("{filename}.{}.{seq}.tmp", std::process::id());
-        let tmp = dir.join(tmp_name);
         let bytes = serde_json::to_vec_pretty(value)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        handlers::apply_nofollow_flags(&mut opts);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts.open(&tmp)?;
-        let write_res = (|| -> io::Result<()> {
-            let tmp_meta = file.metadata()?;
-            check_regular_file_single_link(&tmp_meta)?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                file.set_permissions(fs::Permissions::from_mode(0o600))?;
-            }
-            Ok(())
-        })();
-        drop(file);
-        if let Err(err) = write_res {
-            let _ = fs::remove_file(&tmp);
-            return Err(err);
-        }
-        if let Err(err) = check_regular_dest_nofollow(&dest) {
-            let _ = fs::remove_file(&tmp);
-            return Err(err);
-        }
-        if let Err(err) = fs::rename(&tmp, &dest) {
-            let _ = fs::remove_file(&tmp);
-            return Err(err);
-        }
-        Ok(())
+        morrow_fs_guard::write_file_atomic_nofollow(&dir, filename, &bytes)
+            .map(|_| ())
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.message))
     }
 }
 
@@ -2842,36 +2937,6 @@ fn lock_mutex<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     match mutex.lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
-    }
-}
-
-fn check_regular_file_single_link(meta: &fs::Metadata) -> io::Result<()> {
-    if updater::is_reparse_or_symlink_meta(meta) || !meta.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Refusing to write to a symlink or non-regular file",
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if meta.nlink() != 1 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Refusing to write to a file with extra hard links",
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn check_regular_dest_nofollow(dest: &Path) -> io::Result<()> {
-    match fs::symlink_metadata(dest) {
-        Ok(_) => morrow_attachment_store::fs_nofollow::stat_regular_nofollow(dest)
-            .map(|_| ())
-            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.message)),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(err),
     }
 }
 

@@ -8606,10 +8606,7 @@ fn bu4_http_call_bot(bearer: &str, installation_id: &str, body: &Value) -> (u16,
             .or_insert_with(|| json!("11111111-1111-4111-8111-111111111111"));
     }
     let body_text = payload.to_string();
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let rt = super::app_runtime::AppRuntime::new().unwrap();
     rt.block_on(async {
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(10))
@@ -19987,4 +19984,121 @@ fn html_tokenizer_unclosed_tags_stay_linear_time() {
         text_b.ends_with("<a y=\">"),
         "expected Case B to preserve full literal content without truncation"
     );
+}
+
+#[test]
+fn p1_w3_a_live_core_wires_app_runtime_mail_db_engine_and_drains_on_drop() {
+    use std::sync::Arc;
+    use morrow_ipc_dispatcher::{
+        runtime_seam::{DomainMutation, HttpProfile, QoSLane},
+        spoke::SpokeHost,
+    };
+    use morrow_storage_core::{EffectiveJournalMode, MailDbEngine, ReadLane, WritePriority};
+
+    // 1. StrictSynthetic / --smoke-readonly mode keeps mail_db_engine None and creates zero files.
+    let ro_dir = tempfile::tempdir().unwrap();
+    let ro_core = LiveCore::new(ro_dir.path().to_path_buf(), TestEffects::default()).unwrap();
+    assert!(ro_core.mail_db_engine().is_none());
+    assert!(ro_core.storage_handle().is_none());
+    assert!(!ro_dir.path().join(MAIL_DB).exists());
+    let ro_root_tok = ro_core.root_cancel_token();
+    assert!(!ro_root_tok.is_cancelled());
+    drop(ro_core);
+    assert!(
+        ro_root_tok.is_cancelled(),
+        "LiveCore::drop must cancel AppRuntime root CancelToken"
+    );
+
+    // 2. Live mode mounts MailDbEngine in LiveDeleteFallback + wires SpokeHost seams.
+    let live_dir = tempfile::tempdir().unwrap();
+    let core =
+        LiveCore::new_with_settlement(live_dir.path().to_path_buf(), TestEffects::default(), true)
+            .unwrap();
+    let engine = Arc::clone(
+        core.mail_db_engine()
+            .expect("live_sqlite LiveCore must mount MailDbEngine"),
+    );
+    assert_eq!(
+        engine.effective_mode(),
+        EffectiveJournalMode::LiveDeleteFallback
+    );
+
+    // Verify SpokeHost exposes AppRuntime, MailDbEngine, isolated HTTP pools, and mutation sink.
+    let host = super::handlers::CoreSpokeHost::new(&core, WindowKey::Main);
+    let rt_handle = host
+        .runtime_handle()
+        .expect("SpokeHost must expose RuntimeHandle");
+    let recovered_rt = super::app_runtime::AppRuntime::from_runtime_handle(&rt_handle)
+        .expect("RuntimeHandle must downcast to AppRuntime");
+    assert!(Arc::ptr_eq(core.app_runtime(), &recovered_rt));
+
+    let st_handle = host
+        .storage_handle()
+        .expect("SpokeHost must expose StorageHandle");
+    let recovered_db = MailDbEngine::from_storage_handle(&st_handle)
+        .expect("StorageHandle must downcast to MailDbEngine");
+    assert!(Arc::ptr_eq(&engine, &recovered_db));
+
+    let std_http = host
+        .http_client_handle(HttpProfile::StandardNoRedirect)
+        .expect("StandardNoRedirect handle");
+    let upd_http = host
+        .http_client_handle(HttpProfile::UpdaterBoundedRedirect)
+        .expect("UpdaterBoundedRedirect handle");
+    assert!(std_http
+        .downcast_ref::<reqwest::Client>(HttpProfile::StandardNoRedirect)
+        .is_some());
+    assert!(std_http
+        .downcast_ref::<reqwest::Client>(HttpProfile::UpdaterBoundedRedirect)
+        .is_none());
+    assert!(upd_http
+        .downcast_ref::<reqwest::Client>(HttpProfile::UpdaterBoundedRedirect)
+        .is_some());
+    assert_eq!(host.qos_lane(), Some(QoSLane::Foreground));
+    let req_tok = host
+        .request_cancel_token()
+        .expect("SpokeHost must expose request CancelToken");
+    assert!(!req_tok.is_cancelled());
+    drop(host);
+
+    // Verify post-commit DomainMutation bumps db_cache_epoch and queues FTS dirty IDs outside locks.
+    let epoch_before = core.db_cache_epoch.load(std::sync::atomic::Ordering::SeqCst);
+    engine
+        .write_with_mutations(WritePriority::Foreground, |tx| {
+            tx.execute(
+                "CREATE TABLE IF NOT EXISTS p1_w3_a_probe (id TEXT PRIMARY KEY)",
+                [],
+            )?;
+            tx.execute("INSERT OR REPLACE INTO p1_w3_a_probe (id) VALUES ('m-1')", [])?;
+            Ok((
+                (),
+                vec![DomainMutation::FlagsChanged {
+                    account_id: "acct-p1".to_owned(),
+                    message_ids: vec!["m-1".to_owned()],
+                }],
+            ))
+        })
+        .unwrap();
+    let epoch_after = core.db_cache_epoch.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        epoch_after > epoch_before,
+        "post-commit DomainMutation must bump db_cache_epoch"
+    );
+    assert!(
+        core.snapshot_fts_dirty_ids().iter().any(|id| id == "m-1"),
+        "post-commit DomainMutation must queue dirty message IDs for FTS"
+    );
+    let count: i64 = engine
+        .read(ReadLane::Fast, Some(&req_tok), |conn| {
+            Ok(conn.query_row("SELECT COUNT(*) FROM p1_w3_a_probe", [], |r| r.get(0))?)
+        })
+        .unwrap();
+    assert_eq!(count, 1);
+
+    // 3. Dropping LiveCore cancels root token (and descendant request token) and shuts down cleanly.
+    let root_tok = core.root_cancel_token();
+    drop(engine);
+    drop(core);
+    assert!(root_tok.is_cancelled());
+    assert!(req_tok.is_cancelled());
 }

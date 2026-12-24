@@ -1705,22 +1705,19 @@ pub(crate) fn normalize_live_sqlite_dbs_with_options(
         {
             continue;
         }
-        let canon_db = canon_dir.join(db_name);
-        let Ok(conn) = Connection::open_with_flags(
-            &canon_db,
-            OpenFlags::SQLITE_OPEN_READ_WRITE
+        let opts = morrow_fs_guard::sqlite::SqliteOpenOptions {
+            mode: morrow_fs_guard::sqlite::SqliteSidecarMode::LiveSqlite,
+            flags: OpenFlags::SQLITE_OPEN_READ_WRITE
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX
                 | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        ) else {
+            busy_timeout_ms: READONLY_BUSY_TIMEOUT_MS,
+            cache_size_kib: None,
+            delete_pending_retry_budget: TRANSIENT_SIDECAR_MAX_WAIT,
+        };
+        let Ok(conn) = morrow_fs_guard::sqlite::open_sqlite_guarded(&canon_dir, db_name, &opts)
+        else {
             continue;
         };
-        if conn
-            .busy_timeout(Duration::from_millis(READONLY_BUSY_TIMEOUT_MS))
-            .is_err()
-            || conn.pragma_update(None, "trusted_schema", false).is_err()
-        {
-            continue;
-        }
         if matches!(
             ensure_delete_journal_mode(&conn, directory, db_name),
             Ok(true)
