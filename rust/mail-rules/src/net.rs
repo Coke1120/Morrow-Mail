@@ -72,12 +72,24 @@ fn shared_http_reactor() -> Result<&'static tokio::runtime::Handle, ApiError> {
         .map_err(|_| ApiError::new("provider", "Async runtime error."))
 }
 
-fn run_http_future<T, F>(fut: F) -> Result<T, ApiError>
+fn resolve_http_runtime_handle(
+    host: Option<&dyn SpokeHost>,
+) -> Result<tokio::runtime::Handle, ApiError> {
+    if let Some(shared) = host
+        .and_then(SpokeHost::runtime_handle)
+        .and_then(|rh| rh.downcast_ref::<tokio::runtime::Handle>().cloned())
+    {
+        return Ok(shared);
+    }
+    shared_http_reactor().cloned()
+}
+
+fn run_http_future_on_host<T, F>(host: Option<&dyn SpokeHost>, fut: F) -> Result<T, ApiError>
 where
     F: std::future::Future<Output = Result<T, ApiError>> + Send + 'static,
     T: Send + 'static,
 {
-    let handle = shared_http_reactor()?;
+    let handle = resolve_http_runtime_handle(host)?;
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     handle.spawn(async move {
         let out = fut.await;
@@ -85,6 +97,15 @@ where
     });
     rx.recv()
         .map_err(|_| ApiError::new("provider", "Async runtime error.").retryable(true))?
+}
+
+#[cfg(test)]
+fn run_http_future<T, F>(fut: F) -> Result<T, ApiError>
+where
+    F: std::future::Future<Output = Result<T, ApiError>> + Send + 'static,
+    T: Send + 'static,
+{
+    run_http_future_on_host(None, fut)
 }
 
 async fn resolve_host_with_timeout(
@@ -175,117 +196,33 @@ fn validate_oauth_profile_dir(dir: &Path) -> Result<bool, ApiError> {
 }
 
 fn read_bounded_oauth_file(path: &Path) -> Result<String, ApiError> {
-    let lmeta = std::fs::symlink_metadata(path).map_err(|_| {
-        ApiError::new(
+    if matches!(
+        std::fs::symlink_metadata(path),
+        Err(ref e) if e.kind() == std::io::ErrorKind::NotFound
+    ) {
+        return Err(ApiError::new(
             "oauth_not_ready",
             "Google Desktop OAuth configuration is unavailable.",
         )
-        .retryable(true)
-    })?;
-    if lmeta.file_type().is_symlink()
-        || !lmeta.is_file()
-        || lmeta.len() > MAX_OAUTH_JSON_BYTES as u64
-    {
-        return Err(ApiError::new(
-            "oauth_not_ready",
-            "Google Desktop OAuth configuration path is unsafe.",
-        ));
+        .retryable(true));
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if lmeta.nlink() != 1 {
-            return Err(ApiError::new(
+    let buf = morrow_fs_guard::read_regular_file_bounded(path, MAX_OAUTH_JSON_BYTES).map_err(
+        |e| {
+            let api = ApiError::new(
                 "oauth_not_ready",
-                "Google Desktop OAuth configuration path has extra links.",
-            ));
-        }
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if (lmeta.file_attributes() & 0x0400) != 0 {
-            return Err(ApiError::new(
-                "oauth_not_ready",
-                "Google Desktop OAuth configuration path is unsafe.",
-            ));
-        }
-    }
-
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        #[cfg(target_os = "macos")]
-        opts.custom_flags(0x0100 | 0x0004);
-        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
-        opts.custom_flags(0o400000 | 0o4000);
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        opts.custom_flags(0o100000 | 0o4000);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        opts.custom_flags(0x0020_0000);
-    }
-    let file = opts.open(path).map_err(|_| {
-        ApiError::new(
-            "oauth_not_ready",
-            "Google Desktop OAuth configuration is unavailable.",
-        )
-        .retryable(true)
-    })?;
-    let fmeta = file.metadata().map_err(|_| {
-        ApiError::new(
-            "oauth_not_ready",
-            "Google Desktop OAuth configuration is unavailable.",
-        )
-    })?;
-    if !fmeta.is_file() {
-        return Err(ApiError::new(
-            "oauth_not_ready",
-            "Google Desktop OAuth configuration path is unsafe.",
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if fmeta.nlink() != 1 || fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() {
-            return Err(ApiError::new(
-                "oauth_not_ready",
-                "Google Desktop OAuth configuration changed during open.",
-            ));
-        }
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if (fmeta.file_attributes() & 0x0400) != 0
-            || fmeta.creation_time() != lmeta.creation_time()
-            || fmeta.file_size() != lmeta.file_size()
-        {
-            return Err(ApiError::new(
-                "oauth_not_ready",
-                "Google Desktop OAuth configuration changed during open.",
-            ));
-        }
-    }
-    let mut buf = Vec::new();
-    file.take((MAX_OAUTH_JSON_BYTES as u64).saturating_add(1))
-        .read_to_end(&mut buf)
-        .map_err(|_| {
-            ApiError::new(
-                "oauth_not_ready",
-                "Google Desktop OAuth configuration could not be read.",
-            )
-        })?;
-    if buf.len() > MAX_OAUTH_JSON_BYTES {
-        return Err(ApiError::new(
-            "oauth_not_ready",
-            "Google Desktop OAuth configuration exceeded size limit.",
-        ));
-    }
+                if e.code == "too-large" {
+                    "Google Desktop OAuth configuration exceeded size limit."
+                } else {
+                    "Google Desktop OAuth configuration path is unsafe."
+                },
+            );
+            if e.transient {
+                api.retryable(true)
+            } else {
+                api
+            }
+        },
+    )?;
     String::from_utf8(buf).map_err(|_| {
         ApiError::new(
             "oauth_not_ready",
@@ -834,6 +771,16 @@ pub fn http_request(
     headers: &[(&str, &str)],
     body: Option<&str>,
 ) -> Result<ApiResponse, ApiError> {
+    http_request_with_host(None, url, method, headers, body)
+}
+
+pub fn http_request_with_host(
+    spoke_host: Option<&dyn SpokeHost>,
+    url: &str,
+    method: &str,
+    headers: &[(&str, &str)],
+    body: Option<&str>,
+) -> Result<ApiResponse, ApiError> {
     if url
         .chars()
         .any(|c| c.is_whitespace() || c.is_control() || c == '#')
@@ -887,7 +834,7 @@ pub fn http_request(
     let req = build_http1_request(method, &host_header, &path, headers, body, true)?;
 
     let tls_config = shared_tls_config()?;
-    run_http_future(async move {
+    run_http_future_on_host(spoke_host, async move {
         let connector = tokio_rustls::TlsConnector::from(tls_config);
         let server_name = rustls::pki_types::ServerName::try_from(host.clone())
             .map_err(|_| ApiError::new("invalid", "Invalid provider host."))?;
@@ -1142,7 +1089,7 @@ fn api_json_with_overrides(
         if body_str.is_some() {
             hdrs.push(("Content-Type", "application/json"));
         }
-        let resp = http_request(url, method, &hdrs, body_str.as_deref())?;
+        let resp = http_request_with_host(Some(host), url, method, &hdrs, body_str.as_deref())?;
         if resp.status == 401 && is_get && !refreshed_401 {
             refreshed_401 = true;
             grant = refresh_and_save(
@@ -1277,7 +1224,8 @@ fn refresh_and_save(
         }
     }
     let body = form_encode(&form_pairs);
-    let resp = http_request(
+    let resp = http_request_with_host(
+        Some(host),
         &token_url,
         "POST",
         &[("Content-Type", "application/x-www-form-urlencoded")],

@@ -1,7 +1,11 @@
 #![forbid(unsafe_code)]
 
 use crate::net::{api_json, AccountRow, ApiError, TestLoopbackEndpoints};
+use morrow_fs_guard::sqlite::{
+    open_sqlite_guarded, SqliteOpenOptions, SqliteSidecarMode, DEFAULT_DELETE_PENDING_RETRY_BUDGET,
+};
 use morrow_ipc_dispatcher::spoke::SpokeHost;
+use morrow_storage_core::{MailDbEngine, ReadLane, StorageError, WritePriority};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde_json::{json, Value};
 use std::cell::RefCell;
@@ -118,43 +122,6 @@ fn table_columns(db: &Connection, table: &'static str) -> Arc<HashSet<String>> {
     }
 }
 
-fn is_unsafe_path_meta(meta: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if (meta.file_attributes() & 0x0400) != 0 {
-            return true;
-        }
-    }
-    meta.file_type().is_symlink()
-}
-
-fn check_regular_db_file(path: &Path, allow_missing: bool) -> Result<bool, ApiError> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if is_unsafe_path_meta(&meta) || !meta.is_file() {
-                return Err(ApiError::new("mail_db", "Mailbox database path is unsafe."));
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                if meta.nlink() != 1 {
-                    return Err(ApiError::new(
-                        "mail_db",
-                        "Mailbox database path has extra links.",
-                    ));
-                }
-            }
-            Ok(true)
-        }
-        Err(err) if allow_missing && err.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(_) => Err(ApiError::new(
-            "mail_db",
-            "Mailbox database path could not be checked.",
-        )),
-    }
-}
-
 pub fn open_mail_db(profile_dir: Option<&Path>) -> Result<Connection, ApiError> {
     let dir = profile_dir.ok_or_else(|| {
         ApiError::new(
@@ -162,47 +129,101 @@ pub fn open_mail_db(profile_dir: Option<&Path>) -> Result<Connection, ApiError> 
             "Local mail is still opening. Try again when the mailbox is ready.",
         )
     })?;
-    let dir_meta = fs::symlink_metadata(dir)
-        .map_err(|_| ApiError::new("mail_not_ready", "Local mail directory is unavailable."))?;
-    if is_unsafe_path_meta(&dir_meta) || !dir_meta.is_dir() {
+    if matches!(
+        fs::symlink_metadata(dir),
+        Err(ref e) if e.kind() == std::io::ErrorKind::NotFound
+    ) {
         return Err(ApiError::new(
-            "mail_db",
-            "Local mail directory path is unsafe.",
+            "mail_not_ready",
+            "Local mail directory is unavailable.",
         ));
     }
     let db_path = dir.join("mail.sqlite");
-    if !check_regular_db_file(&db_path, true)? {
+    if matches!(
+        fs::symlink_metadata(&db_path),
+        Err(ref e) if e.kind() == std::io::ErrorKind::NotFound
+    ) {
         return Err(ApiError::new(
             "mail_not_ready",
             "Local mail is still opening. Try again when the mailbox is ready.",
         ));
     }
-    let wal_exists = check_regular_db_file(&dir.join("mail.sqlite-wal"), true)?;
-    for suffix in ["-shm", "-journal"] {
-        check_regular_db_file(&dir.join(format!("mail.sqlite{suffix}")), true)?;
-    }
-    let canon_dir = fs::canonicalize(dir)
-        .map_err(|_| ApiError::new("mail_db", "Local mail directory could not be resolved."))?;
-    let canon_db_path = canon_dir.join("mail.sqlite");
-    let conn = Connection::open_with_flags(
-        &canon_db_path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE
+    let opts = SqliteOpenOptions {
+        mode: SqliteSidecarMode::LiveSqlite,
+        flags: OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_NO_MUTEX
             | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        busy_timeout_ms: 5_000,
+        cache_size_kib: None,
+        delete_pending_retry_budget: DEFAULT_DELETE_PENDING_RETRY_BUDGET,
+    };
+    open_sqlite_guarded(dir, "mail.sqlite", &opts).map_err(|e| {
+        let code = match e.code {
+            "mail_sidecar" | "mail_journal" | "mail_db" => e.code,
+            _ => "mail_db",
+        };
+        ApiError::new(code, "Mailbox database could not be opened.")
+    })
+}
+
+fn table_exists(db: &Connection, table: &str) -> bool {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = ?1)",
+        [table],
+        |row| row.get::<_, i64>(0),
     )
-    .map_err(|_| ApiError::new("mail_db", "Mailbox database could not be opened."))?;
-    conn.busy_timeout(std::time::Duration::from_millis(5_000))
-        .map_err(|_| ApiError::new("mail_db", "Mailbox database security policy failed."))?;
-    conn.pragma_update(None, "trusted_schema", false)
-        .map_err(|_| ApiError::new("mail_db", "Mailbox database security policy failed."))?;
-    let current_mode: String = conn
-        .pragma_query_value(None, "journal_mode", |row| row.get(0))
-        .map_err(|_| ApiError::new("mail_db", "Mailbox database security policy failed."))?;
-    if !current_mode.eq_ignore_ascii_case("delete") || wal_exists {
-        conn.pragma_update(None, "journal_mode", "DELETE")
-            .map_err(|_| ApiError::new("mail_db", "Mailbox database security policy failed."))?;
+    .is_ok_and(|v| v != 0)
+}
+
+pub fn with_mail_db_read<T, F>(host: &dyn SpokeHost, f: F) -> Result<T, ApiError>
+where
+    F: FnOnce(&Connection) -> Result<T, ApiError>,
+{
+    if let Some(engine) = host
+        .storage_handle()
+        .and_then(|h| MailDbEngine::from_storage_handle(&h))
+    {
+        let cancel = host.request_cancel_token();
+        let mut out: Option<Result<T, ApiError>> = None;
+        engine
+            .read(ReadLane::Pooled, cancel.as_ref(), |conn| {
+                out = Some(f(conn));
+                Ok(())
+            })
+            .map_err(|_| ApiError::new("mail_db", "Mailbox database could not be opened."))?;
+        return out.unwrap_or_else(|| {
+            Err(ApiError::new(
+                "mail_db",
+                "Mailbox database could not be opened.",
+            ))
+        });
     }
-    Ok(conn)
+    let conn = open_mail_db(host.profile_dir())?;
+    f(&conn)
+}
+
+pub fn with_mail_db_write<T, F>(
+    host: &dyn SpokeHost,
+    priority: WritePriority,
+    f: F,
+) -> Result<T, ApiError>
+where
+    T: Send + 'static,
+    F: FnOnce(&Connection) -> Result<T, ApiError> + Send + 'static,
+{
+    if let Some(engine) = host
+        .storage_handle()
+        .and_then(|h| MailDbEngine::from_storage_handle(&h))
+    {
+        return engine
+            .write_raw(priority, move |conn| match f(conn) {
+                Ok(v) => Ok(Ok(v)),
+                Err(api_err) => Ok(Err(api_err)),
+            })
+            .map_err(|e: StorageError| ApiError::new("mail_db", &e.message))?;
+    }
+    let conn = open_mail_db(host.profile_dir())?;
+    f(&conn)
 }
 
 pub fn account_by_id(db: &Connection, id: &str) -> Option<AccountRow> {
@@ -946,7 +967,9 @@ pub fn list_blocked_sender_rules_map(
     db: &Connection,
     account_id: &str,
 ) -> Result<HashMap<String, String>, ApiError> {
-    ensure_blocked_sender_rules_table(db)?;
+    if !table_exists(db, "blocked_sender_rules") {
+        return Ok(HashMap::new());
+    }
     let mut stmt = db
         .prepare("SELECT rule_id, sender_email FROM blocked_sender_rules WHERE account_id = ?1")
         .map_err(|_| ApiError::new("mail_db", "Blocked sender rules query failed."))?;
@@ -1176,7 +1199,9 @@ fn decode_local_rule(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
 }
 
 pub fn list_local_rules(db: &Connection, account_id: &str) -> Result<Vec<Value>, ApiError> {
-    ensure_inbox_rules_table(db)?;
+    if !table_exists(db, "inbox_rules") {
+        return Ok(Vec::new());
+    }
     let blocked_map = list_blocked_sender_rules_map(db, account_id)?;
     let mut stmt = db
         .prepare(
@@ -2421,8 +2446,8 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&wal_dir);
         assert!(
-            mode_after.eq_ignore_ascii_case("delete"),
-            "WAL mail.sqlite must convert back to DELETE, got {mode_after}"
+            mode_after.eq_ignore_ascii_case("wal"),
+            "WAL mail.sqlite must stay WAL (managed by MailDbEngine), got {mode_after}"
         );
     }
 }

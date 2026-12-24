@@ -60,6 +60,7 @@ fn triage_items_from_snapshot(snapshot: &Value) -> Vec<Value> {
 }
 
 fn project_sections(
+    host: Option<&dyn SpokeHost>,
     categories: &[BrainCategory],
     items: &[Value],
     todos: &Map<String, Value>,
@@ -98,7 +99,7 @@ fn project_sections(
                 Some(mid)
             })
             .collect();
-        mailbox::messages_by_ids(dir, &lookup_ids)
+        mailbox::messages_by_ids_with_host(host, dir, &lookup_ids)
     } else {
         HashMap::new()
     };
@@ -171,7 +172,7 @@ fn gate(
             "Choose ChatGPT or add an API key in Settings -> AI.",
         ));
     }
-    if !mailbox::has_accounts(profile_dir) {
+    if !mailbox::has_accounts_with_host(Some(host), profile_dir) {
         return Some((
             "needs_mailbox",
             "Connect a mailbox. Sample mail is not used.",
@@ -187,7 +188,7 @@ pub fn home_payload(
     cfg: &AiConfig,
     extra: Option<Map<String, Value>>,
 ) -> Value {
-    crate::brain_handlers::reconcile_filing_store(ai_dir, profile_dir);
+    crate::brain_handlers::reconcile_filing_store(Some(host), ai_dir, profile_dir);
     project_home_payload(host, ai_dir, profile_dir, cfg, extra)
 }
 
@@ -208,6 +209,7 @@ fn project_home_payload(
     };
     let sections = match snapshot {
         Some(snap) => project_sections(
+            Some(host),
             &brain.categories,
             &triage_items_from_snapshot(snap),
             &store.todos,
@@ -342,7 +344,12 @@ pub fn todo_update(
     ok(payload)
 }
 
-pub fn reply_target(ai_dir: &Path, profile_dir: &Path, params: &Value) -> Value {
+pub fn reply_target(
+    host: &dyn SpokeHost,
+    ai_dir: &Path,
+    profile_dir: &Path,
+    params: &Value,
+) -> Value {
     let message_id = clip_str(params["messageId"].as_str().unwrap_or(""), 120);
     let account_id = clip_str(params["accountId"].as_str().unwrap_or(""), 120);
     if message_id.is_empty() {
@@ -354,6 +361,7 @@ pub fn reply_target(ai_dir: &Path, profile_dir: &Path, params: &Value) -> Value 
         return ok(Value::Null);
     };
     let sections = project_sections(
+        Some(host),
         &brain.categories,
         &triage_items_from_snapshot(snap),
         &store.todos,
@@ -504,7 +512,8 @@ pub fn move_category(
             .unwrap_or(learning::pile_name(to_id)),
         40,
     );
-    let _ = learning::observe(
+    let _ = learning::observe_with_host(
+        Some(host),
         ai_dir,
         Some(profile_dir),
         &json!({
@@ -597,7 +606,7 @@ pub fn execute_triage(
 
     let brain = BrainStore::load(ai_dir);
     let categories = &brain.categories;
-    let messages = mailbox::inbox_messages(profile_dir, 24);
+    let messages = mailbox::inbox_messages_with_host(Some(host), profile_dir, 24);
     let updated_at = now_iso();
 
     if messages.is_empty() {
@@ -859,8 +868,8 @@ fn project_runs_with_proposals(store: &AgentStore) -> (Vec<Value>, Vec<&Value>) 
     (runs, proposals)
 }
 
-pub fn history(ai_dir: &Path, profile_dir: &Path) -> Value {
-    crate::brain_handlers::reconcile_filing_store(ai_dir, profile_dir);
+pub fn history(host: &dyn SpokeHost, ai_dir: &Path, profile_dir: &Path) -> Value {
+    crate::brain_handlers::reconcile_filing_store(Some(host), ai_dir, profile_dir);
     let store = AgentStore::load(ai_dir);
     let (runs, proposals) = project_runs_with_proposals(&store);
     ok(json!({ "runs": runs, "proposals": proposals }))
@@ -1140,6 +1149,7 @@ fn cmp_draft_candidates(a: &DraftCandidate, b: &DraftCandidate) -> Ordering {
 }
 
 fn collect_draft_candidates(
+    host: &dyn SpokeHost,
     profile_dir: &Path,
     params: &Value,
     text: &str,
@@ -1194,7 +1204,7 @@ fn collect_draft_candidates(
         };
 
     if let Some(open_id) = open_email_id {
-        if let Some(msg) = mailbox::message_by_id(profile_dir, open_id) {
+        if let Some(msg) = mailbox::message_by_id_with_host(Some(host), profile_dir, open_id) {
             if preferred_account.is_none_or(|acc| msg.account_id == acc) {
                 upsert(msg, true, false, usize::MAX - 1);
             }
@@ -1202,7 +1212,13 @@ fn collect_draft_candidates(
     }
 
     if !contact_email.is_empty() {
-        for msg in mailbox::person_messages_for_account(profile_dir, preferred_account, contact_email, 8) {
+        for msg in mailbox::person_messages_for_account_with_host(
+            Some(host),
+            profile_dir,
+            preferred_account,
+            contact_email,
+            8,
+        ) {
             let from_addr = address_in(&msg.from);
             let disp_addr = address_in(&msg.from_display);
             let incoming_match =
@@ -1212,18 +1228,35 @@ fn collect_draft_candidates(
     }
 
     if !text_email.is_empty() && text_email != contact_email {
-        for msg in mailbox::person_messages_for_account(profile_dir, preferred_account, text_email, 8) {
+        for msg in mailbox::person_messages_for_account_with_host(
+            Some(host),
+            profile_dir,
+            preferred_account,
+            text_email,
+            8,
+        ) {
             upsert(msg, false, false, usize::MAX - 1);
         }
     }
 
     if !query_terms.is_empty() {
-        for msg in mailbox::search_inbox_messages_for_account(profile_dir, preferred_account, query_terms, 12) {
+        for msg in mailbox::search_inbox_messages_for_account_with_host(
+            Some(host),
+            profile_dir,
+            preferred_account,
+            query_terms,
+            12,
+        ) {
             upsert(msg, false, false, usize::MAX - 1);
         }
     }
 
-    for (rank, msg) in mailbox::inbox_messages_for_account(profile_dir, preferred_account, 24)
+    for (rank, msg) in mailbox::inbox_messages_for_account_with_host(
+        Some(host),
+        profile_dir,
+        preferred_account,
+        24,
+    )
         .into_iter()
         .enumerate()
     {
@@ -1409,6 +1442,7 @@ pub fn chat(
             let text_email = address_in(&text);
             let query_terms = extract_draft_query_terms(&text);
             let candidates = collect_draft_candidates(
+                host,
                 profile_dir,
                 params,
                 &text,
@@ -1560,7 +1594,12 @@ pub fn chat(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            let mail: Vec<Value> = mailbox::inbox_messages_for_account(profile_dir, preferred_account, 8)
+            let mail: Vec<Value> = mailbox::inbox_messages_for_account_with_host(
+                Some(host),
+                profile_dir,
+                preferred_account,
+                8,
+            )
                 .into_iter()
                 .map(|m| {
                     json!({

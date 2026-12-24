@@ -97,8 +97,8 @@ fn row_obj(section_id: &str, index: usize, item: &Value, default_source: &str) -
     )
 }
 
-fn recent_mail_rows(profile_dir: Option<&Path>) -> Vec<Value> {
-    let Some(dir) = profile_dir.filter(|d| mailbox::has_accounts(d)) else {
+fn recent_mail_rows(host: &dyn SpokeHost, profile_dir: Option<&Path>) -> Vec<Value> {
+    let Some(dir) = profile_dir.filter(|d| mailbox::has_accounts_with_host(Some(host), d)) else {
         return vec![json!({
             "id": "recent-mail:0",
             "label": "No mailbox",
@@ -106,7 +106,7 @@ fn recent_mail_rows(profile_dir: Option<&Path>) -> Vec<Value> {
             "source": "auto",
         })];
     };
-    let msgs = mailbox::profile_sample(dir, 8);
+    let msgs = mailbox::profile_sample_with_host(Some(host), dir, 8);
     if msgs.is_empty() {
         return vec![json!({
             "id": "recent-mail:0",
@@ -233,7 +233,7 @@ pub fn persona_from(
             "id": "recent-mail",
             "title": "Recent mail",
             "kind": "rows",
-            "rows": recent_mail_rows(profile_dir),
+            "rows": recent_mail_rows(host, profile_dir),
         }));
     }
 
@@ -392,7 +392,7 @@ pub fn refresh_or_rebuild(
         );
     }
 
-    if !mailbox::has_accounts(profile_dir) {
+    if !mailbox::has_accounts_with_host(Some(host), profile_dir) {
         let msg = if is_refresh {
             "Connect a mailbox before refreshing. Sample mail is not used."
         } else {
@@ -402,7 +402,7 @@ pub fn refresh_or_rebuild(
         return ok(json!({ "accepted": false, "mode": mode, "error": msg }));
     }
 
-    let sample = mailbox::profile_sample(profile_dir, 16);
+    let sample = mailbox::profile_sample_with_host(Some(host), profile_dir, 16);
     if sample.is_empty() {
         let msg = "The mailbox cache is empty. Refresh the inbox, then rebuild.";
         emit_job_failure(host, is_refresh, msg);
@@ -476,7 +476,7 @@ pub fn refresh_or_rebuild(
         .as_array()
         .cloned()
         .unwrap_or_default();
-    let emails: Vec<Value> = mailbox::account_emails(profile_dir)
+    let emails: Vec<Value> = mailbox::account_emails_with_host(Some(host), profile_dir)
         .into_iter()
         .enumerate()
         .map(|(i, (id, email))| json!({ "id": format!("identity:email:{i}"), "accountId": id, "value": email }))
@@ -1808,7 +1808,7 @@ pub fn execute_skill(
             None,
         );
     }
-    if !mailbox::has_accounts(profile_dir) {
+    if !mailbox::has_accounts_with_host(Some(host), profile_dir) {
         return blocked(
             "needs_mailbox",
             "Connect a mailbox. Sample mail is not used.",
@@ -1835,7 +1835,7 @@ pub fn execute_skill(
         .get("messageId")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .and_then(|id| mailbox::message_by_id(profile_dir, id));
+        .and_then(|id| mailbox::message_by_id_with_host(Some(host), profile_dir, id));
     let mut person = address_in(
         params
             .get("contactEmail")
@@ -1866,9 +1866,9 @@ pub fn execute_skill(
                 None,
             );
         }
-        mailbox::person_messages(profile_dir, &person, max_messages)
+        mailbox::person_messages_with_host(Some(host), profile_dir, &person, max_messages)
     } else {
-        mailbox::inbox_messages(profile_dir, max_messages)
+        mailbox::inbox_messages_with_host(Some(host), profile_dir, max_messages)
     };
     if let Some(sel) = selected {
         if !scoped.iter().any(|m| m.id == sel.id) {
@@ -2477,7 +2477,11 @@ pub fn pump_due_schedules(
     outcome
 }
 
-pub fn reconcile_filing_store(ai_dir: &Path, profile_dir: &Path) {
+pub fn reconcile_filing_store(
+    host: Option<&dyn SpokeHost>,
+    ai_dir: &Path,
+    profile_dir: &Path,
+) {
     let _guard = AgentStore::lock();
     let mut store = AgentStore::load(ai_dir);
     let has_pending = store
@@ -2500,7 +2504,9 @@ pub fn reconcile_filing_store(ai_dir: &Path, profile_dir: &Path) {
             .get("filing")
             .and_then(|f| f["actionId"].as_str())
             .unwrap_or("");
-        let Some((receipt, error_msg)) = mailbox::lookup_mail_action(profile_dir, action_id) else {
+        let Some((receipt, error_msg)) =
+            mailbox::lookup_mail_action_with_host(host, profile_dir, action_id)
+        else {
             continue;
         };
         let now = now_iso();
@@ -2550,7 +2556,7 @@ pub fn confirm_proposal(
     profile_dir: &Path,
     params: &Value,
 ) -> Value {
-    reconcile_filing_store(ai_dir, profile_dir);
+    reconcile_filing_store(Some(host), ai_dir, profile_dir);
     let proposal_id = params["proposalId"]
         .as_str()
         .unwrap_or("")
@@ -2590,7 +2596,8 @@ pub fn confirm_proposal(
         .as_str()
         .unwrap_or("")
         .to_owned();
-    let Some(message) = mailbox::message_by_id(profile_dir, &message_id) else {
+    let Some(message) = mailbox::message_by_id_with_host(Some(host), profile_dir, &message_id)
+    else {
         return ok(json!({
             "accepted": false,
             "proposalId": proposal_id,
@@ -2610,7 +2617,8 @@ pub fn confirm_proposal(
     }
 
     let phase = params["phase"].as_str().unwrap_or("");
-    let target_folder = mailbox::find_folder(profile_dir, &message.account_id, &label_name);
+    let target_folder =
+        mailbox::find_folder_with_host(Some(host), profile_dir, &message.account_id, &label_name);
     if phase == "prepare" {
         return ok(json!({
             "accepted": true,
@@ -2769,7 +2777,8 @@ pub fn confirm_proposal(
     };
 
     let now = now_iso();
-    if let Err(err_msg) = mailbox::move_message_local(
+    if let Err(err_msg) = mailbox::move_message_local_with_host(
+        Some(host),
         profile_dir,
         &message.id,
         &message.account_id,

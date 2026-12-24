@@ -1,6 +1,6 @@
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
-use std::path::{Component, Path, PathBuf};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
 
 const K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -113,131 +113,28 @@ pub fn is_valid_uuid(text: &str) -> bool {
     true
 }
 
-#[cfg(unix)]
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-
-#[cfg(unix)]
-const O_NOFOLLOW_FLAG: i32 = {
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "netbsd",
-        target_os = "openbsd",
-        target_os = "dragonfly"
-    ))]
-    {
-        0x0100
-    }
-    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
-    {
-        0o400000
-    }
-    #[cfg(all(
-        target_os = "linux",
-        any(
-            target_arch = "aarch64",
-            target_arch = "riscv64",
-            target_arch = "loongarch64"
-        )
-    ))]
-    {
-        0o100000
-    }
-    #[cfg(not(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "netbsd",
-        target_os = "openbsd",
-        target_os = "dragonfly",
-        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")),
-        all(
-            target_os = "linux",
-            any(
-                target_arch = "aarch64",
-                target_arch = "riscv64",
-                target_arch = "loongarch64"
-            )
-        )
-    )))]
-    {
-        0
-    }
-};
-
 pub fn ensure_clean_path(path: &Path) -> io::Result<()> {
-    if !path.is_absolute() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Relative path"));
-    }
-    if path
-        .components()
-        .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Traversal segment",
-        ));
-    }
-    Ok(())
-}
-
-fn open_regular_file_verified(path: &Path) -> io::Result<Option<File>> {
-    ensure_clean_path(path)?;
-    let lmeta = match fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    if lmeta.file_type().is_symlink() || !lmeta.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Symlinks are not allowed",
-        ));
-    }
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    if O_NOFOLLOW_FLAG != 0 {
-        opts.custom_flags(O_NOFOLLOW_FLAG);
-    }
-    let file = opts.open(path)?;
-    let fmeta = file.metadata()?;
-    if !fmeta.is_file() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Not a file"));
-    }
-    #[cfg(unix)]
-    if fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() || fmeta.nlink() != 1 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "File identity changed or extra links",
-        ));
-    }
-    Ok(Some(file))
-}
-
-/// Verifies a regular file without reading its contents (rejecting symlinks and extra hardlinks).
-pub fn verify_regular_file_nofollow(path: &Path) -> io::Result<()> {
-    let Some(file) = open_regular_file_verified(path)? else {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "Mailbox database is unavailable.",
-        ));
-    };
-    drop(file);
-    Ok(())
+    morrow_fs_guard::ensure_clean_absolute_path(path)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.message))
 }
 
 pub fn read_regular_file_nofollow(path: &Path, max_bytes: usize) -> io::Result<Option<Vec<u8>>> {
-    let Some(file) = open_regular_file_verified(path)? else {
-        return Ok(None);
-    };
-    let mut out = Vec::new();
-    file.take((max_bytes + 1) as u64).read_to_end(&mut out)?;
-    if out.len() > max_bytes {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "File too large"));
+    ensure_clean_path(path)?;
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+        Ok(_) => {}
     }
-    Ok(Some(out))
+    morrow_fs_guard::read_regular_file_bounded(path, max_bytes)
+        .map(Some)
+        .map_err(|e| {
+            let kind = if e.code == "too-large" {
+                io::ErrorKind::InvalidData
+            } else {
+                io::ErrorKind::InvalidInput
+            };
+            io::Error::new(kind, e.message)
+        })
 }
 
 pub fn write_atomic_nofollow(dest: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
@@ -245,50 +142,14 @@ pub fn write_atomic_nofollow(dest: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
     let parent = dest
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Missing parent"))?;
-    let pmeta = fs::symlink_metadata(parent)?;
-    if pmeta.file_type().is_symlink() || !pmeta.is_dir() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Destination directory cannot be a symlink",
-        ));
-    }
-    let real_parent = fs::canonicalize(parent)?;
     let leaf = dest
         .file_name()
         .and_then(|s| s.to_str())
         .filter(|s| !s.is_empty() && *s != "." && *s != "..")
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid filename"))?;
-    let clean_dest = real_parent.join(leaf);
-    if let Ok(existing) = fs::symlink_metadata(&clean_dest) {
-        if existing.file_type().is_symlink() || !existing.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Destination cannot be a symlink",
-            ));
-        }
-    }
-    let tmp = real_parent.join(format!(".timeline-{}.tmp", new_uuid_v4()?));
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        opts.mode(0o600);
-        if O_NOFOLLOW_FLAG != 0 {
-            opts.custom_flags(O_NOFOLLOW_FLAG);
-        }
-    }
-    let mut file = opts.open(&tmp)?;
-    if let Err(e) = file.write_all(bytes).and_then(|()| file.flush()) {
-        drop(file);
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
-    }
-    drop(file);
-    if let Err(e) = fs::rename(&tmp, &clean_dest) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
-    }
-    Ok(clean_dest)
+    morrow_fs_guard::write_file_atomic_nofollow(parent, leaf, bytes)
+        .map(|(path, _)| path)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.message))
 }
 
 #[cfg(test)]

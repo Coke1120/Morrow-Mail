@@ -1,12 +1,16 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use morrow_fs_guard::sqlite::{
+    open_sqlite_guarded, verify_sqlite_sidecars, SqliteOpenOptions, SqliteSidecarMode,
+    DEFAULT_DELETE_PENDING_RETRY_BUDGET,
+};
+use morrow_ipc_dispatcher::cancel::CancelToken;
+use morrow_storage_core::{MailDbEngine, ReadLane, StorageError, WritePriority};
 use rusqlite::{params, params_from_iter, Connection, OpenFlags, OptionalExtension};
 use serde_json::{json, Value};
 
-use crate::crypto::{
-    new_uuid_v4, read_regular_file_nofollow, sha256_hex, verify_regular_file_nofollow,
-};
+use crate::crypto::{new_uuid_v4, read_regular_file_nofollow, sha256_hex};
 use crate::extract::{hash_json, html_to_plain, validate_document, TimelineError};
 use crate::timeline::date_evidence;
 
@@ -99,189 +103,38 @@ pub struct AccountRow {
     pub created_at: Value,
 }
 
-fn is_safe_regular_file(meta: &std::fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return false;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt as _;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return false;
-        }
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        if meta.nlink() != 1 {
-            return false;
-        }
-    }
-    true
-}
-
-fn is_sharing_violation(err: &std::io::Error) -> bool {
-    #[cfg(windows)]
-    {
-        err.raw_os_error() == Some(32)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = err;
-        false
-    }
-}
-
-fn verify_regular_file_with_retry(path: &Path) -> Result<(), std::io::Error> {
-    let meta = std::fs::symlink_metadata(path)?;
-    if !is_safe_regular_file(&meta) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "Unsafe database file.",
-        ));
-    }
-    for attempt in 0..15 {
-        match verify_regular_file_nofollow(path) {
-            Ok(()) => return Ok(()),
-            Err(err) if is_sharing_violation(&err) && attempt + 1 < 15 => {
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            Err(err) => return Err(err),
-        }
-    }
-    unreachable!("bounded retry loop always returns")
-}
-
-fn read_empty_journal_with_retry(path: &Path) -> Result<bool, TimelineError> {
-    match std::fs::symlink_metadata(path) {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(true),
-        Err(_) => {
-            return Err(TimelineError::new(
-                "timeline-failed",
-                "Mailbox database has active sidecar files.",
-            ));
-        }
-        Ok(meta) if !is_safe_regular_file(&meta) || meta.len() > 0 => {
-            return Err(TimelineError::new(
-                "timeline-failed",
-                "Mailbox database has active sidecar files.",
-            ));
-        }
-        Ok(_) => {}
-    }
-    for attempt in 0..15 {
-        match read_regular_file_nofollow(path, 0) {
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(true),
-            Ok(None) => return Ok(true),
-            Ok(Some(bytes)) if bytes.is_empty() => return Ok(true),
-            Err(err) if is_sharing_violation(&err) && attempt + 1 < 15 => {
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            _ => {
-                return Err(TimelineError::new(
-                    "timeline-failed",
-                    "Mailbox database has active sidecar files.",
-                ));
-            }
-        }
-    }
-    Err(TimelineError::new(
-        "timeline-failed",
-        "Mailbox database has active sidecar files.",
-    ))
-}
-
-fn check_db_sidecars(profile_dir: &Path) -> Result<(), TimelineError> {
-    for suffix in [".journal", ".journal.pending"] {
-        let sidecar = profile_dir.join(format!("mail.sqlite{suffix}"));
-        let _ = read_empty_journal_with_retry(&sidecar)?;
-    }
-    for suffix in [".live", ".tmp"] {
-        let sidecar = profile_dir.join(format!("mail.sqlite{suffix}"));
-        match std::fs::symlink_metadata(&sidecar) {
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            _ => {
-                return Err(TimelineError::new(
-                    "timeline-failed",
-                    "Mailbox database has active sidecar files.",
-                ));
-            }
-        }
-    }
-    for suffix in ["-journal", "-wal", "-shm"] {
-        let sidecar = profile_dir.join(format!("mail.sqlite{suffix}"));
-        match std::fs::symlink_metadata(&sidecar) {
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Ok(meta) if is_safe_regular_file(&meta) => {}
-            _ => {
-                return Err(TimelineError::new(
-                    "timeline-failed",
-                    "Mailbox database has active sidecar files.",
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn canonical_db_path(profile_dir: &Path) -> Result<std::path::PathBuf, TimelineError> {
-    let dir_meta = std::fs::symlink_metadata(profile_dir)
-        .map_err(|_| TimelineError::new("timeline-failed", "Mailbox database is unavailable."))?;
-    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
-        return Err(TimelineError::new(
-            "timeline-failed",
-            "Mailbox database failed safe file verification.",
-        ));
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt as _;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (dir_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return Err(TimelineError::new(
-                "timeline-failed",
-                "Mailbox database failed safe file verification.",
-            ));
-        }
-    }
-    let raw_db = profile_dir.join("mail.sqlite");
-    verify_regular_file_with_retry(&raw_db).map_err(|err| {
-        let msg = if err.kind() == std::io::ErrorKind::NotFound {
-            "Mailbox database is unavailable."
+pub(crate) fn verify_db_sidecars_and_path(profile_dir: &Path) -> Result<PathBuf, TimelineError> {
+    let canon_dir = verify_sqlite_sidecars(
+        profile_dir,
+        "mail.sqlite",
+        SqliteSidecarMode::LiveSqlite,
+        DEFAULT_DELETE_PENDING_RETRY_BUDGET,
+    )
+    .map_err(|e| {
+        let msg = if e.code == "mail_sidecar" || e.code == "mail_journal" {
+            "Mailbox database has active sidecar files."
         } else {
             "Mailbox database failed safe file verification."
         };
         TimelineError::new("timeline-failed", msg)
     })?;
-    let canon_dir = std::fs::canonicalize(profile_dir)
-        .map_err(|_| TimelineError::new("timeline-failed", "Mailbox database is unavailable."))?;
-    #[cfg(windows)]
-    let canon_dir = {
-        let s = canon_dir.to_string_lossy();
-        if let Some(stripped) = s.strip_prefix(r"\\?\UNC\") {
-            std::path::PathBuf::from(format!(r"\\{stripped}"))
-        } else if let Some(stripped) = s.strip_prefix(r"\\?\") {
-            std::path::PathBuf::from(stripped)
-        } else {
-            canon_dir
-        }
-    };
-    let canon_db = canon_dir.join("mail.sqlite");
-    if canon_db != raw_db {
-        verify_regular_file_with_retry(&canon_db).map_err(|_| {
-            TimelineError::new(
-                "timeline-failed",
-                "Mailbox database failed safe file verification.",
-            )
-        })?;
+    let canon_db = morrow_fs_guard::strip_windows_verbatim(canon_dir).join("mail.sqlite");
+    if matches!(
+        std::fs::symlink_metadata(&canon_db),
+        Err(ref err) if err.kind() == std::io::ErrorKind::NotFound
+    ) {
+        return Err(TimelineError::new(
+            "timeline-failed",
+            "Mailbox database is unavailable.",
+        ));
     }
+    morrow_fs_guard::stat_regular_nofollow(&canon_db).map_err(|_| {
+        TimelineError::new(
+            "timeline-failed",
+            "Mailbox database failed safe file verification.",
+        )
+    })?;
     Ok(canon_db)
-}
-
-pub(crate) fn verify_db_sidecars_and_path(profile_dir: &Path) -> Result<PathBuf, TimelineError> {
-    check_db_sidecars(profile_dir)?;
-    canonical_db_path(profile_dir)
 }
 
 pub(crate) fn query_data_version(conn: &Connection) -> Result<i64, TimelineError> {
@@ -290,60 +143,83 @@ pub(crate) fn query_data_version(conn: &Connection) -> Result<i64, TimelineError
 }
 
 pub fn open_timeline_db_readonly(profile_dir: &Path) -> Result<Connection, TimelineError> {
-    let db_path = verify_db_sidecars_and_path(profile_dir)?;
-    let conn = Connection::open_with_flags(
-        &db_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX
-            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )
-    .map_err(|_| TimelineError::new("timeline-failed", "Mailbox database could not be opened."))?;
-    conn.busy_timeout(std::time::Duration::from_millis(5_000))
-        .map_err(|_| {
-            TimelineError::new("timeline-failed", "Mailbox database configuration failed.")
-        })?;
-    let _ = conn.pragma_update(None, "temp_store", "MEMORY");
-    conn.pragma_update(None, "trusted_schema", false)
-        .map_err(|_| {
-            TimelineError::new("timeline-failed", "Mailbox database configuration failed.")
-        })?;
-    let _ = conn.pragma_update(None, "cache_size", -16_384_i64);
-    Ok(conn)
+    let opts = SqliteOpenOptions::read_only(SqliteSidecarMode::LiveSqlite, 5_000)
+        .with_cache_size_kib(-16_384);
+    open_sqlite_guarded(profile_dir, "mail.sqlite", &opts)
+        .map_err(|_| TimelineError::new("timeline-failed", "Mailbox database could not be opened."))
 }
 
 pub(crate) fn open_timeline_db_unmigrated_with_path(
     profile_dir: &Path,
 ) -> Result<(Connection, PathBuf), TimelineError> {
     let db_path = verify_db_sidecars_and_path(profile_dir)?;
-    let wal_exists = std::fs::symlink_metadata(profile_dir.join("mail.sqlite-wal")).is_ok();
-    let conn = Connection::open_with_flags(
-        &db_path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE
+    let opts = SqliteOpenOptions {
+        mode: SqliteSidecarMode::LiveSqlite,
+        flags: OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_NO_MUTEX
             | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )
-    .map_err(|_| TimelineError::new("timeline-failed", "Mailbox database could not be opened."))?;
-    conn.busy_timeout(std::time::Duration::from_millis(5_000))
-        .map_err(|_| {
-            TimelineError::new("timeline-failed", "Mailbox database configuration failed.")
-        })?;
-    let _ = conn.pragma_update(None, "temp_store", "MEMORY");
-    conn.pragma_update(None, "trusted_schema", false)
-        .map_err(|_| {
-            TimelineError::new("timeline-failed", "Mailbox database configuration failed.")
-        })?;
-    let current_mode: String = conn
-        .pragma_query_value(None, "journal_mode", |row| row.get(0))
-        .map_err(|_| {
-            TimelineError::new("timeline-failed", "Mailbox database configuration failed.")
-        })?;
-    if !current_mode.eq_ignore_ascii_case("delete") || wal_exists {
-        conn.pragma_update(None, "journal_mode", "DELETE")
+        busy_timeout_ms: 5_000,
+        cache_size_kib: None,
+        delete_pending_retry_budget: DEFAULT_DELETE_PENDING_RETRY_BUDGET,
+    };
+    let conn = open_sqlite_guarded(profile_dir, "mail.sqlite", &opts).map_err(|_| {
+        TimelineError::new("timeline-failed", "Mailbox database could not be opened.")
+    })?;
+    Ok((conn, db_path))
+}
+
+pub(crate) fn with_timeline_db_read<T, F>(
+    engine: Option<&MailDbEngine>,
+    cancel: Option<&CancelToken>,
+    profile_dir: &Path,
+    f: F,
+) -> Result<T, TimelineError>
+where
+    F: FnOnce(&Connection) -> Result<T, TimelineError>,
+{
+    if let Some(engine) = engine {
+        let mut out: Option<Result<T, TimelineError>> = None;
+        engine
+            .read(ReadLane::Pooled, cancel, |conn| {
+                out = Some(f(conn));
+                Ok(())
+            })
             .map_err(|_| {
-                TimelineError::new("timeline-failed", "Mailbox database configuration failed.")
+                TimelineError::new("timeline-failed", "Mailbox database could not be opened.")
+            })?;
+        return out.unwrap_or_else(|| {
+            Err(TimelineError::new(
+                "timeline-failed",
+                "Mailbox database could not be opened.",
+            ))
+        });
+    }
+    let conn = open_timeline_db_readonly(profile_dir)?;
+    f(&conn)
+}
+
+pub(crate) fn with_timeline_db_write<T, F>(
+    engine: Option<&MailDbEngine>,
+    profile_dir: &Path,
+    priority: WritePriority,
+    f: F,
+) -> Result<T, TimelineError>
+where
+    T: Send + 'static,
+    F: FnOnce(&Connection) -> Result<T, TimelineError> + Send + 'static,
+{
+    if let Some(engine) = engine {
+        return engine
+            .write_raw(priority, move |conn| match f(conn) {
+                Ok(v) => Ok(Ok(v)),
+                Err(tl_err) => Ok(Err(tl_err)),
+            })
+            .map_err(|_: StorageError| {
+                TimelineError::new("timeline-failed", "Mailbox database write failed.")
             })?;
     }
-    Ok((conn, db_path))
+    let conn = open_timeline_db_unmigrated(profile_dir)?;
+    f(&conn)
 }
 
 pub fn open_timeline_db_unmigrated(profile_dir: &Path) -> Result<Connection, TimelineError> {
@@ -1744,7 +1620,7 @@ mod tests {
         let mode: String = rw
             .query_row("PRAGMA journal_mode", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(mode.to_ascii_lowercase(), "delete");
+        assert_eq!(mode.to_ascii_lowercase(), "wal");
         drop(rw);
 
         std::fs::write(dir.join("mail.sqlite.live"), b"active").unwrap();
@@ -2310,18 +2186,69 @@ mod tests {
         writer_lock.execute_batch("ROLLBACK;").unwrap();
         drop(writer_lock);
 
-        // WAL-mode DB must still be converted back to DELETE when no reader holds a lock.
+        // WAL-mode DB must be preserved without wild PRAGMA journal_mode = DELETE.
         {
             let writer = Connection::open(&db_path).unwrap();
             writer.pragma_update(None, "journal_mode", "WAL").unwrap();
         }
-        let converted = open_timeline_db_unmigrated(&dir).unwrap();
-        let mode: String = converted
+        let opened_wal = open_timeline_db_unmigrated(&dir).unwrap();
+        let mode: String = opened_wal
             .query_row("PRAGMA journal_mode", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(mode.to_ascii_lowercase(), "delete");
+        assert_eq!(mode.to_ascii_lowercase(), "wal");
 
-        drop(converted);
+        drop(opened_wal);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p1_w4c_timeline_db_engine_read_and_write() {
+        use morrow_storage_core::{JournalPolicy, MailDbConfig};
+
+        let dir = std::env::temp_dir().join(format!(
+            "timeline-engine-{}",
+            new_uuid_v4().unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("mail.sqlite");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch("CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, created_at INTEGER);")
+                .unwrap();
+        }
+        let engine = MailDbEngine::open(
+            MailDbConfig::new(&dir, "mail.sqlite").with_policy(JournalPolicy::LiveDeleteFallback),
+        )
+        .unwrap();
+
+        // Read before migrate returns empty list without touching readonly connection for DDL.
+        let initial = with_timeline_db_read(Some(&engine), None, &dir, list_timelines).unwrap();
+        assert!(initial.as_array().unwrap().is_empty());
+
+        // Write via MailDbEngine migrates tables and persists a timeline_meta entry.
+        with_timeline_db_write(Some(&engine), &dir, WritePriority::Foreground, |conn| {
+            migrate(conn)?;
+            conn.execute(
+                "INSERT OR REPLACE INTO timeline_meta (name, value) VALUES ('smoke', 'ok')",
+                [],
+            )
+            .map_err(|_| TimelineError::new("timeline-failed", "write failed"))?;
+            Ok(())
+        })
+        .unwrap();
+
+        let val: String = with_timeline_db_read(Some(&engine), None, &dir, |conn| {
+            conn.query_row(
+                "SELECT value FROM timeline_meta WHERE name = 'smoke'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|_| TimelineError::new("timeline-failed", "read failed"))
+        })
+        .unwrap();
+        assert_eq!(val, "ok");
+
+        drop(engine);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

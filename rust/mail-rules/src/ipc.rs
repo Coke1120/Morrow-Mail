@@ -10,9 +10,10 @@ use crate::rules_store::{
     delete_graph_rule, delete_local_rule, enable_local_rule, folders_for,
     is_equivalent_block_sender_rule, list_blocked_sender_rules_map, list_gmail_destinations,
     list_gmail_rules, list_graph_folders, list_graph_rules, list_local_rules,
-    normalize_block_sender_email, normalize_draft, open_mail_db, prune_stale_blocked_sender_rules,
+    normalize_block_sender_email, normalize_draft, prune_stale_blocked_sender_rules,
     rules_message, save_gmail_rule, save_graph_rule, save_local_rule, upsert_blocked_sender_rule,
-    vacation_identity, NormalizedRule, BLOCKED_SENDER_PREFIX,
+    vacation_identity, with_mail_db_read, with_mail_db_write, NormalizedRule,
+    BLOCKED_SENDER_PREFIX,
 };
 use crate::vacation::{
     build_payload, build_sieve, describe_provider_vacation, parse_sieve_script, revision_of,
@@ -20,6 +21,7 @@ use crate::vacation::{
 };
 use morrow_ipc_dispatcher::spoke::SpokeHost;
 use morrow_ipc_dispatcher::Window;
+use morrow_storage_core::WritePriority;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::sync::{LazyLock, Mutex};
@@ -243,52 +245,70 @@ fn is_valid_revision_hex(rev: Option<&str>) -> bool {
     rev.is_some_and(|s| s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
 }
 
-fn handle_vacation_get(host: &mut dyn SpokeHost, payload: &Value) -> Value {
-    let db = match open_mail_db(host.profile_dir()) {
-        Ok(c) => c,
-        Err(err) => return fail_api(err),
+fn check_account_current(
+    host: &dyn SpokeHost,
+    account: &AccountRow,
+    conflict_msg: &str,
+) -> Result<(), ApiError> {
+    let current = with_mail_db_read(host, |db| Ok(account_by_id(db, &account.id)))?;
+    let Some(current) = current else {
+        return Err(ApiError::new("conflict", conflict_msg));
     };
-    let Some(account) = account_by_id(&db, account_id_param(payload)) else {
-        return fail("no_account", "Choose a connected mailbox.");
+    if current != *account {
+        return Err(ApiError::new("conflict", conflict_msg));
+    }
+    Ok(())
+}
+
+fn vacation_identity_for_host(
+    host: &dyn SpokeHost,
+    account: &AccountRow,
+) -> Result<Option<String>, ApiError> {
+    with_mail_db_read(host, |db| Ok(vacation_identity(db, host, account)))
+}
+
+fn handle_vacation_get(host: &mut dyn SpokeHost, payload: &Value) -> Value {
+    let acct_id = account_id_param(payload).to_owned();
+    let account = match with_mail_db_read(host, |db| Ok(account_by_id(db, &acct_id))) {
+        Ok(Some(a)) => a,
+        Ok(None) => return fail("no_account", "Choose a connected mailbox."),
+        Err(err) => return fail_api(err),
     };
     let _guard = match acquire_vacation_guard(&account.id) {
         Ok(g) => g,
         Err(resp) => return resp,
     };
-    vacation_op(host, &db, &account, None)
+    vacation_op(host, &account, None)
 }
 
 fn handle_vacation_put(host: &mut dyn SpokeHost, payload: &Value) -> Value {
-    let db = match open_mail_db(host.profile_dir()) {
-        Ok(c) => c,
+    let acct_id = account_id_param(payload).to_owned();
+    let account = match with_mail_db_read(host, |db| Ok(account_by_id(db, &acct_id))) {
+        Ok(Some(a)) => a,
+        Ok(None) => return fail("no_account", "Choose a connected mailbox."),
         Err(err) => return fail_api(err),
-    };
-    let Some(account) = account_by_id(&db, account_id_param(payload)) else {
-        return fail("no_account", "Choose a connected mailbox.");
     };
     let _guard = match acquire_vacation_guard(&account.id) {
         Ok(g) => g,
         Err(resp) => return resp,
     };
-    vacation_op(host, &db, &account, Some(payload))
+    vacation_op(host, &account, Some(payload))
 }
 
 fn vacation_op(
     host: &mut dyn SpokeHost,
-    db: &rusqlite::Connection,
     account: &AccountRow,
     body: Option<&Value>,
 ) -> Value {
     let provider = account.provider();
     if provider == "google" || provider == "microsoft" {
-        return provider_vacation(host, db, account, provider, body);
+        return provider_vacation(host, account, provider, body);
     }
-    imap_vacation(host, db, account, body)
+    imap_vacation(host, account, body)
 }
 
 fn provider_vacation(
     host: &mut dyn SpokeHost,
-    db: &rusqlite::Connection,
     account: &AccountRow,
     provider: &str,
     body: Option<&Value>,
@@ -308,20 +328,12 @@ fn provider_vacation(
         ));
     }
 
-    let check_current = |_h: &dyn SpokeHost| -> Result<(), ApiError> {
-        let Some(current) = account_by_id(db, &account.id) else {
-            return Err(ApiError::new(
-                "conflict",
-                "This mailbox connection changed. Refresh provider settings to check the result.",
-            ));
-        };
-        if current != *account {
-            return Err(ApiError::new(
-                "conflict",
-                "This mailbox connection changed. Refresh provider settings to check the result.",
-            ));
-        }
-        Ok(())
+    let check_current = |h: &dyn SpokeHost| -> Result<(), ApiError> {
+        check_account_current(
+            h,
+            account,
+            "This mailbox connection changed. Refresh provider settings to check the result.",
+        )
     };
 
     let overrides = TestLoopbackEndpoints::from_env();
@@ -473,7 +485,6 @@ fn provider_vacation(
 
 fn imap_vacation(
     host: &mut dyn SpokeHost,
-    db: &rusqlite::Connection,
     account: &AccountRow,
     body: Option<&Value>,
 ) -> Value {
@@ -492,7 +503,10 @@ fn imap_vacation(
             json!({ "supported": false, "detail": msg }),
         ));
     }
-    let before = vacation_identity(db, host, account);
+    let before = match vacation_identity_for_host(host, account) {
+        Ok(id) => id,
+        Err(err) => return fail_api(err),
+    };
     let current = match run_managesieve(account, &password, ManageSieveOp::Read) {
         Ok(s) => s,
         Err(err) => {
@@ -505,7 +519,7 @@ fn imap_vacation(
             ));
         }
     };
-    if vacation_identity(db, host, account) != before {
+    if vacation_identity_for_host(host, account).ok() != Some(before.clone()) {
         return fail(
             "conflict",
             "This mailbox connection changed. Refresh settings.",
@@ -542,7 +556,7 @@ fn imap_vacation(
         Err(err) => return fail_api(err),
     };
     if revision_of(&again.script) != req_body["revision"].as_str().unwrap_or("")
-        || vacation_identity(db, host, account) != before
+        || vacation_identity_for_host(host, account).ok() != Some(before.clone())
     {
         return fail(
             "conflict",
@@ -563,7 +577,7 @@ fn imap_vacation(
         Ok(s) => s,
         Err(err) => return fail_api(err),
     };
-    if vacation_identity(db, host, account) != before {
+    if vacation_identity_for_host(host, account).ok() != Some(before) {
         return fail(
             "conflict",
             "This mailbox connection changed. Refresh provider settings to check the result.",
@@ -573,38 +587,42 @@ fn imap_vacation(
 }
 
 fn handle_list_inbox_rules(host: &mut dyn SpokeHost, payload: &Value) -> Value {
-    let db = match open_mail_db(host.profile_dir()) {
-        Ok(c) => c,
+    let acct_id = account_id_param(payload).to_owned();
+    let account = match with_mail_db_read(host, |db| Ok(account_by_id(db, &acct_id))) {
+        Ok(Some(a)) => a,
+        Ok(None) => {
+            return ok(json!({
+                "api": false,
+                "backend": "",
+                "reason": "no_account",
+                "message": "Connect an account to add inbox rules.",
+                "rules": [],
+                "destinations": [],
+                "accountId": Value::Null,
+            }));
+        }
         Err(err) => return fail_api(err),
-    };
-    let Some(account) = account_by_id(&db, account_id_param(payload)) else {
-        return ok(json!({
-            "api": false,
-            "backend": "",
-            "reason": "no_account",
-            "message": "Connect an account to add inbox rules.",
-            "rules": [],
-            "destinations": [],
-            "accountId": Value::Null,
-        }));
     };
     let backend = backend_for(&account);
     if backend == "imap" {
-        let rules = match list_local_rules(&db, &account.id) {
-            Ok(r) => r,
+        let (rules, destinations) = match with_mail_db_read(host, |db| {
+            let rules = list_local_rules(db, &account.id)?;
+            let destinations: Vec<Value> = folders_for(db, &account.id)
+                .into_iter()
+                .filter(|f| !f.path.is_empty() && f.well_known != "inbox")
+                .map(|f| {
+                    json!({
+                        "id": f.path,
+                        "name": if f.name.is_empty() { f.path } else { f.name },
+                        "wellKnown": f.well_known,
+                    })
+                })
+                .collect();
+            Ok((rules, destinations))
+        }) {
+            Ok(pair) => pair,
             Err(err) => return fail_api(err),
         };
-        let destinations: Vec<Value> = folders_for(&db, &account.id)
-            .into_iter()
-            .filter(|f| !f.path.is_empty() && f.well_known != "inbox")
-            .map(|f| {
-                json!({
-                    "id": f.path,
-                    "name": if f.name.is_empty() { f.path } else { f.name },
-                    "wellKnown": f.well_known,
-                })
-            })
-            .collect();
         return ok(json!({
             "api": true,
             "backend": backend,
@@ -630,20 +648,12 @@ fn handle_list_inbox_rules(host: &mut dyn SpokeHost, payload: &Value) -> Value {
         }));
     }
 
-    let check_current = |_h: &dyn SpokeHost| -> Result<(), ApiError> {
-        let Some(current) = account_by_id(&db, &account.id) else {
-            return Err(ApiError::new(
-                "conflict",
-                "This mailbox connection changed. Refresh settings.",
-            ));
-        };
-        if current != account {
-            return Err(ApiError::new(
-                "conflict",
-                "This mailbox connection changed. Refresh settings.",
-            ));
-        }
-        Ok(())
+    let check_current = |h: &dyn SpokeHost| -> Result<(), ApiError> {
+        check_account_current(
+            h,
+            &account,
+            "This mailbox connection changed. Refresh settings.",
+        )
     };
 
     if backend == "gmail" {
@@ -658,8 +668,15 @@ fn handle_list_inbox_rules(host: &mut dyn SpokeHost, payload: &Value) -> Value {
         if let Err(err) = check_current(host) {
             return fail_api(err);
         }
-        let _ = prune_stale_blocked_sender_rules(&db, &account.id, &rules);
-        let blocked_map = match list_blocked_sender_rules_map(&db, &account.id) {
+        let acct_for_prune = account.id.clone();
+        let rules_for_prune = rules.clone();
+        let _ = with_mail_db_write(host, WritePriority::Background, move |db| {
+            let _ = prune_stale_blocked_sender_rules(db, &acct_for_prune, &rules_for_prune);
+            Ok(())
+        });
+        let blocked_map = match with_mail_db_read(host, |db| {
+            list_blocked_sender_rules_map(db, &account.id)
+        }) {
             Ok(m) => m,
             Err(err) => return fail_api(err),
         };
@@ -693,8 +710,15 @@ fn handle_list_inbox_rules(host: &mut dyn SpokeHost, payload: &Value) -> Value {
     if let Err(err) = check_current(host) {
         return fail_api(err);
     }
-    let _ = prune_stale_blocked_sender_rules(&db, &account.id, &rules);
-    let blocked_map = match list_blocked_sender_rules_map(&db, &account.id) {
+    let acct_for_prune = account.id.clone();
+    let rules_for_prune = rules.clone();
+    let _ = with_mail_db_write(host, WritePriority::Background, move |db| {
+        let _ = prune_stale_blocked_sender_rules(db, &acct_for_prune, &rules_for_prune);
+        Ok(())
+    });
+    let blocked_map = match with_mail_db_read(host, |db| {
+        list_blocked_sender_rules_map(db, &account.id)
+    }) {
         Ok(m) => m,
         Err(err) => return fail_api(err),
     };
@@ -726,7 +750,6 @@ fn mark_block_sender_reply(mut rule: Value, addr: &str, deduplicated: bool) -> V
 
 fn handle_save_block_sender_rule(
     host: &mut dyn SpokeHost,
-    db: &rusqlite::Connection,
     account: &AccountRow,
     backend: &str,
     rule_input: &Value,
@@ -767,104 +790,91 @@ fn handle_save_block_sender_rule(
         Ok(a) => a,
         Err(err) => return fail_api(err),
     };
-    if let Err(err) = assert_not_self_block(db, &addr) {
+    if let Err(err) = with_mail_db_read(host, |db| assert_not_self_block(db, &addr)) {
         return fail_api(err);
     }
 
     if backend == "imap" {
-        let folders = folders_for(db, &account.id);
-        let junk_path = folders
-            .iter()
-            .find(|f| !f.path.is_empty() && f.well_known.eq_ignore_ascii_case("junkemail"))
-            .map(|f| f.path.clone());
-        let has_trash = folders
-            .iter()
-            .any(|f| !f.path.is_empty() && f.well_known.eq_ignore_ascii_case("deleteditems"));
-        if junk_path.is_none() && !has_trash {
-            return fail(
-                "invalid",
-                "This IMAP server has no Junk or Trash folder. Create a “Junk” folder first.",
-            );
-        }
-        let existing = match list_local_rules(db, &account.id) {
-            Ok(r) => r,
-            Err(err) => return fail_api(err),
-        };
-        let junk_ref = junk_path.as_deref().unwrap_or("");
-        let found = existing
-            .iter()
-            .find(|r| {
-                r["kind"].as_str() == Some("block_sender")
-                    && is_equivalent_block_sender_rule(r, &addr, "imap", junk_ref, false)
-            })
-            .or_else(|| {
-                existing
-                    .iter()
-                    .find(|r| is_equivalent_block_sender_rule(r, &addr, "imap", junk_ref, false))
-            })
-            .cloned();
-        if let Some(existing_rule) = found {
-            let rule_id = existing_rule["id"].as_str().unwrap_or("").to_owned();
-            let updated = if existing_rule["enabled"].as_bool() == Some(false) {
-                match enable_local_rule(db, &account.id, &rule_id) {
-                    Ok(r) => r,
-                    Err(err) => return fail_api(err),
-                }
-            } else {
-                existing_rule
-            };
-            if let Err(err) = upsert_blocked_sender_rule(db, &account.id, &rule_id, &addr) {
-                return fail_api(err);
+        let acct_id = account.id.clone();
+        let addr_owned = addr.clone();
+        let outcome = with_mail_db_write(host, WritePriority::Foreground, move |db| {
+            let folders = folders_for(db, &acct_id);
+            let junk_path = folders
+                .iter()
+                .find(|f| !f.path.is_empty() && f.well_known.eq_ignore_ascii_case("junkemail"))
+                .map(|f| f.path.clone());
+            let has_trash = folders
+                .iter()
+                .any(|f| !f.path.is_empty() && f.well_known.eq_ignore_ascii_case("deleteditems"));
+            if junk_path.is_none() && !has_trash {
+                return Err(ApiError::new(
+                    "invalid",
+                    "This IMAP server has no Junk or Trash folder. Create a “Junk” folder first.",
+                ));
             }
-            return ok(mark_block_sender_reply(updated, &addr, true));
-        }
+            let existing = list_local_rules(db, &acct_id)?;
+            let junk_ref = junk_path.as_deref().unwrap_or("");
+            let found = existing
+                .iter()
+                .find(|r| {
+                    r["kind"].as_str() == Some("block_sender")
+                        && is_equivalent_block_sender_rule(r, &addr_owned, "imap", junk_ref, false)
+                })
+                .or_else(|| {
+                    existing
+                        .iter()
+                        .find(|r| is_equivalent_block_sender_rule(r, &addr_owned, "imap", junk_ref, false))
+                })
+                .cloned();
+            if let Some(existing_rule) = found {
+                let rule_id = existing_rule["id"].as_str().unwrap_or("").to_owned();
+                let updated = if existing_rule["enabled"].as_bool() == Some(false) {
+                    enable_local_rule(db, &acct_id, &rule_id)?
+                } else {
+                    existing_rule
+                };
+                upsert_blocked_sender_rule(db, &acct_id, &rule_id, &addr_owned)?;
+                return Ok(mark_block_sender_reply(updated, &addr_owned, true));
+            }
 
-        let norm = NormalizedRule {
-            id: String::new(),
-            name: format!("{BLOCKED_SENDER_PREFIX}{addr}"),
-            enabled: true,
-            from: addr.clone(),
-            to: String::new(),
-            subject: String::new(),
-            text: String::new(),
-            has_attachment: None,
-            mark_read: true,
-            star: false,
-            archive: false,
-            trash: junk_path.is_none(),
-            move_to_id: junk_path.unwrap_or_default(),
-            add_label_ids: Vec::new(),
-            stop_processing: true,
+            let norm = NormalizedRule {
+                id: String::new(),
+                name: format!("{BLOCKED_SENDER_PREFIX}{addr_owned}"),
+                enabled: true,
+                from: addr_owned.clone(),
+                to: String::new(),
+                subject: String::new(),
+                text: String::new(),
+                has_attachment: None,
+                mark_read: true,
+                star: false,
+                archive: false,
+                trash: junk_path.is_none(),
+                move_to_id: junk_path.unwrap_or_default(),
+                add_label_ids: Vec::new(),
+                stop_processing: true,
+            };
+            let saved = save_local_rule(db, &acct_id, &norm)?;
+            let rule_id = saved["id"].as_str().unwrap_or("").to_owned();
+            upsert_blocked_sender_rule(db, &acct_id, &rule_id, &addr_owned)?;
+            Ok(mark_block_sender_reply(saved, &addr_owned, false))
+        });
+        return match outcome {
+            Ok(val) => ok(val),
+            Err(err) => fail_api(err),
         };
-        let saved = match save_local_rule(db, &account.id, &norm) {
-            Ok(s) => s,
-            Err(err) => return fail_api(err),
-        };
-        let rule_id = saved["id"].as_str().unwrap_or("").to_owned();
-        if let Err(err) = upsert_blocked_sender_rule(db, &account.id, &rule_id, &addr) {
-            return fail_api(err);
-        }
-        return ok(mark_block_sender_reply(saved, &addr, false));
     }
 
     let (gate_ok, reason, _prov, _scopes, message) = gate_account(host, account, "rules");
     if !gate_ok {
         return fail(reason, &message);
     }
-    let check_current = |_h: &dyn SpokeHost| -> Result<(), ApiError> {
-        let Some(current) = account_by_id(db, &account.id) else {
-            return Err(ApiError::new(
-                "conflict",
-                "This mailbox connection changed. Refresh settings.",
-            ));
-        };
-        if current != *account {
-            return Err(ApiError::new(
-                "conflict",
-                "This mailbox connection changed. Refresh settings.",
-            ));
-        }
-        Ok(())
+    let check_current = |h: &dyn SpokeHost| -> Result<(), ApiError> {
+        check_account_current(
+            h,
+            account,
+            "This mailbox connection changed. Refresh settings.",
+        )
     };
 
     if backend == "gmail" {
@@ -880,7 +890,11 @@ fn handle_save_block_sender_rule(
                 return fail_api(err);
             }
             let rule_id = found["id"].as_str().unwrap_or("").to_owned();
-            if let Err(err) = upsert_blocked_sender_rule(db, &account.id, &rule_id, &addr) {
+            let acct_id = account.id.clone();
+            let addr_owned = addr.clone();
+            if let Err(err) = with_mail_db_write(host, WritePriority::Foreground, move |db| {
+                upsert_blocked_sender_rule(db, &acct_id, &rule_id, &addr_owned)
+            }) {
                 return fail_api(err);
             }
             return ok(mark_block_sender_reply(found, &addr, true));
@@ -910,7 +924,11 @@ fn handle_save_block_sender_rule(
             return fail_api(err);
         }
         let rule_id = created["id"].as_str().unwrap_or("").to_owned();
-        if let Err(err) = upsert_blocked_sender_rule(db, &account.id, &rule_id, &addr) {
+        let acct_id = account.id.clone();
+        let addr_owned = addr.clone();
+        if let Err(err) = with_mail_db_write(host, WritePriority::Foreground, move |db| {
+            upsert_blocked_sender_rule(db, &acct_id, &rule_id, &addr_owned)
+        }) {
             return fail_api(err);
         }
         return ok(mark_block_sender_reply(created, &addr, false));
@@ -945,7 +963,11 @@ fn handle_save_block_sender_rule(
             return fail_api(err);
         }
         let rule_id = found["id"].as_str().unwrap_or("").to_owned();
-        if let Err(err) = upsert_blocked_sender_rule(db, &account.id, &rule_id, &addr) {
+        let acct_id = account.id.clone();
+        let addr_owned = addr.clone();
+        if let Err(err) = with_mail_db_write(host, WritePriority::Foreground, move |db| {
+            upsert_blocked_sender_rule(db, &acct_id, &rule_id, &addr_owned)
+        }) {
             return fail_api(err);
         }
         return ok(mark_block_sender_reply(found, &addr, true));
@@ -989,26 +1011,29 @@ fn handle_save_block_sender_rule(
         return fail_api(err);
     }
     let rule_id = created["id"].as_str().unwrap_or("").to_owned();
-    if let Err(err) = upsert_blocked_sender_rule(db, &account.id, &rule_id, &addr) {
+    let acct_id = account.id.clone();
+    let addr_owned = addr.clone();
+    if let Err(err) = with_mail_db_write(host, WritePriority::Foreground, move |db| {
+        upsert_blocked_sender_rule(db, &acct_id, &rule_id, &addr_owned)
+    }) {
         return fail_api(err);
     }
     ok(mark_block_sender_reply(created, &addr, false))
 }
 
 fn handle_save_inbox_rule(host: &mut dyn SpokeHost, payload: &Value) -> Value {
-    let db = match open_mail_db(host.profile_dir()) {
-        Ok(c) => c,
+    let acct_id = account_id_param(payload).to_owned();
+    let account = match with_mail_db_read(host, |db| Ok(account_by_id(db, &acct_id))) {
+        Ok(Some(a)) => a,
+        Ok(None) => return fail("no_account", "Connect the mailbox first."),
         Err(err) => return fail_api(err),
-    };
-    let Some(account) = account_by_id(&db, account_id_param(payload)) else {
-        return fail("no_account", "Connect the mailbox first.");
     };
     let backend = backend_for(&account);
     match payload["rule"].get("kind") {
         None | Some(Value::Null) => {}
         Some(Value::String(s)) if s.is_empty() || s == "general" => {}
         Some(Value::String(s)) if s == "block_sender" => {
-            return handle_save_block_sender_rule(host, &db, &account, backend, &payload["rule"]);
+            return handle_save_block_sender_rule(host, &account, backend, &payload["rule"]);
         }
         _ => return fail("invalid", "Unsupported rule kind."),
     }
@@ -1017,7 +1042,10 @@ fn handle_save_inbox_rule(host: &mut dyn SpokeHost, payload: &Value) -> Value {
         Err(err) => return fail_api(err),
     };
     if backend == "imap" {
-        return match save_local_rule(&db, &account.id, &normalized) {
+        let acct_id = account.id.clone();
+        return match with_mail_db_write(host, WritePriority::Foreground, move |db| {
+            save_local_rule(db, &acct_id, &normalized)
+        }) {
             Ok(saved) => ok(saved),
             Err(err) => fail_api(err),
         };
@@ -1028,27 +1056,25 @@ fn handle_save_inbox_rule(host: &mut dyn SpokeHost, payload: &Value) -> Value {
         return fail(reason, &message);
     }
 
-    let check_current = |_h: &dyn SpokeHost| -> Result<(), ApiError> {
-        let Some(current) = account_by_id(&db, &account.id) else {
-            return Err(ApiError::new(
-                "conflict",
-                "This mailbox connection changed. Refresh settings.",
-            ));
-        };
-        if current != account {
-            return Err(ApiError::new(
-                "conflict",
-                "This mailbox connection changed. Refresh settings.",
-            ));
-        }
-        Ok(())
+    let check_current = |h: &dyn SpokeHost| -> Result<(), ApiError> {
+        check_account_current(
+            h,
+            &account,
+            "This mailbox connection changed. Refresh settings.",
+        )
     };
 
     if backend == "gmail" {
         return match save_gmail_rule(host, &account, &normalized, check_current) {
             Ok(saved) => {
                 if !normalized.id.is_empty() {
-                    if let Err(err) = delete_blocked_sender_rule(&db, &account.id, &normalized.id) {
+                    let acct_id = account.id.clone();
+                    let rule_id = normalized.id.clone();
+                    if let Err(err) =
+                        with_mail_db_write(host, WritePriority::Foreground, move |db| {
+                            delete_blocked_sender_rule(db, &acct_id, &rule_id)
+                        })
+                    {
                         return fail_api(err);
                     }
                 }
@@ -1070,7 +1096,11 @@ fn handle_save_inbox_rule(host: &mut dyn SpokeHost, payload: &Value) -> Value {
     match save_graph_rule(host, &account, &normalized, &archive_id, check_current) {
         Ok(saved) => {
             if !normalized.id.is_empty() {
-                if let Err(err) = delete_blocked_sender_rule(&db, &account.id, &normalized.id) {
+                let acct_id = account.id.clone();
+                let rule_id = normalized.id.clone();
+                if let Err(err) = with_mail_db_write(host, WritePriority::Foreground, move |db| {
+                    delete_blocked_sender_rule(db, &acct_id, &rule_id)
+                }) {
                     return fail_api(err);
                 }
             }
@@ -1081,12 +1111,11 @@ fn handle_save_inbox_rule(host: &mut dyn SpokeHost, payload: &Value) -> Value {
 }
 
 fn handle_delete_inbox_rule(host: &mut dyn SpokeHost, payload: &Value) -> Value {
-    let db = match open_mail_db(host.profile_dir()) {
-        Ok(c) => c,
+    let acct_id = account_id_param(payload).to_owned();
+    let account = match with_mail_db_read(host, |db| Ok(account_by_id(db, &acct_id))) {
+        Ok(Some(a)) => a,
+        Ok(None) => return fail("no_account", "Connect the mailbox first."),
         Err(err) => return fail_api(err),
-    };
-    let Some(account) = account_by_id(&db, account_id_param(payload)) else {
-        return fail("no_account", "Connect the mailbox first.");
     };
     let raw_rule_id = payload["ruleId"]
         .as_str()
@@ -1101,7 +1130,11 @@ fn handle_delete_inbox_rule(host: &mut dyn SpokeHost, payload: &Value) -> Value 
     }
     let backend = backend_for(&account);
     if backend == "imap" {
-        return match delete_local_rule(&db, &account.id, &rule_id) {
+        let acct_id = account.id.clone();
+        let rid = rule_id.clone();
+        return match with_mail_db_write(host, WritePriority::Foreground, move |db| {
+            delete_local_rule(db, &acct_id, &rid)
+        }) {
             Ok(()) => ok(json!({ "id": rule_id, "deleted": true })),
             Err(err) => fail_api(err),
         };
@@ -1112,20 +1145,12 @@ fn handle_delete_inbox_rule(host: &mut dyn SpokeHost, payload: &Value) -> Value 
         return fail(reason, &message);
     }
 
-    let check_current = |_h: &dyn SpokeHost| -> Result<(), ApiError> {
-        let Some(current) = account_by_id(&db, &account.id) else {
-            return Err(ApiError::new(
-                "conflict",
-                "This mailbox connection changed. Refresh settings.",
-            ));
-        };
-        if current != account {
-            return Err(ApiError::new(
-                "conflict",
-                "This mailbox connection changed. Refresh settings.",
-            ));
-        }
-        Ok(())
+    let check_current = |h: &dyn SpokeHost| -> Result<(), ApiError> {
+        check_account_current(
+            h,
+            &account,
+            "This mailbox connection changed. Refresh settings.",
+        )
     };
 
     let res = if backend == "gmail" {
@@ -1135,7 +1160,11 @@ fn handle_delete_inbox_rule(host: &mut dyn SpokeHost, payload: &Value) -> Value 
     };
     match res {
         Ok(()) => {
-            if let Err(err) = delete_blocked_sender_rule(&db, &account.id, &rule_id) {
+            let acct_id = account.id.clone();
+            let rid = rule_id.clone();
+            if let Err(err) = with_mail_db_write(host, WritePriority::Foreground, move |db| {
+                delete_blocked_sender_rule(db, &acct_id, &rid)
+            }) {
                 return fail_api(err);
             }
             ok(json!({ "id": rule_id, "deleted": true }))
@@ -2765,5 +2794,142 @@ mod tests {
             "malicious ruleId must not issue outbound HTTP requests: {:?}",
             *seen_requests.lock().unwrap()
         );
+    }
+
+    #[test]
+    fn p1_w4c_mail_db_engine_fresh_db_list_save_delete_inbox_rules() {
+        use morrow_ipc_dispatcher::runtime_seam::StorageHandle;
+        use morrow_storage_core::{JournalPolicy, MailDbConfig, MailDbEngine};
+
+        struct EngineHost {
+            dir: PathBuf,
+            engine: Arc<MailDbEngine>,
+        }
+
+        impl SpokeHost for EngineHost {
+            fn profile_dir(&self) -> Option<&Path> {
+                Some(&self.dir)
+            }
+            fn window(&self) -> Window {
+                Window::Main
+            }
+            fn reader_seed(&self) -> Option<&Value> {
+                None
+            }
+            fn emit_event(&mut self, _event: &str, _payload: Value) {}
+            fn read_secret(&self, _account: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn write_secret(&mut self, _account: &str, _secret_json: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn delete_secret(&mut self, _account: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
+            fn storage_handle(&self) -> Option<StorageHandle> {
+                Some(Arc::clone(&self.engine).into_storage_handle())
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "morrow-mail-rules-engine-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("mail.sqlite");
+        {
+            let db = Connection::open(&db_path).unwrap();
+            db.execute_batch(
+                "CREATE TABLE accounts (
+                    id TEXT PRIMARY KEY, email TEXT, username TEXT, profile TEXT,
+                    imap_host TEXT, imap_port INTEGER, imap_tls INTEGER,
+                    smtp_host TEXT, smtp_port INTEGER, smtp_tls INTEGER,
+                    created_at INTEGER
+                 );
+                 CREATE TABLE folders (
+                    account_id TEXT, path TEXT, name TEXT, well_known TEXT, uid_cursor INTEGER
+                 );
+                 INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, created_at)
+                 VALUES ('imap-fresh', 'u@example.test', 'u@example.test', 'custom', '127.0.0.1', 993, 1, '127.0.0.1', 465, 1, 100);
+                 INSERT INTO folders (account_id, path, name, well_known, uid_cursor)
+                 VALUES ('imap-fresh', 'Archive', 'Archive', 'archive', 1);",
+            )
+            .unwrap();
+        }
+        let engine = Arc::new(
+            MailDbEngine::open(
+                MailDbConfig::new(&dir, "mail.sqlite")
+                    .with_policy(JournalPolicy::LiveDeleteFallback),
+            )
+            .unwrap(),
+        );
+        let mut host = EngineHost {
+            dir: dir.clone(),
+            engine,
+        };
+
+        // Listing rules on a fresh DB without inbox_rules/blocked_sender_rules tables must succeed via readonly MailDbEngine.
+        let listed = dispatch(
+            &mut host,
+            "mail:listInboxRules",
+            &json!({ "accountId": "imap-fresh" }),
+        )
+        .unwrap();
+        assert_eq!(listed["value"]["success"], true, "{listed}");
+        assert_eq!(listed["value"]["data"]["api"], true, "{listed}");
+        assert_eq!(listed["value"]["data"]["rules"].as_array().unwrap().len(), 0);
+
+        // Save rule via MailDbEngine writer creates the table and persists the rule.
+        let saved = dispatch(
+            &mut host,
+            "mail:saveInboxRule",
+            &json!({
+                "accountId": "imap-fresh",
+                "rule": {
+                    "name": "Archive News",
+                    "match": { "from": "news@example.test" },
+                    "actions": { "moveToId": "Archive" }
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(saved["value"]["success"], true, "{saved}");
+        let rule_id = saved["value"]["data"]["id"].as_str().unwrap().to_owned();
+
+        let listed2 = dispatch(
+            &mut host,
+            "mail:listInboxRules",
+            &json!({ "accountId": "imap-fresh" }),
+        )
+        .unwrap();
+        assert_eq!(
+            listed2["value"]["data"]["rules"].as_array().unwrap().len(),
+            1
+        );
+
+        // Delete rule via MailDbEngine writer removes it cleanly.
+        let deleted = dispatch(
+            &mut host,
+            "mail:deleteInboxRule",
+            &json!({ "accountId": "imap-fresh", "ruleId": rule_id }),
+        )
+        .unwrap();
+        assert_eq!(deleted["value"]["success"], true, "{deleted}");
+
+        let listed3 = dispatch(
+            &mut host,
+            "mail:listInboxRules",
+            &json!({ "accountId": "imap-fresh" }),
+        )
+        .unwrap();
+        assert_eq!(
+            listed3["value"]["data"]["rules"].as_array().unwrap().len(),
+            0
+        );
+
+        drop(host);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
