@@ -3,10 +3,12 @@
 //! Route the bundled preload wire API. The desktop host authenticates the
 //! current document and retains the feature handlers and their permissions.
 
+pub mod cancel;
 pub mod dedicated;
 pub mod domain;
 pub mod event_bus;
 pub mod recipients;
+pub mod runtime_seam;
 pub mod session;
 pub mod spoke;
 

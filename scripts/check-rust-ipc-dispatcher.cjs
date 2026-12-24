@@ -423,7 +423,38 @@ async function check(decide) {
   console.log("Rust dispatcher matches 283 invokes, 27 events and 15/15/4 dedicated methods across six window roles.");
 }
 
+function checkPhase1RuntimeSeamSources() {
+  const norm = file => read(file).replace(/\r\n/g, "\n");
+  const libSrc = norm("rust/ipc-dispatcher/src/lib.rs");
+  assert.match(libSrc, /^#!\[forbid\(unsafe_code\)\]/m, "ipc-dispatcher must forbid unsafe_code");
+  assert.match(libSrc, /^pub mod cancel;/m, "ipc-dispatcher must export cancel module");
+  assert.match(libSrc, /^pub mod runtime_seam;/m, "ipc-dispatcher must export runtime_seam module");
+
+  const cancelSrc = norm("rust/ipc-dispatcher/src/cancel.rs");
+  for (const sym of ["pub struct CancelToken", "pub struct CancelTree", "pub enum CancelSurface", "pub fn cancel_surface_before_epoch"]) {
+    assert.ok(cancelSrc.includes(sym), `cancel.rs missing ${sym}`);
+  }
+
+  const seamSrc = norm("rust/ipc-dispatcher/src/runtime_seam.rs");
+  for (const sym of ["pub enum QoSLane", "pub enum HttpProfile", "pub enum DomainMutation", "pub struct RuntimeHandle", "pub struct StorageHandle", "pub struct HttpClientHandle"]) {
+    assert.ok(seamSrc.includes(sym), `runtime_seam.rs missing ${sym}`);
+  }
+
+  const spokeSrc = norm("rust/ipc-dispatcher/src/spoke.rs");
+  for (const method of [
+    "fn request_cancel_token(&self) -> Option<CancelToken>",
+    "fn qos_lane(&self) -> Option<QoSLane>",
+    "fn runtime_handle(&self) -> Option<RuntimeHandle>",
+    "fn storage_handle(&self) -> Option<StorageHandle>",
+    "fn http_client_handle(&self, _profile: HttpProfile) -> Option<HttpClientHandle>",
+    "fn domain_mutation_sink(&self) -> Option<DomainMutationSink>",
+  ]) {
+    assert.ok(spokeSrc.includes(method), `spoke.rs missing default seam method: ${method}`);
+  }
+}
+
 async function main() {
+  checkPhase1RuntimeSeamSources();
   const child = spawn("cargo", [
     "run", "--quiet", "--locked", "--manifest-path", "rust/ipc-dispatcher/Cargo.toml",
   ], { cwd: root, stdio: ["pipe", "pipe", "inherit"] });
