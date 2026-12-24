@@ -21,6 +21,7 @@ const shards = {
       run("check-rust-desktop-macos-live.cjs", 0);
       run("check-rust-macos-package-mcp.cjs", 0);
     }
+    run("check-rust-fs-guard.cjs", 0);
     run("check-rust-secrets-store.cjs", 0);
     run("check-rust-updater-policy.cjs", 0);
     run("check-rust-security-invariants.cjs", 0);
