@@ -18,3 +18,5 @@ subtle = "2"
 time = { version = "0.3", features = ["formatting", "parsing"] }
 tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
 uuid = { version = "1", features = ["v4"] }
+morrow-fs-guard = { path = "../fs-guard", features = ["sqlite"] }
+morrow-storage-core = { path = "../storage-core" }
