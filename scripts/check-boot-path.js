@@ -5466,11 +5466,13 @@ async function checkSecondaryWindowBootAllowlists() {
       }
       const openCall = invoked.find((item) => item.channel === "mail:openEmail");
       assert.ok(openCall);
-      assert.deepStrictEqual(JSON.parse(JSON.stringify(openCall.payload)), {
-        emailId: "msg-1",
-        accountId: "acc-1",
-        includeThread: true,
-      });
+      const openPayload = JSON.parse(JSON.stringify(openCall.payload));
+      assert.strictEqual(openPayload.emailId, "msg-1");
+      assert.strictEqual(openPayload.accountId, "acc-1");
+      assert.strictEqual(openPayload.includeThread, true);
+      assert.strictEqual(openPayload.cancel?.surface, "message_body");
+      assert.ok(Number.isInteger(openPayload.cancel?.epoch) && openPayload.cancel.epoch >= 1);
+      assert.ok(typeof openPayload.cancel?.requestId === "string" && openPayload.cancel.requestId.length > 0);
       assert.ok(invoked.some((item) => item.channel === "mail:markRead"));
       assert.strictEqual(f.document.title, "Quarterly Invoice — Morrow Mail");
       assert.match(f.document.getElementById("reader").textContent, /Invoice body/);

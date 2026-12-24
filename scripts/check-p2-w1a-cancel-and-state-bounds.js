@@ -200,12 +200,42 @@ test("[P0-1] state.remoteAllowed uses bounded Map(512), blocks prototype bypass,
   assert.equal(f.run(`isRemoteAllowed({ id: "m-599", accountId: "acct-1", bodyEpoch: 1 })`), false);
   assert.equal(f.run(`isRemoteAllowed({ id: "keep-me", accountId: "acct-2", bodyEpoch: 3 })`), true);
 
-  // bodyEpoch rotation via acceptBodyAccounts purges stale-epoch entries.
+  // Local Folders (__morrow_local__) remoteAllowed entries survive acceptBodyAccounts
+  // and removing the last remote account, and only clear when no mailAccounts remain.
+  f.run(`
+    state.localAccount = {
+      id: "__morrow_local__",
+      email: "Local Folders",
+      folders: { primary: [{ id: "local-inbox", name: "Local", wellKnownName: "inbox" }], more: [] },
+    };
+    allowRemoteImages({ id: "local-msg-1", accountId: "__morrow_local__" });
+    allowRemoteImages({ id: "keep-me", accountId: "acct-2", bodyEpoch: 3 });
+  `);
+  assert.equal(f.run(`isRemoteAllowed({ id: "local-msg-1", accountId: "__morrow_local__" })`), true);
+  assert.equal(f.run(`isRemoteAllowed({ id: "keep-me", accountId: "acct-2", bodyEpoch: 3 })`), true);
+
+  // bodyEpoch rotation via acceptBodyAccounts purges stale-epoch remote entries but keeps Local Folders.
   f.run(`
     acceptBodyAccounts([{ id: "acct-2", email: "two@fixture.invalid", bodyEpoch: 4, folders: { primary: [{ id: "INBOX", name: "Inbox", wellKnownName: "inbox" }], more: [] } }]);
   `);
   assert.equal(f.run(`isRemoteAllowed({ id: "keep-me", accountId: "acct-2", bodyEpoch: 3 })`), false);
   assert.equal(f.run(`isRemoteAllowed({ id: "keep-me", accountId: "acct-2", bodyEpoch: 4 })`), false);
+  assert.equal(f.run(`isRemoteAllowed({ id: "local-msg-1", accountId: "__morrow_local__" })`), true);
+
+  // Removing the last remote account purges that account while preserving Local Folders.
+  f.run(`
+    allowRemoteImages({ id: "acct2-msg", accountId: "acct-2", bodyEpoch: 4 });
+    state.accounts = [];
+    resetRemovedAccountUiState("acct-2");
+  `);
+  assert.equal(f.run(`isRemoteAllowed({ id: "acct2-msg", accountId: "acct-2", bodyEpoch: 4 })`), false);
+  assert.equal(f.run(`isRemoteAllowed({ id: "local-msg-1", accountId: "__morrow_local__" })`), true);
+
+  // Removing all accounts including Local Folders clears remoteAllowed completely.
+  f.run(`
+    state.localAccount = null;
+    resetRemovedAccountUiState("__morrow_local__");
+  `);
   assert.equal(f.run("state.remoteAllowed.size"), 0);
 });
 
@@ -293,10 +323,109 @@ test("[P1-6] loadReaderWindowSeed fences concurrent seeds with openGen + message
 
   const openCalls = f.invoked.filter((c) => c.channel === "mail:openEmail");
   assert.equal(openCalls.length, 2);
+  assert.equal(openCalls[0].payload.cancel?.surface, "message_body");
+  assert.equal(openCalls[1].payload.cancel?.surface, "message_body");
+  assert.ok(openCalls[1].payload.cancel.epoch > openCalls[0].payload.cancel.epoch);
   assert.ok(f.run(`window.morrowCancelClient.currentEpoch("message_body")`) >= 2);
   assert.equal(f.run("state.email?.id"), "msg-new");
   assert.equal(f.run("state.email?.subject"), "Fresh Subject");
   assert.ok(readMarks.every((m) => m.emailId !== "msg-old"), "Stale seed must never mark old message read");
+});
+
+test("loadRecipientSuggest uses keepEpoch on search surface and clears aria-busy on stale-token early exit", async (t) => {
+  const f = createRendererFixture(t);
+  f.run(fs.readFileSync(path.join(ROOT, "shared", "recipient-suggest.js"), "utf8").replace(/\r?\n/g, "\n"));
+  const pendingSearch = [];
+  const pendingSuggest = [];
+  f.setInvokeHandler(async (channel, payload) => {
+    if (channel === "mail:search" || channel === "mail:searchLocal") {
+      return new Promise((resolve) => pendingSearch.push({ channel, payload, resolve }));
+    }
+    if (channel === "mail:suggestRecipients") {
+      return new Promise((resolve, reject) => pendingSuggest.push({ payload, resolve, reject }));
+    }
+    return { success: true, data: null };
+  });
+
+  // Start a mailbox search via loadList (bumps search epoch to >= 1).
+  f.run(`
+    state.query = "invoice";
+    state.searchScope = "folder";
+  `);
+  const searchPromise = f.run(`loadList(false, 0)`);
+  await tick();
+  assert.equal(pendingSearch.length, 1);
+  const searchEpochBefore = f.run(`window.morrowCancelClient.currentEpoch("search")`);
+  assert.ok(searchEpochBefore >= 1);
+
+  // Trigger loadRecipientSuggest while mailbox search is in-flight: must NOT bump search epoch.
+  const suggest1Promise = f.run(`(() => {
+    const dlg = document.getElementById("compose");
+    if (dlg && typeof dlg.showModal === "function") dlg.showModal();
+    const input = document.getElementById("compose-to-entry");
+    input.value = "ali";
+    input.focus();
+    input.setSelectionRange(3, 3);
+    const snapshot = { value: input.value, range: recipientSuggestRange(input) };
+    recipientSuggestInput = input;
+    recipientSuggestSnapshot = snapshot;
+    recipientSuggestGen += 1;
+    const gen = recipientSuggestGen;
+    return loadRecipientSuggest(input, snapshot, "ali", gen, "ali", recipientSuggestCacheEpoch);
+  })()`);
+  await tick();
+
+  assert.equal(pendingSuggest.length, 1);
+  assert.equal(pendingSuggest[0].payload.cancel?.surface, "search");
+  assert.equal(pendingSuggest[0].payload.cancel?.epoch, searchEpochBefore);
+  assert.equal(
+    f.run(`window.morrowCancelClient.currentEpoch("search")`),
+    searchEpochBefore,
+    "loadRecipientSuggest must not bump search epoch and abort in-flight loadList"
+  );
+  assert.equal(f.document.getElementById("recipient-suggest")?.getAttribute("aria-busy"), "true");
+
+  // Mailbox search finishes normally (was not aborted by suggest).
+  pendingSearch[0].resolve({
+    success: true,
+    data: [{ id: "search-hit-1", accountId: "acct-1", folderId: "INBOX", subject: "Invoice #1" }],
+  });
+  await searchPromise;
+  assert.equal(f.run("state.emails[0]?.id"), "search-hit-1");
+
+  // Bump search epoch while suggest1 is still in-flight (same gen & snapshot): aria-busy must be cleared on early exit.
+  f.run(`window.morrowCancelClient.bump("search")`);
+  pendingSuggest[0].resolve({ success: true, data: { suggestions: [{ email: "alice@example.com", name: "Alice" }] } });
+  await suggest1Promise;
+  assert.equal(
+    f.document.getElementById("recipient-suggest")?.getAttribute("aria-busy"),
+    null,
+    "aria-busy must be cleared when suggest exits early due to !suggestToken.isCurrent()"
+  );
+
+  // Also verify catch path clears aria-busy when suggestToken is no longer current.
+  const suggest2Promise = f.run(`(() => {
+    const input = document.getElementById("compose-to-entry");
+    input.value = "bob";
+    input.focus();
+    input.setSelectionRange(3, 3);
+    const snapshot = { value: input.value, range: recipientSuggestRange(input) };
+    recipientSuggestInput = input;
+    recipientSuggestSnapshot = snapshot;
+    recipientSuggestGen += 1;
+    const gen = recipientSuggestGen;
+    return loadRecipientSuggest(input, snapshot, "bob", gen, "bob", recipientSuggestCacheEpoch);
+  })()`);
+  await tick();
+  assert.equal(f.document.getElementById("recipient-suggest")?.getAttribute("aria-busy"), "true");
+  f.run(`window.morrowCancelClient.bump("search")`);
+  pendingSuggest[1].reject(new Error("aborted"));
+  await suggest2Promise;
+  assert.equal(
+    f.document.getElementById("recipient-suggest")?.getAttribute("aria-busy"),
+    null,
+    "aria-busy must be cleared on catch early exit when !suggestToken.isCurrent()"
+  );
 });
 
 test("Rapid folder/list switches drop stale epoch replies and attach list/search/sender_history CancelTokens", async (t) => {

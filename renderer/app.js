@@ -21853,7 +21853,7 @@ function acceptBodyAccounts(accounts) {
     paintMessageSummary(state.email);
   }
   for (const [key, entry] of latestBodies) if (!bodyIdentity(entry.body)) dropBody(key);
-  pruneRemoteAllowedForAccounts(state.accounts);
+  pruneRemoteAllowedForAccounts(mailAccounts());
   for (const key of bodyReadFences.keys()) {
     const [accountId, epoch] = JSON.parse(key);
     if (!state.accounts.some(account => account.id === accountId && (account.bodyEpoch || 0) === epoch)) bodyReadFences.delete(key);
@@ -26676,7 +26676,7 @@ async function loadReaderWindowSeed(seed) {
       emailId: messageId,
       accountId: accountId,
       includeThread: state.prefs.conversation !== false,
-    });
+    }, undefined, bodyToken);
   } catch (error) {
     if (!currentSeed()) return;
     pendingOpenId = ""; pendingOpenBody = false;
@@ -28397,8 +28397,14 @@ function resetRemovedAccountUiState(removedId) {
   clearRecipientSuggestCache();
   hideRecipientSuggest();
   const remaining = Array.isArray(state.accounts) ? state.accounts : [];
-  if (!remaining.length) {
+  if (!mailAccounts().length) {
     remoteAllowedStore.clear();
+  } else if (removedId) {
+    purgeRemoteAllowedForAccount(removedId);
+  } else {
+    pruneRemoteAllowedForAccounts(mailAccounts());
+  }
+  if (!remaining.length) {
     undoEpochByOp.clear();
     removalEpochByAction.clear();
     removalEpochByMessage.clear();
@@ -28408,7 +28414,6 @@ function resetRemovedAccountUiState(removedId) {
     actionGeneration.clear();
     settledActionGeneration.clear();
   } else if (removedId) {
-    purgeRemoteAllowedForAccount(removedId);
     const removedMsgIds = new Set();
     for (const [id, snap] of undoSnapshots) {
       if (snap && snap.accountId === removedId) {
@@ -41740,15 +41745,22 @@ async function loadRecipientSuggest(input, snapshot, query, gen = recipientSugge
     return;
   }
   setRecipientSuggestBusy(true);
-  const suggestToken = typeof window !== "undefined" ? window.morrowCancelClient?.begin?.("search") : null;
+  const suggestToken = typeof window !== "undefined" ? window.morrowCancelClient?.begin?.("search", { keepEpoch: true }) : null;
   let result;
   try {
     result = await call("mail:suggestRecipients", { query }, undefined, suggestToken);
   } catch {
-    if (gen === recipientSuggestGen && snapshot === recipientSuggestSnapshot && (!suggestToken || suggestToken.isCurrent())) hideRecipientSuggest();
+    if (gen === recipientSuggestGen && snapshot === recipientSuggestSnapshot) {
+      if (!suggestToken || suggestToken.isCurrent()) hideRecipientSuggest();
+      else setRecipientSuggestBusy(false);
+    }
     return;
   }
-  if (gen !== recipientSuggestGen || snapshot !== recipientSuggestSnapshot || (suggestToken && !suggestToken.isCurrent())) return;
+  if (gen !== recipientSuggestGen || snapshot !== recipientSuggestSnapshot) return;
+  if (suggestToken && !suggestToken.isCurrent()) {
+    setRecipientSuggestBusy(false);
+    return;
+  }
   if (!recipientSuggestIsCurrent(input)) {
     hideRecipientSuggest();
     return;
