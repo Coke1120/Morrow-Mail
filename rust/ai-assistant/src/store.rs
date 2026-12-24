@@ -1,14 +1,17 @@
+use morrow_fs_guard::{
+    create_private_dir_nofollow, ensure_clean_absolute_path, inspect_regular_dir,
+    open_regular_file_nofollow as guard_open_regular_file_nofollow, write_file_atomic_nofollow,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::{
     collections::{BTreeMap, HashSet},
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{self, Read},
-    path::{Component, Path},
+    path::Path,
     sync::{Mutex, MutexGuard},
     time::{SystemTime, UNIX_EPOCH},
 };
-use tempfile::NamedTempFile;
 use uuid::Uuid;
 
 pub const MAX_STORE_BYTES: u64 = 2 * 1024 * 1024;
@@ -322,74 +325,19 @@ pub fn address_in(value: &str) -> String {
     String::new()
 }
 
-fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return true;
-        }
-    }
-    meta.file_type().is_symlink()
-}
-
 /// Open a regular file without following symlinks/reparse points or hardlink aliases.
 pub fn open_regular_file_nofollow(path: &Path) -> io::Result<File> {
     if let Some(parent) = path.parent() {
-        let pmeta = fs::symlink_metadata(parent)?;
-        if is_reparse_or_symlink(&pmeta) || !pmeta.is_dir() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Refusing non-regular or redirected parent directory",
-            ));
-        }
+        inspect_regular_dir(parent)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.message))?;
     }
-    let lmeta = fs::symlink_metadata(path)?;
-    if is_reparse_or_symlink(&lmeta) || !lmeta.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Refusing symlink or non-regular file",
-        ));
+    match fs::symlink_metadata(path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Err(err),
+        Err(err) => return Err(err),
+        Ok(_) => {}
     }
-
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        #[cfg(target_os = "macos")]
-        opts.custom_flags(0x0100);
-        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
-        opts.custom_flags(0o400000);
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        opts.custom_flags(0o100000);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-
-    let file = opts.open(path)?;
-    let fmeta = file.metadata()?;
-    if is_reparse_or_symlink(&fmeta) || !fmeta.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Refusing non-regular file after open",
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if fmeta.nlink() != 1 || fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Refusing file with extra hardlinks or changed inode",
-            ));
-        }
-    }
+    let (file, _) = guard_open_regular_file_nofollow(path)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.message))?;
     Ok(file)
 }
 
@@ -428,15 +376,13 @@ pub fn read_json_or(path: &Path, fallback: Value) -> Result<Value, String> {
     }
 }
 
-fn ensure_safe_dir_for_atomic_write(path: &Path) -> Result<&Path, String> {
-    if !path.is_absolute()
-        || path.file_name().is_none()
-        || path
-            .components()
-            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
-    {
-        return Err("Refusing non-absolute or relative store path".to_owned());
-    }
+fn ensure_safe_dir_for_atomic_write(path: &Path) -> Result<(std::path::PathBuf, String), String> {
+    ensure_clean_absolute_path(path).map_err(|e| e.message)?;
+    let filename = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| "Missing store filename".to_owned())?
+        .to_owned();
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -446,10 +392,8 @@ fn ensure_safe_dir_for_atomic_write(path: &Path) -> Result<&Path, String> {
     let mut cursor = parent.to_path_buf();
     loop {
         match fs::symlink_metadata(&cursor) {
-            Ok(meta) => {
-                if !meta.is_dir() || is_reparse_or_symlink(&meta) {
-                    return Err("Refusing symlink or non-directory ancestor".to_owned());
-                }
+            Ok(_) => {
+                inspect_regular_dir(&cursor).map_err(|e| e.message)?;
                 break;
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
@@ -464,66 +408,20 @@ fn ensure_safe_dir_for_atomic_write(path: &Path) -> Result<&Path, String> {
     }
 
     for part in missing.into_iter().rev() {
-        match fs::create_dir(&part) {
-            Ok(()) => {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    fs::set_permissions(&part, fs::Permissions::from_mode(0o700))
-                        .map_err(|e| e.to_string())?;
-                }
-            }
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(err) => return Err(err.to_string()),
-        }
-        let meta = fs::symlink_metadata(&part).map_err(|e| e.to_string())?;
-        if !meta.is_dir() || is_reparse_or_symlink(&meta) {
-            return Err("Refusing symlink or non-directory ancestor".to_owned());
-        }
+        create_private_dir_nofollow(&part).map_err(|e| e.message)?;
     }
 
-    let pmeta = fs::symlink_metadata(parent).map_err(|e| e.to_string())?;
-    if !pmeta.is_dir() || is_reparse_or_symlink(&pmeta) {
-        return Err("Refusing non-regular or redirected parent directory".to_owned());
-    }
-
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if is_reparse_or_symlink(&meta) || !meta.is_file() {
-                return Err("Refusing symlink or non-regular file".to_owned());
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                if meta.nlink() != 1 {
-                    return Err("Refusing file with extra hardlinks".to_owned());
-                }
-            }
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err.to_string()),
-    }
-
-    Ok(parent)
+    let (real_parent, _) = inspect_regular_dir(parent).map_err(|e| e.message)?;
+    Ok((real_parent, filename))
 }
 
-pub fn write_json_atomic(path: &Path, value: &Value, private_mode: bool) -> Result<(), String> {
-    #[cfg(not(unix))]
-    let _ = private_mode;
-    let parent = ensure_safe_dir_for_atomic_write(path)?;
-    let tmp = NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    if private_mode {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o600))
-            .map_err(|e| e.to_string())?;
-    }
-    serde_json::to_writer_pretty(tmp.as_file(), value).map_err(|e| e.to_string())?;
-    if tmp.as_file().metadata().map_err(|e| e.to_string())?.len() > MAX_STORE_BYTES {
+pub fn write_json_atomic(path: &Path, value: &Value, _private_mode: bool) -> Result<(), String> {
+    let (parent, filename) = ensure_safe_dir_for_atomic_write(path)?;
+    let bytes = serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?;
+    if (bytes.len() as u64) > MAX_STORE_BYTES {
         return Err("Store file exceeds size limit".into());
     }
-    tmp.as_file().sync_all().map_err(|e| e.to_string())?;
-    tmp.persist(path).map_err(|e| e.error.to_string())?;
+    write_file_atomic_nofollow(&parent, &filename, &bytes).map_err(|e| e.message)?;
     Ok(())
 }
 

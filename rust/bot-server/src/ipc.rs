@@ -58,9 +58,12 @@ fn dispatch_inner(
         } else if !payload["mode"].is_null() {
             Err("Unsupported bot access read mode.".to_owned())
         } else {
-            let listen = runtime
-                .as_ref()
-                .map(|(controller, ops)| controller.sync_state(&profile_dir, Arc::clone(ops)));
+            let shared_rt = host
+                .runtime_handle()
+                .and_then(|rh| rh.downcast_ref::<tokio::runtime::Handle>().cloned());
+            let listen = runtime.as_ref().map(|(controller, ops)| {
+                controller.sync_state_with_runtime(&profile_dir, Arc::clone(ops), shared_rt)
+            });
             Ok(manage::snapshot_with_listen(
                 host,
                 &profile_dir,
@@ -85,6 +88,9 @@ fn dispatch_inner(
             _ => return None,
         };
         if let (Ok(data), Some((controller, ops))) = (outcome.as_mut(), runtime.as_ref()) {
+            let shared_rt = host
+                .runtime_handle()
+                .and_then(|rh| rh.downcast_ref::<tokio::runtime::Handle>().cloned());
             let status = if matches!(
                 channel,
                 "bot:setEnabled"
@@ -93,7 +99,11 @@ fn dispatch_inner(
                     | "bot:revokeGrant"
                     | "bot:deleteGrant"
             ) {
-                Some(controller.sync_state(&profile_dir, Arc::clone(ops)))
+                Some(controller.sync_state_with_runtime(
+                    &profile_dir,
+                    Arc::clone(ops),
+                    shared_rt,
+                ))
             } else if matches!(
                 channel,
                 "bot:setServeHost" | "bot:configureProactive" | "bot:dismissDraftProposal"

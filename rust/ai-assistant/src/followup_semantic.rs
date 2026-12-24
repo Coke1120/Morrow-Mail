@@ -1,9 +1,9 @@
 use crate::consent_client::{
-    chatgpt_access_token, load_ai_config_with_env, parse_chatgpt_responses_body, resolve_ai_dir,
-    run_ai_future, sha256_hex, verify_automatic_consent,
+    chatgpt_access_token, is_https_url, load_ai_config_with_env, parse_chatgpt_responses_body,
+    resolve_ai_dir, run_ai_future_with_handle, sha256_hex, verify_automatic_consent,
 };
 use crate::store::read_json_or;
-use morrow_ipc_dispatcher::{spoke::SpokeHost, Window};
+use morrow_ipc_dispatcher::{runtime_seam::HttpProfile, spoke::SpokeHost, Window};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::OnceLock;
@@ -33,12 +33,25 @@ pub struct FollowupAiTarget {
     model: String,
     chatgpt: bool,
     fingerprint: String,
+    runtime_handle: Option<tokio::runtime::Handle>,
+    http_client: Option<reqwest::Client>,
 }
 
 impl FollowupAiTarget {
     pub fn fingerprint(&self) -> &str {
         &self.fingerprint
     }
+}
+
+fn resolve_followup_http_client(host: &dyn SpokeHost, url: &str) -> Option<reqwest::Client> {
+    if !is_https_url(url) {
+        return None;
+    }
+    host.http_client_handle(HttpProfile::StandardNoRedirect)
+        .and_then(|ch| {
+            ch.downcast_ref::<reqwest::Client>(HttpProfile::StandardNoRedirect)
+                .cloned()
+        })
 }
 
 pub fn authorize_followup_target(host: &dyn SpokeHost) -> Option<FollowupAiTarget> {
@@ -71,12 +84,18 @@ pub fn authorize_followup_target(host: &dyn SpokeHost) -> Option<FollowupAiTarge
             .to_string()
             .as_bytes(),
     );
+    let runtime_handle = host
+        .runtime_handle()
+        .and_then(|rh| rh.downcast_ref::<tokio::runtime::Handle>().cloned());
+    let http_client = resolve_followup_http_client(host, &url);
     Some(FollowupAiTarget {
         url,
         bearer,
         model,
         chatgpt,
         fingerprint,
+        runtime_handle,
+        http_client,
     })
 }
 
@@ -141,13 +160,20 @@ pub fn classify_followup_candidates(
         body["store"] = json!(false);
         body["stream"] = json!(true);
     }
-    let client = shared_followup_http_client().ok()?;
+    let client = if is_https_url(&target.url) {
+        match target.http_client.clone() {
+            Some(shared) => shared,
+            None => shared_followup_http_client().ok()?.clone(),
+        }
+    } else {
+        shared_followup_http_client().ok()?.clone()
+    };
     let url = target.url.clone();
     let bearer = target.bearer.clone();
     let is_chatgpt = target.chatgpt;
     let payload = body.to_string();
     let candidate_count = candidates.len();
-    run_ai_future(async move {
+    run_ai_future_with_handle(target.runtime_handle.as_ref(), async move {
         let mut req = client
             .post(&url)
             .timeout(Duration::from_secs(8))
@@ -254,6 +280,8 @@ mod tests {
             model: "gpt-5.4".to_owned(),
             chatgpt: true,
             fingerprint: "test-fp".to_owned(),
+            runtime_handle: None,
+            http_client: None,
         }
     }
 
@@ -368,5 +396,107 @@ mod tests {
             None
         );
         let _ = server3.join();
+    }
+
+    #[test]
+    fn followup_http_client_uses_https_only_host_pool_only_for_https_and_allows_local_http() {
+        use morrow_ipc_dispatcher::runtime_seam::HttpClientHandle;
+        use std::path::Path;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let https_only_client = Arc::new(
+            reqwest::Client::builder()
+                .https_only(true)
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap(),
+        );
+        let http_handle_calls = Arc::new(AtomicUsize::new(0));
+
+        struct HttpsOnlyFollowupHost {
+            https_client: Arc<reqwest::Client>,
+            http_handle_calls: Arc<AtomicUsize>,
+        }
+        impl SpokeHost for HttpsOnlyFollowupHost {
+            fn profile_dir(&self) -> Option<&Path> {
+                None
+            }
+            fn window(&self) -> Window {
+                Window::Main
+            }
+            fn reader_seed(&self) -> Option<&Value> {
+                None
+            }
+            fn emit_event(&mut self, _channel: &str, _payload: Value) {}
+            fn read_secret(&self, _account: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn write_secret(&mut self, _account: &str, _secret_json: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn delete_secret(&mut self, _account: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
+            fn http_client_handle(&self, profile: HttpProfile) -> Option<HttpClientHandle> {
+                if profile == HttpProfile::StandardNoRedirect {
+                    self.http_handle_calls.fetch_add(1, Ordering::SeqCst);
+                    return Some(HttpClientHandle::new(
+                        profile,
+                        Arc::clone(&self.https_client),
+                    ));
+                }
+                None
+            }
+        }
+
+        let host = HttpsOnlyFollowupHost {
+            https_client: Arc::clone(&https_only_client),
+            http_handle_calls: Arc::clone(&http_handle_calls),
+        };
+        assert!(resolve_followup_http_client(&host, "https://api.example.invalid/v1/chat/completions").is_some());
+        assert_eq!(http_handle_calls.load(Ordering::SeqCst), 1);
+        assert!(resolve_followup_http_client(&host, "HTTPS://api.example.invalid/v1/chat/completions").is_some());
+        assert_eq!(http_handle_calls.load(Ordering::SeqCst), 2);
+        assert!(resolve_followup_http_client(&host, "http://127.0.0.1:11434/v1/chat/completions").is_none());
+        assert_eq!(
+            http_handle_calls.load(Ordering::SeqCst),
+            2,
+            "http:// followup target must bypass https_only StandardNoRedirect pool"
+        );
+
+        let ok_json = r#"{"choices":[{"message":{"content":"[\"needs_you\"]"}}]}"#;
+        let ok_http = Box::leak(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                ok_json.len(),
+                ok_json
+            )
+            .into_boxed_str(),
+        );
+        let (url, _cap, server) = spawn_single_response_server(ok_http);
+        let target = FollowupAiTarget {
+            url,
+            bearer: "local-key".to_owned(),
+            model: "local-ollama".to_owned(),
+            chatgpt: false,
+            fingerprint: "local-fp".to_owned(),
+            runtime_handle: None,
+            http_client: Some((*https_only_client).clone()),
+        };
+        let conv = [json!({
+            "from": "alice@example.invalid",
+            "subject": "Follow-up",
+            "text": "Could you confirm this?",
+            "fromMe": false,
+            "toMe": true,
+            "ccMe": false
+        })];
+        assert_eq!(
+            classify_followup_candidates(&target, &[&conv]),
+            Some(vec![FollowupVerdict::NeedsYou]),
+            "local http:// target must fall back to Policy::none client even if target holds an https_only client"
+        );
+        let _ = server.join();
     }
 }
