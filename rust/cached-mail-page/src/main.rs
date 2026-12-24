@@ -1,13 +1,12 @@
 #![forbid(unsafe_code)]
 
+use morrow_fs_guard::sqlite::{open_sqlite_guarded, SqliteOpenOptions, SqliteSidecarMode};
 use rusqlite::types::ValueRef;
-use rusqlite::{params_from_iter, Connection, OpenFlags, ToSql};
+use rusqlite::{params_from_iter, Connection, ToSql};
 use serde::Deserialize;
 use std::ffi::OsString;
-use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::time::Duration;
 
 const MAX_REQUEST_BYTES: usize = 16 * 1024;
 const MAX_REPLY_BYTES: usize = 4 * 1024 * 1024;
@@ -50,103 +49,27 @@ impl<W: Write> Write for BoundedOutput<W> {
     }
 }
 
-fn is_reparse_point(meta: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = meta;
-        false
-    }
-}
-
-#[cfg(any(windows, test))]
-fn strip_windows_verbatim_str(raw: &str) -> PathBuf {
-    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
-        PathBuf::from(format!(r"\\{rest}"))
-    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
-        PathBuf::from(rest)
+fn resolve_parent_dir(parent: &Path) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let mut out = if parent.is_absolute() {
+        PathBuf::new()
     } else {
-        PathBuf::from(raw)
-    }
-}
-
-fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
-    #[cfg(windows)]
-    if let Some(raw) = path.to_str() {
-        return strip_windows_verbatim_str(raw);
-    }
-    path
-}
-
-fn apply_nofollow_flags(opts: &mut fs::OpenOptions) {
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(0x0104); // O_NOFOLLOW | O_NONBLOCK
-    }
-    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(0o400000 | 0o4000); // O_NOFOLLOW | O_NONBLOCK
-    }
-    #[cfg(all(
-        target_os = "linux",
-        any(
-            target_arch = "aarch64",
-            target_arch = "riscv64",
-            target_arch = "loongarch64"
-        )
-    ))]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(0o100000 | 0o4000); // O_NOFOLLOW | O_NONBLOCK
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let _ = opts;
-}
-
-fn check_dir_no_symlink(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    let meta = fs::symlink_metadata(dir)?;
-    if !meta.is_dir() || meta.file_type().is_symlink() || is_reparse_point(&meta) {
-        return Err("database parent directory must not be a symlink or reparse point".into());
-    }
-    Ok(())
-}
-
-fn check_regular_single_link(meta: &fs::Metadata) -> Result<(), Box<dyn std::error::Error>> {
-    if !meta.is_file() || meta.file_type().is_symlink() || is_reparse_point(meta) {
-        return Err("database file must be a regular non-symlink file".into());
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if meta.nlink() != 1 {
-            return Err("hard-linked database files are not permitted".into());
+        std::env::current_dir()?
+    };
+    for component in parent.components() {
+        match component {
+            Component::ParentDir => return Err("parent directory traversal is not permitted".into()),
+            Component::CurDir => continue,
+            other => out.push(other.as_os_str()),
         }
     }
-    Ok(())
+    Ok(out)
 }
 
 fn open_readonly_sqlite_nofollow(path: &Path) -> Result<Connection, Box<dyn std::error::Error>> {
     let file_name = path
         .file_name()
-        .ok_or("working database path must include a file name")?;
+        .and_then(|name| name.to_str())
+        .ok_or("working database path must include a valid UTF-8 file name")?;
     if path
         .components()
         .any(|component| matches!(component, Component::ParentDir))
@@ -158,57 +81,9 @@ fn open_readonly_sqlite_nofollow(path: &Path) -> Result<Connection, Box<dyn std:
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
     };
-    check_dir_no_symlink(parent)?;
-    let canon_dir = strip_windows_verbatim(fs::canonicalize(parent)?);
-    check_dir_no_symlink(&canon_dir)?;
-
-    for suffix in ["-wal", "-shm", "-journal"] {
-        let mut sidecar_name = file_name.to_os_string();
-        sidecar_name.push(suffix);
-        let sidecar = canon_dir.join(sidecar_name);
-        match fs::symlink_metadata(&sidecar) {
-            Ok(meta) => check_regular_single_link(&meta)?,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err.into()),
-        }
-    }
-
-    let safe_db = canon_dir.join(file_name);
-    let lmeta = fs::symlink_metadata(&safe_db)?;
-    check_regular_single_link(&lmeta)?;
-
-    let mut opts = fs::OpenOptions::new();
-    opts.read(true);
-    apply_nofollow_flags(&mut opts);
-    let file = opts.open(&safe_db)?;
-    let fmeta = file.metadata()?;
-    check_regular_single_link(&fmeta)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() {
-            return Err("working database path changed while opening".into());
-        }
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if fmeta.creation_time() != lmeta.creation_time() || fmeta.len() != lmeta.len() {
-            return Err("working database path changed while opening".into());
-        }
-    }
-    drop(file);
-
-    let connection = Connection::open_with_flags(
-        &safe_db,
-        OpenFlags::SQLITE_OPEN_READ_ONLY
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX
-            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?;
-    connection.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))?;
-    connection.pragma_update(None, "temp_store", "MEMORY")?;
-    connection.pragma_update(None, "trusted_schema", false)?;
-    Ok(connection)
+    let abs_parent = resolve_parent_dir(parent)?;
+    let opts = SqliteOpenOptions::read_only(SqliteSidecarMode::LiveSqlite, BUSY_TIMEOUT_MS);
+    Ok(open_sqlite_guarded(&abs_parent, file_name, &opts)?)
 }
 
 fn parse_single_arg<I>(mut args: I) -> Result<OsString, Box<dyn std::error::Error>>
@@ -312,6 +187,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     struct TempDir {
@@ -410,16 +286,20 @@ mod tests {
     #[test]
     fn strips_windows_verbatim_and_unc_prefixes() {
         assert_eq!(
-            strip_windows_verbatim_str(r"\\?\C:\mail\cache.sqlite"),
-            PathBuf::from(r"C:\mail\cache.sqlite")
+            morrow_fs_guard::strip_windows_verbatim_str(r"\\?\C:\mail\cache.sqlite"),
+            Some(r"C:\mail\cache.sqlite".to_owned())
         );
         assert_eq!(
-            strip_windows_verbatim_str(r"\\?\UNC\fileserver\mail\cache.sqlite"),
-            PathBuf::from(r"\\fileserver\mail\cache.sqlite")
+            morrow_fs_guard::strip_windows_verbatim_str(r"\\?\UNC\fileserver\mail\cache.sqlite"),
+            Some(r"\\fileserver\mail\cache.sqlite".to_owned())
         );
         assert_eq!(
-            strip_windows_verbatim_str("/var/mail/cache.sqlite"),
-            PathBuf::from("/var/mail/cache.sqlite")
+            morrow_fs_guard::strip_windows_verbatim_str(r"\\?\unc\fileserver\mail\cache.sqlite"),
+            Some(r"\\fileserver\mail\cache.sqlite".to_owned())
+        );
+        assert_eq!(
+            morrow_fs_guard::strip_windows_verbatim_str("/var/mail/cache.sqlite"),
+            None
         );
     }
 }
