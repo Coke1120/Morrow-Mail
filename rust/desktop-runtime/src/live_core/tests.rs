@@ -20025,12 +20025,22 @@ fn p1_w3_a_live_core_wires_app_runtime_mail_db_engine_and_drains_on_drop() {
 
     // Verify SpokeHost exposes AppRuntime, MailDbEngine, isolated HTTP pools, and mutation sink.
     let host = super::handlers::CoreSpokeHost::new(&core, WindowKey::Main);
+    assert!(host
+        .runtime_handle()
+        .as_ref()
+        .and_then(|h| h.downcast_ref::<tokio::runtime::Handle>())
+        .is_some());
     let rt_handle = host
         .runtime_handle()
         .expect("SpokeHost must expose RuntimeHandle");
-    let recovered_rt = super::app_runtime::AppRuntime::from_runtime_handle(&rt_handle)
-        .expect("RuntimeHandle must downcast to AppRuntime");
-    assert!(Arc::ptr_eq(core.app_runtime(), &recovered_rt));
+    let recovered_handle = rt_handle
+        .downcast_ref::<tokio::runtime::Handle>()
+        .expect("RuntimeHandle must downcast to tokio::runtime::Handle");
+    assert_eq!(recovered_handle.id(), core.app_runtime().handle().id());
+    assert_eq!(
+        recovered_handle.runtime_flavor(),
+        tokio::runtime::RuntimeFlavor::MultiThread
+    );
 
     let st_handle = host
         .storage_handle()

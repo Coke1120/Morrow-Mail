@@ -178,14 +178,16 @@ impl AppRuntime {
         }
     }
 
-    /// Wraps this runtime in a type-erased [`RuntimeHandle`] for `SpokeHost`.
-    pub fn as_runtime_handle(self: &Arc<Self>) -> RuntimeHandle {
-        RuntimeHandle::new(Arc::clone(self))
+    /// Wraps the underlying shared Tokio [`Handle`] in a type-erased [`RuntimeHandle`] for
+    /// `SpokeHost` consumers (which cannot depend on `morrow-desktop-runtime` and downcast
+    /// directly to `tokio::runtime::Handle`).
+    pub fn as_runtime_handle(&self) -> RuntimeHandle {
+        RuntimeHandle::new(Arc::new(self.handle.clone()))
     }
 
-    /// Extracts an `Arc<AppRuntime>` from a `SpokeHost` [`RuntimeHandle`].
-    pub fn from_runtime_handle(handle: &RuntimeHandle) -> Option<Arc<Self>> {
-        handle.downcast_arc::<Self>()
+    /// Extracts a cloned `tokio::runtime::Handle` from a `SpokeHost` [`RuntimeHandle`].
+    pub fn from_runtime_handle(handle: &RuntimeHandle) -> Option<Handle> {
+        handle.downcast_ref::<Handle>().cloned()
     }
 
     /// Returns the root 5-level cancellation tree.
@@ -256,8 +258,14 @@ mod tests {
         }
 
         let handle = rt.as_runtime_handle();
-        let recovered = AppRuntime::from_runtime_handle(&handle).expect("downcast AppRuntime");
-        assert!(Arc::ptr_eq(&rt, &recovered));
+        let recovered = handle
+            .downcast_ref::<Handle>()
+            .expect("downcast tokio::runtime::Handle");
+        assert_eq!(recovered.id(), rt.handle().id());
+        assert_eq!(recovered.runtime_flavor(), RuntimeFlavor::MultiThread);
+        let recovered_via_helper =
+            AppRuntime::from_runtime_handle(&handle).expect("from_runtime_handle");
+        assert_eq!(recovered_via_helper.id(), rt.handle().id());
     }
 
     #[test]
