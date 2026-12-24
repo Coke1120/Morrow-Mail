@@ -136,7 +136,7 @@ fn inert_html(
     const SPACE: &str =
         r"[\x09-\x0d\x20\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]";
     static CSS_COMMENTS_OR_STRINGS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?s)("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')|/\*.*?\*/"#).unwrap()
+        Regex::new(r#"(?s)("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')|/\*(?:.*?\*/|.*$)"#).unwrap()
     });
     static HIDDEN: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(&format!(
@@ -172,6 +172,7 @@ fn inert_html(
                 if stack.len() >= 96 {
                     return Err(ReceiptError::TooLarge);
                 }
+                let tag = tag.to_ascii_lowercase();
                 let skip = parent.skip
                     || hidden
                     || OMITTED.split(' ').any(|item| item == tag)
@@ -204,6 +205,7 @@ fn inert_html(
                 });
             }
             HtmlEvent::Close { tag } => {
+                let tag = tag.to_ascii_lowercase();
                 let frame = stack
                     .pop()
                     .filter(|frame| frame.tag == tag)
@@ -235,7 +237,7 @@ fn inert_html(
 
 fn stored_date(date: &str) -> Option<String> {
     static FORMAT: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"^([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})(\.[0-9]+)?(Z|[+-][0-9]{2}:?[0-9]{2})?$").unwrap()
+        Regex::new(r"^([0-9]{4})-([0-9]{2})-([0-9]{2})[Tt]([0-9]{2}):([0-9]{2}):([0-9]{2})(\.[0-9]+)?([Zz]|[+-][0-9]{2}:?[0-9]{2})?$").unwrap()
     });
     let captures = FORMAT.captures(date)?;
     let day: u32 = captures[3].parse().ok()?;
@@ -276,7 +278,7 @@ fn stored_date(date: &str) -> Option<String> {
     );
     match captures.get(8).map(|value| value.as_str()) {
         None => Some(format!("{normalized} (time zone unavailable)")),
-        Some("Z" | "-00:00" | "-0000") => Some(format!(
+        Some("Z" | "z" | "-00:00" | "-0000") => Some(format!(
             "{formatted_year}{}",
             date_time.format("-%m-%d %H:%M:%S%.3f UTC")
         )),
@@ -493,5 +495,112 @@ mod tests {
                 "unexpected stored_date for {input}"
             );
         }
+    }
+
+    #[test]
+    fn inert_html_normalizes_uppercase_and_mixed_case_tags() {
+        let mut output = String::new();
+        let events = vec![
+            HtmlEvent::Open {
+                tag: "SCRIPT".into(),
+                hidden: false,
+                style: None,
+                colspan: None,
+                rowspan: None,
+            },
+            HtmlEvent::Text {
+                text: "alert(1)".into(),
+            },
+            HtmlEvent::Close {
+                tag: "SCRIPT".into(),
+            },
+            HtmlEvent::Open {
+                tag: "Style".into(),
+                hidden: false,
+                style: None,
+                colspan: None,
+                rowspan: None,
+            },
+            HtmlEvent::Text {
+                text: "body{display:none}".into(),
+            },
+            HtmlEvent::Close {
+                tag: "STYLE".into(),
+            },
+            HtmlEvent::Open {
+                tag: "P".into(),
+                hidden: false,
+                style: None,
+                colspan: None,
+                rowspan: None,
+            },
+            HtmlEvent::Text {
+                text: "Receipt".into(),
+            },
+            HtmlEvent::Close { tag: "P".into() },
+            HtmlEvent::Open {
+                tag: "DIV".into(),
+                hidden: false,
+                style: None,
+                colspan: None,
+                rowspan: None,
+            },
+            HtmlEvent::Text {
+                text: "Total".into(),
+            },
+            HtmlEvent::Close { tag: "div".into() },
+        ];
+        inert_html(&mut output, events).unwrap();
+        assert_eq!(output, "<p>Receipt</p><div>Total</div>");
+    }
+
+    #[test]
+    fn inert_html_omits_unclosed_trailing_css_comment_hidden_text() {
+        let mut output = String::new();
+        let events = vec![
+            HtmlEvent::Text {
+                text: "Visible ".into(),
+            },
+            HtmlEvent::Open {
+                tag: "span".into(),
+                hidden: false,
+                style: Some("display: none /* preheader".into()),
+                colspan: None,
+                rowspan: None,
+            },
+            HtmlEvent::Text {
+                text: "secret preheader".into(),
+            },
+            HtmlEvent::Close { tag: "span".into() },
+            HtmlEvent::Open {
+                tag: "span".into(),
+                hidden: false,
+                style: Some("color: red; /* display: none".into()),
+                colspan: None,
+                rowspan: None,
+            },
+            HtmlEvent::Text {
+                text: "kept".into(),
+            },
+            HtmlEvent::Close { tag: "span".into() },
+        ];
+        inert_html(&mut output, events).unwrap();
+        assert_eq!(output, "Visible <span>kept</span>");
+    }
+
+    #[test]
+    fn stored_date_accepts_lowercase_rfc3339_t_and_z() {
+        assert_eq!(
+            stored_date("2026-12-05t09:14:02z").as_deref(),
+            Some("2026-12-05 09:14:02.000 UTC")
+        );
+        assert_eq!(
+            stored_date("2026-12-05t09:14:02.5+08:00").as_deref(),
+            Some("2026-12-05 09:14:02.5 UTC+08:00")
+        );
+        assert_eq!(
+            stored_date("2026-12-31t24:00:00z").as_deref(),
+            Some("2027-01-01 00:00:00.000 UTC")
+        );
     }
 }
