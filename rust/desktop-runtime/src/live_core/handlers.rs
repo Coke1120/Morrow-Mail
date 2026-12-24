@@ -18335,6 +18335,7 @@ mod bg_body_2_tests {
         }
 
         let raw_core = LiveCore::new_with_options(dir.clone(), effects, false, true).unwrap();
+        let _cancel_guard = Arc::clone(&raw_core.cancel_on_drop);
         let core = raw_core.clone_without_scheduler();
         drop(raw_core);
         core.close_cached_db();
@@ -18618,6 +18619,7 @@ mod bg_body_2_tests {
         });
 
         let raw_core = LiveCore::new_with_options(dir.clone(), effects, false, true).unwrap();
+        let _cancel_guard = Arc::clone(&raw_core.cancel_on_drop);
         let core = raw_core.clone_without_scheduler();
         drop(raw_core);
 
@@ -18704,6 +18706,7 @@ mod bg_body_2_tests {
         }
 
         let raw_core = LiveCore::new_with_options(dir.clone(), effects, false, true).unwrap();
+        let _cancel_guard = Arc::clone(&raw_core.cancel_on_drop);
         let core = raw_core.clone_without_scheduler();
         drop(raw_core);
 
@@ -18895,6 +18898,7 @@ mod bg_body_2_tests {
         let effects = BgTestEffects::new();
         super::super::mail_schema::ensure_live_mail_db(&effects, &dir).unwrap();
         let raw_core = LiveCore::new_with_options(dir.clone(), effects, false, true).unwrap();
+        let _cancel_guard = Arc::clone(&raw_core.cancel_on_drop);
         let core = raw_core.clone_without_scheduler();
         drop(raw_core);
         core.slow_db_pool.try_close_idle();
@@ -18975,6 +18979,7 @@ mod bg_body_2_tests {
         }
 
         let raw_core = LiveCore::new_with_options(dir.clone(), effects, false, true).unwrap();
+        let _cancel_guard = Arc::clone(&raw_core.cancel_on_drop);
         let core = raw_core.clone_without_scheduler();
         drop(raw_core);
 

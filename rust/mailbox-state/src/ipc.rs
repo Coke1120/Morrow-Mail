@@ -2030,21 +2030,15 @@ mod tests {
         .unwrap();
         assert_eq!(unsnooze["value"]["success"], true);
 
-        let stats = engine.stats();
+        let pre_stats = engine.stats();
         assert!(
-            stats.writer.foreground_completed >= 5,
-            "expected foreground writes via MailDbEngine, got {:?}",
-            stats.writer
-        );
-        assert_eq!(stats.writer.background_completed, 0);
-        assert!(
-            stats.readers.fast_open,
+            pre_stats.readers.fast_open,
             "expected fast reader slot opened via MailDbEngine, got {:?}",
-            stats.readers
+            pre_stats.readers
         );
         assert!(!host.inner.events.is_empty());
 
-        if stats.effective_mode == EffectiveJournalMode::LiveWal {
+        if pre_stats.effective_mode == EffectiveJournalMode::LiveWal {
             let mode: String = engine
                 .read(ReadLane::Fast, None, |conn| {
                     Ok(conn
@@ -2058,6 +2052,14 @@ mod tests {
             );
         }
 
+        // Join writer thread before asserting writer stats to avoid fetch_add timing race.
         let _ = engine.shutdown();
+        let stats = engine.stats();
+        assert!(
+            stats.writer.foreground_completed >= 5,
+            "expected foreground writes via MailDbEngine, got {:?}",
+            stats.writer
+        );
+        assert_eq!(stats.writer.background_completed, 0);
     }
 }

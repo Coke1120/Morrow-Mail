@@ -538,7 +538,7 @@ fn validate_and_identify_mail_db(profile_dir: &Path) -> Result<DbFileIdentity, S
 fn map_storage_error(err: StorageError) -> StateError {
     match err.code {
         "mail_cancelled" => StateError::new("cancelled", "Request was cancelled."),
-        "mail_not_ready" | "mail_shutting_down" => StateError::new(
+        "mail_not_ready" | "mail_shutdown" | "mail_closed" => StateError::new(
             "mail_not_ready",
             "Local mail is still opening. Try again when the mailbox is ready.",
         ),

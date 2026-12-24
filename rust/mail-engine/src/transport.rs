@@ -194,6 +194,7 @@ async fn wait_for_cancel(flag: &AtomicBool) {
 }
 
 impl HttpSession {
+    #[cfg(test)]
     fn new(timeout: Duration, redirect_policy: Policy, allow_pool: bool) -> Result<Self, Value> {
         Self::new_for_host(None, timeout, redirect_policy, allow_pool)
     }
@@ -1945,6 +1946,7 @@ struct SignedOAuthResult {
 }
 
 fn http_exchange_production(
+    host: Option<&dyn SpokeHost>,
     req: &TokenExchangeRequest<'_>,
     shared_session: Option<&HttpSession>,
 ) -> Result<(StoredOAuthGrant, Option<String>), Value> {
@@ -1974,7 +1976,8 @@ fn http_exchange_production(
     let session = match shared_session {
         Some(s) => s,
         None => {
-            owned_session = HttpSession::new(Duration::from_secs(15), Policy::none(), true)?;
+            owned_session =
+                HttpSession::new_for_host(host, Duration::from_secs(15), Policy::none(), true)?;
             &owned_session
         }
     };
@@ -2026,6 +2029,7 @@ fn http_exchange_production(
 }
 
 fn fetch_profile_email(
+    host: Option<&dyn SpokeHost>,
     provider: Provider,
     purpose: Purpose,
     access_token: &str,
@@ -2065,8 +2069,12 @@ fn fetch_profile_email(
     let session = match shared_session {
         Some(s) => s,
         None => {
-            owned_session =
-                HttpSession::new(Duration::from_secs(15), Policy::none(), !is_loopback)?;
+            owned_session = HttpSession::new_for_host(
+                host,
+                Duration::from_secs(15),
+                Policy::none(),
+                !is_loopback,
+            )?;
             &owned_session
         }
     };
@@ -2212,8 +2220,12 @@ fn perform_oauth_signin(
             .or(overrides.gmail_port)
             .or(overrides.graph_port)
             .is_some();
-    let http_session =
-        HttpSession::new(Duration::from_secs(15), Policy::none(), !is_loopback_http)?;
+    let http_session = HttpSession::new_for_host(
+        Some(&*host),
+        Duration::from_secs(15),
+        Policy::none(),
+        !is_loopback_http,
+    )?;
     let now = effective_now_ms(&overrides);
     let (grant, id_token) = if let Some(port) = token_port {
         let (mut g, raw_id) = exchange_loopback_with_id_token(&TokenExchangeRequest {
@@ -2235,6 +2247,7 @@ fn perform_oauth_signin(
         (g, raw_id)
     } else {
         http_exchange_production(
+            Some(&*host),
             &TokenExchangeRequest {
                 port: 0,
                 provider,
@@ -2279,6 +2292,7 @@ fn perform_oauth_signin(
         (matched_email, profile.display_name)
     } else {
         fetch_profile_email(
+            Some(&*host),
             provider,
             purpose,
             &grant.access_token,
@@ -5889,8 +5903,13 @@ fn sync_gmail_folder(
         .or(overrides.api_port)
         .or(overrides.token_port)
         .is_some();
-    let session = HttpSession::new(Duration::from_secs(15), Policy::none(), !is_loopback)
-        .map_err(|_| SyncError::sync("HTTP client error."))?;
+    let session = HttpSession::new_for_host(
+        Some(host),
+        Duration::from_secs(15),
+        Policy::none(),
+        !is_loopback,
+    )
+    .map_err(|_| SyncError::sync("HTTP client error."))?;
     blob = ensure_fresh_oauth_token_with_session(
         host,
         db,
@@ -13360,7 +13379,7 @@ where
     // IMAP single-connection batch path
     let has_test_port_override = overrides.imap_port.is_some();
     let port = overrides.imap_port.unwrap_or(account.imap_port);
-    let rt = tokio_rt().map_err(|_| fail("sync", "Runtime error."))?;
+    let rt = resolve_rt(Some(host)).map_err(|_| fail("sync", "Runtime error."))?;
     let mut retry = ImapLoginRetry::default();
     let (mut reader, mut wr, utf8_accept, mut tag_num) = loop {
         if should_yield() {

@@ -353,7 +353,7 @@ pub fn host_write_priority(host: &dyn SpokeHost, default_foreground: bool) -> Wr
 pub fn map_storage_error_value(err: StorageError) -> Value {
     match err.code {
         "mail_cancelled" => fail("cancelled", "Request was cancelled."),
-        "mail_not_ready" | "mail_shutting_down" => fail(
+        "mail_not_ready" | "mail_shutdown" | "mail_closed" => fail(
             "mail_not_ready",
             "Local mail is still opening. Try again when the mailbox is ready.",
         ),
@@ -6632,13 +6632,11 @@ mod tests {
         .unwrap();
         assert_eq!(count, 2);
 
-        let stats = engine.stats();
-        assert_eq!(stats.writer.foreground_completed, 1);
-        assert_eq!(stats.writer.background_completed, 1);
-        assert!(stats.readers.fast_open);
+        let pre_stats = engine.stats();
+        assert!(pre_stats.readers.fast_open);
 
         // Direct fallback open_mail_db must NOT force journal_mode back to DELETE.
-        if stats.effective_mode == EffectiveJournalMode::LiveWal {
+        if pre_stats.effective_mode == EffectiveJournalMode::LiveWal {
             let direct = open_mail_db(Some(&dir)).unwrap();
             let mode: String = direct
                 .pragma_query_value(None, "journal_mode", |r| r.get(0))
@@ -6650,7 +6648,11 @@ mod tests {
             drop(direct);
         }
 
+        // Join writer thread before asserting writer stats to avoid fetch_add timing race.
         let _ = engine.shutdown();
+        let stats = engine.stats();
+        assert_eq!(stats.writer.foreground_completed, 1);
+        assert_eq!(stats.writer.background_completed, 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
