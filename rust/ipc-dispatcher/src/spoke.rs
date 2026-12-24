@@ -6,7 +6,13 @@ use std::{
 
 use serde_json::Value;
 
-use crate::Window;
+use crate::{
+    cancel::CancelToken,
+    runtime_seam::{
+        DomainMutationSink, HttpClientHandle, HttpProfile, QoSLane, RuntimeHandle, StorageHandle,
+    },
+    Window,
+};
 
 /// Thread-safe callback for pushing asynchronous events from background spoke workers.
 pub type AsyncEventSink = Arc<dyn Fn(&str, Value) + Send + Sync>;
@@ -42,6 +48,36 @@ pub trait SpokeHost {
     }
 
     fn active_request_cancellation(&self) -> Option<Arc<AtomicBool>> {
+        None
+    }
+
+    /// Hierarchical cancellation token for the active IPC dispatch, if wired by the host.
+    fn request_cancel_token(&self) -> Option<CancelToken> {
+        None
+    }
+
+    /// QoS execution lane assigned to this IPC dispatch, if wired by the host.
+    fn qos_lane(&self) -> Option<QoSLane> {
+        None
+    }
+
+    /// Shared host async runtime handle (`AppRuntime`), if wired by the host.
+    fn runtime_handle(&self) -> Option<RuntimeHandle> {
+        None
+    }
+
+    /// Shared storage engine handle (`MailDbEngine`), if wired by the host.
+    fn storage_handle(&self) -> Option<StorageHandle> {
+        None
+    }
+
+    /// Shared segregated HTTP client handle for `profile`, if wired by the host.
+    fn http_client_handle(&self, _profile: HttpProfile) -> Option<HttpClientHandle> {
+        None
+    }
+
+    /// Post-commit `DomainMutation` sink invoked strictly outside DB write locks.
+    fn domain_mutation_sink(&self) -> Option<DomainMutationSink> {
         None
     }
 
@@ -247,6 +283,19 @@ mod tests {
                 reason: "unreachable"
             }
         );
+        // Phase 1 runtime seam defaults stay backward-compatible (`None`) and object-safe.
+        let dyn_host: &dyn SpokeHost = &host;
+        assert!(dyn_host.request_cancel_token().is_none());
+        assert!(dyn_host.qos_lane().is_none());
+        assert!(dyn_host.runtime_handle().is_none());
+        assert!(dyn_host.storage_handle().is_none());
+        assert!(dyn_host
+            .http_client_handle(HttpProfile::StandardNoRedirect)
+            .is_none());
+        assert!(dyn_host
+            .http_client_handle(HttpProfile::UpdaterBoundedRedirect)
+            .is_none());
+        assert!(dyn_host.domain_mutation_sink().is_none());
     }
 
     #[test]
