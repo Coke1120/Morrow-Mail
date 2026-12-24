@@ -89,15 +89,22 @@ pub fn sanitize_eml_stem(subject: &str) -> String {
     let numbered = device
         .strip_prefix("COM")
         .or_else(|| device.strip_prefix("LPT"));
-    if matches!(device.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || numbered.is_some_and(|n| {
-            matches!(
-                n,
-                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
-            )
-        })
-    {
-        format!("_{title}")
+    if matches!(
+        device.as_str(),
+        "CON" | "CONIN$" | "CONOUT$" | "PRN" | "AUX" | "NUL"
+    ) || numbered.is_some_and(|n| {
+        matches!(
+            n,
+            "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+        )
+    }) {
+        let prefixed: String = std::iter::once('_').chain(title.chars()).take(80).collect();
+        let trimmed = prefixed.trim_end_matches(['.', ' ']);
+        if trimmed.is_empty() {
+            "Untitled message".to_owned()
+        } else {
+            trimmed.to_owned()
+        }
     } else {
         title.to_owned()
     }
@@ -353,4 +360,20 @@ fn eml_stem_handles_cross_platform_names_and_unicode() {
     assert_eq!(sanitize_eml_stem(" ...\u{200e}"), "Untitled message");
     assert_eq!(sanitize_eml_stem("com9.eml"), "_com9.eml");
     assert_eq!(sanitize_eml_stem(&"界".repeat(81)).chars().count(), 80);
+}
+
+#[cfg(test)]
+#[test]
+fn w21_sanitize_eml_stem_blocks_conin_conout_and_caps_device_prefix_at_80_chars() {
+    assert_eq!(sanitize_eml_stem("CONIN$.txt"), "_CONIN$.txt");
+    assert_eq!(sanitize_eml_stem("conout$.eml"), "_conout$.eml");
+    let long_device = format!("CON.{}", "a".repeat(76));
+    let stem = sanitize_eml_stem(&long_device);
+    assert!(stem.starts_with("_CON."));
+    assert_eq!(stem.chars().count(), 80);
+    let dot_edge = format!("CON.{}.x", "a".repeat(74));
+    let trimmed = sanitize_eml_stem(&dot_edge);
+    assert!(trimmed.starts_with("_CON."));
+    assert!(!trimmed.ends_with('.'));
+    assert_eq!(trimmed.chars().count(), 79);
 }

@@ -139,11 +139,24 @@ pub(crate) fn ensure_safe_path_shape(path: &Path) -> Result<(), StoreError> {
     Ok(())
 }
 
+fn is_reparse_point(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        (meta.file_attributes() & 0x0400) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
 pub(crate) fn check_dir_no_symlink(dir: &Path) -> Result<(), StoreError> {
     ensure_safe_path_shape(dir)?;
     let meta = fs::symlink_metadata(dir)
         .map_err(|_| StoreError::new("local_archive", "Archive directory is unavailable."))?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
+    if meta.file_type().is_symlink() || is_reparse_point(&meta) || !meta.is_dir() {
         return Err(StoreError::new(
             "local_archive",
             "Refusing a symbolic link directory.",
@@ -162,23 +175,35 @@ pub(crate) fn apply_o_nofollow(opts: &mut fs::OpenOptions) {
     ))]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(0x0100); // O_NOFOLLOW
+        opts.custom_flags(0x0104); // O_NOFOLLOW | O_NONBLOCK
     }
     #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(0o400000); // O_NOFOLLOW
+        opts.custom_flags(0o400000 | 0o4000); // O_NOFOLLOW | O_NONBLOCK
     }
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "aarch64",
+            target_arch = "riscv64",
+            target_arch = "loongarch64"
+        )
+    ))]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(0o100000); // O_NOFOLLOW
+        opts.custom_flags(0o100000 | 0o4000); // O_NOFOLLOW | O_NONBLOCK
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
     }
     let _ = opts;
 }
 
 pub(crate) fn check_regular_single_link(meta: &fs::Metadata) -> Result<(), StoreError> {
-    if meta.file_type().is_symlink() || !meta.is_file() {
+    if meta.file_type().is_symlink() || is_reparse_point(meta) || !meta.is_file() {
         return Err(StoreError::new(
             "local_archive",
             "The local archive path is not a regular file.",
@@ -197,16 +222,37 @@ pub(crate) fn check_regular_single_link(meta: &fs::Metadata) -> Result<(), Store
     Ok(())
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn strip_windows_verbatim_str(raw: &str) -> PathBuf {
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        PathBuf::from(raw)
+    }
+}
+
 pub(crate) fn canonical_dir_for_sqlite(dir: &Path) -> Result<PathBuf, StoreError> {
     let canon =
         fs::canonicalize(dir).map_err(|e| StoreError::new("local_archive", e.to_string()))?;
     #[cfg(windows)]
-    if let Some(raw) = canon.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
-        if !raw.starts_with("UNC\\") {
-            return Ok(PathBuf::from(raw));
-        }
+    let clean = if let Some(raw) = canon.to_str() {
+        strip_windows_verbatim_str(raw)
+    } else {
+        canon
+    };
+    #[cfg(not(windows))]
+    let clean = canon;
+    let meta = fs::symlink_metadata(&clean)
+        .map_err(|_| StoreError::new("local_archive", "Archive directory is unavailable."))?;
+    if meta.file_type().is_symlink() || is_reparse_point(&meta) || !meta.is_dir() {
+        return Err(StoreError::new(
+            "local_archive",
+            "Refusing a symbolic link directory.",
+        ));
     }
-    Ok(canon)
+    Ok(clean)
 }
 
 pub(crate) fn open_existing_regular_nofollow(
@@ -240,7 +286,39 @@ pub(crate) fn open_existing_regular_nofollow(
             ));
         }
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if fmeta.creation_time() != lmeta.creation_time() || fmeta.len() != lmeta.len() {
+            return Err(StoreError::new(
+                "local_archive",
+                "The archive path changed while opening.",
+            ));
+        }
+    }
     Ok((file, fmeta))
+}
+
+fn ensure_delete_journal_mode(conn: &Connection, wal_path: &Path) -> Result<(), StoreError> {
+    let current_mode: String = conn.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
+    if !current_mode.eq_ignore_ascii_case("delete") {
+        conn.pragma_update(None, "journal_mode", "DELETE")?;
+        let settled_mode: String = conn.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
+        if !settled_mode.eq_ignore_ascii_case("delete") {
+            return Err(StoreError::new(
+                "local_archive",
+                "Could not switch the local archive out of WAL journal mode.",
+            ));
+        }
+    }
+    match fs::symlink_metadata(wal_path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(_) => Err(StoreError::new(
+            "local_archive",
+            "Local archive WAL sidecar is still present after settling journal mode.",
+        )),
+        Err(err) => Err(StoreError::new("local_archive", err.to_string())),
+    }
 }
 
 pub(crate) fn check_sqlite_sidecars(dir: &Path, filename: &str) -> Result<(), StoreError> {
@@ -259,7 +337,7 @@ impl LocalStore {
     pub fn open_readonly(profile_dir: &Path) -> Result<Option<Self>, StoreError> {
         ensure_safe_path_shape(profile_dir)?;
         match fs::symlink_metadata(profile_dir) {
-            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+            Ok(meta) if meta.file_type().is_symlink() || is_reparse_point(&meta) || !meta.is_dir() => {
                 return Err(StoreError::new(
                     "local_archive",
                     "The local archive directory cannot be a symbolic link.",
@@ -327,7 +405,7 @@ impl LocalStore {
     pub fn open(profile_dir: &Path) -> Result<Self, StoreError> {
         ensure_safe_path_shape(profile_dir)?;
         match fs::symlink_metadata(profile_dir) {
-            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+            Ok(meta) if meta.file_type().is_symlink() || is_reparse_point(&meta) || !meta.is_dir() => {
                 return Err(StoreError::new(
                     "local_archive",
                     "The local archive directory cannot be a symbolic link.",
@@ -426,10 +504,8 @@ impl LocalStore {
             needs_schema_init = !has_jobs_table || folder_count < 2;
         }
         conn.pragma_update(None, "foreign_keys", "ON")?;
-        let current_mode: String = conn.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
-        if !current_mode.eq_ignore_ascii_case("delete") {
-            conn.pragma_update(None, "journal_mode", "DELETE")?;
-        }
+        let wal_path = safe_dir.join("local-folders.sqlite-wal");
+        ensure_delete_journal_mode(&conn, &wal_path)?;
         conn.pragma_update(None, "synchronous", "EXTRA")?;
         conn.pragma_update(None, "fullfsync", "ON")?;
         register_functions(&conn)?;
@@ -470,7 +546,7 @@ impl LocalStore {
             tx.pragma_update(None, "user_version", 1i64)?;
             tx.commit()?;
 
-            sync_dir(profile_dir);
+            sync_dir(&safe_dir);
         }
         Ok(Self { conn })
     }
@@ -570,9 +646,18 @@ impl LocalStore {
             let char_count = trimmed.chars().count();
             if char_count == 0
                 || char_count > 200
-                || trimmed
-                    .chars()
-                    .any(|c| c <= '\x1f' || matches!(c, '/' | '\\'))
+                || trimmed.chars().any(|c| {
+                    c.is_control()
+                        || matches!(
+                            c,
+                            '/' | '\\'
+                                | '\u{061c}'
+                                | '\u{200e}'..='\u{200f}'
+                                | '\u{202a}'..='\u{202e}'
+                                | '\u{2066}'..='\u{2069}'
+                                | '\u{feff}'
+                        )
+                })
             {
                 return Err(StoreError::new(
                     "local_archive",
@@ -991,6 +1076,14 @@ impl LocalStore {
         is_starred: bool,
         updated_job: Option<&ImportJobRecord>,
     ) -> Result<TransferReceipt, StoreError> {
+        if let Some(job) = updated_job {
+            if !is_valid_job_id(&job.id) {
+                return Err(StoreError::new(
+                    "local_archive",
+                    "Invalid import job identifier.",
+                ));
+            }
+        }
         self.ensure_folder(destination)?;
         if let Some(prior) = self.receipt(source_key, destination)? {
             self.verify_in_folder(&prior.message_id, destination)?;
@@ -1252,6 +1345,12 @@ impl LocalStore {
     }
 
     pub fn job_write(&self, job: &ImportJobRecord) -> Result<(), StoreError> {
+        if !is_valid_job_id(&job.id) {
+            return Err(StoreError::new(
+                "local_archive",
+                "Invalid import job identifier.",
+            ));
+        }
         let state = serde_json::to_string(job)
             .map_err(|e| StoreError::new("local_archive", e.to_string()))?;
         let sha = sha256_hex(state.as_bytes());
@@ -1417,9 +1516,189 @@ pub(crate) fn is_valid_job_id(id: &str) -> bool {
 
 pub(crate) fn sync_dir(dir: &Path) {
     #[cfg(unix)]
-    if let Ok(file) = fs::File::open(dir) {
-        let _ = file.sync_all();
+    {
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true);
+        apply_o_nofollow(&mut opts);
+        if let Ok(file) = opts.open(dir) {
+            if file
+                .metadata()
+                .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+            {
+                let _ = file.sync_all();
+            }
+        }
     }
     #[cfg(not(unix))]
     let _ = dir;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(label: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "morrow-w21-store-{}-{}-{}",
+                label,
+                std::process::id(),
+                new_uuid()
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn dummy_job(id: &str) -> ImportJobRecord {
+        ImportJobRecord {
+            id: id.to_owned(),
+            status: "queued".to_owned(),
+            format: "mbox".to_owned(),
+            destination: Some(ARCHIVE_ID.to_owned()),
+            variant: None,
+            files: Vec::new(),
+            imported: 0,
+            skipped: 0,
+            failed: 0,
+            expunged: 0,
+            detail: String::new(),
+            errors: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn w21_manage_folder_rejects_bidi_del_and_c1_controls() {
+        let tmp = TempDirGuard::new("bidi");
+        let mut store = LocalStore::open(&tmp.0).unwrap();
+        for bad in [
+            "bad\x7fname",
+            "bad\u{0085}name",
+            "bad\u{202e}name",
+            "bad\u{2066}name",
+            "bad\u{feff}name",
+            "bad\u{061c}name",
+        ] {
+            assert!(
+                store
+                    .manage_folder("create", None, None, Some(bad))
+                    .is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
+        assert!(store
+            .manage_folder("create", None, None, Some("專案 2026"))
+            .is_ok());
+    }
+
+    #[test]
+    fn w21_job_write_and_save_message_reject_invalid_job_id() {
+        let tmp = TempDirGuard::new("jobid");
+        let mut store = LocalStore::open(&tmp.0).unwrap();
+        let bad_job = dummy_job("NOT-A-VALID-UUID");
+        assert!(store.job_write(&bad_job).is_err());
+
+        let archive = ParsedArchive {
+            raw: b"Subject: test\r\n\r\nhi\r\n".to_vec(),
+            info: json!({ "subject": "test", "attachments": [] }),
+            body: json!({ "text": "hi" }),
+            files: Vec::new(),
+            sort_ts: 1,
+        };
+        assert!(store
+            .save_message("src:1", ARCHIVE_ID, &archive, false, false, Some(&bad_job))
+            .is_err());
+        assert_eq!(store.job_list().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn w21_open_rejects_unsettled_wal_mode_and_residual_wal_sidecar() {
+        let tmp = TempDirGuard::new("wal");
+        let store = LocalStore::open(&tmp.0).unwrap();
+        drop(store);
+
+        let db_path = tmp.0.join("local-folders.sqlite");
+        let reader = Connection::open(&db_path).unwrap();
+        reader.pragma_update(None, "journal_mode", "WAL").unwrap();
+        reader.execute_batch("BEGIN; SELECT COUNT(*) FROM folders;").unwrap();
+
+        // While reader holds an active WAL snapshot, switching to DELETE cannot settle.
+        assert!(LocalStore::open(&tmp.0).is_err());
+
+        reader.execute_batch("COMMIT;").unwrap();
+        drop(reader);
+
+        // Once reader releases, open settles journal_mode back to DELETE.
+        let store = LocalStore::open(&tmp.0).unwrap();
+        let mode: String = store
+            .conn_for_test()
+            .pragma_query_value(None, "journal_mode", |r| r.get(0))
+            .unwrap();
+        assert!(mode.eq_ignore_ascii_case("delete"));
+        drop(store);
+
+        // Residual -wal sidecar file present during journal_mode settlement must be rejected.
+        let wal_path = tmp.0.join("local-folders.sqlite-wal");
+        let store = LocalStore::open(&tmp.0).unwrap();
+        fs::write(&wal_path, b"residual wal sidecar").unwrap();
+        assert!(ensure_delete_journal_mode(store.conn_for_test(), &wal_path).is_err());
+        let _ = fs::remove_file(&wal_path);
+        assert!(ensure_delete_journal_mode(store.conn_for_test(), &wal_path).is_ok());
+    }
+
+    #[test]
+    fn w21_strip_windows_verbatim_and_nofollow_guards() {
+        assert_eq!(
+            strip_windows_verbatim_str(r"\\?\UNC\server\share\profile"),
+            PathBuf::from(r"\\server\share\profile")
+        );
+        assert_eq!(
+            strip_windows_verbatim_str(r"\\?\C:\Archive\profile"),
+            PathBuf::from(r"C:\Archive\profile")
+        );
+        assert_eq!(
+            strip_windows_verbatim_str(r"C:\Archive\profile"),
+            PathBuf::from(r"C:\Archive\profile")
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            use std::process::Command;
+
+            let tmp = TempDirGuard::new("fifo-sync");
+            let real_dir = tmp.0.join("real");
+            fs::create_dir(&real_dir).unwrap();
+            let link_dir = tmp.0.join("link");
+            symlink(&real_dir, &link_dir).unwrap();
+            // sync_dir on symlink must not panic or follow the symlink
+            sync_dir(&link_dir);
+            sync_dir(&real_dir);
+
+            let fifo_path = real_dir.join("local-folders.sqlite");
+            if Command::new("mkfifo")
+                .arg(&fifo_path)
+                .status()
+                .is_ok_and(|s| s.success())
+            {
+                // O_NONBLOCK ensures opening a FIFO does not hang and is rejected.
+                let mut opts = fs::OpenOptions::new();
+                opts.read(true);
+                apply_o_nofollow(&mut opts);
+                let opened = opts.open(&fifo_path);
+                if let Ok(file) = opened {
+                    assert!(check_regular_single_link(&file.metadata().unwrap()).is_err());
+                }
+                assert!(open_existing_regular_nofollow(&fifo_path).is_err());
+            }
+        }
+    }
 }
