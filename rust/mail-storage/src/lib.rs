@@ -205,8 +205,9 @@ impl Storage {
     pub fn open(checkpoint: &Path) -> Result<Self> {
         let parent = checkpoint
             .parent()
-            .filter(|path| !path.as_os_str().is_empty());
-        let (profile, _) = inspect_regular_dir(parent.unwrap_or_else(|| Path::new(".")))?;
+            .filter(|path| !path.as_os_str().is_empty())
+            .ok_or_else(|| invalid("missing profile directory"))?;
+        let (profile, _) = inspect_regular_dir(parent)?;
         let checkpoint = profile.join(
             checkpoint
                 .file_name()

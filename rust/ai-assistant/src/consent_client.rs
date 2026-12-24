@@ -123,17 +123,27 @@ pub(crate) fn shared_ai_http_client() -> Result<&'static reqwest::Client, String
         .map_err(Clone::clone)
 }
 
+pub(crate) fn is_https_url(url: &str) -> bool {
+    url.trim_start()
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"https://"))
+}
+
 pub(crate) fn resolve_ai_http_client(
     host: Option<&dyn SpokeHost>,
+    url: &str,
 ) -> Result<reqwest::Client, String> {
-    if let Some(shared) = host
-        .and_then(|h| h.http_client_handle(HttpProfile::StandardNoRedirect))
-        .and_then(|ch| {
-            ch.downcast_ref::<reqwest::Client>(HttpProfile::StandardNoRedirect)
-                .cloned()
-        })
-    {
-        return Ok(shared);
+    if is_https_url(url) {
+        if let Some(shared) = host
+            .and_then(|h| h.http_client_handle(HttpProfile::StandardNoRedirect))
+            .and_then(|ch| {
+                ch.downcast_ref::<reqwest::Client>(HttpProfile::StandardNoRedirect)
+                    .cloned()
+            })
+        {
+            return Ok(shared);
+        }
     }
     shared_ai_http_client().cloned()
 }
@@ -882,7 +892,7 @@ pub fn chat_completions_with_cancel(
         return Err(CANCELLED_ERR.to_owned());
     }
 
-    let client = resolve_ai_http_client(Some(host))?;
+    let client = resolve_ai_http_client(Some(host), &url)?;
 
     run_ai_future_on_host(Some(host), async move {
         let payload = if is_chatgpt {
@@ -1124,20 +1134,32 @@ mod tests {
     #[test]
     fn resolves_shared_app_runtime_and_http_client_from_spoke_host() {
         use morrow_ipc_dispatcher::runtime_seam::{HttpClientHandle, RuntimeHandle};
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicUsize;
 
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let host_handle = rt.handle().clone();
+        let (handle_tx, handle_rx) = std::sync::mpsc::sync_channel(1);
+        let (rt_stop_tx, rt_stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let rt_thread = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let _ = handle_tx.send(rt.handle().clone());
+            let _ = rt.block_on(rt_stop_rx);
+        });
+        let host_handle = handle_rx.recv().unwrap();
         let host_client = reqwest::Client::builder()
+            .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap();
+        let http_handle_calls = Arc::new(AtomicUsize::new(0));
 
         struct RuntimeAwareHost {
             rt_handle: Arc<tokio::runtime::Handle>,
             http_client: Arc<reqwest::Client>,
+            http_handle_calls: Arc<AtomicUsize>,
         }
         impl SpokeHost for RuntimeAwareHost {
             fn profile_dir(&self) -> Option<&Path> {
@@ -1164,18 +1186,77 @@ mod tests {
                 Some(RuntimeHandle::new(Arc::clone(&self.rt_handle)))
             }
             fn http_client_handle(&self, profile: HttpProfile) -> Option<HttpClientHandle> {
-                (profile == HttpProfile::StandardNoRedirect)
-                    .then(|| HttpClientHandle::new(profile, Arc::clone(&self.http_client)))
+                if profile == HttpProfile::StandardNoRedirect {
+                    self.http_handle_calls.fetch_add(1, Ordering::SeqCst);
+                    return Some(HttpClientHandle::new(profile, Arc::clone(&self.http_client)));
+                }
+                None
             }
         }
 
         let host = RuntimeAwareHost {
             rt_handle: Arc::new(host_handle.clone()),
             http_client: Arc::new(host_client),
+            http_handle_calls: Arc::clone(&http_handle_calls),
         };
         let resolved_rt = resolve_ai_runtime_handle(Some(&host)).expect("host runtime");
         assert_eq!(resolved_rt.id(), host_handle.id());
-        assert!(resolve_ai_http_client(Some(&host)).is_ok());
+        assert!(
+            resolve_ai_http_client(Some(&host), "https://api.example.invalid/v1/chat/completions")
+                .is_ok()
+        );
+        assert_eq!(http_handle_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            resolve_ai_http_client(Some(&host), "HTTPS://api.example.invalid/v1/chat/completions")
+                .is_ok()
+        );
+        assert_eq!(http_handle_calls.load(Ordering::SeqCst), 2);
+        assert!(
+            resolve_ai_http_client(Some(&host), "http://127.0.0.1:11434/v1/chat/completions")
+                .is_ok()
+        );
+        assert_eq!(
+            http_handle_calls.load(Ordering::SeqCst),
+            2,
+            "http:// target must bypass https_only StandardNoRedirect pool"
+        );
+
+        // End-to-end local HTTP completion must succeed even when host StandardNoRedirect has https_only(true).
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let body = r#"{"choices":[{"message":{"content":"local-ok"}}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        let cfg = AiConfig {
+            base_url: format!("http://{addr}/v1"),
+            model: "local-ollama".to_owned(),
+            api_key: "sk-local".to_owned(),
+            auth_mode: "api_key".to_owned(),
+            chatgpt_model: String::new(),
+            chatgpt_endpoint: String::new(),
+        };
+        let reply = chat_completions(
+            &host,
+            &cfg,
+            vec![json!({ "role": "user", "content": "ping" })],
+            0.0,
+        )
+        .expect("local http:// AI endpoint must work with https_only host pool");
+        let _ = server.join();
+        assert_eq!(reply, "local-ok");
+        assert_eq!(http_handle_calls.load(Ordering::SeqCst), 2);
 
         // Fallback when SpokeHost returns None keeps offline tests working.
         let fallback_rt = resolve_ai_runtime_handle(None).expect("fallback runtime");
@@ -1183,6 +1264,8 @@ mod tests {
             fallback_rt.id(),
             shared_ai_runtime_handle().expect("shared").id()
         );
+        let _ = rt_stop_tx.send(());
+        let _ = rt_thread.join();
     }
 
     #[test]

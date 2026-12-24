@@ -1021,7 +1021,7 @@ pub(crate) fn chatgpt_start(
             .to_owned()
     };
 
-    if chatgpt::ensure_discovery_on_start(profile_dir).is_err() {
+    if chatgpt::ensure_discovery_on_start(Some(host), profile_dir).is_err() {
         let msg = start_err();
         fail_pending_login(profile_dir, &msg)?;
         return Err(msg);
@@ -1298,6 +1298,7 @@ fn complete_chatgpt_callback_exchange(
     accepted: AcceptedCallback,
 ) -> Result<(), String> {
     let exchange_res = chatgpt::exchange_tokens(
+        None,
         profile_dir,
         chatgpt::TokenGrant::AuthorizationCode {
             code: &accepted.code,
@@ -1639,10 +1640,20 @@ pub(crate) fn chatgpt_sign_out(
         let revoked = if latest_refresh.is_empty() {
             !uncertain_refresh
         } else if uncertain_refresh {
-            let _ = chatgpt::revoke_refresh_token(profile_dir, &client_id, latest_refresh.as_str());
+            let _ = chatgpt::revoke_refresh_token(
+                Some(host),
+                profile_dir,
+                &client_id,
+                latest_refresh.as_str(),
+            );
             false
         } else {
-            chatgpt::revoke_refresh_token(profile_dir, &client_id, latest_refresh.as_str())
+            chatgpt::revoke_refresh_token(
+                Some(host),
+                profile_dir,
+                &client_id,
+                latest_refresh.as_str(),
+            )
         };
         Ok(revoked)
     })();
@@ -2157,17 +2168,27 @@ pub(crate) fn shared_http_client() -> Result<&'static reqwest::Client, String> {
         .map_err(Clone::clone)
 }
 
+pub(crate) fn is_https_url(url: &str) -> bool {
+    url.trim_start()
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"https://"))
+}
+
 pub(crate) fn resolve_http_client(
     host: Option<&dyn SpokeHost>,
+    url: &str,
 ) -> Result<reqwest::Client, String> {
-    if let Some(shared) = host
-        .and_then(|h| h.http_client_handle(HttpProfile::StandardNoRedirect))
-        .and_then(|ch| {
-            ch.downcast_ref::<reqwest::Client>(HttpProfile::StandardNoRedirect)
-                .cloned()
-        })
-    {
-        return Ok(shared);
+    if is_https_url(url) {
+        if let Some(shared) = host
+            .and_then(|h| h.http_client_handle(HttpProfile::StandardNoRedirect))
+            .and_then(|ch| {
+                ch.downcast_ref::<reqwest::Client>(HttpProfile::StandardNoRedirect)
+                    .cloned()
+            })
+        {
+            return Ok(shared);
+        }
     }
     shared_http_client().cloned()
 }
@@ -2218,7 +2239,7 @@ fn http_get_json_with_timeout_for_host(
     api_key: &str,
     timeout: Duration,
 ) -> Result<(u16, Value), String> {
-    let client = resolve_http_client(host)?;
+    let client = resolve_http_client(host, url)?;
     let url = url.to_owned();
     let auth = format!("Bearer {api_key}");
     run_http_future(host, async move {
@@ -2262,7 +2283,7 @@ fn http_post_json_with_timeout_for_host(
     body: &Value,
     timeout: Duration,
 ) -> Result<(u16, String), String> {
-    let client = resolve_http_client(host)?;
+    let client = resolve_http_client(host, url)?;
     let url = url.to_owned();
     let auth = format!("Bearer {api_key}");
     let payload_bytes = serde_json::to_vec(body).map_err(|e| e.to_string())?;
@@ -2741,5 +2762,162 @@ mod tests {
 
         stop.store(true, Ordering::SeqCst);
         let _ = srv.join();
+    }
+
+    #[test]
+    fn resolve_http_client_uses_https_only_host_pool_only_for_https_and_allows_local_http() {
+        use morrow_ipc_dispatcher::runtime_seam::{HttpClientHandle, RuntimeHandle};
+        use std::sync::atomic::AtomicUsize;
+
+        let (handle_tx, handle_rx) = mpsc::sync_channel(1);
+        let (rt_stop_tx, rt_stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let rt_thread = thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let _ = handle_tx.send(rt.handle().clone());
+            let _ = rt.block_on(rt_stop_rx);
+        });
+        let host_handle = handle_rx.recv().unwrap();
+        let https_only_client = Arc::new(
+            reqwest::Client::builder()
+                .https_only(true)
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap(),
+        );
+        let http_handle_calls = Arc::new(AtomicUsize::new(0));
+
+        struct HttpsOnlyMockHost {
+            rt_handle: Arc<tokio::runtime::Handle>,
+            https_client: Arc<reqwest::Client>,
+            http_handle_calls: Arc<AtomicUsize>,
+        }
+        impl SpokeHost for HttpsOnlyMockHost {
+            fn profile_dir(&self) -> Option<&Path> {
+                None
+            }
+            fn window(&self) -> morrow_ipc_dispatcher::Window {
+                morrow_ipc_dispatcher::Window::Main
+            }
+            fn reader_seed(&self) -> Option<&Value> {
+                None
+            }
+            fn emit_event(&mut self, _channel: &str, _payload: Value) {}
+            fn read_secret(&self, _account: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn write_secret(&mut self, _account: &str, _secret_json: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn delete_secret(&mut self, _account: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
+            fn runtime_handle(&self) -> Option<RuntimeHandle> {
+                Some(RuntimeHandle::new(Arc::clone(&self.rt_handle)))
+            }
+            fn http_client_handle(&self, profile: HttpProfile) -> Option<HttpClientHandle> {
+                if profile == HttpProfile::StandardNoRedirect {
+                    self.http_handle_calls.fetch_add(1, Ordering::SeqCst);
+                    return Some(HttpClientHandle::new(
+                        profile,
+                        Arc::clone(&self.https_client),
+                    ));
+                }
+                None
+            }
+        }
+
+        let host = HttpsOnlyMockHost {
+            rt_handle: Arc::new(host_handle),
+            https_client: https_only_client,
+            http_handle_calls: Arc::clone(&http_handle_calls),
+        };
+
+        assert!(resolve_http_client(Some(&host), "https://api.example.invalid/v1/models").is_ok());
+        assert_eq!(http_handle_calls.load(Ordering::SeqCst), 1);
+        assert!(resolve_http_client(Some(&host), "HTTPS://api.example.invalid/v1/models").is_ok());
+        assert_eq!(http_handle_calls.load(Ordering::SeqCst), 2);
+        assert!(resolve_http_client(Some(&host), "http://127.0.0.1:11434/v1/models").is_ok());
+        assert_eq!(
+            http_handle_calls.load(Ordering::SeqCst),
+            2,
+            "http:// target must not use https_only StandardNoRedirect pool"
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let srv = thread::spawn(move || {
+            while !stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                if first_line.contains("/redir") {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/never\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                } else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
+                    );
+                }
+            }
+        });
+
+        let base = format!("http://127.0.0.1:{port}");
+        let (get_status, get_val) = http_get_json_with_timeout_for_host(
+            Some(&host),
+            &format!("{base}/ok"),
+            "k",
+            Duration::from_secs(2),
+        )
+        .expect("local http GET must succeed even when host StandardNoRedirect is https_only");
+        assert_eq!(get_status, 200);
+        assert_eq!(get_val["ok"], true);
+
+        let (post_status, post_body) = http_post_json_with_timeout_for_host(
+            Some(&host),
+            &format!("{base}/ok"),
+            "k",
+            &json!({"ping": 1}),
+            Duration::from_secs(2),
+        )
+        .expect("local http POST must succeed even when host StandardNoRedirect is https_only");
+        assert_eq!(post_status, 200);
+        assert_eq!(post_body, "{\"ok\":true}");
+
+        let (redir_status, _) = http_get_json_with_timeout_for_host(
+            Some(&host),
+            &format!("{base}/redir"),
+            "k",
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(redir_status, 302);
+        assert_eq!(
+            http_handle_calls.load(Ordering::SeqCst),
+            2,
+            "local http requests must stay on Policy::none fallback client"
+        );
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = srv.join();
+        let _ = rt_stop_tx.send(());
+        let _ = rt_thread.join();
     }
 }
