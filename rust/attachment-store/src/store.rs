@@ -695,13 +695,7 @@ fn is_dir_no_symlink(meta: &fs::Metadata) -> bool {
 }
 
 fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
-    #[cfg(windows)]
-    if let Some(raw) = path.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
-        if !raw.starts_with(r"UNC\") {
-            return PathBuf::from(raw);
-        }
-    }
-    path
+    fs_nofollow::strip_windows_verbatim(path)
 }
 
 fn canonical_mail_dir(dir: &Path) -> Result<PathBuf, Error> {
@@ -1353,13 +1347,25 @@ fn decode_upload_bytes(payload: &Value) -> Result<Vec<u8>, Error> {
     Ok(bytes)
 }
 
-fn ensure_delete_journal_mode(conn: &Connection) -> Result<(), Error> {
+fn ensure_delete_journal_mode(conn: &Connection, wal_path: Option<&Path>) -> Result<(), Error> {
     let current_mode: String = conn
         .pragma_query_value(None, "journal_mode", |row| row.get(0))
         .map_err(|_| err("mail_db", "Mailbox database configuration failed."))?;
     if !current_mode.eq_ignore_ascii_case("delete") {
         conn.pragma_update(None, "journal_mode", "DELETE")
             .map_err(|_| err("mail_db", "Mailbox database configuration failed."))?;
+        let after_mode: String = conn
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .map_err(|_| err("mail_db", "Mailbox database configuration failed."))?;
+        if !after_mode.eq_ignore_ascii_case("delete") {
+            return Err(err("mail_db", "Mailbox database configuration failed."));
+        }
+    }
+    if let Some(path) = wal_path {
+        match fs::symlink_metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Err(err("mail_db", "Mailbox database configuration failed.")),
+        }
     }
     Ok(())
 }
@@ -1415,7 +1421,7 @@ pub fn handle_upload_attachment(host: &mut dyn SpokeHost, payload: &Value) -> Re
                         .map_err(|_| err("mail_db", "Mailbox database configuration failed."))?;
                     conn.pragma_update(None, "trusted_schema", false)
                         .map_err(|_| err("mail_db", "Mailbox database configuration failed."))?;
-                    ensure_delete_journal_mode(&conn)?;
+                    ensure_delete_journal_mode(&conn, Some(&canon_dir.join("mail.sqlite-wal")))?;
                     conn.execute_batch(
                         "CREATE TABLE IF NOT EXISTS blobs (id TEXT PRIMARY KEY, filename TEXT NOT NULL, mime TEXT NOT NULL, data BLOB NOT NULL);",
                     )
@@ -3380,7 +3386,7 @@ mod tests {
     #[test]
     fn resolve_save_target_directory_sanitizes_controls_trailing_dots_and_device_names() {
         let dir = TempDirGuard::new("resolve-save-dir");
-        let real_dir = fs::canonicalize(&dir.0).unwrap();
+        let real_dir = strip_windows_verbatim(fs::canonicalize(&dir.0).unwrap());
         let payload = json!({ "directory": &dir.0 });
 
         assert_eq!(
@@ -3886,7 +3892,7 @@ mod tests {
         seed_download_cancel_db(&dir.0);
         let dest = dir.0.join("dest");
         fs::create_dir_all(&dest).unwrap();
-        let real_dest = fs::canonicalize(&dest).unwrap();
+        let real_dest = strip_windows_verbatim(fs::canonicalize(&dest).unwrap());
         let zip_target = real_dest.join("bundle.zip");
 
         let mut host = ProgressCaptureHost {
@@ -4707,7 +4713,7 @@ mod tests {
         writer.pragma_update(None, "trusted_schema", false).unwrap();
 
         let started = Instant::now();
-        let res = ensure_delete_journal_mode(&writer);
+        let res = ensure_delete_journal_mode(&writer, Some(&db_path.with_file_name("mail.sqlite-wal")));
         let elapsed = started.elapsed();
 
         assert!(
@@ -4751,6 +4757,67 @@ mod tests {
             mode.eq_ignore_ascii_case("delete"),
             "expected DELETE journal_mode after upload, got {mode}"
         );
+    }
+
+    #[test]
+    fn w19_rust2_ensure_delete_journal_mode_rejects_stuck_wal_mode() {
+        let dir = TempDirGuard::new("w19-rust2-stuck-wal");
+        let canon_dir = fs::canonicalize(&dir.0).unwrap();
+        let db_path = canon_dir.join("mail.sqlite");
+        let wal_path = canon_dir.join("mail.sqlite-wal");
+
+        let init = Connection::open(&db_path).unwrap();
+        init.pragma_update(None, "journal_mode", "WAL").unwrap();
+        init.execute_batch(
+            "CREATE TABLE blobs (id TEXT PRIMARY KEY, filename TEXT NOT NULL, mime TEXT NOT NULL, data BLOB NOT NULL);
+             INSERT INTO blobs (id, filename, mime, data) VALUES ('a', 'a.txt', 'text/plain', X'6869');",
+        )
+        .unwrap();
+        drop(init);
+
+        // Hold an active reader in WAL mode so PRAGMA journal_mode = DELETE stays in WAL.
+        let reader = Connection::open_with_flags(
+            &db_path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .unwrap();
+        reader.execute_batch("BEGIN;").unwrap();
+        let _count: i64 = reader
+            .query_row("SELECT COUNT(*) FROM blobs", [], |r| r.get(0))
+            .unwrap();
+
+        let writer = Connection::open_with_flags(
+            &db_path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .unwrap();
+        writer
+            .busy_timeout(std::time::Duration::from_millis(200))
+            .unwrap();
+
+        let err = ensure_delete_journal_mode(&writer, Some(&wal_path)).unwrap_err();
+        assert_eq!(err.code, "mail_db");
+
+        // Release the WAL reader and confirm settlement into DELETE mode with WAL removed.
+        reader.execute_batch("COMMIT;").unwrap();
+        drop(reader);
+
+        ensure_delete_journal_mode(&writer, Some(&wal_path)).unwrap();
+        let settled_mode: String = writer
+            .pragma_query_value(None, "journal_mode", |r| r.get(0))
+            .unwrap();
+        assert!(settled_mode.eq_ignore_ascii_case("delete"));
+        assert!(!wal_path.exists());
+
+        // Even when journal_mode reports DELETE, a residual -wal sidecar must be rejected.
+        fs::write(&wal_path, b"stale-wal").unwrap();
+        let wal_err = ensure_delete_journal_mode(&writer, Some(&wal_path)).unwrap_err();
+        assert_eq!(wal_err.code, "mail_db");
+        drop(writer);
     }
 
     #[test]

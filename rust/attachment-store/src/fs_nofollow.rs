@@ -5,7 +5,11 @@ use std::path::{Component, Path, PathBuf};
 use crate::{saved_location::FileIdentity, EntryIdentity, Error};
 
 #[cfg(unix)]
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+#[cfg(unix)]
+use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(unix)]
+use std::sync::OnceLock;
 #[cfg(windows)]
 use std::os::windows::fs::OpenOptionsExt;
 
@@ -73,6 +77,63 @@ const O_NOFOLLOW_FLAG: i32 = {
         0
     }
 };
+
+#[cfg(unix)]
+const O_NONBLOCK_FLAG: i32 = {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0004
+    }
+    #[cfg(target_os = "linux")]
+    {
+        0o4000
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+        target_os = "linux"
+    )))]
+    {
+        0
+    }
+};
+
+#[cfg(unix)]
+const UNIX_OPEN_FLAGS: i32 = O_NOFOLLOW_FLAG | O_NONBLOCK_FLAG;
+
+#[cfg(unix)]
+static CURRENT_UID: OnceLock<u32> = OnceLock::new();
+#[cfg(unix)]
+static UID_PROBE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(any(windows, test))]
+fn strip_windows_verbatim_str(raw: &str) -> Option<String> {
+    let rest = raw.strip_prefix(r"\\?\")?;
+    if rest.len() >= 4 && rest.as_bytes()[..4].eq_ignore_ascii_case(br"UNC\") {
+        Some(format!(r"\\{}", &rest[4..]))
+    } else {
+        Some(rest.to_owned())
+    }
+}
+
+pub(crate) fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(stripped) = path.to_str().and_then(strip_windows_verbatim_str) {
+        return PathBuf::from(stripped);
+    }
+    path
+}
 
 pub fn ensure_clean_absolute_path(path: &Path) -> Result<(), Error> {
     if !path.is_absolute() {
@@ -208,7 +269,23 @@ pub fn ensure_clean_dir_chain(dir: &Path) -> Result<PathBuf, Error> {
             "Choose a regular folder, not a link.",
         ));
     }
-    let real = fs::canonicalize(dir).map_err(|err| map_dir_io_err(&err))?;
+    #[cfg(windows)]
+    let dir_info = {
+        let dir_handle =
+            open_nofollow_attributes_handle(dir, true).map_err(|err| map_dir_io_err(&err))?;
+        let info =
+            winapi_util::file::information(&dir_handle).map_err(|err| map_dir_io_err(&err))?;
+        if (info.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            || (info.file_attributes() & FILE_ATTRIBUTE_DIRECTORY) == 0
+        {
+            return Err(Error::new(
+                "destination-changed",
+                "Choose a regular folder, not a link.",
+            ));
+        }
+        info
+    };
+    let real = strip_windows_verbatim(fs::canonicalize(dir).map_err(|err| map_dir_io_err(&err))?);
     let real_meta = fs::symlink_metadata(&real).map_err(|err| map_dir_io_err(&err))?;
     if real_meta.file_type().is_symlink() || !real_meta.is_dir() {
         return Err(Error::new(
@@ -222,6 +299,29 @@ pub fn ensure_clean_dir_chain(dir: &Path) -> Result<PathBuf, Error> {
             "destination-changed",
             "The destination folder changed.",
         ));
+    }
+    #[cfg(windows)]
+    {
+        let real_handle =
+            open_nofollow_attributes_handle(&real, true).map_err(|err| map_dir_io_err(&err))?;
+        let real_info =
+            winapi_util::file::information(&real_handle).map_err(|err| map_dir_io_err(&err))?;
+        if (real_info.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            || (real_info.file_attributes() & FILE_ATTRIBUTE_DIRECTORY) == 0
+        {
+            return Err(Error::new(
+                "destination-changed",
+                "Choose an available folder.",
+            ));
+        }
+        if real_info.volume_serial_number() != dir_info.volume_serial_number()
+            || real_info.file_index() != dir_info.file_index()
+        {
+            return Err(Error::new(
+                "destination-changed",
+                "The destination folder changed.",
+            ));
+        }
     }
     Ok(real)
 }
@@ -264,6 +364,78 @@ pub fn inspect_regular_dir(dir: &Path) -> Result<(PathBuf, EntryIdentity), Error
     Ok((real, entry_identity_from_meta(&meta)))
 }
 
+#[cfg(unix)]
+fn probe_uid_in_dir(dir: &Path) -> io::Result<u32> {
+    let seq = UID_PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let probe = dir.join(format!(".morrow-uid-probe-{}-{seq}", std::process::id()));
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true).mode(0o600);
+    if UNIX_OPEN_FLAGS != 0 {
+        opts.custom_flags(UNIX_OPEN_FLAGS);
+    }
+    let file = opts.open(&probe)?;
+    let uid_res = file.metadata().map(|meta| meta.uid());
+    drop(file);
+    let _ = fs::remove_file(&probe);
+    uid_res
+}
+
+#[cfg(unix)]
+fn current_process_uid(parent: &Path) -> Result<u32, Error> {
+    if let Some(&uid) = CURRENT_UID.get() {
+        return Ok(uid);
+    }
+    let uid = probe_uid_in_dir(parent)
+        .or_else(|_| probe_uid_in_dir(&std::env::temp_dir()))
+        .map_err(|_| {
+            Error::new(
+                "destination-changed",
+                "Temporary attachment directory ownership could not be verified.",
+            )
+        })?;
+    let _ = CURRENT_UID.set(uid);
+    Ok(uid)
+}
+
+#[cfg(unix)]
+fn verify_private_dir_unix(real: &Path, expected_uid: u32) -> Result<(), Error> {
+    let meta = fs::symlink_metadata(real).map_err(|err| map_dir_io_err(&err))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(Error::new(
+            "destination-changed",
+            "Temporary attachment directory is unsafe.",
+        ));
+    }
+    if meta.uid() != expected_uid {
+        return Err(Error::new(
+            "destination-changed",
+            "Temporary attachment directory is owned by another user.",
+        ));
+    }
+    if (meta.mode() & 0o077) != 0 {
+        fs::set_permissions(real, fs::Permissions::from_mode(0o700)).map_err(|_| {
+            Error::new(
+                "destination-changed",
+                "Temporary attachment directory permissions could not be tightened.",
+            )
+        })?;
+        let refreshed = fs::symlink_metadata(real).map_err(|err| map_dir_io_err(&err))?;
+        if refreshed.file_type().is_symlink()
+            || !refreshed.is_dir()
+            || refreshed.dev() != meta.dev()
+            || refreshed.ino() != meta.ino()
+            || refreshed.uid() != expected_uid
+            || (refreshed.mode() & 0o077) != 0
+        {
+            return Err(Error::new(
+                "destination-changed",
+                "Temporary attachment directory permissions are unsafe.",
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn create_private_dir_nofollow(dir: &Path) -> Result<PathBuf, Error> {
     ensure_clean_absolute_path(dir)?;
     match fs::symlink_metadata(dir) {
@@ -304,7 +476,14 @@ pub fn create_private_dir_nofollow(dir: &Path) -> Result<PathBuf, Error> {
             ));
         }
     }
-    ensure_clean_dir_chain(dir)
+    let (real, _) = inspect_regular_dir(dir)?;
+    #[cfg(unix)]
+    {
+        let probe_parent = real.parent().unwrap_or(&real);
+        let expected_uid = current_process_uid(probe_parent)?;
+        verify_private_dir_unix(&real, expected_uid)?;
+    }
+    Ok(real)
 }
 
 pub fn stat_regular_nofollow(path: &Path) -> Result<FileIdentity, Error> {
@@ -368,11 +547,18 @@ pub fn open_regular_file_nofollow(path: &Path) -> Result<(File, FileIdentity), E
     if lmeta.file_type().is_symlink() || !lmeta.is_file() {
         return Err(Error::new("invalid", "Symbolic links are not allowed."));
     }
+    #[cfg(unix)]
+    if lmeta.nlink() != 1 {
+        return Err(Error::new(
+            "invalid",
+            "Target file identity changed or has extra links.",
+        ));
+    }
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
-    if O_NOFOLLOW_FLAG != 0 {
-        opts.custom_flags(O_NOFOLLOW_FLAG);
+    if UNIX_OPEN_FLAGS != 0 {
+        opts.custom_flags(UNIX_OPEN_FLAGS);
     }
     #[cfg(windows)]
     {
@@ -435,19 +621,17 @@ pub fn read_regular_file_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8
     Ok(out)
 }
 
-fn configure_write_options(create_new: bool, truncate: bool) -> OpenOptions {
+fn configure_write_options(create_new: bool) -> OpenOptions {
     let mut opts = OpenOptions::new();
     opts.write(true);
     if create_new {
         opts.create_new(true);
-    } else {
-        opts.truncate(truncate);
     }
     #[cfg(unix)]
     {
         opts.mode(0o600);
-        if O_NOFOLLOW_FLAG != 0 {
-            opts.custom_flags(O_NOFOLLOW_FLAG);
+        if UNIX_OPEN_FLAGS != 0 {
+            opts.custom_flags(UNIX_OPEN_FLAGS);
         }
     }
     #[cfg(windows)]
@@ -458,19 +642,57 @@ fn configure_write_options(create_new: bool, truncate: bool) -> OpenOptions {
     opts
 }
 
-fn check_existing_regular_target(target: &Path) -> Result<(), Error> {
-    if let Ok(existing) = fs::symlink_metadata(target) {
-        if existing.file_type().is_symlink() || !existing.is_file() {
+fn stat_existing_regular_target(target: &Path) -> Result<Option<FileIdentity>, Error> {
+    match fs::symlink_metadata(target) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(Error::new(
+            "destination-changed",
+            "Cannot overwrite a symbolic link, directory, or multi-link file.",
+        )),
+        Ok(_) => stat_regular_nofollow(target).map(Some).map_err(|_| {
+            Error::new(
+                "destination-changed",
+                "Cannot overwrite a symbolic link, directory, or multi-link file.",
+            )
+        }),
+    }
+}
+
+fn verify_existing_write_handle(file: &File, expected: &FileIdentity) -> Result<(), Error> {
+    let fmeta = file.metadata().map_err(|_| {
+        Error::new(
+            "destination-changed",
+            "Cannot overwrite a symbolic link, directory, or multi-link file.",
+        )
+    })?;
+    if !fmeta.is_file() {
+        return Err(Error::new(
+            "destination-changed",
+            "Cannot overwrite a symbolic link, directory, or multi-link file.",
+        ));
+    }
+    #[cfg(unix)]
+    if fmeta.nlink() != 1 || file_identity_from_meta(&fmeta).entry != expected.entry {
+        return Err(Error::new(
+            "destination-changed",
+            "Cannot overwrite a symbolic link, directory, or multi-link file.",
+        ));
+    }
+    #[cfg(windows)]
+    {
+        let info = winapi_util::file::information(file).map_err(|_| {
+            Error::new(
+                "destination-changed",
+                "Cannot overwrite a symbolic link, directory, or multi-link file.",
+            )
+        })?;
+        if (info.file_attributes() & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0
+            || info.number_of_links() != 1
+            || windows_entry_identity(&fmeta, &info) != expected.entry
+        {
             return Err(Error::new(
                 "destination-changed",
-                "Cannot overwrite a symbolic link or directory.",
-            ));
-        }
-        #[cfg(unix)]
-        if existing.nlink() != 1 {
-            return Err(Error::new(
-                "destination-changed",
-                "Cannot overwrite a file with multiple links.",
+                "Cannot overwrite a symbolic link, directory, or multi-link file.",
             ));
         }
     }
@@ -507,17 +729,30 @@ pub fn write_file_nofollow_tracking_create(
     let (real_dir, _) = inspect_regular_dir(dir)?;
     let target = real_dir.join(filename);
     if !exclusive {
-        check_existing_regular_target(&target)?;
+        let _ = stat_existing_regular_target(&target)?;
     }
 
-    let (mut file, created_new) = match configure_write_options(true, false).open(&target) {
+    let (mut file, created_new) = match configure_write_options(true).open(&target) {
         Ok(file) => (file, true),
         Err(err) if !exclusive && err.kind() == io::ErrorKind::AlreadyExists => {
-            check_existing_regular_target(&target)?;
-            let existing = configure_write_options(false, true)
-                .open(&target)
-                .map_err(map_write_open_err)?;
-            (existing, false)
+            match stat_existing_regular_target(&target)? {
+                None => {
+                    let file = configure_write_options(true)
+                        .open(&target)
+                        .map_err(map_write_open_err)?;
+                    (file, true)
+                }
+                Some(existing_id) => {
+                    let existing = configure_write_options(false)
+                        .open(&target)
+                        .map_err(map_write_open_err)?;
+                    verify_existing_write_handle(&existing, &existing_id)?;
+                    existing
+                        .set_len(0)
+                        .map_err(|_| Error::new("write-failed", "Could not write attachment."))?;
+                    (existing, false)
+                }
+            }
         }
         Err(err) => return Err(map_write_open_err(err)),
     };
@@ -705,5 +940,90 @@ mod tests {
                 Err(err) => panic!("unexpected symlink_file error: {err}"),
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn w19_rust2_create_private_dir_nofollow_tightens_existing_permissive_dir() {
+        let dir = TempDirGuard::new("private-dir-mode");
+        let precreated = dir.path().join("morrow-mail-attachments");
+        fs::create_dir(&precreated).unwrap();
+        fs::set_permissions(&precreated, fs::Permissions::from_mode(0o777)).unwrap();
+
+        let real = create_private_dir_nofollow(&precreated).unwrap();
+        let meta = fs::symlink_metadata(&real).unwrap();
+        let mode = meta.mode() & 0o777;
+        assert_eq!(
+            mode & 0o077,
+            0,
+            "existing private dir must be tightened to 0o700, got {mode:#o}"
+        );
+
+        let foreign_err = verify_private_dir_unix(&real, meta.uid().wrapping_add(1)).unwrap_err();
+        assert_eq!(foreign_err.code, "destination-changed");
+    }
+
+    #[test]
+    fn w19_rust2_deferred_truncate_preserves_raced_hardlink_and_supports_clean_overwrite() {
+        let dir = TempDirGuard::new("deferred-truncate");
+        let (path, original_id, created) =
+            write_file_nofollow_tracking_create(dir.path(), "report.txt", b"original-secret", true)
+                .unwrap();
+        assert!(created);
+
+        // Clean non-exclusive overwrite truncates to shorter content cleanly.
+        let (path2, id2, created2) =
+            write_file_nofollow_tracking_create(dir.path(), "report.txt", b"short", false).unwrap();
+        assert!(!created2);
+        assert_eq!(path2, path);
+        assert_eq!(id2.size, 5);
+        assert_eq!(fs::read(&path).unwrap(), b"short");
+
+        // Raced hardlink opened without O_TRUNC must be rejected by verify_existing_write_handle
+        // without truncating the underlying file.
+        let alias = dir.path().join("alias.txt");
+        fs::hard_link(&path, &alias).unwrap();
+
+        let err = write_file_nofollow_tracking_create(dir.path(), "alias.txt", b"x", false)
+            .unwrap_err();
+        assert_eq!(err.code, "destination-changed");
+        assert_eq!(fs::read(&path).unwrap(), b"short");
+
+        let opened = configure_write_options(false).open(&alias).unwrap();
+        let handle_err = verify_existing_write_handle(&opened, &original_id).unwrap_err();
+        assert_eq!(handle_err.code, "destination-changed");
+        drop(opened);
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            b"short",
+            "opening without O_TRUNC must not truncate a hardlinked target before verification"
+        );
+    }
+
+    #[test]
+    fn w19_rust2_strip_windows_verbatim_handles_drive_and_unc_prefixes() {
+        assert_eq!(
+            strip_windows_verbatim_str(r"\\?\C:\MorrowFixture\Mail").as_deref(),
+            Some(r"C:\MorrowFixture\Mail")
+        );
+        assert_eq!(
+            strip_windows_verbatim_str(r"\\?\UNC\fileserver\share\Mail").as_deref(),
+            Some(r"\\fileserver\share\Mail")
+        );
+        assert_eq!(
+            strip_windows_verbatim_str(r"\\?\unc\fileserver\share\Mail").as_deref(),
+            Some(r"\\fileserver\share\Mail")
+        );
+        assert_eq!(strip_windows_verbatim_str(r"C:\MorrowFixture\Mail"), None);
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly",
+            target_os = "linux"
+        ))]
+        assert_ne!(O_NONBLOCK_FLAG, 0);
     }
 }
