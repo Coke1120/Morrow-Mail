@@ -63,21 +63,54 @@
   }
 
   function visibleLinks(root) {
+    if (!root || !root.isConnected) return [];
     const doc = root.ownerDocument;
     const styles = new Map();
+    const hiddenBoxes = new Map();
     function styleOf(node) {
       if (!styles.has(node)) styles.set(node, doc.defaultView.getComputedStyle(node));
       return styles.get(node);
     }
 
-    function hiddenBox(node) {
+    function hasHiddenAncestorAttr(link) {
+      for (let node = link; node; node = node.parentElement) {
+        if (node.hidden) return true;
+        if (node === root) break;
+      }
+      return false;
+    }
+
+    function isStyleHidden(node) {
       const style = styleOf(node);
       return node.hidden || style.display === "none" || style.opacity === "0"
-        || style.contentVisibility === "hidden"
-        || (style.display !== "" && style.display !== "inline" && (
-          (clipped.test(style.overflowX) && node.clientWidth === 0)
-          || (clipped.test(style.overflowY) && node.clientHeight === 0)
-        ));
+        || style.contentVisibility === "hidden";
+    }
+
+    function isClippedZeroBox(node) {
+      const style = styleOf(node);
+      return style.display !== "" && style.display !== "inline" && (
+        (clipped.test(style.overflowX || style.overflow) && node.clientWidth === 0)
+        || (clipped.test(style.overflowY || style.overflow) && node.clientHeight === 0)
+      );
+    }
+
+    function hiddenBox(node) {
+      if (hiddenBoxes.has(node)) return hiddenBoxes.get(node);
+      const hidden = isStyleHidden(node) || isClippedZeroBox(node);
+      hiddenBoxes.set(node, hidden);
+      return hidden;
+    }
+
+    function isHiddenInTree(link) {
+      for (let node = link; node; node = node.parentElement) {
+        if (isStyleHidden(node)) return true;
+        if (node === root) break;
+      }
+      for (let node = link; node; node = node.parentElement) {
+        if (hiddenBox(node)) return true;
+        if (node === root) break;
+      }
+      return false;
     }
 
     function labelOf(node) {
@@ -92,18 +125,15 @@
     const links = [];
     // Read only the already-sanitized, rendered body, in its original DOM order.
     for (const link of root.querySelectorAll('a[href][target="_blank"]')) {
-      if (styleOf(link).visibility !== "visible"
-        || !Array.from(link.getClientRects()).some(rect => rect.width > 0 && rect.height > 0)) continue;
-      let visible = true;
-      for (let node = link; node; node = node.parentElement) {
-        if (hiddenBox(node)) { visible = false; break; }
-        if (node === root) break;
-      }
-      if (!visible) continue;
+      if (!link.isConnected) continue;
       const address = trimAscii(link.getAttribute("href"));
       if (!address) continue;
       let target;
       try { target = new URL(address); } catch { continue; }
+      if (hasHiddenAncestorAttr(link)) continue;
+      if (styleOf(link).visibility !== "visible") continue;
+      if (isHiddenInTree(link)) continue;
+      if (!Array.from(link.getClientRects()).some(rect => rect.width > 0 && rect.height > 0)) continue;
       const label = labelOf(link).replace(/\s+/g, " ").trim();
       links.push({ link, label: label || "Unlabelled link", address,
         host: target.protocol === "mailto:" ? "Email address" : target.hostname });
