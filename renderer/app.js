@@ -185,6 +185,140 @@ function installWebkitDialogModalShim(win = typeof window !== "undefined" ? wind
 
 if (typeof window !== "undefined") installWebkitDialogModalShim(window);
 
+const MAX_REMOTE_ALLOWED = 512;
+const MAX_EPOCH_ENTRIES = 1024;
+const MAX_UNDO_SNAPSHOTS = 256;
+
+function setBoundedEntry(map, key, value, maxSize) {
+  if (!map) return map;
+  if (typeof window !== "undefined" && window.morrowCancelClient?.setBoundedMap) {
+    return window.morrowCancelClient.setBoundedMap(map, key, value, maxSize);
+  }
+  if (maxSize <= 0) {
+    map.clear();
+    return map;
+  }
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  while (map.size > maxSize) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined && !map.has(undefined)) break;
+    map.delete(oldest);
+  }
+  return map;
+}
+
+const remoteAllowedStore = new Map();
+
+function remoteAllowedIdentity(email) {
+  if (!email || email.id == null || email.id === "" || !email.accountId) return null;
+  if (email.bodyEpoch != null && !Number.isSafeInteger(email.bodyEpoch)) return null;
+  const identity = bodyIdentity(email);
+  if (identity && identity.key && Number.isSafeInteger(identity.bodyEpoch)) return identity;
+  const account = mailAccounts().find(row => row.id === email.accountId);
+  if (!account || account.bodyEpoch != null || !Number.isSafeInteger(email.bodyEpoch)) return null;
+  const id = String(email.id);
+  return {
+    id,
+    accountId: email.accountId,
+    bodyEpoch: email.bodyEpoch,
+    key: JSON.stringify([email.accountId, email.bodyEpoch, id]),
+  };
+}
+
+function isRemoteAllowed(email) {
+  const identity = remoteAllowedIdentity(email);
+  if (!identity) return false;
+  return remoteAllowedStore.has(identity.key);
+}
+
+function allowRemoteImages(email) {
+  const identity = remoteAllowedIdentity(email);
+  if (!identity) return false;
+  setBoundedEntry(remoteAllowedStore, identity.key, {
+    id: identity.id,
+    accountId: identity.accountId,
+    bodyEpoch: identity.bodyEpoch,
+  }, MAX_REMOTE_ALLOWED);
+  return true;
+}
+
+function purgeRemoteAllowedForAccount(accountId) {
+  if (!accountId) return;
+  for (const [key, entry] of remoteAllowedStore) {
+    if (entry && entry.accountId === accountId) remoteAllowedStore.delete(key);
+  }
+}
+
+function pruneRemoteAllowedForAccounts(accounts) {
+  const valid = new Map();
+  for (const account of Array.isArray(accounts) ? accounts : []) {
+    if (!account || !account.id) continue;
+    valid.set(account.id, Number.isSafeInteger(account.bodyEpoch) ? account.bodyEpoch : 0);
+  }
+  for (const [key, entry] of remoteAllowedStore) {
+    if (!entry || !valid.has(entry.accountId) || valid.get(entry.accountId) !== entry.bodyEpoch) {
+      remoteAllowedStore.delete(key);
+    }
+  }
+}
+
+function resolveLegacyRemoteAllowedEmail(id) {
+  const targetId = String(id);
+  if (state.email && String(state.email.id) === targetId) return state.email;
+  const listed = (state.emails || []).find((row) => row && String(row.id) === targetId);
+  if (listed) return listed;
+  const accountId = state.accountId || state.accounts?.[0]?.id || "";
+  return accountId ? { id: targetId, accountId } : null;
+}
+
+const remoteAllowedProxy = new Proxy(remoteAllowedStore, {
+  get(target, prop) {
+    if (prop === "size") return target.size;
+    if (typeof prop === "symbol" || prop in Map.prototype) {
+      const value = target[prop];
+      return typeof value === "function" ? value.bind(target) : value;
+    }
+    if (typeof prop === "string") {
+      for (const entry of target.values()) {
+        if (entry && entry.id === prop) return true;
+      }
+    }
+    return undefined;
+  },
+  set(target, prop, value) {
+    if (typeof prop === "string" && prop !== "size" && !(prop in Map.prototype)) {
+      if (value === true) {
+        const candidate = resolveLegacyRemoteAllowedEmail(prop);
+        if (candidate) allowRemoteImages(candidate);
+      } else {
+        for (const [key, entry] of target) {
+          if (entry && entry.id === prop) target.delete(key);
+        }
+      }
+      return true;
+    }
+    return false;
+  },
+  ownKeys(target) {
+    const ids = new Set();
+    for (const entry of target.values()) {
+      if (entry && entry.id) ids.add(entry.id);
+    }
+    return [...ids];
+  },
+  getOwnPropertyDescriptor(target, prop) {
+    if (typeof prop === "string") {
+      for (const entry of target.values()) {
+        if (entry && entry.id === prop) {
+          return { configurable: true, enumerable: true, value: true };
+        }
+      }
+    }
+    return undefined;
+  },
+});
+
 const state = {
   accounts: [],
   localAccount: null,
@@ -253,7 +387,30 @@ const state = {
   translate: null,
   draftWrite: null,
   suggestions: null,
-  remoteAllowed: {},
+  get remoteAllowed() {
+    return remoteAllowedProxy;
+  },
+  set remoteAllowed(next) {
+    remoteAllowedStore.clear();
+    if (next instanceof Map) {
+      for (const [key, entry] of next) {
+        if (entry && typeof entry === "object" && entry.accountId && entry.id) {
+          setBoundedEntry(remoteAllowedStore, String(key), entry, MAX_REMOTE_ALLOWED);
+        } else if (entry === true) {
+          setBoundedEntry(remoteAllowedStore, String(key), { id: String(key), accountId: "", bodyEpoch: 0 }, MAX_REMOTE_ALLOWED);
+        }
+      }
+      return;
+    }
+    if (next && typeof next === "object") {
+      for (const key of Object.keys(next)) {
+        if (next[key] === true) {
+          const candidate = resolveLegacyRemoteAllowedEmail(key);
+          if (candidate) allowRemoteImages(candidate);
+        }
+      }
+    }
+  },
   prefs: {
     chips: true,
     aiReply: true,
@@ -4607,8 +4764,11 @@ function envelopeError(result) {
   return null;
 }
 
-async function call(channel, payload, invoke) {
-  const result = await (invoke ? invoke(payload) : api.invoke(channel, payload));
+async function call(channel, payload, invoke, cancelToken) {
+  const wirePayload = cancelToken && typeof window !== "undefined" && window.morrowCancelClient?.withCancel
+    ? window.morrowCancelClient.withCancel(cancelToken.surface, channel, payload, cancelToken)
+    : payload;
+  const result = await (invoke ? invoke(wirePayload) : api.invoke(channel, wirePayload));
   const message = envelopeError(result);
   if (message) {
     const error = new Error(message);
@@ -12107,7 +12267,9 @@ async function showSearchResultInFolder(email) {
   const reveal = ++revealGeneration;
   const navigation = mailboxNavigationGen;
   const gen = listGen;
-  const current = () => reveal === revealGeneration && navigation === mailboxNavigationGen && gen === listGen && state.view === "mail";
+  const revealToken = typeof window !== "undefined" ? window.morrowCancelClient?.begin?.("list") : null;
+  const current = () => reveal === revealGeneration && navigation === mailboxNavigationGen && gen === listGen
+    && state.view === "mail" && (!revealToken || revealToken.isCurrent());
   const cancel = $("retrieval-cancel-reveal");
   cancel.hidden = true;
   revealTrigger = null;
@@ -12120,27 +12282,33 @@ async function showSearchResultInFolder(email) {
   retrievalNotice("Looking in the downloaded folder…");
   try {
     const params = { accountId: email.accountId, folderId: email.folderId, revealId: email.id,
-      cacheOnly: true, limit: LIST_PAGE_SIZE, ...state.listSort };
-    // Keep the search intact and yield after each cached page so it can be cancelled.
-    for (let offset = 0; current(); offset += LIST_PAGE_SIZE) {
-      const page = await call("mail:listFromCache", { ...params, offset });
+      cacheOnly: true, limit: LIST_PAGE_SIZE, offset: 0, ...state.listSort };
+    let page = await call("mail:listFromCache", params, undefined, revealToken);
+    if (!current()) {
+      if (reveal === revealGeneration && state.view === "mail" && state.query) {
+        retrievalNotice("The search changed while locating this message. Try Show in folder again.");
+      }
+      return;
+    }
+    if (page?.interrupted === true) {
+      page = await call("mail:listFromCache", params, undefined, revealToken);
       if (!current()) {
         if (reveal === revealGeneration && state.view === "mail" && state.query) {
           retrievalNotice("The search changed while locating this message. Try Show in folder again.");
         }
         return;
       }
-      if (page.emails.some(row => row.id === email.id && row.accountId === email.accountId && row.folderId === email.folderId)
-          && searchScopeAvailable(email.accountId, email.folderId) && !optimisticRemovals.has(email.id)) {
-        const selected = selectFolder(email.accountId, email.folderId, { offset, page });
-        const row = visibleMessageRows.get(email.id)?.row;
-        row?.querySelector("button.message")?.focus({ preventScroll: true });
-        row?.scrollIntoView({ block: "nearest" });
-        await selected;
-        return;
-      }
-      if (!page.hasMoreInCache || !page.emails.length) break;
-      params.pageCursor = page.nextCursor?.offset === offset + LIST_PAGE_SIZE ? page.nextCursor : undefined;
+    }
+    const rows = Array.isArray(page?.emails) ? page.emails : [];
+    if (rows.some(row => row.id === email.id && row.accountId === email.accountId && row.folderId === email.folderId)
+        && searchScopeAvailable(email.accountId, email.folderId) && !optimisticRemovals.has(email.id)) {
+      const resolvedOffset = Number.isInteger(page?.offset) && page.offset >= 0 ? page.offset : 0;
+      const selected = selectFolder(email.accountId, email.folderId, { offset: resolvedOffset, page });
+      const row = visibleMessageRows.get(email.id)?.row;
+      row?.querySelector("button.message")?.focus({ preventScroll: true });
+      row?.scrollIntoView({ block: "nearest" });
+      await selected;
+      return;
     }
     retrievalNotice("This message could not be located in the downloaded folder pages. Search results are still open.");
   } catch (error) {
@@ -13981,7 +14149,7 @@ function renderReader(focus, onlyChanged = false, refreshPosition = false) {
     emailView?.unread, emailView?.isStarred, emailView?.outboxStatus, emailView?.subject, emailView?.from, emailView?.date,
     emailView?.unsubscribe?.kind, emailView?.unsubscribe?.destination, emailView?.unsubscribeChecked,
     state.thread, state.translate, state.prefs.images, state.prefs.snooze,
-    state.remoteAllowed?.[emailView?.id], snoozedUntilOf(emailView), state.accounts.length, readerProviderFolders];
+    isRemoteAllowed(emailView), snoozedUntilOf(emailView), state.accounts.length, readerProviderFolders];
   const contentSignature = emailView && !emailView.bodyError && !emailView.outbox ? [
     String(emailView.id),
     emailView.accountId ?? null,
@@ -14026,7 +14194,7 @@ function renderReader(focus, onlyChanged = false, refreshPosition = false) {
     state.prefs.timeFormat,
     state.prefs.dateFormat,
     state.prefs.mailView?.layout,
-    state.remoteAllowed?.[emailView.id],
+    isRemoteAllowed(emailView),
     state.accounts.length,
     emailAccount?.mailTransport ?? null,
     !!emailAccount?.needsReauth,
@@ -14356,7 +14524,7 @@ function renderBody(pane, email, refresh) {
     // Keep reloading explicit without a download on ordinary open.
     controls.appendChild(bodyRetryButton(email, refresh, "Reload message"));
   }
-  const allowed = !!(email && state.remoteAllowed && state.remoteAllowed[email.id]);
+  const allowed = isRemoteAllowed(email);
   const key = JSON.stringify([email?.accountId, email?.id]);
   let choice = plainBodyViews.get(pane);
   if (!choice || choice.key !== key) { choice = { key, plain: false }; plainBodyViews.set(pane, choice); }
@@ -14424,10 +14592,10 @@ function readerChecklistEligible(email) {
 }
 
 function renderRemoteGate(pane, email, repaint, blockedImages, beforeNode) {
-  const allowed = !!(email && state.remoteAllowed && state.remoteAllowed[email.id]);
+  const allowed = isRemoteAllowed(email);
   if (remoteVisible(state.prefs.images, allowed)) return;
   appendRemoteImageGate(pane, email, () => {
-    state.remoteAllowed[email.id] = true;
+    allowRemoteImages(email);
     if (typeof repaint === "function") repaint();
     else renderReader(false);
   }, "remote", blockedImages, beforeNode);
@@ -16106,14 +16274,14 @@ function rememberUndoSnapshots(messages, action, destinationLabel) {
   const dest = destinationFor(action, destinationLabel);
   for (const email of messages || []) {
     if (!email || email.id == null || email.id === "") continue;
-    undoSnapshots.set(String(email.id), {
+    setBoundedEntry(undoSnapshots, String(email.id), {
       messageId: String(email.id),
       accountId: email.accountId || "",
       subject: email.subject || "(No subject)",
       from: email.from || email.fromAddress || "",
       action: action || "move",
       destinationLabel: dest,
-    });
+    }, MAX_UNDO_SNAPSHOTS);
   }
 }
 
@@ -16190,7 +16358,7 @@ function undoRetriesByEpoch(batch) {
 
 function rememberUndoEpoch(opIds) {
   for (const id of opIds || []) {
-    if (id && !undoEpochByOp.has(id)) undoEpochByOp.set(id, undoEpoch);
+    if (id && !undoEpochByOp.has(id)) setBoundedEntry(undoEpochByOp, id, undoEpoch, MAX_EPOCH_ENTRIES);
   }
 }
 
@@ -16210,7 +16378,7 @@ function beginRemovalRequest(messages, action, destinationLabel) {
   for (const message of messages || []) {
     if (!message?.id) continue;
     const request = { epoch: undoEpoch, generation: (actionGeneration.get(message.id) || 0) + 1 };
-    removalEpochByMessage.set(String(message.id), request);
+    setBoundedEntry(removalEpochByMessage, String(message.id), request, MAX_EPOCH_ENTRIES);
     pendingRemovalMessages.set(String(message.id), request);
   }
   return undoEpoch;
@@ -16219,11 +16387,11 @@ function beginRemovalRequest(messages, action, destinationLabel) {
 function rememberRemovalReceipt(data, epoch, snapshots) {
   if (epoch == null) return;
   for (const row of [...(data?.pending || []), ...(data?.outcomes || [])]) {
-    if (row.actionId) removalEpochByAction.set(row.actionId, epoch);
-    if (row.opId) undoEpochByOp.set(row.opId, epoch);
+    if (row.actionId) setBoundedEntry(removalEpochByAction, row.actionId, epoch, MAX_EPOCH_ENTRIES);
+    if (row.opId) setBoundedEntry(undoEpochByOp, row.opId, epoch, MAX_EPOCH_ENTRIES);
     const snapshot = snapshots?.get(String(row.id)) || undoSnapshots.get(String(row.id));
-    if (snapshot && row.actionId && !removalSnapshotsByAction.has(row.actionId)) removalSnapshotsByAction.set(row.actionId, snapshot);
-    if (snapshot && row.opId && !removalSnapshotsByOp.has(row.opId)) removalSnapshotsByOp.set(row.opId, snapshot);
+    if (snapshot && row.actionId && !removalSnapshotsByAction.has(row.actionId)) setBoundedEntry(removalSnapshotsByAction, row.actionId, snapshot, MAX_UNDO_SNAPSHOTS);
+    if (snapshot && row.opId && !removalSnapshotsByOp.has(row.opId)) setBoundedEntry(removalSnapshotsByOp, row.opId, snapshot, MAX_UNDO_SNAPSHOTS);
   }
   for (const row of data?.outcomes || []) {
     const pending = pendingRemovalMessages.get(String(row.id));
@@ -16372,14 +16540,14 @@ function undoRetryItems(batch) {
 function rememberUndoItems(items) {
   for (const item of items || []) {
     if (!item || !item.messageId) continue;
-    undoSnapshots.set(String(item.messageId), {
+    setBoundedEntry(undoSnapshots, String(item.messageId), {
       messageId: String(item.messageId),
       accountId: item.accountId || "",
       subject: item.subject || "(No subject)",
       from: item.from || "",
       action: item.action || "move",
       destinationLabel: item.destinationLabel || "",
-    });
+    }, MAX_UNDO_SNAPSHOTS);
   }
 }
 
@@ -16593,8 +16761,13 @@ function showReadUndo(text, items, kind = "read") {
 
 function clearUndo() {
   clearReadUndoTimer();
+  const hadPendingRemoval = pendingRemovalMessages.size > 0;
   undoEpoch += 1;
   pendingRemovalMessages.clear();
+  if (!hadPendingRemoval) {
+    removalSnapshotsByAction.clear();
+    removalSnapshotsByOp.clear();
+  }
   restoredUndoOpIds.clear();
   undoKind = "";
   undoOpIds = null;
@@ -16806,14 +16979,14 @@ function rememberActionGeneration(rows, pending = false) {
   for (const row of rows || []) {
     if (!row || typeof row.generation !== "number" || !row.id) continue;
     const id = row.id;
-    if ((actionGeneration.get(id) || 0) <= row.generation) actionGeneration.set(id, row.generation);
+    if ((actionGeneration.get(id) || 0) <= row.generation) setBoundedEntry(actionGeneration, id, row.generation, MAX_EPOCH_ENTRIES);
     const isPending = pending || row.phase === "accepted";
     if (isPending) {
       if (row.generation > (settledActionGeneration.get(id) || 0) && (pendingActionGeneration.get(id) || 0) <= row.generation) {
         pendingActionGeneration.set(id, row.generation);
       }
     } else {
-      if ((settledActionGeneration.get(id) || 0) <= row.generation) settledActionGeneration.set(id, row.generation);
+      if ((settledActionGeneration.get(id) || 0) <= row.generation) setBoundedEntry(settledActionGeneration, id, row.generation, MAX_EPOCH_ENTRIES);
       if ((pendingActionGeneration.get(id) || 0) <= row.generation) pendingActionGeneration.delete(id);
     }
   }
@@ -16913,9 +17086,9 @@ function applyActionSettlement(batch) {
       continue;
     }
     if (typeof outcome.generation === "number") {
-      actionGeneration.set(outcome.id, outcome.generation);
+      setBoundedEntry(actionGeneration, outcome.id, outcome.generation, MAX_EPOCH_ENTRIES);
       if ((settledActionGeneration.get(outcome.id) || 0) <= outcome.generation) {
-        settledActionGeneration.set(outcome.id, outcome.generation);
+        setBoundedEntry(settledActionGeneration, outcome.id, outcome.generation, MAX_EPOCH_ENTRIES);
       }
       if ((pendingActionGeneration.get(outcome.id) || 0) <= outcome.generation) {
         pendingActionGeneration.delete(outcome.id);
@@ -18200,6 +18373,7 @@ async function loadList(fromNetwork, requestedOffset, options) {
   paintListPaging();
   try {
     if (state.outbox && !state.query) {
+      if (typeof window !== "undefined") window.morrowCancelClient?.bump?.("list");
       await loadScheduled();
       if (gen !== listGen) return null;
       scopeClearPending = false;
@@ -18214,9 +18388,11 @@ async function loadList(fromNetwork, requestedOffset, options) {
       return null;
     }
     if (state.query) {
+      const searchToken = typeof window !== "undefined" ? window.morrowCancelClient?.begin?.("search") : null;
+      if (typeof window !== "undefined") window.morrowCancelClient?.bump?.("list");
       const request = mailListRequest(state, state.searchAccountId !== LOCAL_ACCOUNT_ID && $("search-match-previews")?.checked === true);
-      const data = await call(request.channel, request.params);
-      if (gen !== listGen || scope !== currentMailListScope()) return null;
+      const data = await call(request.channel, request.params, undefined, searchToken);
+      if (gen !== listGen || scope !== currentMailListScope() || (searchToken && !searchToken.isCurrent())) return null;
       scopeClearPending = false;
       completedSearchScope = scope;
       if (listFilterEditPending && state.selectedIds.length) {
@@ -18256,24 +18432,27 @@ async function loadList(fromNetwork, requestedOffset, options) {
       return null;
     }
     let offset = resolvedPage || options?.restoreOffset ? requestedOffset : scopeChanged || filterChanged ? 0 : requestedOffset == null ? state.listOffset : requestedOffset;
+    const listToken = typeof window !== "undefined" ? window.morrowCancelClient?.begin?.("list") : null;
+    if (scopeChanged && typeof window !== "undefined") window.morrowCancelClient?.bump?.("search");
+    const listCurrent = () => gen === listGen && (!listToken || listToken.isCurrent());
     const pageCursor = state.listCursors.find(entry => entry.offset === offset)?.cursor;
     const useKnownTotal = !!options?.useKnownTotal && !fromNetwork && !scopeChanged && !filterChanged;
     const request = downloadedListRequest(listFilter, offset, pageCursor, fromNetwork, cacheOnly, useKnownTotal);
-    let data = resolvedPage || await call(request.channel, request.params);
-    if (gen !== listGen) return null;
+    let data = resolvedPage || await call(request.channel, request.params, undefined, listToken);
+    if (!listCurrent()) return null;
     if (data?.interrupted === true) {
       if (resolvedPage) return bailInterrupted();
-      data = await call(request.channel, request.params);
-      if (gen !== listGen) return null;
+      data = await call(request.channel, request.params, undefined, listToken);
+      if (!listCurrent()) return null;
       if (data?.interrupted === true) return bailInterrupted();
     }
     if (offset > 0 && request.params.knownTotal !== undefined && !data?.emails?.length) {
       const recount = downloadedListRequest(listFilter, offset, undefined, false, cacheOnly || !!resolvedPage, false);
-      data = await call(recount.channel, recount.params);
-      if (gen !== listGen) return null;
+      data = await call(recount.channel, recount.params, undefined, listToken);
+      if (!listCurrent()) return null;
       if (data?.interrupted === true) {
-        data = await call(recount.channel, recount.params);
-        if (gen !== listGen) return null;
+        data = await call(recount.channel, recount.params, undefined, listToken);
+        if (!listCurrent()) return null;
         if (data?.interrupted === true) return bailInterrupted();
       }
     }
@@ -18281,11 +18460,11 @@ async function loadList(fromNetwork, requestedOffset, options) {
     if (offset > 0 && Number.isFinite(data?.total) && offset >= data.total) {
       offset = Math.max(0, Math.ceil(data.total / LIST_PAGE_SIZE) - 1) * LIST_PAGE_SIZE;
       const again = downloadedListRequest(listFilter, offset, undefined, false, cacheOnly || !!resolvedPage, false);
-      data = await call(again.channel, again.params);
-      if (gen !== listGen) return null;
+      data = await call(again.channel, again.params, undefined, listToken);
+      if (!listCurrent()) return null;
       if (data?.interrupted === true) {
-        data = await call(again.channel, again.params);
-        if (gen !== listGen) return null;
+        data = await call(again.channel, again.params, undefined, listToken);
+        if (!listCurrent()) return null;
         if (data?.interrupted === true) return bailInterrupted();
       }
     }
@@ -21674,6 +21853,7 @@ function acceptBodyAccounts(accounts) {
     paintMessageSummary(state.email);
   }
   for (const [key, entry] of latestBodies) if (!bodyIdentity(entry.body)) dropBody(key);
+  pruneRemoteAllowedForAccounts(state.accounts);
   for (const key of bodyReadFences.keys()) {
     const [accountId, epoch] = JSON.parse(key);
     if (!state.accounts.some(account => account.id === accountId && (account.bodyEpoch || 0) === epoch)) bodyReadFences.delete(key);
@@ -21803,6 +21983,7 @@ async function openMessage(emailId, focus, full = false, keepUnread = false, nav
   }
   const openedUnread = !!(knownView && knownView.unread);
   if (knownView && knownView.outbox) {
+    if (typeof window !== "undefined") window.morrowCancelClient?.bump?.("message_body");
     if (invalidateReaderOpenWasBusy()) renderReader(false);
     const generation = ++openGen;
     const rows = await call("mail:listScheduled", { id: knownView.id, accountId: knownView.accountId });
@@ -21818,8 +21999,9 @@ async function openMessage(emailId, focus, full = false, keepUnread = false, nav
   clearPendingOpenTimer();
   pendingMarkRead = null;
   const gen = ++openGen;
+  const bodyToken = typeof window !== "undefined" ? window.morrowCancelClient?.begin?.("message_body") : null;
   const currentOpen = () => {
-    if (gen !== openGen) return false;
+    if (gen !== openGen || (bodyToken && !bodyToken.isCurrent())) return false;
     if (!navigation?.isCurrent || navigation.isCurrent()) return true;
     clearPendingOpenTimer();
     pendingOpenId = "";
@@ -21876,7 +22058,7 @@ async function openMessage(emailId, focus, full = false, keepUnread = false, nav
       ...(readerHistory && !isReaderWindow() ? { includeReplyParent: true } : {}),
       ...(fastCacheOpen ? { cacheOnly: true } : {}),
       ...(usePreferCache ? { preferCache: true, surface: "reader" } : {}),
-      ...(full ? { full: true, retry: true } : {}) }, openForReader);
+      ...(full ? { full: true, retry: true } : {}) }, openForReader, full ? undefined : bodyToken);
   } catch (error) {
     if (!currentOpen()) return;
     clearPendingOpenTimer();
@@ -21902,7 +22084,7 @@ async function openMessage(emailId, focus, full = false, keepUnread = false, nav
         accountId: email.accountId,
         emailId: email.id,
         headersOnly: true,
-      });
+      }, undefined, bodyToken);
     } catch {
       // The opened message still renders when the thread list fails.
     }
@@ -21983,15 +22165,15 @@ async function openMessage(emailId, focus, full = false, keepUnread = false, nav
       includeThread: false,
       preferCache: true,
       surface: "reader",
-    }).then((upgraded) => {
-      if (gen !== openGen) return;
+    }, undefined, bodyToken).then((upgraded) => {
+      if (gen !== openGen || (bodyToken && !bodyToken.isCurrent())) return;
       const next = upgraded?.email;
       if (!next || String(next.id) !== String(email.id) || (email.accountId && next.accountId !== email.accountId)) return;
       if (next.bodyLoading === true && next.bodyComplete !== true) return;
       noteBody(next);
       applyCachedBody({ ...next, bodyLoading: false });
     }).catch((error) => {
-      if (gen !== openGen) return;
+      if (gen !== openGen || (bodyToken && !bodyToken.isCurrent())) return;
       const msg = error instanceof Error ? error.message : String(error);
       if (state.email && String(state.email.id) === String(email.id) && state.email.accountId === email.accountId) {
         if (!listedHasBody(state.email)) pendingMarkRead = null;
@@ -25616,7 +25798,7 @@ function rememberQuoteWidth(px) {
 
 function quoteImagesOn(email) {
   if (!email) return false;
-  const allowed = !!(email.id && state.remoteAllowed && state.remoteAllowed[email.id]);
+  const allowed = isRemoteAllowed(email);
   if (allowed) return true;
   if (state.composeQuote && state.composeQuote.images === true && !email.id) return true;
   return remoteVisible(state.prefs.images, false);
@@ -25689,7 +25871,7 @@ function buildQuotePreviewMessage(email, quoteKind) {
   if (!imagesOn) {
     appendRemoteImageGate(section, email, () => {
       if (email.id) {
-        state.remoteAllowed[email.id] = true;
+        allowRemoteImages(email);
         if (state.email && state.email.id === email.id) renderReader(false);
       } else if (state.composeQuote) {
         state.composeQuote.images = true;
@@ -26478,6 +26660,9 @@ function showReaderOpenError(message, emailId, accountId = state.accountId) {
 async function loadReaderWindowSeed(seed) {
   const messageId = seed && seed.messageId;
   const accountId = seed && seed.accountId;
+  const gen = ++openGen;
+  const bodyToken = typeof window !== "undefined" ? window.morrowCancelClient?.begin?.("message_body") : null;
+  const currentSeed = () => gen === openGen && (!bodyToken || bodyToken.isCurrent());
   if (!messageId) {
     showReaderOpenError("That message could not be opened.");
     showStatus("That message could not be opened.", true);
@@ -26493,27 +26678,36 @@ async function loadReaderWindowSeed(seed) {
       includeThread: state.prefs.conversation !== false,
     });
   } catch (error) {
+    if (!currentSeed()) return;
+    pendingOpenId = ""; pendingOpenBody = false;
     const message = error instanceof Error ? error.message : String(error);
     showReaderOpenError(message, messageId, accountId);
     showStatus(message, true);
     return;
   }
+  if (!currentSeed()) return;
   const email = opened && opened.email;
   if (!email) {
+    pendingOpenId = ""; pendingOpenBody = false;
     showReaderOpenError("That message is no longer in the mailbox.");
     showStatus("That message is no longer in the mailbox.", true);
     return;
   }
   if (email.bodyEpoch != null && !isLocalMail(email) && !bodyIdentity(email)) {
+    pendingOpenId = ""; pendingOpenBody = false;
     showReaderOpenError("The mailbox connection changed. Reopen the message."); return;
   }
   pendingOpenId = ""; pendingOpenBody = false;
   noteBody(email);
+  const nextAccountId = email.accountId || accountId || state.accountId;
+  if (nextAccountId) {
+    await ensureProviderFolders(nextAccountId);
+    if (!currentSeed()) return;
+  }
   state.email = preferBody(email);
   state.thread = state.prefs.conversation === false ? [] : (Array.isArray(opened?.threadMessages) ? opened.threadMessages : []);
-  state.accountId = email.accountId || accountId || state.accountId;
+  state.accountId = nextAccountId;
   publishReaderTitle(email.subject || "");
-  if (state.accountId) await ensureProviderFolders(state.accountId);
   renderReader(false);
   if (seed.openedFromLocalLink) return;
   pumpBodyRefreshes();
@@ -26521,7 +26715,9 @@ async function loadReaderWindowSeed(seed) {
   try {
     await setRead(email, true);
   } catch (error) {
-    showStatus("Message opened, but marking it read was not confirmed. Other clients may still show it unread. " + (error.message || String(error)), true);
+    if (currentSeed()) {
+      showStatus("Message opened, but marking it read was not confirmed. Other clients may still show it unread. " + (error.message || String(error)), true);
+    }
   }
 }
 
@@ -28195,9 +28391,51 @@ async function sendMail(reviewedPayload) {
 }
 
 function resetRemovedAccountUiState(removedId) {
+  if (typeof window !== "undefined") {
+    window.morrowCancelClient?.bumpAll?.(["list", "message_body", "search", "sender_history"]);
+  }
   clearRecipientSuggestCache();
   hideRecipientSuggest();
   const remaining = Array.isArray(state.accounts) ? state.accounts : [];
+  if (!remaining.length) {
+    remoteAllowedStore.clear();
+    undoEpochByOp.clear();
+    removalEpochByAction.clear();
+    removalEpochByMessage.clear();
+    removalSnapshotsByAction.clear();
+    removalSnapshotsByOp.clear();
+    undoSnapshots.clear();
+    actionGeneration.clear();
+    settledActionGeneration.clear();
+  } else if (removedId) {
+    purgeRemoteAllowedForAccount(removedId);
+    const removedMsgIds = new Set();
+    for (const [id, snap] of undoSnapshots) {
+      if (snap && snap.accountId === removedId) {
+        removedMsgIds.add(id);
+        undoSnapshots.delete(id);
+      }
+    }
+    for (const [actionId, snap] of removalSnapshotsByAction) {
+      if (snap && snap.accountId === removedId) {
+        if (snap.messageId) removedMsgIds.add(String(snap.messageId));
+        removalSnapshotsByAction.delete(actionId);
+        removalEpochByAction.delete(actionId);
+      }
+    }
+    for (const [opId, snap] of removalSnapshotsByOp) {
+      if (snap && snap.accountId === removedId) {
+        if (snap.messageId) removedMsgIds.add(String(snap.messageId));
+        removalSnapshotsByOp.delete(opId);
+        undoEpochByOp.delete(opId);
+      }
+    }
+    for (const msgId of removedMsgIds) {
+      removalEpochByMessage.delete(msgId);
+      actionGeneration.delete(msgId);
+      settledActionGeneration.delete(msgId);
+    }
+  }
   snoozeGen += 1;
   const removedSnoozeThreads = new Set();
   if (removedId) {
@@ -41172,6 +41410,7 @@ function paintSenderHistory() {
 async function requestSenderHistory(gen, append, retryAccountId) {
   const view = senderHistoryView;
   if (!view || !api || isReaderWindow()) return;
+  const senderToken = typeof window !== "undefined" ? window.morrowCancelClient?.begin?.("sender_history") : null;
   const payload = {
     address: view.address,
     preferAccountId: view.preferAccountId,
@@ -41182,8 +41421,8 @@ async function requestSenderHistory(gen, append, retryAccountId) {
   if (append && view.resume) payload.resume = view.resume;
   if (retryAccountId) payload.retryAccountId = retryAccountId;
   try {
-    const data = await call("mail:searchSender", payload);
-    if (gen !== senderHistoryGen || !senderHistoryView) return;
+    const data = await call("mail:searchSender", payload, undefined, senderToken);
+    if (gen !== senderHistoryGen || !senderHistoryView || (senderToken && !senderToken.isCurrent())) return;
     senderHistoryView.resume = data && data.resume;
     senderHistoryView.accounts = (data && data.accounts) || [];
     senderHistoryView.exhausted = !!(data && data.exhausted);
@@ -41195,7 +41434,7 @@ async function requestSenderHistory(gen, append, retryAccountId) {
     paintSenderHistory();
     toastSenderFailures(senderHistoryView.accounts);
   } catch (error) {
-    if (gen !== senderHistoryGen || !senderHistoryView) return;
+    if (gen !== senderHistoryGen || !senderHistoryView || (senderToken && !senderToken.isCurrent())) return;
     senderHistoryView.loading = false;
     senderHistoryView.loadingMore = false;
     if (!senderHistoryView.rows.length) senderHistoryView.failed = true;
@@ -41501,14 +41740,15 @@ async function loadRecipientSuggest(input, snapshot, query, gen = recipientSugge
     return;
   }
   setRecipientSuggestBusy(true);
+  const suggestToken = typeof window !== "undefined" ? window.morrowCancelClient?.begin?.("search") : null;
   let result;
   try {
-    result = await call("mail:suggestRecipients", { query });
+    result = await call("mail:suggestRecipients", { query }, undefined, suggestToken);
   } catch {
-    if (gen === recipientSuggestGen && snapshot === recipientSuggestSnapshot) hideRecipientSuggest();
+    if (gen === recipientSuggestGen && snapshot === recipientSuggestSnapshot && (!suggestToken || suggestToken.isCurrent())) hideRecipientSuggest();
     return;
   }
-  if (gen !== recipientSuggestGen || snapshot !== recipientSuggestSnapshot) return;
+  if (gen !== recipientSuggestGen || snapshot !== recipientSuggestSnapshot || (suggestToken && !suggestToken.isCurrent())) return;
   if (!recipientSuggestIsCurrent(input)) {
     hideRecipientSuggest();
     return;
