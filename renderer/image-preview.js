@@ -23,6 +23,7 @@
     const zoomButtons = [zoomIn, zoomOut, actual, fit];
     let files = [];
     let index = -1;
+    let pendingIndex = -1;
     let key = "";
     let signature = "";
     let owner;
@@ -47,15 +48,8 @@
       return !!email && messageKey(email) === key && fileSignature(imagesOf(email)) === signature;
     }
 
-    function isTokenCurrent(token) {
-      if (index < 0 || activeToken !== previewToken) return false;
-      return token === undefined || token === previewToken;
-    }
-
-    function isCurrent(recheckFiles = false, token) {
+    function isOwnerCurrent(recheckFiles = false) {
       if (index < 0 || !dialog.open) return false;
-      if (activeToken !== previewToken) return false;
-      if (token !== undefined && token !== previewToken) return false;
       const email = owner();
       if (!recheckFiles && email && email === checkedEmail) return true;
       if (!matches(email)) return false;
@@ -63,9 +57,25 @@
       return true;
     }
 
+    function isTokenCurrent(token) {
+      if (index < 0 || activeToken !== previewToken) return false;
+      return token === undefined || token === previewToken;
+    }
+
+    function isCurrent(recheckFiles = false, token) {
+      if (!isOwnerCurrent(recheckFiles)) return false;
+      if (token !== undefined) return isTokenCurrent(token);
+      if (recheckFiles) return true;
+      return isTokenCurrent();
+    }
+
     function navigate(offset) {
-      const file = files[index + offset];
-      if (!file || !isCurrent()) return;
+      if (!isOwnerCurrent(false)) return;
+      const baseIndex = pendingIndex >= 0 ? pendingIndex : index;
+      const targetIndex = baseIndex + offset;
+      const file = files[targetIndex];
+      if (!file) return;
+      pendingIndex = targetIndex;
       ++previewToken;
       activeToken = 0;
       resetImage();
@@ -101,6 +111,7 @@
       activeToken = 0;
       resetImage();
       index = -1;
+      pendingIndex = -1;
       files = [];
       key = signature = "";
       owner = checkedEmail = undefined;
@@ -111,6 +122,7 @@
 
     function show(email, file, getOwner) {
       resetImage();
+      pendingIndex = -1;
       const token = ++previewToken;
       activeToken = token;
       key = messageKey(email);
@@ -168,7 +180,12 @@
       if (!isTokenCurrent(token)) return false;
       const currentToken = previewToken;
       if (typeof image.decode === "function") {
-        await image.decode();
+        try {
+          await image.decode();
+        } catch (err) {
+          if (!isTokenCurrent(currentToken)) return false;
+          throw err;
+        }
       }
       if (!isTokenCurrent(currentToken)) return false;
       return ready(currentToken);

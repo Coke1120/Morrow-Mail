@@ -1,9 +1,9 @@
 "use strict";
 
 // Regression & performance verification for Phase 2 Wave 2 Slice B (P2-W2-B):
-// 1. renderer/pdf-preview.js: shutdown() zeroes all entry.canvas width/height before DOM removal
+// 1. renderer/pdf-preview.js & renderer/pdf-preview.bundle.js: shutdown() zeroes all entry.canvas width/height before DOM removal
 // 2. renderer/attachment-data-preview.js: 100x32 CSV/TSV & 250-row ZIP assemble in detached DocumentFragments
-// 3. renderer/image-preview.js: monotonic preview token aborts stale img.decode()/sizing on rapid Left/Right navigation
+// 3. renderer/image-preview.js: monotonic preview token aborts stale img.decode()/sizing on rapid sync & async Left/Right navigation
 
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -243,6 +243,171 @@ async function testPdfShutdownZeroesAllCanvases() {
   const zeroIdx = errHarness.events.indexOf("canvas-width-0");
   const lastClearIdx = errHarness.events.lastIndexOf("pages-replaceChildren");
   assert.ok(zeroIdx >= 0 && lastClearIdx > zeroIdx, "canvas zeroing must occur before final DOM removal");
+
+  // 1c. Shipped renderer/pdf-preview.bundle.js: shutdown() zeroes all real PDF.js page canvases
+  function syntheticPdf(total = 2, width = 595, height = 842, body = "Synthetic bundle PDF") {
+    const text = `BT /F1 12 Tf 10 20 Td (${body}) Tj ET`;
+    const objects = [
+      "<< /Type /Catalog /Pages 2 0 R >>",
+      `<< /Type /Pages /Count ${total} /Kids [${Array.from({ length: total }, (_, i) => `${i + 5} 0 R`).join(" ")}] >>`,
+      `<< /Length ${text.length} >>\nstream\n${text}\nendstream`,
+      "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ];
+    for (let i = 0; i < total; i++) {
+      objects.push(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${width} ${height}] /Resources << /Font << /F1 4 0 R >> >> /Contents 3 0 R >>`);
+    }
+    let pdf = "%PDF-1.7\n";
+    const offsets = [0];
+    objects.forEach((obj, i) => {
+      offsets.push(pdf.length);
+      pdf += `${i + 1} 0 obj\n${obj}\nendobj\n`;
+    });
+    const xref = pdf.length;
+    pdf += `xref\n0 ${offsets.length}\n0000000000 65535 f \n`
+      + offsets.slice(1).map((offset) => String(offset).padStart(10, "0") + " 00000 n \n").join("");
+    return Uint8Array.from(Buffer.from(pdf + `trailer\n<< /Size ${offsets.length} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`));
+  }
+
+  const bundleSource = readNormalized("renderer/pdf-preview.bundle.js");
+  const bundleCanvases = [];
+  const bundleObservers = [];
+  const bundleResizes = [];
+
+  class BundleElement {
+    constructor(tag = "div") {
+      this.tagName = tag;
+      this.childNodes = [];
+      this.attrs = {};
+      this.listeners = {};
+      this.className = "";
+      this.hidden = false;
+      this.clientWidth = 800;
+      this.classList = { add() {}, remove() {}, toggle() {} };
+      this._width = 0;
+      this._height = 0;
+      this.context = new Proxy(
+        {
+          canvas: this,
+          getTransform: () => ({ a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 }),
+          measureText: () => ({ width: 10 }),
+        },
+        { get: (t, k) => (k in t ? t[k] : () => {}) },
+      );
+      if (tag === "canvas") bundleCanvases.push(this);
+    }
+    set width(v) { this._width = v; }
+    get width() { return this._width; }
+    set height(v) { this._height = v; }
+    get height() { return this._height; }
+    append(...children) {
+      for (const child of children) {
+        if (child.parent) child.remove();
+        child.parent = this;
+        this.childNodes.push(child);
+      }
+    }
+    appendChild(child) { this.append(child); return child; }
+    insertBefore(child, ref) {
+      if (child.parent) child.remove();
+      child.parent = this;
+      const idx = this.childNodes.indexOf(ref);
+      if (idx === -1) this.childNodes.push(child);
+      else this.childNodes.splice(idx, 0, child);
+    }
+    replaceChildren(...children) {
+      for (const child of this.childNodes) child.parent = null;
+      this.childNodes = [];
+      this.append(...children);
+    }
+    remove() {
+      if (this.parent) {
+        const i = this.parent.childNodes.indexOf(this);
+        if (i >= 0) this.parent.childNodes.splice(i, 1);
+        this.parent = null;
+      }
+    }
+    setAttribute(k, v) { this.attrs[k] = String(v); }
+    getAttribute(k) { return this.attrs[k] ?? null; }
+    removeAttribute(k) { delete this.attrs[k]; }
+    addEventListener(e, fn) { this.listeners[e] = fn; }
+    removeEventListener(e, fn) { if (this.listeners[e] === fn) delete this.listeners[e]; }
+    getContext() { return this.context; }
+  }
+
+  const bundlePages = new BundleElement("div");
+  const bundleStage = new BundleElement("div");
+  const bundleWindow = {
+    location: { href: "file:///synthetic/renderer/index.html" },
+    devicePixelRatio: 2,
+    requestAnimationFrame: (fn) => setTimeout(fn, 0),
+    cancelAnimationFrame: clearTimeout,
+  };
+  const bundleCtx = vm.createContext({
+    window: bundleWindow,
+    document: {
+      createElement: (tag) => new BundleElement(tag),
+      createTextNode: (text) => ({ data: String(text), remove() {} }),
+      activeElement: null,
+    },
+    console,
+    URL,
+    Uint8Array,
+    ArrayBuffer,
+    AbortController,
+    AbortSignal,
+    TextDecoder,
+    TextEncoder,
+    ReadableStream,
+    structuredClone,
+    setTimeout,
+    clearTimeout,
+    performance,
+    getComputedStyle: () => ({ paddingLeft: "0", paddingRight: "0" }),
+    IntersectionObserver: class {
+      constructor() { this.disconnected = false; bundleObservers.push(this); }
+      observe() {}
+      disconnect() { this.disconnected = true; }
+    },
+    ResizeObserver: class {
+      constructor() { this.disconnected = false; bundleResizes.push(this); }
+      observe() {}
+      disconnect() { this.disconnected = true; }
+    },
+    requestAnimationFrame: bundleWindow.requestAnimationFrame,
+    cancelAnimationFrame: bundleWindow.cancelAnimationFrame,
+    fetch: async () => { throw new Error("network forbidden in synthetic bundle check"); },
+    Path2D: class { addPath() {} },
+  });
+  vm.runInContext(`
+    if (typeof Promise.withResolvers !== "function") {
+      Object.defineProperty(Promise, "withResolvers", { configurable: true, writable: true, value: function () {
+        let resolve, reject;
+        const promise = new this((res, rej) => { resolve = res; reject = rej; });
+        return { promise, resolve, reject };
+      } });
+    }
+  `, bundleCtx);
+  vm.runInContext(bundleSource, bundleCtx, { filename: "pdf-preview.bundle.js" });
+
+  const bundleController = new AbortController();
+  await bundleWindow.morrowPdf.render({
+    data: syntheticPdf(2),
+    pages: bundlePages,
+    stage: bundleStage,
+    signal: bundleController.signal,
+  });
+  await until(() => bundlePages.childNodes.length === 2, 2000, "shipped bundle admitted 2 PDF pages");
+  assert.equal(bundleCanvases.length, 2, "shipped bundle created 2 canvases");
+  for (const canvas of bundleCanvases) {
+    assert.ok(canvas.width > 0 && canvas.height > 0, "shipped bundle canvas has non-zero dimensions before shutdown");
+  }
+  bundleController.abort();
+  for (const canvas of bundleCanvases) {
+    assert.equal(canvas.width, 0, "shipped pdf-preview.bundle.js shutdown() must zero canvas.width");
+    assert.equal(canvas.height, 0, "shipped pdf-preview.bundle.js shutdown() must zero canvas.height");
+  }
+  assert.equal(bundleObservers[0].disconnected, true, "shipped bundle disconnects IntersectionObserver");
+  assert.equal(bundleResizes[0].disconnected, true, "shipped bundle disconnects ResizeObserver");
 }
 
 // ---------------------------------------------------------------------------
@@ -563,11 +728,189 @@ async function testImagePreviewMonotonicToken() {
   assert.equal(resizeObservers[0].observed, false, "ResizeObserver stays disconnected after clear()");
 }
 
+// ---------------------------------------------------------------------------
+// 3b. image-preview.js: async Promise.resolve().then(...) selectFile, isCurrent split, and decode() reject semantics
+// ---------------------------------------------------------------------------
+async function testImagePreviewAsyncSelectAndDecodeReject() {
+  const source = readNormalized("renderer/image-preview.js");
+
+  function makeEl(tag, extra = {}) {
+    const classes = new Set();
+    const attrs = new Map();
+    const listeners = new Map();
+    const styles = new Map();
+    return {
+      tagName: tag.toUpperCase(),
+      hidden: false,
+      textContent: "",
+      scrollLeft: 0,
+      scrollTop: 0,
+      clientWidth: 600,
+      clientHeight: 400,
+      scrollWidth: 600,
+      scrollHeight: 400,
+      style: {
+        setProperty(k, v) { styles.set(k, v); },
+        removeProperty(k) { styles.delete(k); delete this[k]; },
+      },
+      classList: {
+        add(c) { classes.add(c); },
+        remove(c) { classes.delete(c); },
+        contains(c) { return classes.has(c); },
+        toggle(c, force) {
+          if (force) classes.add(c);
+          else classes.delete(c);
+          return classes.has(c);
+        },
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.get(k) ?? null; },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      dispatchEvent(ev) {
+        for (const fn of listeners.get(ev.type) || []) fn(ev);
+      },
+      hasPointerCapture() { return false; },
+      releasePointerCapture() {},
+      getBoundingClientRect() { return { left: 0, top: 0, width: 600, height: 400 }; },
+      ...extra,
+    };
+  }
+
+  const controls = makeEl("div");
+  const stage = makeEl("div");
+  const image = makeEl("img", { naturalWidth: 0, naturalHeight: 0 });
+  const previous = makeEl("button");
+  const next = makeEl("button");
+  const count = makeEl("span");
+  const zoom = makeEl("span");
+  const zoomIn = makeEl("button");
+  const zoomOut = makeEl("button");
+  const actual = makeEl("button");
+  const fit = makeEl("button");
+
+  const map = {
+    ".image-preview-controls": controls,
+    "#attachment-preview-stage": stage,
+    "#attachment-preview-image": image,
+    "[data-image-previous]": previous,
+    "[data-image-next]": next,
+    "[data-image-count]": count,
+    "[data-image-zoom]": zoom,
+    "[data-image-zoom-in]": zoomIn,
+    "[data-image-zoom-out]": zoomOut,
+    "[data-image-actual]": actual,
+    "[data-image-fit]": fit,
+  };
+  const dialog = makeEl("dialog", {
+    open: true,
+    querySelector: (sel) => map[sel] || null,
+  });
+
+  class ResizeObserver {
+    observe() {}
+    disconnect() {}
+  }
+
+  const windowObj = { devicePixelRatio: 1 };
+  const ctx = vm.createContext({ window: windowObj, ResizeObserver });
+  vm.runInContext(source, ctx, { filename: "image-preview.js" });
+
+  const email = {
+    accountId: "acct-1",
+    id: "msg-async",
+    folderId: "INBOX",
+    bodyEpoch: 1,
+    attachments: [
+      { id: "img-1", filename: "first.png", mimeType: "image/png" },
+      { id: "img-2", filename: "second.png", mimeType: "image/png" },
+      { id: "img-3", filename: "third.png", mimeType: "image/png" },
+    ],
+  };
+
+  const selectedIds = [];
+  const pendingDecodes = new Map();
+
+  const preview = windowObj.morrowImagePreview.create(
+    dialog,
+    (file) => (String(file.mimeType || "").startsWith("image/") ? "image" : ""),
+    (msg, file, getOwner) => {
+      selectedIds.push(file.id);
+      Promise.resolve().then(() => {
+        const tok = preview.show(msg, file, getOwner);
+        const g = gate();
+        image.decode = () => g.promise;
+        image.naturalWidth = 300;
+        image.naturalHeight = 200;
+        pendingDecodes.set(file.id, { gate: g, promise: preview.decode(tok), tok });
+      });
+    },
+  );
+
+  // Open img-1 with pending decode
+  const tok1 = preview.show(email, email.attachments[0], () => email);
+  const g1 = gate();
+  image.decode = () => g1.promise;
+  image.naturalWidth = 1200;
+  image.naturalHeight = 900;
+  const decode1Promise = preview.decode(tok1);
+
+  const keyEvent = (key) => ({
+    type: "keydown",
+    key,
+    target: stage,
+    altKey: false,
+    ctrlKey: false,
+    metaKey: false,
+    defaultPrevented: false,
+    preventDefault() { this.defaultPrevented = true; },
+    stopPropagation() {},
+  });
+
+  // Press ArrowRight twice before async selectFile microtasks run: img-1 -> img-2 -> img-3
+  dialog.dispatchEvent(keyEvent("ArrowRight"));
+  assert.equal(preview.isCurrent(true), true, "isCurrent(true) must stay true during async navigate() so syncAttachmentPreview does not close dialog");
+  assert.equal(preview.isCurrent(), false, "isCurrent() must be false during async navigate() to block stale img-1 decode");
+  assert.equal(preview.isCurrent(false, tok1), false, "isCurrent(false, staleToken) must be false");
+  assert.equal(preview.isCurrent(true, tok1), false, "isCurrent(true, staleToken) must be false");
+
+  dialog.dispatchEvent(keyEvent("ArrowRight"));
+  assert.deepEqual(selectedIds, ["img-2", "img-3"], "rapid ArrowRight presses with async selectFile must not drop keys or deadlock");
+  assert.equal(preview.isCurrent(true), true, "isCurrent(true) remains true across consecutive async navigations");
+  assert.equal(preview.isCurrent(), false, "isCurrent() stays false until new show() commits");
+
+  // Stale img-1 decode rejects -> must return false, NOT throw
+  g1.reject(new Error("aborted stale img-1 decode"));
+  assert.equal(await decode1Promise, false, "stale token image.decode() rejection must return false");
+
+  // Flush microtasks so async selectFile show() calls commit img-2 then img-3
+  await tick(5);
+  assert.match(count.textContent, /^Image 3 of 3 · third\.png$/);
+  const entry2 = pendingDecodes.get("img-2");
+  const entry3 = pendingDecodes.get("img-3");
+  assert.ok(entry2 && entry3, "both async selectFile calls must complete");
+  assert.equal(preview.isCurrent(), true, "isCurrent() is true once img-3 show() commits");
+  assert.equal(preview.isCurrent(true), true, "isCurrent(true) is true once img-3 show() commits");
+  assert.equal(preview.isCurrent(false, entry3.tok), true, "isCurrent(false, currentToken) is true");
+  assert.equal(preview.isCurrent(false, entry2.tok), false, "isCurrent(false, staleToken) is false");
+
+  // Stale img-2 decode rejects -> returns false
+  entry2.gate.reject(new Error("aborted stale img-2 decode"));
+  assert.equal(await entry2.promise, false, "stale img-2 decode rejection must return false");
+
+  // Current img-3 decode rejects -> MUST still throw
+  entry3.gate.reject(new Error("corrupt current image"));
+  await assert.rejects(entry3.promise, /corrupt current image/, "current token image.decode() rejection must still throw");
+}
+
 async function main() {
   await testPdfShutdownZeroesAllCanvases();
   testAttachmentDataPreviewDocumentFragmentBatching();
   await testImagePreviewMonotonicToken();
-  console.log("p2-w2b-attachment-preview-perf-ok: PDF canvas release, DocumentFragment batching (100x32 CSV & 250 ZIP), and monotonic image token abort verified");
+  await testImagePreviewAsyncSelectAndDecodeReject();
+  console.log("p2-w2b-attachment-preview-perf-ok: PDF canvas release (source + bundle), DocumentFragment batching (100x32 CSV & 250 ZIP), and monotonic image token abort (sync + async) verified");
 }
 
 main().catch((err) => {
