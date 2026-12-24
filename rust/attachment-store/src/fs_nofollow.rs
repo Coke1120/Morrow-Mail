@@ -1003,8 +1003,8 @@ mod tests {
     #[test]
     fn w19_rust2_strip_windows_verbatim_handles_drive_and_unc_prefixes() {
         assert_eq!(
-            strip_windows_verbatim_str(r"\\?\C:\Users\Leo\Mail").as_deref(),
-            Some(r"C:\Users\Leo\Mail")
+            strip_windows_verbatim_str(r"\\?\C:\MorrowFixture\Mail").as_deref(),
+            Some(r"C:\MorrowFixture\Mail")
         );
         assert_eq!(
             strip_windows_verbatim_str(r"\\?\UNC\fileserver\share\Mail").as_deref(),
@@ -1014,7 +1014,7 @@ mod tests {
             strip_windows_verbatim_str(r"\\?\unc\fileserver\share\Mail").as_deref(),
             Some(r"\\fileserver\share\Mail")
         );
-        assert_eq!(strip_windows_verbatim_str(r"C:\Users\Leo\Mail"), None);
+        assert_eq!(strip_windows_verbatim_str(r"C:\MorrowFixture\Mail"), None);
         #[cfg(any(
             target_os = "macos",
             target_os = "ios",

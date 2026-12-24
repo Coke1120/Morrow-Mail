@@ -3386,7 +3386,7 @@ mod tests {
     #[test]
     fn resolve_save_target_directory_sanitizes_controls_trailing_dots_and_device_names() {
         let dir = TempDirGuard::new("resolve-save-dir");
-        let real_dir = fs::canonicalize(&dir.0).unwrap();
+        let real_dir = strip_windows_verbatim(fs::canonicalize(&dir.0).unwrap());
         let payload = json!({ "directory": &dir.0 });
 
         assert_eq!(
@@ -3892,7 +3892,7 @@ mod tests {
         seed_download_cancel_db(&dir.0);
         let dest = dir.0.join("dest");
         fs::create_dir_all(&dest).unwrap();
-        let real_dest = fs::canonicalize(&dest).unwrap();
+        let real_dest = strip_windows_verbatim(fs::canonicalize(&dest).unwrap());
         let zip_target = real_dest.join("bundle.zip");
 
         let mut host = ProgressCaptureHost {
