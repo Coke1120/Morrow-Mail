@@ -41,11 +41,45 @@ fn is_cjk_char(ch: char) -> bool {
     matches!(
         ch,
         '\u{3040}'..='\u{30FF}'
+            | '\u{3100}'..='\u{312F}'
+            | '\u{31A0}'..='\u{31BF}'
+            | '\u{31F0}'..='\u{31FF}'
             | '\u{3400}'..='\u{4DBF}'
             | '\u{4E00}'..='\u{9FFF}'
             | '\u{F900}'..='\u{FAFF}'
+            // Covers CJK Unified Ideographs Ext B–F, Ext I (U+2EBF0..=U+2EE5F) & Compat Supp.
             | '\u{20000}'..='\u{2FA1F}'
+            // Covers CJK Unified Ideographs Ext G–H.
+            | '\u{30000}'..='\u{323AF}'
     )
+}
+
+fn is_hangul_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{1100}'..='\u{11FF}'
+            | '\u{3130}'..='\u{318F}'
+            | '\u{A960}'..='\u{A97F}'
+            | '\u{AC00}'..='\u{D7FB}'
+    )
+}
+
+fn is_hangul_syllable_start(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{1100}'..='\u{115F}'
+            | '\u{3130}'..='\u{318F}'
+            | '\u{A960}'..='\u{A97F}'
+            | '\u{AC00}'..='\u{D7A3}'
+    )
+}
+
+fn is_hangul_continuation_jamo(ch: char) -> bool {
+    matches!(ch, '\u{1160}'..='\u{11FF}' | '\u{D7B0}'..='\u{D7FB}')
+}
+
+fn is_cjk_or_hangul(ch: char) -> bool {
+    is_cjk_char(ch) || is_hangul_char(ch)
 }
 
 fn fold_text(text: &str) -> String {
@@ -78,13 +112,41 @@ fn clip_utf16(s: &str, max_units: usize) -> &str {
     s
 }
 
+fn clip_utf16_syllable_safe(s: &str, max_units: usize) -> &str {
+    let clipped = clip_utf16(s, max_units);
+    let end = clipped.len();
+    if end < s.len()
+        && s[end..]
+            .chars()
+            .next()
+            .is_some_and(is_hangul_continuation_jamo)
+    {
+        if let Some((start_idx, _)) = clipped
+            .char_indices()
+            .rev()
+            .find(|&(idx, ch)| idx > 0 && is_hangul_syllable_start(ch))
+        {
+            return &s[..start_idx];
+        }
+    }
+    clipped
+}
+
 fn is_cjk_suffix_start(prev: char, ch: char) -> bool {
-    is_cjk_char(ch) || is_cjk_char(prev) || prev.is_numeric() != ch.is_numeric()
+    if is_hangul_continuation_jamo(ch) {
+        return false;
+    }
+    is_cjk_char(ch)
+        || is_cjk_char(prev)
+        || is_hangul_syllable_start(ch)
+        || (is_hangul_char(prev) && !is_hangul_char(ch))
+        || prev.is_numeric() != ch.is_numeric()
 }
 
 /// Terms to insert into `message_fts` when indexing live mail, preserving all
-/// primary `index_terms` tokens (splitting overlong CJK runs into bounded chunks)
-/// and adding CJK / mixed-token suffix tokens within `INDEX_CAP` and `TERM_LENGTH`.
+/// primary `index_terms` tokens (splitting overlong CJK/Hangul runs into bounded
+/// syllable-safe chunks) and adding CJK/Hangul/mixed-token suffix tokens within
+/// `INDEX_CAP` and `TERM_LENGTH`.
 pub fn index_terms_with_cjk_substrings(text: &str) -> Vec<String> {
     let folded = fold_text(text);
     let mut tokens = Vec::new();
@@ -95,7 +157,7 @@ pub fn index_terms_with_cjk_substrings(text: &str) -> Vec<String> {
         if tokens.len() >= INDEX_CAP {
             break;
         }
-        let has_cjk = word.chars().any(is_cjk_char);
+        let has_cjk = word.chars().any(is_cjk_or_hangul);
         if word.encode_utf16().count() <= TERM_LENGTH {
             if seen.insert(word) {
                 tokens.push(word.to_owned());
@@ -106,7 +168,7 @@ pub fn index_terms_with_cjk_substrings(text: &str) -> Vec<String> {
         } else if has_cjk {
             let mut rest = word;
             while !rest.is_empty() && tokens.len() < INDEX_CAP {
-                let chunk = clip_utf16(rest, TERM_LENGTH);
+                let chunk = clip_utf16_syllable_safe(rest, TERM_LENGTH);
                 if chunk.is_empty() {
                     break;
                 }
@@ -134,12 +196,41 @@ pub fn index_terms_with_cjk_substrings(text: &str) -> Vec<String> {
             if !is_start {
                 continue;
             }
-            let suffix = clip_utf16(&word[byte_idx..], TERM_LENGTH);
+            let suffix = clip_utf16_syllable_safe(&word[byte_idx..], TERM_LENGTH);
             if !suffix.is_empty() && seen.insert(suffix) {
                 tokens.push(suffix.to_owned());
                 if tokens.len() >= INDEX_CAP {
                     break 'outer;
                 }
+            }
+        }
+    }
+    tokens
+}
+
+fn extract_query_terms(query: &str, cap: usize) -> Vec<String> {
+    let folded = fold_text(query);
+    let mut tokens = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    for word in word_runs(&folded) {
+        if tokens.len() >= cap {
+            break;
+        }
+        if word.encode_utf16().count() <= TERM_LENGTH {
+            if seen.insert(word) {
+                tokens.push(word.to_owned());
+            }
+        } else if word.chars().any(is_cjk_or_hangul) {
+            let mut rest = word;
+            while !rest.is_empty() && tokens.len() < cap {
+                let chunk = clip_utf16_syllable_safe(rest, TERM_LENGTH);
+                if chunk.is_empty() {
+                    break;
+                }
+                if seen.insert(chunk) {
+                    tokens.push(chunk.to_owned());
+                }
+                rest = &rest[chunk.len()..];
             }
         }
     }
@@ -236,11 +327,11 @@ fn parse_ascii_uint(part: &str) -> Option<i64> {
         .flatten()
 }
 
-/// Parse an ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SS(.sss)?Z`) into Unix epoch milliseconds.
+/// Parse an ISO-8601 / RFC 3339 timestamp (`YYYY-MM-DDTHH:MM:SS(.sss)?(Z|±HH:MM|±HHMM)`)
+/// into Unix epoch milliseconds.
 fn parse_iso_utc_ms(iso: &str) -> Option<i64> {
     let s = iso.trim();
-    let s = s.strip_suffix('Z').or_else(|| s.strip_suffix('z'))?;
-    let (date_part, time_part) = s.split_once('T').or_else(|| s.split_once('t'))?;
+    let (date_part, time_and_tz) = s.split_once('T').or_else(|| s.split_once('t'))?;
     let mut d = date_part.split('-');
     let year = parse_ascii_uint(d.next()?)?;
     let month = parse_ascii_uint(d.next()?)?;
@@ -251,6 +342,33 @@ fn parse_iso_utc_ms(iso: &str) -> Option<i64> {
     {
         return None;
     }
+    let (time_part, signed_offset_secs) = if let Some(stripped) = time_and_tz
+        .strip_suffix('Z')
+        .or_else(|| time_and_tz.strip_suffix('z'))
+    {
+        (stripped, 0_i64)
+    } else {
+        let tz_idx = time_and_tz.rfind(['+', '-'])?;
+        let (tp, tz) = time_and_tz.split_at(tz_idx);
+        let sign = if tz.starts_with('+') { 1_i64 } else { -1_i64 };
+        let tz_digits = &tz[1..];
+        if !tz_digits.is_ascii() {
+            return None;
+        }
+        let (off_h_str, off_m_str) = if tz_digits.len() == 5 && tz_digits.as_bytes()[2] == b':' {
+            (&tz_digits[0..2], &tz_digits[3..5])
+        } else if tz_digits.len() == 4 {
+            (&tz_digits[0..2], &tz_digits[2..4])
+        } else {
+            return None;
+        };
+        let off_hour = parse_ascii_uint(off_h_str)?;
+        let off_min = parse_ascii_uint(off_m_str)?;
+        if off_hour > 23 || off_min > 59 || (sign < 0 && off_hour == 0 && off_min == 0) {
+            return None;
+        }
+        (tp, sign * (off_hour * 3_600 + off_min * 60))
+    };
     let (hms, frac) = match time_part.split_once('.') {
         Some((h, f)) => (h, Some(f)),
         None => (time_part, None),
@@ -286,10 +404,11 @@ fn parse_iso_utc_ms(iso: &str) -> Option<i64> {
     let doy = (153 * m + 2) / 5 + day - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + doe - 719_468;
-    let secs = days
+    let local_secs = days
         .checked_mul(86_400)?
         .checked_add(hour * 3_600 + minute * 60 + second)?;
-    secs.checked_mul(1_000)?.checked_add(ms)
+    let utc_secs = local_secs.checked_sub(signed_offset_secs)?;
+    utc_secs.checked_mul(1_000)?.checked_add(ms)
 }
 
 pub struct Query {
@@ -329,7 +448,7 @@ pub fn build_query<E>(
     let tokens = match options.tokens {
         Some(tokens) => tokens,
         None => {
-            extracted = inspect(options.query, QUERY_CAP).tokens;
+            extracted = extract_query_terms(options.query, QUERY_CAP);
             &extracted
         }
     };
@@ -1189,5 +1308,190 @@ mod tests {
                 query.sql
             );
         }
+    }
+
+    #[test]
+    fn w18_overlong_cjk_and_hangul_queries_chunk_and_match_indexed_mail() {
+        use rusqlite::{params_from_iter, Connection};
+
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY);
+             CREATE TABLE messages (
+                 id TEXT PRIMARY KEY,
+                 account_id TEXT NOT NULL,
+                 list_sort_ts INTEGER NOT NULL,
+                 date_iso TEXT NOT NULL,
+                 date_source TEXT NOT NULL,
+                 from_addr TEXT NOT NULL,
+                 from_display_name TEXT NOT NULL,
+                 subject TEXT NOT NULL
+             );
+             CREATE TABLE message_fts (
+                 term TEXT NOT NULL,
+                 message_id TEXT NOT NULL,
+                 field TEXT NOT NULL,
+                 PRIMARY KEY (term, message_id, field)
+             );
+             CREATE INDEX message_fts_message ON message_fts(message_id, term, field);
+             INSERT INTO accounts (id) VALUES ('acc-1');",
+        )
+        .unwrap();
+
+        let overlong_cjk = format!("{}季度財務報告摘要", "甲".repeat(80));
+        let overlong_hangul = format!("{}삼성전자분기보고서", "가".repeat(30));
+
+        for (id, subject, ts) in [
+            ("m-cjk", overlong_cjk.as_str(), 200_i64),
+            ("m-hangul", overlong_hangul.as_str(), 100_i64),
+        ] {
+            db.execute(
+                "INSERT INTO messages (id, account_id, list_sort_ts, date_iso, date_source, from_addr, from_display_name, subject)
+                 VALUES (?, 'acc-1', ?, '2026-07-01T00:00:00Z', 'header', '', '', ?)",
+                (id, ts, subject),
+            )
+            .unwrap();
+            for term in index_terms_with_cjk_substrings(subject) {
+                db.execute(
+                    "INSERT OR IGNORE INTO message_fts (term, message_id, field) VALUES (?, ?, 'subject')",
+                    (term, id),
+                )
+                .unwrap();
+            }
+        }
+
+        let run_query = |q: &str| -> Vec<String> {
+            let query = build_query(
+                &Search {
+                    query: q,
+                    ..Search::default()
+                },
+                |sql, bindings| {
+                    db.query_row(sql, params_from_iter(bindings), |row| {
+                        row.get::<_, i64>(0).map(|n| n as u64)
+                    })
+                },
+            )
+            .unwrap()
+            .expect("overlong CJK/Hangul query must not return None");
+            db.prepare(&query.sql)
+                .unwrap()
+                .query_map(params_from_iter(&query.bindings), |row| row.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+
+        assert_eq!(run_query(&overlong_cjk), vec!["m-cjk"]);
+        assert_eq!(run_query(&overlong_hangul), vec!["m-hangul"]);
+
+        // Overlong pure-ASCII queries still return None (parity with inspect_terms).
+        let overlong_ascii = "x".repeat(81);
+        assert!(build_query(
+            &Search {
+                query: &overlong_ascii,
+                ..Search::default()
+            },
+            |_, _| Ok::<u64, ()>(1),
+        )
+        .unwrap()
+        .is_none());
+    }
+
+    #[test]
+    fn w18_hangul_choseong_and_hkscs_ext_substrings_stay_syllable_safe() {
+        let hangul_terms = index_terms_with_cjk_substrings("삼성전자분기보고서");
+        let expected_quarter = fold_text("분기보고서");
+        let expected_elec = fold_text("전자");
+        assert!(
+            hangul_terms.iter().any(|t| t == &expected_quarter),
+            "expected Hangul syllable-boundary suffix {expected_quarter:?} in {hangul_terms:?}"
+        );
+        assert!(
+            hangul_terms.iter().any(|t| t.starts_with(&expected_elec)),
+            "expected Hangul suffix starting with {expected_elec:?} in {hangul_terms:?}"
+        );
+        // No token may start on a Jungseong/Jongseong continuation jamo.
+        assert!(
+            hangul_terms.iter().all(|t| {
+                t.chars()
+                    .next()
+                    .is_some_and(|ch| !matches!(ch, '\u{1160}'..='\u{11FF}' | '\u{D7B0}'..='\u{D7FB}'))
+            }),
+            "found token starting with Hangul continuation jamo: {hangul_terms:?}"
+        );
+
+        // Overlong Hangul word (>80 UTF-16 Jamo units) chunks cleanly at syllable boundaries.
+        let overlong_hangul = "한글".repeat(25);
+        let chunks = index_terms_with_cjk_substrings(&overlong_hangul);
+        assert!(!chunks.is_empty());
+        assert!(chunks.iter().all(|t| t.encode_utf16().count() <= TERM_LENGTH));
+        assert!(chunks.iter().all(|t| {
+            t.chars()
+                .next()
+                .is_some_and(|ch| !matches!(ch, '\u{1160}'..='\u{11FF}' | '\u{D7B0}'..='\u{D7FB}'))
+        }));
+
+        // Cantonese HKSCS / CJK Ext G (U+30000), Bopomofo (U+3105), Katakana Phonetic Ext (U+31F0).
+        let ext_terms = index_terms_with_cjk_substrings("測試\u{30000}報告 ㄅㄆㄇ ㇰㇱ");
+        assert!(ext_terms.iter().any(|t| t == "\u{30000}報告"));
+        assert!(ext_terms.iter().any(|t| t == "ㄆㄇ"));
+        assert!(ext_terms.iter().any(|t| t == "ㇱ"));
+    }
+
+    #[test]
+    fn w18_parse_iso_utc_ms_supports_rfc3339_offsets_and_pushes_down_list_sort_ts() {
+        let base_utc = 1_780_001_000_000_i64; // 2026-05-28T20:43:20.000Z
+        assert_eq!(parse_iso_utc_ms("2026-05-29T04:43:20+08:00"), Some(base_utc));
+        assert_eq!(parse_iso_utc_ms("2026-05-29T04:43:20+0800"), Some(base_utc));
+        assert_eq!(parse_iso_utc_ms("2026-05-28T15:43:20.250-05:00"), Some(base_utc + 250));
+        assert_eq!(parse_iso_utc_ms("2026-05-28T15:43:20-0500"), Some(base_utc));
+        assert_eq!(parse_iso_utc_ms("2026-05-28T20:43:20+00:00"), Some(base_utc));
+        assert_eq!(parse_iso_utc_ms("2026-05-28T20:43:20+0000"), Some(base_utc));
+
+        // Reject unknown local (-00:00 / -0000), out-of-range offsets, and signed time fields.
+        for invalid in [
+            "2026-05-28T20:43:20-00:00",
+            "2026-05-28T20:43:20-0000",
+            "2026-05-28T20:43:20+24:00",
+            "2026-05-28T20:43:20+08:60",
+            "2026-05-28T20:43:20+8:00",
+            "2026-05-28T-1:00:00+08:00",
+            "2026-05-28T+1:00:00+08:00",
+            "2026-05-28T20:43:20",
+            "2026-05-28T20:43:20+漢a",
+            "2026-05-28T20:43:20+漢:a",
+        ] {
+            assert_eq!(parse_iso_utc_ms(invalid), None, "expected None for {invalid}");
+        }
+
+        // build_query pushes RFC 3339 offset bounds onto list_sort_ts instead of julianday().
+        let query = build_query(
+            &Search {
+                query: "invoice",
+                date_from: Some("2026-05-29T04:43:20+08:00"),
+                date_before: Some("2026-05-29T04:43:30+08:00"),
+                ..Search::default()
+            },
+            |sql, _| {
+                if sql.contains("SELECT EXISTS") {
+                    Ok::<u64, ()>(0)
+                } else {
+                    Ok::<u64, ()>(1)
+                }
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert!(
+            query.sql.contains("list_sort_ts >= ?") && query.sql.contains("list_sort_ts < ?"),
+            "expected list_sort_ts pushdown for RFC 3339 offset: {}",
+            query.sql
+        );
+        assert!(
+            !query.sql.contains("julianday("),
+            "unexpected julianday fallback for RFC 3339 offset: {}",
+            query.sql
+        );
     }
 }
