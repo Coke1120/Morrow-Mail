@@ -308,14 +308,21 @@
     };
   }
 
+  function scopedRowKey(accountId, rowId) {
+    return String(accountId == null ? "" : accountId) + "\0" + String(rowId == null ? "" : rowId);
+  }
+
   function pageSenderHistory(input) {
     const opts = input || {};
     const accounts = (Array.isArray(opts.accounts) ? opts.accounts : []).slice();
     accounts.sort((a, b) => (Number(a && a.order) || 0) - (Number(b && b.order) || 0));
     const prefer = String(opts.preferAccountId || "");
     const currentId = String(opts.currentId || "");
+    const currentAccountId = opts.currentAccountId != null ? String(opts.currentAccountId) : "";
     const currentRfc = normalizeMessageId(opts.currentMessageId);
     const resume = opts.resume && typeof opts.resume === "object" && !Array.isArray(opts.resume) ? opts.resume : {};
+    const hasSeenScoped = Array.isArray(resume.seenScopedIds);
+    const seenScopedIds = new Set(hasSeenScoped ? resume.seenScopedIds.map((id) => String(id)) : []);
     const seenIds = new Set(Array.isArray(resume.seenIds) ? resume.seenIds.map((id) => String(id)) : []);
     const seenRfc = new Set(Array.isArray(resume.seenRfc) ? resume.seenRfc.map((id) => String(id)) : []);
     const buffers = resume.buffers && typeof resume.buffers === "object" ? resume.buffers : {};
@@ -344,11 +351,14 @@
     }
     accounts.sort((a, b) => (Number(a && a.order) || 0) - (Number(b && b.order) || 0));
     const bufferIds = new Set();
-    for (const rows of Object.keys(buffers)) {
-      const list = buffers[rows];
+    for (const bufAccountId of Object.keys(buffers)) {
+      const list = buffers[bufAccountId];
       if (!Array.isArray(list)) continue;
       for (const row of list) {
-        if (row && row.id != null) bufferIds.add(String(row.id));
+        if (row && row.id != null) {
+          const rowAccountId = row.accountId != null && row.accountId !== "" ? String(row.accountId) : bufAccountId;
+          bufferIds.add(scopedRowKey(rowAccountId, row.id));
+        }
       }
     }
 
@@ -362,10 +372,12 @@
       for (const hit of buffered.concat(hits)) {
         if (!hit || hit.id == null || hit.id === "") continue;
         const rowId = String(hit.id);
-        if (seenIds.has(rowId) || pooledIds.has(rowId)) continue;
+        const scopedKey = scopedRowKey(accountId, rowId);
+        const alreadySeen = hasSeenScoped ? seenScopedIds.has(scopedKey) : seenIds.has(rowId);
+        if (alreadySeen || pooledIds.has(scopedKey)) continue;
         const rfc = normalizeMessageId(hit.messageId);
-        if (rfc && seenRfc.has(rfc) && !bufferIds.has(rowId)) continue;
-        pooledIds.add(rowId);
+        if (rfc && seenRfc.has(rfc) && !bufferIds.has(scopedKey)) continue;
+        pooledIds.add(scopedKey);
         pooled.push({
           id: rowId,
           accountId: accountId,
@@ -399,9 +411,10 @@
         }
       }
       if (!winner) {
-        winner = rows.slice().sort((a, b) => a.order - b.order || String(a.id).localeCompare(String(b.id)))[0];
+        winner = rows.slice().sort((a, b) => a.order - b.order || String(a.id).localeCompare(String(b.id)) || String(a.accountId).localeCompare(String(b.accountId)))[0];
       }
-      winner.losers = rows.filter((row) => row.id !== winner.id);
+      const winnerKey = scopedRowKey(winner.accountId, winner.id);
+      winner.losers = rows.filter((row) => scopedRowKey(row.accountId, row.id) !== winnerKey);
       survivors.push(winner);
     }
 
@@ -410,15 +423,20 @@
     const rest = survivors.slice(SENDER_PAGE_SIZE);
     const markCurrent = (row) => {
       const rfc = normalizeMessageId(row.messageId);
-      row.current = row.id === currentId || (!!currentRfc && rfc === currentRfc);
+      const idMatches = !!currentId && row.id === currentId && (!currentAccountId || row.accountId === currentAccountId);
+      row.current = idMatches || (!!currentRfc && rfc === currentRfc);
     };
     for (const row of page) {
       markCurrent(row);
       seenIds.add(row.id);
+      seenScopedIds.add(scopedRowKey(row.accountId, row.id));
       const rfc = normalizeMessageId(row.messageId);
       if (rfc) seenRfc.add(rfc);
       if (Array.isArray(row.losers)) {
-        for (const loser of row.losers) seenIds.add(loser.id);
+        for (const loser of row.losers) {
+          seenIds.add(loser.id);
+          seenScopedIds.add(scopedRowKey(loser.accountId, loser.id));
+        }
       }
     }
 
@@ -457,6 +475,7 @@
       resume: {
         buffers: nextBuffers,
         seenIds: Array.from(seenIds),
+        seenScopedIds: Array.from(seenScopedIds),
         seenRfc: Array.from(seenRfc),
         cursors: cursors,
         exhausted: exhaustedMap,
