@@ -11073,12 +11073,13 @@ fn sync_imap_folder(
                 let clear_auth_error = account.auth_error.is_some();
                 let listed_refreshed = listed_folders.is_some();
                 let all_set_w = all_set.clone();
-                let new_inbox_arrivals =
+                let has_uid_internaldate = !uid_internaldate.is_empty();
+                let known_other_folder_rfcs =
                     with_host_mail_db_write(host, sync_priority, move |db| {
                         ensure_folder_sync_columns(db);
                         ensure_messages_sync_columns(db);
                         let known_other_folder_rfcs: HashSet<String> = if is_inbox_warm
-                            && !uid_internaldate.is_empty()
+                            && has_uid_internaldate
                             && table_exists(db, "messages")
                         {
                             rows.iter()
@@ -11125,61 +11126,7 @@ fn sync_imap_folder(
                         if clear_auth_error {
                             set_auth_error(db, &acc_id_w, None);
                         }
-                        let mut arrivals = Vec::new();
-                        if is_inbox_warm
-                            && !uid_internaldate.is_empty()
-                            && table_exists(db, "messages")
-                        {
-                            for (&uid, &recv_ms) in &uid_internaldate {
-                                if let Ok(Some((msg_id, from_disp, from_addr, subj, snip, rfc_id))) =
-                                    db.query_row(
-                                        "SELECT id, COALESCE(from_display_name, ''), COALESCE(from_addr, ''),
-                                                COALESCE(subject, ''), COALESCE(snippet, ''), rfc_message_id
-                                         FROM messages
-                                         WHERE account_id = ?1 AND folder_path = ?2 AND uid = ?3 AND uid_validity = ?4
-                                           AND COALESCE(unread, 0) != 0
-                                           AND COALESCE(is_draft, 0) = 0
-                                           AND COALESCE(draft_pending, 0) = 0
-                                         ORDER BY rowid ASC LIMIT 1",
-                                        params![acc_id_w, fid_w, uid, eff_uv],
-                                        |r| {
-                                            Ok((
-                                                r.get::<_, String>(0)?,
-                                                r.get::<_, String>(1)?,
-                                                r.get::<_, String>(2)?,
-                                                r.get::<_, String>(3)?,
-                                                r.get::<_, String>(4)?,
-                                                r.get::<_, Option<String>>(5)?,
-                                            ))
-                                        },
-                                    )
-                                    .optional()
-                                {
-                                    if rfc_id
-                                        .as_deref()
-                                        .is_some_and(|rfc| known_other_folder_rfcs.contains(rfc))
-                                    {
-                                        continue;
-                                    }
-                                    let sender = if !from_disp.trim().is_empty() {
-                                        from_disp
-                                    } else {
-                                        from_addr
-                                    };
-                                    arrivals.push(InboxArrival {
-                                        account_id: acc_id_w.clone(),
-                                        folder_id: fid_w.clone(),
-                                        message_id: msg_id,
-                                        dedup_key: format!("INBOX:{eff_uv}:{uid}"),
-                                        provider_received_ms: recv_ms,
-                                        from_display: sender,
-                                        subject: subj,
-                                        snippet: snip,
-                                    });
-                                }
-                            }
-                        }
-                        Ok(arrivals)
+                        Ok(known_other_folder_rfcs)
                     })
                     .map_err(|err| SyncError::from_error_value(&err))?;
                 if listed_refreshed {
@@ -11197,6 +11144,68 @@ fn sync_imap_folder(
                         planner,
                     );
                 }
+                let new_inbox_arrivals = if is_inbox_warm && has_uid_internaldate {
+                    let acc_id_r = account.id.clone();
+                    let fid_r = folder_id.to_owned();
+                    with_host_mail_db_read(host, ReadLane::Pooled, move |db| {
+                        let mut arrivals = Vec::new();
+                        if !table_exists(db, "messages") {
+                            return Ok(arrivals);
+                        }
+                        for (&uid, &recv_ms) in &uid_internaldate {
+                            if let Ok(Some((msg_id, from_disp, from_addr, subj, snip, rfc_id))) =
+                                db.query_row(
+                                    "SELECT id, COALESCE(from_display_name, ''), COALESCE(from_addr, ''),
+                                            COALESCE(subject, ''), COALESCE(snippet, ''), rfc_message_id
+                                     FROM messages
+                                     WHERE account_id = ?1 AND folder_path = ?2 AND uid = ?3 AND uid_validity = ?4
+                                       AND COALESCE(unread, 0) != 0
+                                       AND COALESCE(is_draft, 0) = 0
+                                       AND COALESCE(draft_pending, 0) = 0
+                                     ORDER BY rowid ASC LIMIT 1",
+                                    params![acc_id_r, fid_r, uid, eff_uv],
+                                    |r| {
+                                        Ok((
+                                            r.get::<_, String>(0)?,
+                                            r.get::<_, String>(1)?,
+                                            r.get::<_, String>(2)?,
+                                            r.get::<_, String>(3)?,
+                                            r.get::<_, String>(4)?,
+                                            r.get::<_, Option<String>>(5)?,
+                                        ))
+                                    },
+                                )
+                                .optional()
+                            {
+                                if rfc_id
+                                    .as_deref()
+                                    .is_some_and(|rfc| known_other_folder_rfcs.contains(rfc))
+                                {
+                                    continue;
+                                }
+                                let sender = if !from_disp.trim().is_empty() {
+                                    from_disp
+                                } else {
+                                    from_addr
+                                };
+                                arrivals.push(InboxArrival {
+                                    account_id: acc_id_r.clone(),
+                                    folder_id: fid_r.clone(),
+                                    message_id: msg_id,
+                                    dedup_key: format!("INBOX:{eff_uv}:{uid}"),
+                                    provider_received_ms: recv_ms,
+                                    from_display: sender,
+                                    subject: subj,
+                                    snippet: snip,
+                                });
+                            }
+                        }
+                        Ok(arrivals)
+                    })
+                    .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
                 return Ok(FolderSyncOutcome {
                     initial_sync_done,
                     new_inbox_arrivals,
@@ -17478,15 +17487,22 @@ pub fn send_mail(host: &mut dyn SpokeHost, payload: &Value) -> Value {
                     Ok((warning, remote_draft_to_clean, email_id, views))
                 }) {
                     Ok(v) => v,
-                    Err(err) => return err,
+                    Err(_) => (
+                        "The message was sent, but saving the local Sent copy or cleaning up the local draft could not be completed.".to_owned(),
+                        None,
+                        None,
+                        Vec::new(),
+                    ),
                 };
             if let Some(ref remote_ref) = remote_draft_to_clean {
                 cleanup_remote_draft_after_send(host, &account, remote_ref, &overrides);
             }
-            host.emit_event(
-                "mail:accountsUpdated",
-                json!({ "source": "server", "accounts": views }),
-            );
+            if !views.is_empty() {
+                host.emit_event(
+                    "mail:accountsUpdated",
+                    json!({ "source": "server", "accounts": views }),
+                );
+            }
             let mut data = json!({
                 "emailId": email_id,
                 "messageId": message_id,
@@ -19929,6 +19945,102 @@ fn execute_imap_on_sync_rules(
     );
 }
 
+fn load_imap_rule_candidate_messages(
+    db: &rusqlite::Connection,
+    account_id: &str,
+    folder_id: &str,
+    min_since: i64,
+    eff_uv: i64,
+) -> (Vec<Value>, bool, &'static str) {
+    let mcols = table_columns(db, "messages");
+    let has_from_addr_col = mcols.contains("from_address");
+    let has_cc_json_col = mcols.contains("cc_json");
+    let has_attachments_col = mcols.contains("has_attachments");
+    let has_pending = mcols.contains("draft_pending");
+    let has_is_draft = mcols.contains("is_draft");
+    let has_starred = mcols.contains("starred");
+    let not_pending = match (has_pending, has_is_draft) {
+        (true, true) => "COALESCE(draft_pending, 0) = 0 AND COALESCE(is_draft, 0) = 0",
+        (true, false) => "COALESCE(draft_pending, 0) = 0",
+        (false, true) => "COALESCE(is_draft, 0) = 0",
+        (false, false) => "1 = 1",
+    };
+    let from_address_expr = if has_from_addr_col {
+        "COALESCE(from_address, '')"
+    } else {
+        "''"
+    };
+    let cc_json_expr = if has_cc_json_col {
+        "COALESCE(cc_json, '[]')"
+    } else {
+        "'[]'"
+    };
+    let has_att_expr = if has_attachments_col {
+        "COALESCE(has_attachments, 0)"
+    } else {
+        "0"
+    };
+    let msg_sql = format!(
+        "SELECT id, uid, COALESCE(from_addr, ''), {from_address_expr}, COALESCE(to_json, '[]'),
+                {cc_json_expr}, COALESCE(subject, ''), COALESCE(snippet, ''), COALESCE(text_body, ''), {has_att_expr}
+         FROM messages
+         WHERE account_id = ?1 AND folder_path = ?2 AND uid > ?3 AND (?4 <= 0 OR uid_validity = ?4) AND {not_pending}
+         ORDER BY uid ASC"
+    );
+    let mut msg_vals = Vec::new();
+    if let Ok(mut stmt) = db.prepare(&msg_sql) {
+        if let Ok(mapped) = stmt.query_map(params![account_id, folder_id, min_since, eff_uv], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, String>(8)?,
+                r.get::<_, i64>(9)?,
+            ))
+        }) {
+            for (
+                id,
+                uid,
+                from_addr,
+                from_address,
+                to_json,
+                cc_json,
+                subject,
+                snippet,
+                text_body,
+                has_att,
+            ) in mapped.flatten()
+            {
+                let bare = if from_address.is_empty() {
+                    bare_address(&from_addr)
+                } else {
+                    from_address
+                };
+                msg_vals.push(json!({
+                    "id": id,
+                    "uid": uid,
+                    "from": from_addr,
+                    "from_addr": from_addr,
+                    "from_address": bare,
+                    "to_json": to_json,
+                    "cc_json": cc_json,
+                    "subject": subject,
+                    "snippet": snippet,
+                    "textBody": text_body,
+                    "text_body": text_body,
+                    "has_attachments": has_att,
+                }));
+            }
+        }
+    }
+    (msg_vals, has_starred, not_pending)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_imap_on_sync_rules_with_prev_uv(
     host: &mut dyn SpokeHost,
@@ -19940,34 +20052,39 @@ fn execute_imap_on_sync_rules_with_prev_uv(
     max_row_uid: i64,
     planner: ImapRulePlanner,
 ) {
-    let write_priority = host_write_priority(host, false);
-    let acc_id_prep = account.id.clone();
-    let fid_prep = folder_id.to_owned();
-    let prep = with_host_mail_db_write(host, write_priority, move |db| {
-        let folders = folders_for(db, &acc_id_prep);
-        let is_inbox = fid_prep.eq_ignore_ascii_case("INBOX")
+    type ImapRulePrepData = (
+        Vec<crate::storage::FolderRecord>,
+        Vec<Value>,
+        Vec<(String, i64)>,
+        Vec<Value>,
+        bool,
+        &'static str,
+    );
+    enum ImapRulePreflight {
+        Skip,
+        NeedsWrite,
+        Ready(Box<ImapRulePrepData>),
+    }
+
+    let acc_id_read = account.id.clone();
+    let fid_read = folder_id.to_owned();
+    let preflight = with_host_mail_db_read(host, ReadLane::Pooled, move |db| {
+        let folders = folders_for(db, &acc_id_read);
+        let is_inbox = fid_read.eq_ignore_ascii_case("INBOX")
             || folders
                 .iter()
-                .any(|f| f.path == fid_prep && f.well_known.as_deref() == Some("inbox"));
+                .any(|f| f.path == fid_read && f.well_known.as_deref() == Some("inbox"));
         if !is_inbox || !table_exists(db, "inbox_rules") || !table_exists(db, "messages") {
-            return Ok(None);
+            return Ok(ImapRulePreflight::Skip);
         }
 
-        let mut rcols = table_columns(db, "inbox_rules");
-        if !rcols.contains("uid_validity")
-            && db
-                .execute(
-                    "ALTER TABLE inbox_rules ADD COLUMN uid_validity INTEGER NOT NULL DEFAULT 0",
-                    [],
-                )
-                .is_ok()
-        {
-            rcols.insert("uid_validity".to_owned());
+        let rcols = table_columns(db, "inbox_rules");
+        if !rcols.contains("uid_validity") {
+            return Ok(ImapRulePreflight::NeedsWrite);
         }
-        let has_rule_uv_col = rcols.contains("uid_validity");
         let folder_uv = folders
             .iter()
-            .find(|f| f.path == fid_prep)
+            .find(|f| f.path == fid_read)
             .map_or(0, |f| f.uid_validity);
         let folder_uv_changed = eff_uv > 0
             && ((prev_uv > 0 && prev_uv != eff_uv) || (folder_uv > 0 && folder_uv != eff_uv));
@@ -19976,7 +20093,7 @@ fn execute_imap_on_sync_rules_with_prev_uv(
             db.prepare("SELECT rule_id FROM blocked_sender_rules WHERE account_id = ?1")
                 .ok()
                 .and_then(|mut stmt| {
-                    stmt.query_map([&acc_id_prep], |r| r.get::<_, String>(0))
+                    stmt.query_map([&acc_id_read], |r| r.get::<_, String>(0))
                         .ok()
                         .map(|it| it.filter_map(Result::ok).collect())
                 })
@@ -19987,22 +20104,15 @@ fn execute_imap_on_sync_rules_with_prev_uv(
 
         let mut rules_vec = Vec::new();
         let mut enabled_rules: Vec<(String, i64)> = Vec::new();
-        let mut rules_to_sync_uv: Vec<(String, bool)> = Vec::new();
         let mut min_since_uid: Option<i64> = None;
         {
-            let rule_uv_expr = if has_rule_uv_col {
-                "COALESCE(uid_validity, 0)"
-            } else {
-                "0"
+            let Ok(mut stmt) = db.prepare(
+                "SELECT id, name, enabled, match_json, actions_json, since_uid, position, COALESCE(uid_validity, 0)
+                 FROM inbox_rules WHERE account_id = ?1 ORDER BY position ASC, id ASC",
+            ) else {
+                return Ok(ImapRulePreflight::Skip);
             };
-            let rule_sql = format!(
-                "SELECT id, name, enabled, match_json, actions_json, since_uid, position, {rule_uv_expr}
-                 FROM inbox_rules WHERE account_id = ?1 ORDER BY position ASC, id ASC"
-            );
-            let Ok(mut stmt) = db.prepare(&rule_sql) else {
-                return Ok(None);
-            };
-            let Ok(rule_rows) = stmt.query_map([&acc_id_prep], |r| {
+            let Ok(rule_rows) = stmt.query_map([&acc_id_read], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
@@ -20014,22 +20124,20 @@ fn execute_imap_on_sync_rules_with_prev_uv(
                     r.get::<_, i64>(7)?,
                 ))
             }) else {
-                return Ok(None);
+                return Ok(ImapRulePreflight::Skip);
             };
             for (id, name, enabled, match_raw, actions_raw, raw_since_uid, position, rule_uv) in
                 rule_rows.flatten()
             {
                 let rule_uv_changed =
                     eff_uv > 0 && (folder_uv_changed || (rule_uv > 0 && rule_uv != eff_uv));
-                let since_uid = if rule_uv_changed { 0 } else { raw_since_uid };
-                if rule_uv_changed {
-                    rules_to_sync_uv.push((id.clone(), true));
-                } else if eff_uv > 0 && rule_uv == 0 {
-                    rules_to_sync_uv.push((id.clone(), false));
+                if rule_uv_changed || (eff_uv > 0 && rule_uv == 0) {
+                    return Ok(ImapRulePreflight::NeedsWrite);
                 }
                 if enabled != 0 {
-                    min_since_uid = Some(min_since_uid.map_or(since_uid, |cur| cur.min(since_uid)));
-                    enabled_rules.push((id.clone(), since_uid));
+                    min_since_uid =
+                        Some(min_since_uid.map_or(raw_since_uid, |cur| cur.min(raw_since_uid)));
+                    enabled_rules.push((id.clone(), raw_since_uid));
                 }
                 let kind = if blocked_rule_ids.contains(&id) {
                     "block_sender"
@@ -20047,134 +20155,196 @@ fn execute_imap_on_sync_rules_with_prev_uv(
                     "kind": kind,
                     "match": match_val,
                     "actions": actions_val,
-                    "sinceUid": since_uid,
+                    "sinceUid": raw_since_uid,
                     "position": position,
                 }));
             }
         }
-        for (rule_id, reset_since) in rules_to_sync_uv {
-            if reset_since && has_rule_uv_col {
-                let _ = db.execute(
-                    "UPDATE inbox_rules SET since_uid = 0, uid_validity = ?1 WHERE account_id = ?2 AND id = ?3",
-                    params![eff_uv, acc_id_prep, rule_id],
-                );
-            } else if reset_since {
-                let _ = db.execute(
-                    "UPDATE inbox_rules SET since_uid = 0 WHERE account_id = ?1 AND id = ?2",
-                    params![acc_id_prep, rule_id],
-                );
-            } else if has_rule_uv_col && eff_uv > 0 {
-                let _ = db.execute(
-                    "UPDATE inbox_rules SET uid_validity = ?1 WHERE account_id = ?2 AND id = ?3",
-                    params![eff_uv, acc_id_prep, rule_id],
-                );
-            }
-        }
         let Some(min_since) = min_since_uid else {
-            return Ok(None);
+            return Ok(ImapRulePreflight::Skip);
         };
-
-        let mcols = table_columns(db, "messages");
-        let has_from_addr_col = mcols.contains("from_address");
-        let has_cc_json_col = mcols.contains("cc_json");
-        let has_attachments_col = mcols.contains("has_attachments");
-        let has_pending = mcols.contains("draft_pending");
-        let has_is_draft = mcols.contains("is_draft");
-        let has_starred = mcols.contains("starred");
-        let not_pending = match (has_pending, has_is_draft) {
-            (true, true) => "COALESCE(draft_pending, 0) = 0 AND COALESCE(is_draft, 0) = 0",
-            (true, false) => "COALESCE(draft_pending, 0) = 0",
-            (false, true) => "COALESCE(is_draft, 0) = 0",
-            (false, false) => "1 = 1",
-        };
-        let from_address_expr = if has_from_addr_col {
-            "COALESCE(from_address, '')"
-        } else {
-            "''"
-        };
-        let cc_json_expr = if has_cc_json_col {
-            "COALESCE(cc_json, '[]')"
-        } else {
-            "'[]'"
-        };
-        let has_att_expr = if has_attachments_col {
-            "COALESCE(has_attachments, 0)"
-        } else {
-            "0"
-        };
-        let msg_sql = format!(
-            "SELECT id, uid, COALESCE(from_addr, ''), {from_address_expr}, COALESCE(to_json, '[]'),
-                    {cc_json_expr}, COALESCE(subject, ''), COALESCE(snippet, ''), COALESCE(text_body, ''), {has_att_expr}
-             FROM messages
-             WHERE account_id = ?1 AND folder_path = ?2 AND uid > ?3 AND (?4 <= 0 OR uid_validity = ?4) AND {not_pending}
-             ORDER BY uid ASC"
-        );
-        let mut msg_vals = Vec::new();
-        if let Ok(mut stmt) = db.prepare(&msg_sql) {
-            if let Ok(mapped) =
-                stmt.query_map(params![acc_id_prep, fid_prep, min_since, eff_uv], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, i64>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, String>(4)?,
-                        r.get::<_, String>(5)?,
-                        r.get::<_, String>(6)?,
-                        r.get::<_, String>(7)?,
-                        r.get::<_, String>(8)?,
-                        r.get::<_, i64>(9)?,
-                    ))
-                })
-            {
-                for (
-                    id,
-                    uid,
-                    from_addr,
-                    from_address,
-                    to_json,
-                    cc_json,
-                    subject,
-                    snippet,
-                    text_body,
-                    has_att,
-                ) in mapped.flatten()
-                {
-                    let bare = if from_address.is_empty() {
-                        bare_address(&from_addr)
-                    } else {
-                        from_address
-                    };
-                    msg_vals.push(json!({
-                        "id": id,
-                        "uid": uid,
-                        "from": from_addr,
-                        "from_addr": from_addr,
-                        "from_address": bare,
-                        "to_json": to_json,
-                        "cc_json": cc_json,
-                        "subject": subject,
-                        "snippet": snippet,
-                        "textBody": text_body,
-                        "text_body": text_body,
-                        "has_attachments": has_att,
-                    }));
-                }
-            }
-        }
-        Ok(Some((
+        let (msg_vals, has_starred, not_pending) =
+            load_imap_rule_candidate_messages(db, &acc_id_read, &fid_read, min_since, eff_uv);
+        Ok(ImapRulePreflight::Ready(Box::new((
             folders,
             rules_vec,
             enabled_rules,
             msg_vals,
             has_starred,
             not_pending,
-        )))
+        ))))
     });
 
-    let Ok(Some((folders, rules_vec, enabled_rules, msg_vals, has_starred, not_pending))) = prep
-    else {
-        return;
+    let write_priority = host_write_priority(host, false);
+    let (folders, rules_vec, enabled_rules, msg_vals, has_starred, not_pending) = match preflight {
+        Ok(ImapRulePreflight::Ready(data)) => *data,
+        Ok(ImapRulePreflight::Skip) | Err(_) => return,
+        Ok(ImapRulePreflight::NeedsWrite) => {
+            let acc_id_prep = account.id.clone();
+            let fid_prep = folder_id.to_owned();
+            let prep = with_host_mail_db_write(host, write_priority, move |db| {
+                let folders = folders_for(db, &acc_id_prep);
+                let is_inbox = fid_prep.eq_ignore_ascii_case("INBOX")
+                    || folders
+                        .iter()
+                        .any(|f| f.path == fid_prep && f.well_known.as_deref() == Some("inbox"));
+                if !is_inbox || !table_exists(db, "inbox_rules") || !table_exists(db, "messages") {
+                    return Ok(None);
+                }
+
+                let mut rcols = table_columns(db, "inbox_rules");
+                if !rcols.contains("uid_validity")
+                    && db
+                        .execute(
+                            "ALTER TABLE inbox_rules ADD COLUMN uid_validity INTEGER NOT NULL DEFAULT 0",
+                            [],
+                        )
+                        .is_ok()
+                {
+                    rcols.insert("uid_validity".to_owned());
+                }
+                let has_rule_uv_col = rcols.contains("uid_validity");
+                let folder_uv = folders
+                    .iter()
+                    .find(|f| f.path == fid_prep)
+                    .map_or(0, |f| f.uid_validity);
+                let folder_uv_changed = eff_uv > 0
+                    && ((prev_uv > 0 && prev_uv != eff_uv)
+                        || (folder_uv > 0 && folder_uv != eff_uv));
+
+                let blocked_rule_ids: HashSet<String> = if table_exists(db, "blocked_sender_rules") {
+                    db.prepare("SELECT rule_id FROM blocked_sender_rules WHERE account_id = ?1")
+                        .ok()
+                        .and_then(|mut stmt| {
+                            stmt.query_map([&acc_id_prep], |r| r.get::<_, String>(0))
+                                .ok()
+                                .map(|it| it.filter_map(Result::ok).collect())
+                        })
+                        .unwrap_or_default()
+                } else {
+                    HashSet::new()
+                };
+
+                let mut rules_vec = Vec::new();
+                let mut enabled_rules: Vec<(String, i64)> = Vec::new();
+                let mut rules_to_sync_uv: Vec<(String, bool)> = Vec::new();
+                let mut min_since_uid: Option<i64> = None;
+                {
+                    let rule_uv_expr = if has_rule_uv_col {
+                        "COALESCE(uid_validity, 0)"
+                    } else {
+                        "0"
+                    };
+                    let rule_sql = format!(
+                        "SELECT id, name, enabled, match_json, actions_json, since_uid, position, {rule_uv_expr}
+                         FROM inbox_rules WHERE account_id = ?1 ORDER BY position ASC, id ASC"
+                    );
+                    let Ok(mut stmt) = db.prepare(&rule_sql) else {
+                        return Ok(None);
+                    };
+                    let Ok(rule_rows) = stmt.query_map([&acc_id_prep], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, i64>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, i64>(5)?,
+                            r.get::<_, i64>(6)?,
+                            r.get::<_, i64>(7)?,
+                        ))
+                    }) else {
+                        return Ok(None);
+                    };
+                    for (
+                        id,
+                        name,
+                        enabled,
+                        match_raw,
+                        actions_raw,
+                        raw_since_uid,
+                        position,
+                        rule_uv,
+                    ) in rule_rows.flatten()
+                    {
+                        let rule_uv_changed = eff_uv > 0
+                            && (folder_uv_changed || (rule_uv > 0 && rule_uv != eff_uv));
+                        let since_uid = if rule_uv_changed { 0 } else { raw_since_uid };
+                        if rule_uv_changed {
+                            rules_to_sync_uv.push((id.clone(), true));
+                        } else if eff_uv > 0 && rule_uv == 0 {
+                            rules_to_sync_uv.push((id.clone(), false));
+                        }
+                        if enabled != 0 {
+                            min_since_uid =
+                                Some(min_since_uid.map_or(since_uid, |cur| cur.min(since_uid)));
+                            enabled_rules.push((id.clone(), since_uid));
+                        }
+                        let kind = if blocked_rule_ids.contains(&id) {
+                            "block_sender"
+                        } else {
+                            "general"
+                        };
+                        let match_val: Value =
+                            serde_json::from_str(&match_raw).unwrap_or_else(|_| json!({}));
+                        let actions_val: Value =
+                            serde_json::from_str(&actions_raw).unwrap_or_else(|_| json!({}));
+                        rules_vec.push(json!({
+                            "id": id,
+                            "name": name,
+                            "enabled": enabled != 0,
+                            "kind": kind,
+                            "match": match_val,
+                            "actions": actions_val,
+                            "sinceUid": since_uid,
+                            "position": position,
+                        }));
+                    }
+                }
+                for (rule_id, reset_since) in rules_to_sync_uv {
+                    if reset_since && has_rule_uv_col {
+                        let _ = db.execute(
+                            "UPDATE inbox_rules SET since_uid = 0, uid_validity = ?1 WHERE account_id = ?2 AND id = ?3",
+                            params![eff_uv, acc_id_prep, rule_id],
+                        );
+                    } else if reset_since {
+                        let _ = db.execute(
+                            "UPDATE inbox_rules SET since_uid = 0 WHERE account_id = ?1 AND id = ?2",
+                            params![acc_id_prep, rule_id],
+                        );
+                    } else if has_rule_uv_col && eff_uv > 0 {
+                        let _ = db.execute(
+                            "UPDATE inbox_rules SET uid_validity = ?1 WHERE account_id = ?2 AND id = ?3",
+                            params![eff_uv, acc_id_prep, rule_id],
+                        );
+                    }
+                }
+                let Some(min_since) = min_since_uid else {
+                    return Ok(None);
+                };
+
+                let (msg_vals, has_starred, not_pending) = load_imap_rule_candidate_messages(
+                    db,
+                    &acc_id_prep,
+                    &fid_prep,
+                    min_since,
+                    eff_uv,
+                );
+                Ok(Some((
+                    folders,
+                    rules_vec,
+                    enabled_rules,
+                    msg_vals,
+                    has_starred,
+                    not_pending,
+                )))
+            });
+
+            let Ok(Some(data)) = prep else {
+                return;
+            };
+            data
+        }
     };
 
     let max_inbox_uid = all_server_uids
@@ -39693,6 +39863,516 @@ mod tests {
         assert_eq!(
             post_shutdown["value"]["error"]["code"].as_str(),
             Some("mail_not_ready")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p1_w4_d_sync_imap_folder_excludes_rule_marked_read_and_moved_from_new_inbox_arrivals() {
+        use morrow_storage_core::{JournalPolicy, MailDbConfig, MailDbEngine};
+        use std::io::{BufRead as _, Write as _};
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("morrow-p1-w4-d-arrivals-{nanos}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        {
+            let db = init_test_mail_db(&dir);
+            db.execute(
+                "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, delimiter, auth_error, created_at, display_name, label, auth_kind, mail_transport, gmail_generation)
+                 VALUES ('im-arr','arr@example.test','arr@example.test','custom','127.0.0.1',993,0,'127.0.0.1',465,0,'/',NULL,1000,'Arr',NULL,'password','imap',0)",
+                [],
+            )
+            .unwrap();
+            ensure_folder_sync_columns(&db);
+            db.execute(
+                "INSERT INTO folders (account_id, path, name, well_known, uid_validity, uid_cursor, synced_at, initial_sync_done)
+                 VALUES ('im-arr','INBOX','Inbox','inbox',10,10,1000,1),
+                        ('im-arr','Archive','Archive','archive',10,0,1000,1)",
+                [],
+            )
+            .unwrap();
+            db.execute_batch(
+                "CREATE TABLE IF NOT EXISTS inbox_rules (
+                    id TEXT PRIMARY KEY,
+                    account_id TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    match_json TEXT NOT NULL DEFAULT '{}',
+                    actions_json TEXT NOT NULL DEFAULT '{}',
+                    since_uid INTEGER NOT NULL DEFAULT 0,
+                    position INTEGER NOT NULL DEFAULT 0,
+                    uid_validity INTEGER NOT NULL DEFAULT 0
+                 );
+                 INSERT INTO inbox_rules (id, account_id, name, enabled, match_json, actions_json, since_uid, position, uid_validity)
+                 VALUES ('r-1', 'im-arr', 'Filter noise', 1, '{}', '{}', 10, 0, 10);",
+            )
+            .unwrap();
+        }
+
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+
+        let srv = std::thread::spawn(move || {
+            let hdr11 = "From: Alice <alice@example.test>\r\nSubject: Keep Unread\r\nMessage-ID: <m11@example.test>\r\nDate: Wed, 09 Dec 2026 08:00:00 +0000\r\n\r\n";
+            let hdr12 = "From: Bob <bob@example.test>\r\nSubject: Auto Read\r\nMessage-ID: <m12@example.test>\r\nDate: Wed, 09 Dec 2026 08:01:00 +0000\r\n\r\n";
+            let hdr13 = "From: Carol <carol@example.test>\r\nSubject: Auto Archive\r\nMessage-ID: <m13@example.test>\r\nDate: Wed, 09 Dec 2026 08:02:00 +0000\r\n\r\n";
+            let body = "hello";
+            while !stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let mut rdr = std::io::BufReader::new(s.try_clone().unwrap());
+                let _ = s.write_all(b"* OK [CAPABILITY IMAP4rev1 MOVE UIDPLUS] ready\r\n");
+                let _ = s.flush();
+                loop {
+                    let mut line = String::new();
+                    if rdr.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let cmd = line.trim_end_matches(['\r', '\n']).to_owned();
+                    let tag = cmd.split_whitespace().next().unwrap_or("");
+                    let upper = cmd.to_ascii_uppercase();
+                    if upper.contains(" LOGIN ") {
+                        let _ = s.write_all(
+                            format!("{tag} OK [CAPABILITY IMAP4rev1 MOVE UIDPLUS] login ok\r\n")
+                                .as_bytes(),
+                        );
+                    } else if upper.ends_with(" CAPABILITY") {
+                        let _ = s.write_all(
+                            format!("* CAPABILITY IMAP4rev1 MOVE UIDPLUS\r\n{tag} OK CAPABILITY\r\n")
+                                .as_bytes(),
+                        );
+                    } else if upper.contains(" SELECT ") {
+                        let _ = s.write_all(
+                            format!("* 3 EXISTS\r\n* OK [UIDVALIDITY 10]\r\n{tag} OK SELECT\r\n")
+                                .as_bytes(),
+                        );
+                    } else if upper.contains(" UID SEARCH ") {
+                        let _ = s.write_all(
+                            format!("* SEARCH 11 12 13\r\n{tag} OK SEARCH\r\n").as_bytes(),
+                        );
+                    } else if upper.contains(" UID FETCH ") {
+                        let resp = format!(
+                            "* 1 FETCH (UID 11 FLAGS () INTERNALDATE \"09-Dec-2026 08:00:00 +0000\" RFC822.SIZE 120 BODY[HEADER] {{{}}}\r\n{hdr11} BODY[TEXT]<0> {{{}}}\r\n{body})\r\n\
+                             * 2 FETCH (UID 12 FLAGS () INTERNALDATE \"09-Dec-2026 08:01:00 +0000\" RFC822.SIZE 120 BODY[HEADER] {{{}}}\r\n{hdr12} BODY[TEXT]<0> {{{}}}\r\n{body})\r\n\
+                             * 3 FETCH (UID 13 FLAGS () INTERNALDATE \"09-Dec-2026 08:02:00 +0000\" RFC822.SIZE 120 BODY[HEADER] {{{}}}\r\n{hdr13} BODY[TEXT]<0> {{{}}}\r\n{body})\r\n\
+                             {tag} OK FETCH\r\n",
+                            hdr11.len(),
+                            body.len(),
+                            hdr12.len(),
+                            body.len(),
+                            hdr13.len(),
+                            body.len(),
+                        );
+                        let _ = s.write_all(resp.as_bytes());
+                    } else if upper.contains(" UID STORE ") {
+                        let _ = s.write_all(format!("{tag} OK STORE\r\n").as_bytes());
+                    } else if upper.contains(" UID MOVE ") {
+                        let _ = s.write_all(format!("{tag} OK [COPYUID 10 13 101] MOVE\r\n").as_bytes());
+                    } else if upper.ends_with(" LOGOUT") {
+                        let _ = s.write_all(format!("{tag} OK LOGOUT\r\n").as_bytes());
+                        break;
+                    } else {
+                        let _ = s.write_all(format!("{tag} OK\r\n").as_bytes());
+                    }
+                    let _ = s.flush();
+                }
+            }
+        });
+
+        let engine = Arc::new(
+            MailDbEngine::open(
+                MailDbConfig::new(&dir, "mail.sqlite").with_policy(JournalPolicy::LiveWal),
+            )
+            .expect("open MailDbEngine"),
+        );
+
+        struct ArrivalHost {
+            dir: std::path::PathBuf,
+            engine: Arc<MailDbEngine>,
+            secrets: HashMap<String, String>,
+        }
+        impl morrow_ipc_dispatcher::spoke::SpokeHost for ArrivalHost {
+            fn profile_dir(&self) -> Option<&std::path::Path> {
+                Some(&self.dir)
+            }
+            fn window(&self) -> morrow_ipc_dispatcher::Window {
+                morrow_ipc_dispatcher::Window::Main
+            }
+            fn reader_seed(&self) -> Option<&Value> {
+                None
+            }
+            fn emit_event(&mut self, _channel: &str, _payload: Value) {}
+            fn read_secret(&self, account: &str) -> Result<Option<String>, String> {
+                Ok(self.secrets.get(account).cloned())
+            }
+            fn write_secret(&mut self, account: &str, secret_json: &str) -> Result<(), String> {
+                self.secrets
+                    .insert(account.to_owned(), secret_json.to_owned());
+                Ok(())
+            }
+            fn delete_secret(&mut self, account: &str) -> Result<bool, String> {
+                Ok(self.secrets.remove(account).is_some())
+            }
+            fn diagnostics_note(&mut self, _tag: &str, _message: &str) {}
+            fn storage_handle(&self) -> Option<morrow_ipc_dispatcher::runtime_seam::StorageHandle> {
+                Some(Arc::clone(&self.engine).into_storage_handle())
+            }
+        }
+
+        let cfg = json!({ "imapPort": port }).to_string();
+        let _env = EnvVarGuard::set("MORROW_MAIL_TEST_LOOPBACK_JSON", Some(&cfg));
+        let mut host = ArrivalHost {
+            dir: dir.clone(),
+            engine: Arc::clone(&engine),
+            secrets: HashMap::from([("im-arr".to_owned(), "pw".to_owned())]),
+        };
+        set_online(true);
+
+        let planner: ImapRulePlanner = |_rules, _msgs| {
+            json!([
+                { "uid": 12, "ruleId": "r-1", "markRead": true },
+                { "uid": 13, "ruleId": "r-1", "archive": true }
+            ])
+        };
+
+        let res = list_from_network_with_imap_rule_planner(
+            &mut host,
+            &json!({ "accountId": "im-arr", "folderId": "INBOX" }),
+            Some(planner),
+        );
+        assert_eq!(res["value"]["data"]["sync"]["state"], "done", "{res}");
+        let arrivals = res["value"]["data"]["newInboxArrivals"]
+            .as_array()
+            .expect("newInboxArrivals array");
+        assert_eq!(
+            arrivals.len(),
+            1,
+            "only UID 11 should remain in newInboxArrivals after rules mark UID 12 read and move UID 13: {arrivals:?}"
+        );
+        assert_eq!(arrivals[0]["dedupKey"].as_str(), Some("INBOX:10:11"));
+
+        engine.shutdown().expect("shutdown engine");
+        let db = rusqlite::Connection::open(dir.join("mail.sqlite")).unwrap();
+        let unread_12: i64 = db
+            .query_row(
+                "SELECT unread FROM messages WHERE account_id = 'im-arr' AND uid = 12",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(unread_12, 0, "UID 12 must be marked read by rule");
+        let folder_13: String = db
+            .query_row(
+                "SELECT folder_path FROM messages WHERE account_id = 'im-arr' AND rfc_message_id = '<m13@example.test>'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(folder_13, "Archive", "UID 13 must be moved to Archive");
+
+        stop.store(true, Ordering::SeqCst);
+        srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p1_w4_d_send_mail_confirmed_degrades_to_ok_with_warning_on_post_send_db_error() {
+        use morrow_storage_core::{JournalPolicy, MailDbConfig, MailDbEngine};
+        use std::io::{BufRead as _, Write as _};
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("morrow-p1-w4-d-send-warn-{nanos}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let smtp_listener =
+            std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let smtp_port = smtp_listener.local_addr().unwrap().port();
+
+        {
+            let db = init_test_mail_db(&dir);
+            db.execute(
+                "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, delimiter, auth_error, created_at, display_name, label, auth_kind, mail_transport, gmail_generation)
+                 VALUES ('acct-warn','warn@example.test','warn@example.test','custom','127.0.0.1',1,0,'127.0.0.1',?1,0,'/',NULL,1000,'Warn',NULL,'password','imap',0)",
+                [i64::from(smtp_port)],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO folders (account_id, path, name, well_known) VALUES ('acct-warn','Sent','Sent','sentitems')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let engine = Arc::new(
+            MailDbEngine::open(
+                MailDbConfig::new(&dir, "mail.sqlite").with_policy(JournalPolicy::LiveWal),
+            )
+            .expect("open MailDbEngine"),
+        );
+        let engine_for_srv = Arc::clone(&engine);
+
+        let smtp_srv = std::thread::spawn(move || {
+            let (mut tcp, _) = smtp_listener.accept().unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            tcp.write_all(b"220 localhost ESMTP\r\n").unwrap();
+            tcp.flush().unwrap();
+            let mut rdr = std::io::BufReader::new(tcp.try_clone().unwrap());
+            let mut line = String::new();
+            let mut in_data = false;
+            loop {
+                line.clear();
+                if rdr.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                if in_data {
+                    if line == ".\r\n" {
+                        in_data = false;
+                        // Shut down MailDbEngine right as SMTP confirms delivery so the
+                        // post-send local write fails with mail_not_ready.
+                        engine_for_srv
+                            .shutdown()
+                            .expect("shutdown engine during send");
+                        tcp.write_all(b"250 2.0.0 Ok: queued as smtp-msg-shutdown\r\n")
+                            .unwrap();
+                        tcp.flush().unwrap();
+                    }
+                    continue;
+                }
+                let upper = line.to_ascii_uppercase();
+                if upper.starts_with("EHLO") {
+                    tcp.write_all(b"250-localhost\r\n250 AUTH PLAIN\r\n")
+                        .unwrap();
+                } else if upper.starts_with("AUTH") {
+                    tcp.write_all(b"235 Authentication successful\r\n").unwrap();
+                } else if upper.starts_with("MAIL FROM") || upper.starts_with("RCPT TO") {
+                    tcp.write_all(b"250 Ok\r\n").unwrap();
+                } else if upper.starts_with("DATA") {
+                    in_data = true;
+                    tcp.write_all(b"354 End data with <CR><LF>.<CR><LF>\r\n")
+                        .unwrap();
+                } else if upper.starts_with("QUIT") {
+                    tcp.write_all(b"221 Bye\r\n").unwrap();
+                    tcp.flush().unwrap();
+                    break;
+                } else {
+                    tcp.write_all(b"250 Ok\r\n").unwrap();
+                }
+                tcp.flush().unwrap();
+            }
+        });
+
+        struct SendWarnHost {
+            dir: std::path::PathBuf,
+            engine: Arc<MailDbEngine>,
+            secrets: HashMap<String, String>,
+            events: Vec<(String, Value)>,
+        }
+        impl morrow_ipc_dispatcher::spoke::SpokeHost for SendWarnHost {
+            fn profile_dir(&self) -> Option<&std::path::Path> {
+                Some(&self.dir)
+            }
+            fn window(&self) -> morrow_ipc_dispatcher::Window {
+                morrow_ipc_dispatcher::Window::Main
+            }
+            fn reader_seed(&self) -> Option<&Value> {
+                None
+            }
+            fn emit_event(&mut self, channel: &str, payload: Value) {
+                self.events.push((channel.to_owned(), payload));
+            }
+            fn read_secret(&self, account: &str) -> Result<Option<String>, String> {
+                Ok(self.secrets.get(account).cloned())
+            }
+            fn write_secret(&mut self, account: &str, secret_json: &str) -> Result<(), String> {
+                self.secrets
+                    .insert(account.to_owned(), secret_json.to_owned());
+                Ok(())
+            }
+            fn delete_secret(&mut self, account: &str) -> Result<bool, String> {
+                Ok(self.secrets.remove(account).is_some())
+            }
+            fn diagnostics_note(&mut self, _tag: &str, _message: &str) {}
+            fn storage_handle(&self) -> Option<morrow_ipc_dispatcher::runtime_seam::StorageHandle> {
+                Some(Arc::clone(&self.engine).into_storage_handle())
+            }
+        }
+
+        let cfg = json!({ "smtpPort": smtp_port }).to_string();
+        let _env = EnvVarGuard::set("MORROW_MAIL_TEST_LOOPBACK_JSON", Some(&cfg));
+        let mut host = SendWarnHost {
+            dir: dir.clone(),
+            engine: Arc::clone(&engine),
+            secrets: HashMap::from([("acct-warn".to_owned(), "smtp-pass".to_owned())]),
+            events: Vec::new(),
+        };
+        set_online(true);
+
+        let reply = send_mail(
+            &mut host,
+            &json!({
+                "requestId": "req-post-send-db-err",
+                "accountId": "acct-warn",
+                "to": ["dest@example.test"],
+                "subject": "Confirmed before shutdown",
+                "text": "hello"
+            }),
+        );
+        smtp_srv.join().unwrap();
+
+        assert_eq!(
+            reply["value"]["success"].as_bool(),
+            Some(true),
+            "confirmed send must degrade to success=true on post-send DB failure: {reply}"
+        );
+        assert!(
+            reply["value"]["data"]["emailId"].is_null(),
+            "emailId must be null when local Sent filing failed: {reply}"
+        );
+        assert!(
+            reply["value"]["data"]["warning"]
+                .as_str()
+                .is_some_and(|w| !w.is_empty()),
+            "confirmed send must include non-empty warning: {reply}"
+        );
+        assert!(
+            !host
+                .events
+                .iter()
+                .any(|(ch, _)| ch == "mail:accountsUpdated"),
+            "must skip mail:accountsUpdated when views are empty: {:?}",
+            host.events
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p1_w4_d_execute_imap_on_sync_rules_skips_writer_on_non_inbox_preflight() {
+        use morrow_storage_core::{JournalPolicy, MailDbConfig, MailDbEngine};
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("morrow-p1-w4-d-rules-preflight-{nanos}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        {
+            let db = init_test_mail_db(&dir);
+            db.execute(
+                "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, delimiter, auth_error, created_at, display_name, label, auth_kind, mail_transport, gmail_generation)
+                 VALUES ('acct-pf','pf@example.test','pf@example.test','custom','127.0.0.1',993,0,'127.0.0.1',465,0,'/',NULL,1000,'PF',NULL,'password','imap',0)",
+                [],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO folders (account_id, path, name, well_known)
+                 VALUES ('acct-pf','INBOX','Inbox','inbox'),
+                        ('acct-pf','Archive','Archive','archive')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let engine = Arc::new(
+            MailDbEngine::open(
+                MailDbConfig::new(&dir, "mail.sqlite").with_policy(JournalPolicy::LiveWal),
+            )
+            .expect("open MailDbEngine"),
+        );
+
+        struct PreflightHost {
+            dir: std::path::PathBuf,
+            engine: Arc<MailDbEngine>,
+        }
+        impl morrow_ipc_dispatcher::spoke::SpokeHost for PreflightHost {
+            fn profile_dir(&self) -> Option<&std::path::Path> {
+                Some(&self.dir)
+            }
+            fn window(&self) -> morrow_ipc_dispatcher::Window {
+                morrow_ipc_dispatcher::Window::Main
+            }
+            fn reader_seed(&self) -> Option<&Value> {
+                None
+            }
+            fn emit_event(&mut self, _channel: &str, _payload: Value) {}
+            fn read_secret(&self, _account: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn write_secret(&mut self, _account: &str, _secret_json: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn delete_secret(&mut self, _account: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn diagnostics_note(&mut self, _tag: &str, _message: &str) {}
+            fn storage_handle(&self) -> Option<morrow_ipc_dispatcher::runtime_seam::StorageHandle> {
+                Some(Arc::clone(&self.engine).into_storage_handle())
+            }
+        }
+
+        let account = AccountRecord {
+            id: "acct-pf".to_owned(),
+            email: "pf@example.test".to_owned(),
+            username: "pf@example.test".to_owned(),
+            profile: "custom".to_owned(),
+            imap_host: "127.0.0.1".to_owned(),
+            imap_port: 993,
+            imap_tls: false,
+            smtp_host: "127.0.0.1".to_owned(),
+            smtp_port: 465,
+            smtp_tls: false,
+            delimiter: "/".to_owned(),
+            auth_error: None,
+            created_at: 1000,
+            display_name: None,
+            label: None,
+            auth_kind: "password".to_owned(),
+            mail_transport: "imap".to_owned(),
+            gmail_generation: Some(0),
+            send_as_json: None,
+        };
+        let mut host = PreflightHost {
+            dir: dir.clone(),
+            engine: Arc::clone(&engine),
+        };
+        let planner: ImapRulePlanner = |_rules, _msgs| json!([]);
+
+        execute_imap_on_sync_rules_with_prev_uv(
+            &mut host,
+            &account,
+            "Archive",
+            10,
+            10,
+            &HashSet::new(),
+            0,
+            planner,
+        );
+
+        engine.shutdown().expect("shutdown engine");
+        let stats = engine.stats();
+        assert_eq!(
+            stats.writer.background_completed + stats.writer.foreground_completed,
+            0,
+            "non-INBOX rule preflight must not hit Single-Writer Actor: {:?}",
+            stats.writer
         );
 
         let _ = std::fs::remove_dir_all(&dir);
