@@ -133,16 +133,21 @@ fn handle_unsubscribe_with_live(
             "The unsubscribe action could not be prepared. No automatic retry was made.",
         )));
     };
-    match execute_unsubscribe_with_live(
-        &profile_dir,
-        account_id,
-        email_id,
-        confirmed,
-        allow_loopback_url,
-        load_fallback,
-        fetch_raw_fallback,
-        &mut |url| host.open_external_url(url),
-    ) {
+    let host_runtime = host
+        .runtime_handle()
+        .and_then(|handle| handle.downcast_ref::<tokio::runtime::Handle>().cloned());
+    match crate::unsubscribe::with_runtime_handle(host_runtime, || {
+        execute_unsubscribe_with_live(
+            &profile_dir,
+            account_id,
+            email_id,
+            confirmed,
+            allow_loopback_url,
+            load_fallback,
+            fetch_raw_fallback,
+            &mut |url| host.open_external_url(url),
+        )
+    }) {
         Ok(outcome) => wrap_live_result(Ok(outcome)),
         Err(UnsubscribeError::Unavailable(msg)) => wrap_live_result(Ok(json!({
             "status": "unavailable",

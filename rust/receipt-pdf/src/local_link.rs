@@ -8,7 +8,7 @@ use std::{
     fmt,
     fs::{self, File},
     io::{self, Read, Write},
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     sync::LazyLock,
 };
 use zeroize::Zeroizing;
@@ -114,59 +114,8 @@ pub struct Target {
     pub message_id: String,
 }
 
-#[cfg(windows)]
-fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
-    use std::ffi::OsString;
-    let text = path.as_os_str().to_string_lossy();
-    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
-        return PathBuf::from(OsString::from(format!(r"\\{rest}")));
-    }
-    if let Some(rest) = text.strip_prefix(r"\\?\") {
-        return PathBuf::from(OsString::from(rest));
-    }
-    path
-}
-
-#[cfg(not(windows))]
-fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
-    path
-}
-
 fn validate_profile_dir(profile_dir: &Path) -> Result<PathBuf, LinkError> {
-    if profile_dir.as_os_str().is_empty()
-        || profile_dir
-            .components()
-            .any(|component| matches!(component, Component::ParentDir))
-    {
-        return Err(LinkError::InvalidProfileDir);
-    }
-    let meta = fs::symlink_metadata(profile_dir).map_err(|_| LinkError::InvalidProfileDir)?;
-    if !meta.is_dir() || meta.file_type().is_symlink() {
-        return Err(LinkError::InvalidProfileDir);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt as _;
-        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(LinkError::InvalidProfileDir);
-        }
-    }
-    let canonical = fs::canonicalize(profile_dir).map_err(|_| LinkError::InvalidProfileDir)?;
-    let clean = strip_windows_verbatim(canonical);
-    let canon_meta = fs::symlink_metadata(&clean).map_err(|_| LinkError::InvalidProfileDir)?;
-    if !canon_meta.is_dir() || canon_meta.file_type().is_symlink() {
-        return Err(LinkError::InvalidProfileDir);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt as _;
-        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-        if canon_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(LinkError::InvalidProfileDir);
-        }
-    }
-    Ok(clean)
+    morrow_fs_guard::ensure_clean_dir_chain(profile_dir).map_err(|_| LinkError::InvalidProfileDir)
 }
 
 fn aad_context(canonical_profile: &Path) -> Result<String, LinkError> {
@@ -176,121 +125,19 @@ fn aad_context(canonical_profile: &Path) -> Result<String, LinkError> {
     Ok(format!("{PREFIX}{dir_str}"))
 }
 
-#[cfg(unix)]
 fn open_key_for_read(profile_dir: &Path) -> Result<File, LinkError> {
-    use rustix::{
-        fs::{open, openat, Mode, OFlags},
-        io::Errno,
-        process::getuid,
-    };
-    use std::os::unix::fs::MetadataExt as _;
-
     let key_path = profile_dir.join(KEY_FILE);
-    let link_meta = match fs::symlink_metadata(&key_path) {
-        Ok(meta) => meta,
+    match fs::symlink_metadata(&key_path) {
+        Ok(_) => {}
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Err(LinkError::KeyNotFound),
         Err(_) => return Err(LinkError::InvalidKey),
-    };
-    if link_meta.file_type().is_symlink()
-        || !link_meta.file_type().is_file()
-        || link_meta.nlink() != 1
-    {
-        return Err(LinkError::InvalidKey);
     }
-
-    let dir_flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::DIRECTORY;
-    let dir_fd = open(profile_dir, dir_flags, Mode::empty()).map_err(|err| match err {
-        Errno::NOENT => LinkError::KeyNotFound,
-        _ => LinkError::InvalidProfileDir,
-    })?;
-    let file_flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
-    let owned = openat(&dir_fd, KEY_FILE, file_flags, Mode::empty()).map_err(|err| match err {
-        Errno::NOENT => LinkError::KeyNotFound,
-        _ => LinkError::InvalidKey,
-    })?;
-    let file = File::from(owned);
-    let meta = file.metadata().map_err(|_| LinkError::InvalidKey)?;
-    if !meta.is_file()
-        || meta.len() != KEY_BYTES as u64
-        || meta.nlink() != 1
-        || meta.dev() != link_meta.dev()
-        || meta.ino() != link_meta.ino()
-        || (meta.mode() & 0o077) != 0
-        || meta.uid() != getuid().as_raw()
-    {
+    let (file, identity) =
+        morrow_fs_guard::open_private_file_nofollow(&key_path).map_err(|_| LinkError::InvalidKey)?;
+    if identity.size != KEY_BYTES as u64 {
         return Err(LinkError::InvalidKey);
     }
     Ok(file)
-}
-
-#[cfg(windows)]
-fn open_key_for_read(profile_dir: &Path) -> Result<File, LinkError> {
-    use cap_fs_ext::{FollowSymlinks, MetadataExt as _, OpenOptionsFollowExt};
-    use cap_std::fs::{Dir, MetadataExt as _, OpenOptions as CapOpenOptions, OpenOptionsExt as _};
-    use std::fs::OpenOptions;
-    use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_SHARE_READ, FILE_SHARE_WRITE,
-    };
-
-    let key_path = profile_dir.join(KEY_FILE);
-    let link_meta = match fs::symlink_metadata(&key_path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Err(LinkError::KeyNotFound),
-        Err(_) => return Err(LinkError::InvalidKey),
-    };
-    if link_meta.file_type().is_symlink()
-        || !link_meta.file_type().is_file()
-        || link_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-        || link_meta.len() != KEY_BYTES as u64
-    {
-        return Err(LinkError::InvalidKey);
-    }
-
-    let dir_file = OpenOptions::new()
-        .read(true)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(profile_dir)
-        .map_err(|_| LinkError::InvalidProfileDir)?;
-    let dir_meta = dir_file
-        .metadata()
-        .map_err(|_| LinkError::InvalidProfileDir)?;
-    if !dir_meta.is_dir() || dir_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(LinkError::InvalidProfileDir);
-    }
-    let dir = Dir::from_std_file(dir_file);
-    let file = dir
-        .open_with(
-            KEY_FILE,
-            CapOpenOptions::new()
-                .read(true)
-                .share_mode(FILE_SHARE_READ)
-                .follow(FollowSymlinks::No)
-                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT),
-        )
-        .map_err(|err| {
-            if err.kind() == io::ErrorKind::NotFound {
-                LinkError::KeyNotFound
-            } else {
-                LinkError::InvalidKey
-            }
-        })?;
-    let meta = file.metadata().map_err(|_| LinkError::InvalidKey)?;
-    if !meta.is_file()
-        || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-        || meta.len() != KEY_BYTES as u64
-        || meta.nlink() != 1
-    {
-        return Err(LinkError::InvalidKey);
-    }
-    let std_file = file.into_std();
-    let std_meta = std_file.metadata().map_err(|_| LinkError::InvalidKey)?;
-    if std_meta.creation_time() != link_meta.creation_time() {
-        return Err(LinkError::InvalidKey);
-    }
-    Ok(std_file)
 }
 
 fn read_key(profile_dir: &Path) -> Result<KeyBytes, LinkError> {
@@ -450,12 +297,7 @@ fn publish_key_in_dir(
 }
 
 fn publish_key(profile_dir: &Path) -> Result<(), LinkError> {
-    let mut suffix_bytes = [0u8; 16];
-    getrandom::getrandom(&mut suffix_bytes).map_err(|_| LinkError::Storage)?;
-    let mut suffix = String::with_capacity(32);
-    for byte in suffix_bytes {
-        suffix.push_str(&format!("{byte:02x}"));
-    }
+    let suffix = morrow_fs_guard::random_hex_token(16).map_err(|_| LinkError::Storage)?;
 
     let candidate_name = format!("{KEY_FILE}.{suffix}.tmp");
     let mut secret = Zeroizing::new([0u8; KEY_BYTES]);
