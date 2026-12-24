@@ -1665,18 +1665,12 @@ fn select_audit_tail_lines(kept: &[String], max_bytes: usize) -> String {
 }
 
 fn compact_audit_log(file: &Path) -> Result<(), String> {
-    let meta = fs::symlink_metadata(file).map_err(|e| e.to_string())?;
-    manage::check_regular_single_link(&meta)?;
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    manage::apply_nofollow_flags(&mut opts);
-    let mut handle = opts.open(file).map_err(|e| e.to_string())?;
-    let fmeta = handle.metadata().map_err(|e| e.to_string())?;
-    manage::check_regular_single_link(&fmeta)?;
-    let seeked = fmeta.len() > MAX_AUDIT_COMPACT_READ_BYTES;
+    let (mut handle, fmeta_id) =
+        morrow_fs_guard::open_regular_file_nofollow(file).map_err(|e| e.message)?;
+    let seeked = fmeta_id.size > MAX_AUDIT_COMPACT_READ_BYTES;
     if seeked {
         handle
-            .seek(SeekFrom::Start(fmeta.len() - MAX_AUDIT_COMPACT_READ_BYTES))
+            .seek(SeekFrom::Start(fmeta_id.size - MAX_AUDIT_COMPACT_READ_BYTES))
             .map_err(|e| e.to_string())?;
     }
     let cutoff = manage::now_secs() - manage::AUDIT_MAX_AGE_SECS;
@@ -3322,6 +3316,8 @@ struct RunningListener {
     profile_dir: PathBuf,
     shutdown_tx: Option<oneshot::Sender<()>>,
     thread: Option<JoinHandle<()>>,
+    task: Option<tokio::task::JoinHandle<()>>,
+    task_done_rx: Option<mpsc::Receiver<()>>,
 }
 
 /// On-demand loopback listener controller.
@@ -3357,6 +3353,15 @@ impl ListenerController {
     }
 
     pub fn sync_state(&self, profile_dir: &Path, ops: Arc<dyn HostMailOps>) -> ListenStatus {
+        self.sync_state_with_runtime(profile_dir, ops, None)
+    }
+
+    pub fn sync_state_with_runtime(
+        &self,
+        profile_dir: &Path,
+        ops: Arc<dyn HostMailOps>,
+        runtime_handle: Option<tokio::runtime::Handle>,
+    ) -> ListenStatus {
         #[cfg(test)]
         self.sync_state_count
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3373,7 +3378,11 @@ impl ListenerController {
             let alive = running
                 .thread
                 .as_ref()
-                .is_some_and(|handle| !handle.is_finished());
+                .is_some_and(|handle| !handle.is_finished())
+                || running
+                    .task
+                    .as_ref()
+                    .is_some_and(|handle| !handle.is_finished());
             if same_dir && alive && self.status().listening {
                 return self.status();
             }
@@ -3384,6 +3393,72 @@ impl ListenerController {
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         let status_ref = Arc::clone(&self.status);
         let dir_owned = profile_dir.to_path_buf();
+
+        if let Some(rt_handle) = runtime_handle {
+            let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
+            let task = rt_handle.spawn(async move {
+                let listener = match crate::bind(PORT).await {
+                    Ok(listener) => listener,
+                    Err(err) => {
+                        let code = if err.kind() == io::ErrorKind::AddrInUse {
+                            "port_in_use"
+                        } else {
+                            "listen_failed"
+                        };
+                        let failed = ListenStatus {
+                            listening: false,
+                            error: Some(code.to_owned()),
+                            port: PORT,
+                        };
+                        *status_ref.lock().unwrap_or_else(|p| p.into_inner()) = failed.clone();
+                        let _ = startup_tx.send(failed);
+                        let _ = done_tx.send(());
+                        return;
+                    }
+                };
+                let bound_port = listener.local_addr().map_or(PORT, |addr| addr.port());
+                let ready = ListenStatus {
+                    listening: true,
+                    error: None,
+                    port: bound_port,
+                };
+                *status_ref.lock().unwrap_or_else(|p| p.into_inner()) = ready.clone();
+                let _ = startup_tx.send(ready);
+
+                let backend = LiveBackend::new(dir_owned, ops);
+                let serve_res = crate::serve(listener, backend, async {
+                    let _ = shutdown_rx.await;
+                })
+                .await;
+                let final_status = ListenStatus {
+                    listening: false,
+                    error: serve_res.err().map(|_| "listen_failed".to_owned()),
+                    port: PORT,
+                };
+                *status_ref.lock().unwrap_or_else(|p| p.into_inner()) = final_status;
+                let _ = done_tx.send(());
+            });
+
+            let startup_status = startup_rx.recv().unwrap_or_else(|_| ListenStatus {
+                listening: false,
+                error: Some("listen_failed".to_owned()),
+                port: PORT,
+            });
+            if startup_status.listening {
+                *guard = Some(RunningListener {
+                    profile_dir: profile_dir.to_path_buf(),
+                    shutdown_tx: Some(shutdown_tx),
+                    thread: None,
+                    task: Some(task),
+                    task_done_rx: Some(done_rx),
+                });
+            } else {
+                task.abort();
+                let _ = done_rx.recv_timeout(std::time::Duration::from_secs(2));
+                *self.status.lock().unwrap_or_else(|p| p.into_inner()) = startup_status.clone();
+            }
+            return startup_status;
+        }
 
         let spawned = thread::Builder::new()
             .name("morrow-bot-loopback".to_owned())
@@ -3466,6 +3541,8 @@ impl ListenerController {
                 profile_dir: profile_dir.to_path_buf(),
                 shutdown_tx: Some(shutdown_tx),
                 thread: Some(handle),
+                task: None,
+                task_done_rx: None,
             });
         } else {
             let _ = handle.join();
@@ -3511,6 +3588,14 @@ fn stop_running_locked(
         }
         if let Some(handle) = running.thread.take() {
             let _ = handle.join();
+        }
+        if let Some(done_rx) = running.task_done_rx.take() {
+            let _ = done_rx.recv_timeout(std::time::Duration::from_secs(2));
+        }
+        if let Some(task) = running.task.take() {
+            if !task.is_finished() {
+                task.abort();
+            }
         }
     }
     *status.lock().unwrap_or_else(|p| p.into_inner()) = ListenStatus::default();

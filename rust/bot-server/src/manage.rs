@@ -1,18 +1,20 @@
 use crate::{is_known_error_code, runtime_bridge::ListenStatus, API_VERSION};
+use morrow_fs_guard::{
+    create_private_dir_nofollow, inspect_regular_dir, read_regular_file_bounded,
+    sqlite::{open_sqlite_guarded, SqliteOpenOptions, SqliteSidecarMode},
+    strip_windows_verbatim, write_file_atomic_nofollow,
+};
 use morrow_ipc_dispatcher::spoke::{validate_external_url, HttpsProbeTransport, SpokeHost};
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeSet, HashSet},
-    fs::{self, File, OpenOptions},
-    io::{ErrorKind, Read, Write},
+    fs::{self, OpenOptions},
+    io::ErrorKind,
     net::Ipv4Addr,
     path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Mutex,
-    },
+    sync::Mutex,
     time::{SystemTime, UNIX_EPOCH},
 };
 use time::format_description::well_known::Rfc3339;
@@ -57,7 +59,8 @@ const ALL_CAPABILITIES: [&str; 11] = [
 const MAIL_ACTION_CAPABILITIES: [&str; 3] = ["mail.archive", "mail.read_state.write", "mail.trash"];
 const FOLDERS: [&str; 6] = ["inbox", "sent", "drafts", "archive", "trash", "spam"];
 
-static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+#[cfg(test)]
+static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 fn bot_err(message: impl Into<String>) -> String {
     message.into()
@@ -170,12 +173,9 @@ pub(crate) fn check_regular_single_link(meta: &fs::Metadata) -> Result<(), Strin
 }
 
 pub(crate) fn check_dir_no_symlink(dir: &Path) -> Result<(), String> {
-    let meta =
-        fs::symlink_metadata(dir).map_err(|_| "Bot access directory is unavailable.".to_owned())?;
-    if !check_no_reparse_or_symlink(&meta) || !meta.is_dir() {
-        return Err("Refusing to access a symbolic-linked directory.".to_owned());
-    }
-    Ok(())
+    inspect_regular_dir(dir)
+        .map(|_| ())
+        .map_err(|e| e.message)
 }
 
 pub(crate) fn apply_nofollow_flags(opts: &mut OpenOptions) {
@@ -217,111 +217,49 @@ pub(crate) fn read_private_file_nofollow(
         check_dir_no_symlink(parent)?;
     }
     match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            check_regular_single_link(&meta)?;
-            if meta.len() > max_bytes as u64 {
-                return Err("File exceeds configured size limit.".to_owned());
-            }
-        }
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err.to_string()),
+        Ok(_) => {}
     }
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    apply_nofollow_flags(&mut opts);
-    let file: File = opts.open(path).map_err(|e| e.to_string())?;
-    let file_meta = file.metadata().map_err(|e| e.to_string())?;
-    check_regular_single_link(&file_meta)?;
-    if file_meta.len() > max_bytes as u64 {
-        return Err("File exceeds configured size limit.".to_owned());
-    }
-    let mut bytes = Vec::new();
-    file.take(max_bytes as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    if bytes.len() > max_bytes {
-        return Err("File exceeds configured size limit.".to_owned());
-    }
+    let bytes = read_regular_file_bounded(path, max_bytes).map_err(|e| e.message)?;
     String::from_utf8(bytes)
         .map(Some)
         .map_err(|e| e.to_string())
 }
 
 pub(crate) fn write_private_atomic(path: &Path, text: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        match fs::symlink_metadata(parent) {
-            Ok(meta) => {
-                if !check_no_reparse_or_symlink(&meta) || !meta.is_dir() {
-                    return Err("Refusing to write inside a symbolic-linked directory.".to_owned());
-                }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| "Missing parent directory.".to_owned())?;
+    let filename = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| "Missing filename.".to_owned())?;
+
+    let mut missing = Vec::new();
+    let mut cursor = parent.to_path_buf();
+    loop {
+        match fs::symlink_metadata(&cursor) {
+            Ok(_) => {
+                inspect_regular_dir(&cursor).map_err(|e| e.message)?;
+                break;
             }
-            Err(_) => {
-                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-                check_dir_no_symlink(parent)?;
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                let Some(up) = cursor.parent().map(Path::to_path_buf) else {
+                    return Err("Missing parent root directory.".to_owned());
+                };
+                missing.push(cursor);
+                cursor = up;
             }
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+            Err(err) => return Err(err.to_string()),
         }
     }
-    match fs::symlink_metadata(path) {
-        Ok(meta) => check_regular_single_link(&meta)?,
-        Err(err) if err.kind() == ErrorKind::NotFound => {}
-        Err(err) => return Err(err.to_string()),
+    for part in missing.into_iter().rev() {
+        create_private_dir_nofollow(&part).map_err(|e| e.message)?;
     }
-    let tmp = path.with_extension(format!(
-        "json.{}.{}.tmp",
-        std::process::id(),
-        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    apply_nofollow_flags(&mut opts);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut f = opts.open(&tmp).map_err(|e| e.to_string())?;
-    if let Err(err) = f
-        .metadata()
-        .map_err(|e| e.to_string())
-        .and_then(|m| check_regular_single_link(&m))
-    {
-        drop(f);
-        let _ = fs::remove_file(&tmp);
-        return Err(err);
-    }
-    if let Err(err) = f.write_all(text.as_bytes()).and_then(|()| f.sync_all()) {
-        drop(f);
-        let _ = fs::remove_file(&tmp);
-        return Err(err.to_string());
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Err(err) = f.set_permissions(fs::Permissions::from_mode(0o600)) {
-            drop(f);
-            let _ = fs::remove_file(&tmp);
-            return Err(err.to_string());
-        }
-    }
-    drop(f);
-    if let Err(err) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err.to_string());
-    }
-    #[cfg(unix)]
-    if let Some(parent) = path.parent() {
-        let mut dir_opts = OpenOptions::new();
-        dir_opts.read(true);
-        apply_nofollow_flags(&mut dir_opts);
-        if let Ok(dir_file) = dir_opts.open(parent) {
-            let _ = dir_file.sync_all();
-        }
-    }
+    let (real_parent, _) = inspect_regular_dir(parent).map_err(|e| e.message)?;
+    write_file_atomic_nofollow(&real_parent, filename, text.as_bytes()).map_err(|e| e.message)?;
     Ok(())
 }
 
@@ -735,45 +673,15 @@ fn marker_json() -> String {
     json!({ SERVE_CAPABILITY: [{ "readBridge": true }] }).to_string()
 }
 
-fn canonical_dir_for_sqlite(dir: &Path) -> Result<PathBuf, String> {
-    let canon = fs::canonicalize(dir).map_err(|_| bot_err("Morrow mail storage is not open."))?;
-    #[cfg(windows)]
-    if let Some(raw) = canon.to_str() {
-        if let Some(stripped) = raw.strip_prefix(r"\\?\") {
-            if !stripped.starts_with(r"UNC\") {
-                return Ok(PathBuf::from(stripped));
-            }
-        }
-    }
-    Ok(canon)
-}
-
 fn open_mail_db_readonly_guarded(profile_dir: &Path) -> Result<Connection, String> {
-    check_dir_no_symlink(profile_dir).map_err(|_| bot_err("Morrow mail storage is not open."))?;
-    let mail_db = profile_dir.join("mail.sqlite");
-    let db_meta =
-        fs::symlink_metadata(&mail_db).map_err(|_| bot_err("Morrow mail storage is not open."))?;
-    check_regular_single_link(&db_meta).map_err(|_| bot_err("Morrow mail storage is not open."))?;
-    for suffix in ["-wal", "-shm", "-journal"] {
-        let sidecar = profile_dir.join(format!("mail.sqlite{suffix}"));
-        match fs::symlink_metadata(&sidecar) {
-            Ok(meta) => check_regular_single_link(&meta)
-                .map_err(|_| bot_err("Morrow mail storage is not open."))?,
-            Err(err) if err.kind() == ErrorKind::NotFound => {}
-            Err(_) => return Err(bot_err("Morrow mail storage is not open.")),
-        }
-    }
-    let safe_dir = canonical_dir_for_sqlite(profile_dir)?;
-    let conn = Connection::open_with_flags(
-        safe_dir.join("mail.sqlite"),
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    let (safe_dir, _) =
+        inspect_regular_dir(profile_dir).map_err(|_| bot_err("Morrow mail storage is not open."))?;
+    open_sqlite_guarded(
+        &safe_dir,
+        "mail.sqlite",
+        &SqliteOpenOptions::read_only(SqliteSidecarMode::LiveSqlite, 5_000),
     )
-    .map_err(|_| bot_err("Morrow mail storage is not open."))?;
-    conn.busy_timeout(std::time::Duration::from_millis(5_000))
-        .map_err(|_| bot_err("Morrow mail storage is not open."))?;
-    conn.pragma_update(None, "trusted_schema", false)
-        .map_err(|_| bot_err("Morrow mail storage is not open."))?;
-    Ok(conn)
+    .map_err(|_| bot_err("Morrow mail storage is not open."))
 }
 
 fn list_mail_accounts(host: &dyn SpokeHost, profile_dir: &Path) -> Vec<Value> {
@@ -879,15 +787,7 @@ fn audit_recent(profile_dir: &Path, limit: usize) -> Vec<Value> {
 
 fn clean_canonical_path(path: &Path) -> PathBuf {
     let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    #[cfg(windows)]
-    if let Some(raw) = resolved.to_str() {
-        if let Some(stripped) = raw.strip_prefix(r"\\?\") {
-            if !stripped.starts_with(r"UNC\") {
-                return PathBuf::from(stripped);
-            }
-        }
-    }
-    resolved
+    strip_windows_verbatim(resolved)
 }
 
 fn is_native_launcher_candidate(path: &Path, check_unix_exec_bit: bool) -> bool {
@@ -2671,7 +2571,7 @@ mod tests {
 
     impl TempDirGuard {
         fn new(label: &str) -> Self {
-            let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let n = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let dir = std::env::temp_dir().join(format!(
                 "morrow-bot-manage-test-{}-{}-{}",
                 std::process::id(),

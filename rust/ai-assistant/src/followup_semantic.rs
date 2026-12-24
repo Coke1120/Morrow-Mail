@@ -1,9 +1,9 @@
 use crate::consent_client::{
     chatgpt_access_token, load_ai_config_with_env, parse_chatgpt_responses_body, resolve_ai_dir,
-    run_ai_future, sha256_hex, verify_automatic_consent,
+    run_ai_future_with_handle, sha256_hex, verify_automatic_consent,
 };
 use crate::store::read_json_or;
-use morrow_ipc_dispatcher::{spoke::SpokeHost, Window};
+use morrow_ipc_dispatcher::{runtime_seam::HttpProfile, spoke::SpokeHost, Window};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::OnceLock;
@@ -33,6 +33,8 @@ pub struct FollowupAiTarget {
     model: String,
     chatgpt: bool,
     fingerprint: String,
+    runtime_handle: Option<tokio::runtime::Handle>,
+    http_client: Option<reqwest::Client>,
 }
 
 impl FollowupAiTarget {
@@ -71,12 +73,23 @@ pub fn authorize_followup_target(host: &dyn SpokeHost) -> Option<FollowupAiTarge
             .to_string()
             .as_bytes(),
     );
+    let runtime_handle = host
+        .runtime_handle()
+        .and_then(|rh| rh.downcast_ref::<tokio::runtime::Handle>().cloned());
+    let http_client = host
+        .http_client_handle(HttpProfile::StandardNoRedirect)
+        .and_then(|ch| {
+            ch.downcast_ref::<reqwest::Client>(HttpProfile::StandardNoRedirect)
+                .cloned()
+        });
     Some(FollowupAiTarget {
         url,
         bearer,
         model,
         chatgpt,
         fingerprint,
+        runtime_handle,
+        http_client,
     })
 }
 
@@ -141,13 +154,16 @@ pub fn classify_followup_candidates(
         body["store"] = json!(false);
         body["stream"] = json!(true);
     }
-    let client = shared_followup_http_client().ok()?;
+    let client = match target.http_client.clone() {
+        Some(shared) => shared,
+        None => shared_followup_http_client().ok()?.clone(),
+    };
     let url = target.url.clone();
     let bearer = target.bearer.clone();
     let is_chatgpt = target.chatgpt;
     let payload = body.to_string();
     let candidate_count = candidates.len();
-    run_ai_future(async move {
+    run_ai_future_with_handle(target.runtime_handle.as_ref(), async move {
         let mut req = client
             .post(&url)
             .timeout(Duration::from_secs(8))
@@ -254,6 +270,8 @@ mod tests {
             model: "gpt-5.4".to_owned(),
             chatgpt: true,
             fingerprint: "test-fp".to_owned(),
+            runtime_handle: None,
+            http_client: None,
         }
     }
 

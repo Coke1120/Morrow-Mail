@@ -1,5 +1,5 @@
 use crate::store::{now_ms, parse_iso_opt, read_json_or, read_regular_text_bounded, MAX_STORE_BYTES};
-use morrow_ipc_dispatcher::spoke::SpokeHost;
+use morrow_ipc_dispatcher::{runtime_seam::HttpProfile, spoke::SpokeHost};
 use serde_json::{json, Value};
 use std::{
     env,
@@ -52,18 +52,61 @@ pub(crate) fn shared_ai_runtime_handle() -> Result<&'static tokio::runtime::Hand
         .map_err(Clone::clone)
 }
 
+pub(crate) fn resolve_ai_runtime_handle(
+    host: Option<&dyn SpokeHost>,
+) -> Result<tokio::runtime::Handle, String> {
+    if let Some(shared) = host
+        .and_then(SpokeHost::runtime_handle)
+        .and_then(|rh| rh.downcast_ref::<tokio::runtime::Handle>().cloned())
+    {
+        return Ok(shared);
+    }
+    shared_ai_runtime_handle().cloned()
+}
+
+pub(crate) fn run_ai_future_with_handle<F, T>(
+    handle: Option<&tokio::runtime::Handle>,
+    fut: F,
+) -> Result<T, String>
+where
+    F: std::future::Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    let owned_handle;
+    let target = match handle {
+        Some(h) => h,
+        None => {
+            owned_handle = shared_ai_runtime_handle()?.clone();
+            &owned_handle
+        }
+    };
+    let (tx, rx) = mpsc::sync_channel(1);
+    target.spawn(async move {
+        let _ = tx.send(fut.await);
+    });
+    rx.recv()
+        .map_err(|_| "AI runtime task ended unexpectedly.".to_owned())
+}
+
+pub(crate) fn run_ai_future_on_host<F, T>(
+    host: Option<&dyn SpokeHost>,
+    fut: F,
+) -> Result<T, String>
+where
+    F: std::future::Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    let handle = resolve_ai_runtime_handle(host)?;
+    run_ai_future_with_handle(Some(&handle), fut)
+}
+
+#[allow(dead_code)]
 pub(crate) fn run_ai_future<F, T>(fut: F) -> Result<T, String>
 where
     F: std::future::Future<Output = T> + Send + 'static,
     T: Send + 'static,
 {
-    let handle = shared_ai_runtime_handle()?;
-    let (tx, rx) = mpsc::sync_channel(1);
-    handle.spawn(async move {
-        let _ = tx.send(fut.await);
-    });
-    rx.recv()
-        .map_err(|_| "AI runtime task ended unexpectedly.".to_owned())
+    run_ai_future_with_handle(None, fut)
 }
 
 pub(crate) fn shared_ai_http_client() -> Result<&'static reqwest::Client, String> {
@@ -78,6 +121,21 @@ pub(crate) fn shared_ai_http_client() -> Result<&'static reqwest::Client, String
         })
         .as_ref()
         .map_err(Clone::clone)
+}
+
+pub(crate) fn resolve_ai_http_client(
+    host: Option<&dyn SpokeHost>,
+) -> Result<reqwest::Client, String> {
+    if let Some(shared) = host
+        .and_then(|h| h.http_client_handle(HttpProfile::StandardNoRedirect))
+        .and_then(|ch| {
+            ch.downcast_ref::<reqwest::Client>(HttpProfile::StandardNoRedirect)
+                .cloned()
+        })
+    {
+        return Ok(shared);
+    }
+    shared_ai_http_client().cloned()
 }
 
 fn is_cancelled(
@@ -824,9 +882,9 @@ pub fn chat_completions_with_cancel(
         return Err(CANCELLED_ERR.to_owned());
     }
 
-    let client = shared_ai_http_client()?;
+    let client = resolve_ai_http_client(Some(host))?;
 
-    run_ai_future(async move {
+    run_ai_future_on_host(Some(host), async move {
         let payload = if is_chatgpt {
             let input: Vec<Value> = messages
                 .into_iter()
@@ -1061,6 +1119,70 @@ mod tests {
             .unwrap();
         let nested_val = nested_rt.block_on(async { run_ai_future(async { 42usize }).unwrap() });
         assert_eq!(nested_val, 42);
+    }
+
+    #[test]
+    fn resolves_shared_app_runtime_and_http_client_from_spoke_host() {
+        use morrow_ipc_dispatcher::runtime_seam::{HttpClientHandle, RuntimeHandle};
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let host_handle = rt.handle().clone();
+        let host_client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+
+        struct RuntimeAwareHost {
+            rt_handle: Arc<tokio::runtime::Handle>,
+            http_client: Arc<reqwest::Client>,
+        }
+        impl SpokeHost for RuntimeAwareHost {
+            fn profile_dir(&self) -> Option<&Path> {
+                None
+            }
+            fn window(&self) -> morrow_ipc_dispatcher::Window {
+                morrow_ipc_dispatcher::Window::Main
+            }
+            fn reader_seed(&self) -> Option<&Value> {
+                None
+            }
+            fn emit_event(&mut self, _channel: &str, _payload: Value) {}
+            fn read_secret(&self, _account: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn write_secret(&mut self, _account: &str, _secret_json: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn delete_secret(&mut self, _account: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
+            fn runtime_handle(&self) -> Option<RuntimeHandle> {
+                Some(RuntimeHandle::new(Arc::clone(&self.rt_handle)))
+            }
+            fn http_client_handle(&self, profile: HttpProfile) -> Option<HttpClientHandle> {
+                (profile == HttpProfile::StandardNoRedirect)
+                    .then(|| HttpClientHandle::new(profile, Arc::clone(&self.http_client)))
+            }
+        }
+
+        let host = RuntimeAwareHost {
+            rt_handle: Arc::new(host_handle.clone()),
+            http_client: Arc::new(host_client),
+        };
+        let resolved_rt = resolve_ai_runtime_handle(Some(&host)).expect("host runtime");
+        assert_eq!(resolved_rt.id(), host_handle.id());
+        assert!(resolve_ai_http_client(Some(&host)).is_ok());
+
+        // Fallback when SpokeHost returns None keeps offline tests working.
+        let fallback_rt = resolve_ai_runtime_handle(None).expect("fallback runtime");
+        assert_eq!(
+            fallback_rt.id(),
+            shared_ai_runtime_handle().expect("shared").id()
+        );
     }
 
     #[test]

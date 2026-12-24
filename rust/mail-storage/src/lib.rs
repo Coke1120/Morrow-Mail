@@ -6,6 +6,12 @@ mod journal;
 
 pub use rusqlite::types::Value;
 
+use morrow_fs_guard::{
+    create_private_dir_nofollow, file_identity_from_open_file, inspect_regular_dir,
+    open_regular_file_nofollow, remove_matching_regular_file,
+    sqlite::{open_sqlite_guarded, SqliteOpenOptions, SqliteSidecarMode},
+    stat_regular_nofollow,
+};
 use rusqlite::config::DbConfig;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::{params_from_iter, types::ToSqlOutput, Connection, OpenFlags, Params, Row};
@@ -67,37 +73,10 @@ const WORKING_FILES: &[&str] = &[
 impl WorkingCopy {
     fn open(profile: &Path) -> Result<Self> {
         let dir = profile.join(".morrow-storage-live");
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        match builder.create(&dir) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                let metadata = fs::symlink_metadata(&dir)?;
-                if !metadata.is_dir()
-                    || metadata.file_type().is_symlink()
-                    || is_reparse_point(&metadata)
-                {
-                    return Err(invalid("invalid mail storage working directory").into());
-                }
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    if metadata.permissions().mode() & 0o077 != 0 {
-                        return Err(invalid("mail storage working directory is not private").into());
-                    }
-                }
-                for name in WORKING_FILES {
-                    let file = dir.join(name);
-                    if regular_file(&file)? {
-                        fs::remove_file(file)?;
-                    }
-                }
-            }
-            Err(error) => return Err(error.into()),
+        let dir = create_private_dir_nofollow(&dir)?;
+        for name in WORKING_FILES {
+            let file = dir.join(name);
+            let _ = remove_verified_regular_file(&file)?;
         }
         Ok(Self(dir))
     }
@@ -135,20 +114,17 @@ fn sidecar(path: &Path, suffix: &str) -> PathBuf {
 
 fn regular_file(path: &Path) -> io::Result<bool> {
     match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_file() => {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                if meta.nlink() != 1 {
-                    return Err(invalid("mail storage file has multiple hard links"));
-                }
-            }
-            Ok(true)
-        }
-        Ok(_) => Err(invalid("mail storage requires a regular file")),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+        Ok(_) => {}
     }
+    stat_regular_nofollow(path)
+        .map(|_| true)
+        .map_err(|err| invalid_msg(err.message))
+}
+
+fn invalid_msg(message: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
 fn open_writable(path: &Path) -> io::Result<File> {
@@ -163,7 +139,7 @@ fn open_writable(path: &Path) -> io::Result<File> {
     }
     let file = options.open(path)?;
     let open_meta = file.metadata()?;
-    check_regular_single_link_meta(&open_meta)?;
+    file_identity_from_open_file(&file, &open_meta).map_err(|err| invalid_msg(err.message))?;
     Ok(file)
 }
 
@@ -230,7 +206,7 @@ impl Storage {
         let parent = checkpoint
             .parent()
             .filter(|path| !path.as_os_str().is_empty());
-        let profile = parent.unwrap_or_else(|| Path::new(".")).canonicalize()?;
+        let (profile, _) = inspect_regular_dir(parent.unwrap_or_else(|| Path::new(".")))?;
         let checkpoint = profile.join(
             checkpoint
                 .file_name()
@@ -255,19 +231,20 @@ impl Storage {
                 dst_opts.mode(0o600);
             }
             let mut dst = dst_opts.open(&live)?;
-            check_regular_single_link_meta(&dst.metadata()?)?;
+            let dst_meta = dst.metadata()?;
+            file_identity_from_open_file(&dst, &dst_meta)
+                .map_err(|err| invalid_msg(err.message))?;
             io::copy(&mut src, &mut dst)?;
             dst.sync_all()?;
         }
-        let db = Connection::open_with_flags(
-            &live,
-            OpenFlags::SQLITE_OPEN_READ_WRITE
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX
-                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        let db = open_sqlite_guarded(
+            &working.0,
+            "mail.sqlite",
+            &SqliteOpenOptions::read_write_create(
+                SqliteSidecarMode::LiveSqlite,
+                SQLITE_BUSY_TIMEOUT_MS,
+            ),
         )?;
-        db.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
-        db.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS))?;
-        db.pragma_update(None, "trusted_schema", false)?;
         ensure_delete_journal_mode(&db, Some(&working.0.join("mail.sqlite-wal")))?;
         db.pragma_update(None, "foreign_keys", true)?;
         let (generation, sequence) = db.query_row(
@@ -428,44 +405,6 @@ impl Storage {
     }
 }
 
-fn is_reparse_point(meta: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = meta;
-        false
-    }
-}
-
-fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
-    #[cfg(windows)]
-    if let Some(raw) = path.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
-        if !raw.starts_with("UNC\\") {
-            return PathBuf::from(raw);
-        }
-    }
-    path
-}
-
-fn check_regular_single_link_meta(meta: &fs::Metadata) -> io::Result<()> {
-    if meta.file_type().is_symlink() || is_reparse_point(meta) || !meta.is_file() {
-        return Err(invalid("mail storage requires a regular file"));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if meta.nlink() != 1 {
-            return Err(invalid("mail storage file has multiple hard links"));
-        }
-    }
-    Ok(())
-}
-
 fn apply_nofollow_flags(options: &mut OpenOptions) {
     #[cfg(any(
         target_os = "macos",
@@ -498,32 +437,37 @@ fn apply_nofollow_flags(options: &mut OpenOptions) {
 }
 
 fn open_readonly_nofollow(path: &Path) -> io::Result<File> {
-    let meta = fs::symlink_metadata(path)?;
-    check_regular_single_link_meta(&meta)?;
-    let mut options = OpenOptions::new();
-    options.read(true);
-    apply_nofollow_flags(&mut options);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        options.share_mode(0);
+    let (file, _) = open_regular_file_nofollow(path).map_err(|err| invalid_msg(err.message))?;
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn probe_exclusive_readonly_nofollow_windows(path: &Path) -> io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    match fs::symlink_metadata(path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+        Ok(_) => {}
     }
+    stat_regular_nofollow(path).map_err(|err| invalid_msg(err.message))?;
+    let mut options = OpenOptions::new();
+    options.read(true).share_mode(0);
+    apply_nofollow_flags(&mut options);
     let file = options.open(path)?;
     let open_meta = file.metadata()?;
-    check_regular_single_link_meta(&open_meta)?;
-    Ok(file)
+    file_identity_from_open_file(&file, &open_meta).map_err(|err| invalid_msg(err.message))?;
+    Ok(())
 }
 
 fn remove_verified_regular_file(path: &Path) -> io::Result<bool> {
     match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            check_regular_single_link_meta(&meta)?;
-            fs::remove_file(path)?;
-            Ok(true)
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(err) => Err(err),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+        Ok(_) => {}
     }
+    let id = stat_regular_nofollow(path).map_err(|err| invalid_msg(err.message))?;
+    remove_matching_regular_file(path, &id).map_err(|err| invalid_msg(err.message))?;
+    Ok(true)
 }
 
 struct SettlementLock {
@@ -532,11 +476,7 @@ struct SettlementLock {
 
 impl SettlementLock {
     fn acquire(path: &Path) -> io::Result<Self> {
-        match fs::symlink_metadata(path) {
-            Ok(meta) => check_regular_single_link_meta(&meta)?,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err),
-        }
+        regular_file(path)?;
         let mut options = OpenOptions::new();
         options.read(true).write(true).create(true).truncate(false);
         apply_nofollow_flags(&mut options);
@@ -552,7 +492,7 @@ impl SettlementLock {
         }
         let file = options.open(path)?;
         let open_meta = file.metadata()?;
-        check_regular_single_link_meta(&open_meta)?;
+        file_identity_from_open_file(&file, &open_meta).map_err(|err| invalid_msg(err.message))?;
         file.try_lock()?;
         Ok(Self { _file: file })
     }
@@ -561,6 +501,18 @@ impl SettlementLock {
 fn ensure_delete_journal_mode(db: &Connection, wal_path: Option<&Path>) -> Result<()> {
     let mode: String = db.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
     if !mode.eq_ignore_ascii_case("delete") {
+        if mode.eq_ignore_ascii_case("wal") {
+            let (busy, _log, _checkpointed): (i64, i64, i64) =
+                db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })?;
+            if busy != 0 {
+                return Err(invalid(
+                    "mail storage WAL checkpoint is busy; refusing legacy replay",
+                )
+                .into());
+            }
+        }
         db.pragma_update(None, "journal_mode", "DELETE")?;
         let updated: String = db.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
         if !updated.eq_ignore_ascii_case("delete") {
@@ -802,21 +754,11 @@ pub fn settle_legacy_checkpoint(profile_dir: &Path) -> Result<LegacySettlement> 
         return Ok(LegacySettlement::NoOp);
     }
 
-    let dir_meta = fs::symlink_metadata(profile_dir)?;
-    if !dir_meta.is_dir() || dir_meta.file_type().is_symlink() || is_reparse_point(&dir_meta) {
-        return Err(invalid("mail storage requires a regular profile directory").into());
-    }
-    let canon_dir = strip_windows_verbatim(fs::canonicalize(profile_dir)?);
-    let canon_meta = fs::symlink_metadata(&canon_dir)?;
-    if !canon_meta.is_dir() || canon_meta.file_type().is_symlink() || is_reparse_point(&canon_meta)
-    {
-        return Err(invalid("mail storage requires a regular profile directory").into());
-    }
+    let (canon_dir, _) = inspect_regular_dir(profile_dir)?;
 
     let db_path = canon_dir.join("mail.sqlite");
-    let db_meta = fs::symlink_metadata(&db_path)?;
-    check_regular_single_link_meta(&db_meta)?;
-    if db_meta.len() == 0 {
+    let db_id = stat_regular_nofollow(&db_path)?;
+    if db_id.size == 0 {
         return Err(invalid("mail checkpoint database is empty").into());
     }
 
@@ -825,8 +767,11 @@ pub fn settle_legacy_checkpoint(profile_dir: &Path) -> Result<LegacySettlement> 
         .chain(LEGACY_JOURNAL_SIDECARS.iter())
         .chain(SQLITE_NATIVE_SIDECARS.iter())
     {
-        match fs::symlink_metadata(canon_dir.join(name)) {
-            Ok(meta) => check_regular_single_link_meta(&meta)?,
+        let sidecar_path = canon_dir.join(name);
+        match fs::symlink_metadata(&sidecar_path) {
+            Ok(_) => {
+                stat_regular_nofollow(&sidecar_path)?;
+            }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => return Err(err.into()),
         }
@@ -838,9 +783,9 @@ pub fn settle_legacy_checkpoint(profile_dir: &Path) -> Result<LegacySettlement> 
     let active_path = canon_dir.join("mail.sqlite.journal");
     let file_len = |path: &Path| -> io::Result<u64> {
         match fs::symlink_metadata(path) {
-            Ok(meta) => {
-                check_regular_single_link_meta(&meta)?;
-                Ok(meta.len())
+            Ok(_) => {
+                let id = stat_regular_nofollow(path).map_err(|err| invalid_msg(err.message))?;
+                Ok(id.size)
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(0),
             Err(err) => Err(err),
@@ -885,12 +830,7 @@ pub fn settle_legacy_checkpoint(profile_dir: &Path) -> Result<LegacySettlement> 
 
     #[cfg(windows)]
     for name in DISPOSABLE_LEGACY_SIDECARS {
-        let path = canon_dir.join(name);
-        match open_readonly_nofollow(&path) {
-            Ok(_handle) => {}
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err.into()),
-        }
+        probe_exclusive_readonly_nofollow_windows(&canon_dir.join(name))?;
     }
 
     let (final_sequence, replayed_frames) = {
@@ -1715,6 +1655,68 @@ mod tests {
         let db = Connection::open(&file)?;
         let mode: String = db.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
         assert_eq!(mode.to_ascii_lowercase(), "delete");
+        Ok(())
+    }
+
+    #[test]
+    fn settle_legacy_checkpoint_noop_when_only_native_wal_exists() -> Result<()> {
+        let (dir, file) = checkpoint()?;
+        let db = Connection::open(&file)?;
+        db.pragma_update(None, "journal_mode", "WAL")?;
+        db.pragma_update(None, "wal_autocheckpoint", 0)?;
+        db.execute("INSERT INTO parent VALUES (42)", [])?;
+        assert!(
+            dir.path().join("mail.sqlite-wal").exists(),
+            "expected native -wal sidecar while WAL connection is open"
+        );
+
+        // Pure native -wal/-shm without any MORROWJ1 or disposable legacy sidecars must remain NoOp.
+        assert_eq!(settle_legacy_checkpoint(dir.path())?, LegacySettlement::NoOp);
+        assert!(dir.path().join("mail.sqlite-wal").exists());
+        let mode: String = db.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
+        assert_eq!(mode.to_ascii_lowercase(), "wal");
+        drop(db);
+        Ok(())
+    }
+
+    #[test]
+    fn settle_legacy_checkpoint_checkpoints_wal_before_replaying_morrowj1() -> Result<()> {
+        let (dir, file) = checkpoint()?;
+        {
+            let db = Connection::open(&file)?;
+            db.pragma_update(None, "journal_mode", "WAL")?;
+            db.pragma_update(None, "wal_autocheckpoint", 0)?;
+            db.execute("INSERT INTO parent VALUES (10)", [])?;
+        }
+        let commands = [Command {
+            sql: "INSERT INTO parent VALUES (?)".to_owned(),
+            bindings: vec![vec![Value::Integer(20)]],
+        }];
+        let frame = journal::encode("test", 1, &commands)?;
+        let mut raw = Vec::new();
+        for part in frame.parts() {
+            raw.extend_from_slice(part);
+        }
+        fs::write(sidecar(&file, ".journal"), raw)?;
+
+        let outcome = settle_legacy_checkpoint(dir.path())?;
+        assert_eq!(
+            outcome,
+            LegacySettlement::Settled {
+                replayed_frames: 1,
+                removed_sidecars: 1,
+                sequence: Some(1),
+            }
+        );
+        assert!(!dir.path().join("mail.sqlite-wal").exists());
+        assert!(!sidecar(&file, ".journal").exists());
+        let db = Connection::open(&file)?;
+        let mode: String = db.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
+        assert_eq!(mode.to_ascii_lowercase(), "delete");
+        let count: i64 = db.query_row("SELECT COUNT(*) FROM parent WHERE id IN (10, 20)", [], |r| {
+            r.get(0)
+        })?;
+        assert_eq!(count, 2);
         Ok(())
     }
 

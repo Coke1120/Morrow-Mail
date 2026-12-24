@@ -1,17 +1,21 @@
 use crate::{chatgpt, config, consent, provider, Error};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use morrow_ipc_dispatcher::spoke::SpokeHost;
+use morrow_fs_guard::{
+    create_private_dir_nofollow, ensure_clean_absolute_path, inspect_regular_dir,
+    read_regular_file_bounded, write_file_atomic_nofollow,
+};
+use morrow_ipc_dispatcher::{runtime_seam::HttpProfile, spoke::SpokeHost};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
-    fs::{self, OpenOptions},
+    fs,
     io::{Read, Write},
     net::{TcpListener, TcpStream},
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, Mutex, OnceLock,
+        mpsc, Arc, Mutex, OnceLock,
     },
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -211,197 +215,62 @@ pub(crate) fn random_token() -> Result<String, String> {
     Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
 
-fn ensure_safe_config_path_shape(path: &Path) -> Result<&Path, String> {
-    if !path.is_absolute()
-        || path
-            .components()
-            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
-    {
-        return Err("Refusing a non-absolute or relative configuration path.".to_owned());
-    }
-    path.parent()
-        .ok_or_else(|| "Configuration path is missing a parent directory.".to_owned())
-}
-
-fn check_no_reparse_or_symlink(meta: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return false;
-        }
-    }
-    !meta.file_type().is_symlink()
-}
-
-fn check_regular_single_link(meta: &fs::Metadata) -> Result<(), String> {
-    if !check_no_reparse_or_symlink(meta) || !meta.is_file() {
-        return Err("Refusing to access a non-regular configuration file.".to_owned());
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if meta.nlink() != 1 {
-            return Err("Refusing to access a hard-linked configuration file.".to_owned());
-        }
-    }
-    Ok(())
-}
-
-fn check_parent_dir_safe(parent: &Path) -> Result<(), String> {
-    let meta = fs::symlink_metadata(parent)
-        .map_err(|_| "Configuration directory is unavailable.".to_owned())?;
-    if !check_no_reparse_or_symlink(&meta) || !meta.is_dir() {
-        return Err("Refusing a symbolic link configuration directory.".to_owned());
-    }
-    Ok(())
-}
-
-fn apply_nofollow_flags(opts: &mut OpenOptions) {
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(0x0100); // O_NOFOLLOW
-    }
-    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(0o400000); // O_NOFOLLOW
-    }
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(0o100000); // O_NOFOLLOW
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let _ = opts;
+fn ensure_safe_config_path_shape(path: &Path) -> Result<(&Path, &str), String> {
+    ensure_clean_absolute_path(path).map_err(|e| e.message)?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| "Configuration path is missing a parent directory.".to_owned())?;
+    let filename = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| "Configuration path is missing a filename.".to_owned())?;
+    Ok((parent, filename))
 }
 
 pub(crate) fn write_json_atomic(path: &Path, value: &Value) -> Result<(), String> {
-    let parent = ensure_safe_config_path_shape(path)?;
-    match fs::symlink_metadata(parent) {
-        Ok(meta) => {
-            if !check_no_reparse_or_symlink(&meta) || !meta.is_dir() {
-                return Err("Refusing a symbolic link configuration directory.".to_owned());
+    let (parent, filename) = ensure_safe_config_path_shape(path)?;
+    let mut missing = Vec::new();
+    let mut cursor = parent.to_path_buf();
+    loop {
+        match fs::symlink_metadata(&cursor) {
+            Ok(_) => {
+                inspect_regular_dir(&cursor).map_err(|e| e.message)?;
+                break;
             }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let Some(up) = cursor.parent().map(Path::to_path_buf) else {
+                    return Err("Configuration path is missing a parent root directory.".to_owned());
+                };
+                missing.push(cursor);
+                cursor = up;
+            }
+            Err(err) => return Err(err.to_string()),
         }
-        Err(_) => {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            check_parent_dir_safe(parent)?;
-        }
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+    for part in missing.into_iter().rev() {
+        create_private_dir_nofollow(&part).map_err(|e| e.message)?;
     }
-
-    match fs::symlink_metadata(path) {
-        Ok(meta) => check_regular_single_link(&meta)?,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err.to_string()),
-    }
+    let (real_parent, _) = inspect_regular_dir(parent).map_err(|e| e.message)?;
 
     let bytes = serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?;
     if bytes.len() > MAX_JSON_FILE_BYTES {
         return Err("Configuration record exceeds size limit.".to_owned());
     }
-
-    let tmp = path.with_extension(format!(
-        "json.{}.{}.tmp",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    apply_nofollow_flags(&mut opts);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut f = opts.open(&tmp).map_err(|e| e.to_string())?;
-    if let Err(err) = f
-        .metadata()
-        .map_err(|e| e.to_string())
-        .and_then(|m| check_regular_single_link(&m))
-    {
-        drop(f);
-        let _ = fs::remove_file(&tmp);
-        return Err(err);
-    }
-    if let Err(err) = f.write_all(&bytes).and_then(|()| f.sync_all()) {
-        drop(f);
-        let _ = fs::remove_file(&tmp);
-        return Err(err.to_string());
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Err(err) = f.set_permissions(fs::Permissions::from_mode(0o600)) {
-            drop(f);
-            let _ = fs::remove_file(&tmp);
-            return Err(err.to_string());
-        }
-    }
-    drop(f);
-    if let Err(err) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err.to_string());
-    }
+    write_file_atomic_nofollow(&real_parent, filename, &bytes).map_err(|e| e.message)?;
     Ok(())
 }
 
 pub(crate) fn read_json_or_empty(path: &Path) -> Value {
-    let Ok(parent) = ensure_safe_config_path_shape(path) else {
+    let Ok((parent, _)) = ensure_safe_config_path_shape(path) else {
         return json!({});
     };
-    if check_parent_dir_safe(parent).is_err() {
+    if inspect_regular_dir(parent).is_err() {
         return json!({});
     }
-    let Ok(link_meta) = fs::symlink_metadata(path) else {
+    let Ok(raw) = read_regular_file_bounded(path, MAX_JSON_FILE_BYTES) else {
         return json!({});
     };
-    if check_regular_single_link(&link_meta).is_err()
-        || link_meta.len() > MAX_JSON_FILE_BYTES as u64
-    {
-        return json!({});
-    }
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    apply_nofollow_flags(&mut opts);
-    let Ok(file) = opts.open(path) else {
-        return json!({});
-    };
-    let Ok(file_meta) = file.metadata() else {
-        return json!({});
-    };
-    if check_regular_single_link(&file_meta).is_err()
-        || file_meta.len() > MAX_JSON_FILE_BYTES as u64
-    {
-        return json!({});
-    }
-    let mut raw = Vec::new();
-    if file
-        .take(MAX_JSON_FILE_BYTES as u64 + 1)
-        .read_to_end(&mut raw)
-        .is_err()
-        || raw.len() > MAX_JSON_FILE_BYTES
-    {
-        return json!({});
-    }
     serde_json::from_slice::<Value>(&raw)
         .ok()
         .filter(Value::is_object)
@@ -413,33 +282,14 @@ pub fn migrate_legacy_plaintext_api_key(
     profile_dir: &Path,
 ) -> Result<bool, String> {
     let ai_path = profile_dir.join("ai.json");
-    let parent = ensure_safe_config_path_shape(&ai_path)?;
-    let link_meta = match fs::symlink_metadata(&ai_path) {
-        Ok(meta) => meta,
+    let (parent, _) = ensure_safe_config_path_shape(&ai_path)?;
+    match fs::symlink_metadata(&ai_path) {
+        Ok(_) => {}
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(err) => return Err(err.to_string()),
-    };
-    check_parent_dir_safe(parent)?;
-    check_regular_single_link(&link_meta)?;
-    if link_meta.len() > MAX_JSON_FILE_BYTES as u64 {
-        return Err("Configuration record exceeds size limit.".to_owned());
     }
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    apply_nofollow_flags(&mut opts);
-    let file = opts.open(&ai_path).map_err(|e| e.to_string())?;
-    let file_meta = file.metadata().map_err(|e| e.to_string())?;
-    check_regular_single_link(&file_meta)?;
-    if file_meta.len() > MAX_JSON_FILE_BYTES as u64 {
-        return Err("Configuration record exceeds size limit.".to_owned());
-    }
-    let mut raw = Vec::new();
-    file.take(MAX_JSON_FILE_BYTES as u64 + 1)
-        .read_to_end(&mut raw)
-        .map_err(|e| e.to_string())?;
-    if raw.len() > MAX_JSON_FILE_BYTES {
-        return Err("Configuration record exceeds size limit.".to_owned());
-    }
+    inspect_regular_dir(parent).map_err(|e| e.message)?;
+    let raw = read_regular_file_bounded(&ai_path, MAX_JSON_FILE_BYTES).map_err(|e| e.message)?;
     let mut parsed: Value = serde_json::from_slice(&raw)
         .map_err(|_| "Could not parse legacy ai.json during credential migration.".to_owned())?;
     let Some(obj) = parsed.as_object_mut() else {
@@ -2109,7 +1959,7 @@ fn ai_list_models_inner(
         return Err("Add an API key in Morrow Mail → AI Setup.".to_owned());
     }
 
-    let (status, payload) = http_get_json(&models_endpoint, api_key)?;
+    let (status, payload) = http_get_json_for_host(Some(host), &models_endpoint, api_key)?;
     if !(200..300).contains(&status) {
         return Err(format!("HTTP {status}"));
     }
@@ -2240,7 +2090,8 @@ fn execute_api_completion(
         require_complete,
         || permit.check(false, || consent_snapshot(host, profile_dir)),
         || {
-            let (status, raw) = http_post_json(url, api_key, body).map_err(Error::new)?;
+            let (status, raw) =
+                http_post_json_for_host(Some(host), url, api_key, body).map_err(Error::new)?;
             *http_outcome.borrow_mut() = Some((status, raw));
             Ok(status)
         },
@@ -2306,22 +2157,75 @@ pub(crate) fn shared_http_client() -> Result<&'static reqwest::Client, String> {
         .map_err(Clone::clone)
 }
 
-fn http_get_json(url: &str, api_key: &str) -> Result<(u16, Value), String> {
-    http_get_json_with_timeout(url, api_key, HTTP_TIMEOUT)
+pub(crate) fn resolve_http_client(
+    host: Option<&dyn SpokeHost>,
+) -> Result<reqwest::Client, String> {
+    if let Some(shared) = host
+        .and_then(|h| h.http_client_handle(HttpProfile::StandardNoRedirect))
+        .and_then(|ch| {
+            ch.downcast_ref::<reqwest::Client>(HttpProfile::StandardNoRedirect)
+                .cloned()
+        })
+    {
+        return Ok(shared);
+    }
+    shared_http_client().cloned()
 }
 
+pub(crate) fn run_http_future<F, T>(
+    host: Option<&dyn SpokeHost>,
+    fut: F,
+) -> Result<T, String>
+where
+    F: std::future::Future<Output = Result<T, String>> + Send + 'static,
+    T: Send + 'static,
+{
+    if let Some(handle) = host
+        .and_then(SpokeHost::runtime_handle)
+        .and_then(|rh| rh.downcast_ref::<tokio::runtime::Handle>().cloned())
+    {
+        let (tx, rx) = mpsc::sync_channel(1);
+        handle.spawn(async move {
+            let _ = tx.send(fut.await);
+        });
+        return rx
+            .recv()
+            .map_err(|_| "Shared HTTP runtime task ended unexpectedly.".to_owned())?;
+    }
+    shared_http_runtime()?.block_on(fut)
+}
+
+fn http_get_json_for_host(
+    host: Option<&dyn SpokeHost>,
+    url: &str,
+    api_key: &str,
+) -> Result<(u16, Value), String> {
+    http_get_json_with_timeout_for_host(host, url, api_key, HTTP_TIMEOUT)
+}
+
+#[cfg(test)]
 fn http_get_json_with_timeout(
     url: &str,
     api_key: &str,
     timeout: Duration,
 ) -> Result<(u16, Value), String> {
-    let rt = shared_http_runtime()?;
-    let client = shared_http_client()?;
-    rt.block_on(async {
+    http_get_json_with_timeout_for_host(None, url, api_key, timeout)
+}
+
+fn http_get_json_with_timeout_for_host(
+    host: Option<&dyn SpokeHost>,
+    url: &str,
+    api_key: &str,
+    timeout: Duration,
+) -> Result<(u16, Value), String> {
+    let client = resolve_http_client(host)?;
+    let url = url.to_owned();
+    let auth = format!("Bearer {api_key}");
+    run_http_future(host, async move {
         let resp = client
-            .get(url)
+            .get(&url)
             .timeout(timeout)
-            .header(reqwest::header::AUTHORIZATION, format!("Bearer {api_key}"))
+            .header(reqwest::header::AUTHORIZATION, auth)
             .send()
             .await
             .map_err(|e| e.to_string())?;
@@ -2332,24 +2236,41 @@ fn http_get_json_with_timeout(
     })
 }
 
-fn http_post_json(url: &str, api_key: &str, body: &Value) -> Result<(u16, String), String> {
-    http_post_json_with_timeout(url, api_key, body, HTTP_TIMEOUT)
+fn http_post_json_for_host(
+    host: Option<&dyn SpokeHost>,
+    url: &str,
+    api_key: &str,
+    body: &Value,
+) -> Result<(u16, String), String> {
+    http_post_json_with_timeout_for_host(host, url, api_key, body, HTTP_TIMEOUT)
 }
 
+#[cfg(test)]
 fn http_post_json_with_timeout(
     url: &str,
     api_key: &str,
     body: &Value,
     timeout: Duration,
 ) -> Result<(u16, String), String> {
-    let rt = shared_http_runtime()?;
-    let client = shared_http_client()?;
+    http_post_json_with_timeout_for_host(None, url, api_key, body, timeout)
+}
+
+fn http_post_json_with_timeout_for_host(
+    host: Option<&dyn SpokeHost>,
+    url: &str,
+    api_key: &str,
+    body: &Value,
+    timeout: Duration,
+) -> Result<(u16, String), String> {
+    let client = resolve_http_client(host)?;
+    let url = url.to_owned();
+    let auth = format!("Bearer {api_key}");
     let payload_bytes = serde_json::to_vec(body).map_err(|e| e.to_string())?;
-    rt.block_on(async {
+    run_http_future(host, async move {
         let resp = client
-            .post(url)
+            .post(&url)
             .timeout(timeout)
-            .header(reqwest::header::AUTHORIZATION, format!("Bearer {api_key}"))
+            .header(reqwest::header::AUTHORIZATION, auth)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(payload_bytes)
             .send()
