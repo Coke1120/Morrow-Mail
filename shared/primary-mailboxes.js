@@ -8,25 +8,40 @@
 })(typeof window === "object" ? window : globalThis, function (roles) {
   function isGmailAllPath(value) {
     if (roles && typeof roles.isGmailAllPath === "function") return roles.isGmailAllPath(value);
-    return value === "[Gmail]/All Mail" || value === "[Google Mail]/All Mail";
+    if (typeof value !== "string") return false;
+    const clean = value.trim().toLowerCase();
+    return clean === "[gmail]/all mail" || clean === "[google mail]/all mail";
+  }
+
+  function cleanId(value) {
+    if (typeof value !== "string" && !(typeof value === "number" && Number.isFinite(value))) return "";
+    const raw = String(value);
+    if (/[\u0000-\u001f\u007f]/.test(raw)) return "";
+    return raw.trim();
   }
 
   function isGmailAccount(account) {
-    if (!account || typeof account !== "object") return false;
-    const platform = String(account.platform || "").toLowerCase();
-    const profile = String(account.imapSmtpProfile || account.profile || "").toLowerCase();
-    return platform === "gmail" || profile === "gmail";
+    if (!account || typeof account !== "object" || Array.isArray(account)) return false;
+    return [account.platform, account.imapSmtpProfile, account.profile].some(
+      (value) => typeof value === "string" && value.trim().toLowerCase() === "gmail"
+    );
   }
 
   function folderPath(folder) {
     if (!folder || typeof folder !== "object") return "";
-    const path = folder.path != null ? folder.path : folder.id;
-    return path == null ? "" : String(path);
+    return cleanId(folder.path) || cleanId(folder.id);
   }
 
   function folderWell(folder) {
     if (!folder || typeof folder !== "object") return "";
-    return String(folder.wellKnownName || folder.well_known || folder.wellKnown || "");
+    const candidates = [folder.wellKnownName, folder.well_known, folder.wellKnown];
+    for (let i = 0; i < candidates.length; i += 1) {
+      if (typeof candidates[i] === "string") {
+        const trimmed = candidates[i].trim();
+        if (trimmed) return trimmed.toLowerCase();
+      }
+    }
+    return "";
   }
 
   function folderList(folders) {
@@ -51,10 +66,12 @@
   }
 
   function primaryMailbox(account, folders) {
-    if (!account || account.id == null || account.id === "") return null;
+    if (!account || typeof account !== "object" || Array.isArray(account)) return null;
+    const accountId = cleanId(account.id);
+    if (!accountId) return null;
     const chosen = choosePrimary(account, folders);
     if (!chosen) return null;
-    return { accountId: String(account.id), path: folderPath(chosen.folder), role: chosen.role };
+    return { accountId: accountId, path: folderPath(chosen.folder), role: chosen.role };
   }
 
   function primaryMailboxes(accounts, foldersOf) {
@@ -62,32 +79,48 @@
     const read = typeof foldersOf === "function" ? foldersOf : function () { return []; };
     const out = [];
     for (let i = 0; i < list.length; i += 1) {
-      const row = primaryMailbox(list[i], read(list[i]));
+      const account = list[i];
+      if (!account || typeof account !== "object" || Array.isArray(account) || !cleanId(account.id)) continue;
+      const row = primaryMailbox(account, read(account));
       if (row) out.push(row);
     }
     return out;
   }
 
-  function positiveCount(value) {
-    const count = Number(value);
-    return Number.isFinite(count) && count > 0 ? count : 0;
+  function parseNonNegativeCount(value) {
+    if (typeof value === "number") return Number.isFinite(value) && value >= 0 ? value : null;
+    if (typeof value === "string") {
+      const trimmed = value.trim();
+      if (!trimmed) return null;
+      const count = Number(trimmed);
+      return Number.isFinite(count) && count >= 0 ? count : null;
+    }
+    return null;
   }
 
   function folderUnread(folder) {
     if (!folder || typeof folder !== "object") return 0;
-    if (folder.unreadCount != null && folder.unreadCount !== "") return positiveCount(folder.unreadCount);
-    if (folder.unread != null && folder.unread !== "") return positiveCount(folder.unread);
-    return 0;
+    const primary = parseNonNegativeCount(folder.unreadCount);
+    if (primary !== null) return primary;
+    const fallback = parseNonNegativeCount(folder.unread);
+    return fallback !== null ? fallback : 0;
   }
 
   function sumUnread(accounts, foldersOf) {
     const list = Array.isArray(accounts) ? accounts : [];
     const read = typeof foldersOf === "function" ? foldersOf : function () { return []; };
     return list.reduce((sum, account) => {
-      if (Number.isFinite(account && account.cachedPrimaryUnreadCount)) return sum + positiveCount(account.cachedPrimaryUnreadCount);
+      if (!account || typeof account !== "object" || Array.isArray(account)) return sum;
+      const cached = typeof account.cachedPrimaryUnreadCount === "number"
+        && Number.isFinite(account.cachedPrimaryUnreadCount)
+        && account.cachedPrimaryUnreadCount >= 0
+        ? account.cachedPrimaryUnreadCount
+        : null;
+      if (cached !== null) return sum + cached;
       const chosen = choosePrimary(account, read(account));
       if (chosen) return sum + folderUnread(chosen.folder);
-      return sum + positiveCount(account && account.unreadCount);
+      const fallback = parseNonNegativeCount(account.unreadCount);
+      return sum + (fallback !== null ? fallback : 0);
     }, 0);
   }
 
