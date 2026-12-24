@@ -19,6 +19,10 @@
     return id;
   }
 
+  function rowId(raw, max) {
+    return raw == null ? "" : cleanId(String(raw), max);
+  }
+
   function normalize(value) {
     const out = {};
     if (!value || typeof value !== "object" || Array.isArray(value)) return out;
@@ -132,23 +136,33 @@
     const hasChild = row.hasChild === true;
     const expanded = hasChild && row.expanded === true;
     const collapsible = row.collapsible !== false;
-    const id = row.id != null ? String(row.id) : "";
+    const id = rowId(row.id, MAX_FOLDER);
+    const outId = id || (row.id != null ? String(row.id) : "");
     if (key === "ArrowLeft") {
-      if (expanded && collapsible) return { type: "collapse", index: at, id: id };
-      const parentId = row.parentId ? String(row.parentId) : "";
-      if (parentId) {
+      if (expanded && collapsible) return { type: "collapse", index: at, id: outId };
+      const parentId = rowId(row.parentId, MAX_FOLDER);
+      if (parentId && parentId !== id) {
         for (let i = 0; i < list.length; i += 1) {
-          if (list[i] && String(list[i].id) === parentId) return { type: "move", index: i };
+          if (i !== at && list[i] && rowId(list[i].id, MAX_FOLDER) === parentId) return { type: "move", index: i };
         }
       }
-      return { type: "parent", index: at, id: id };
+      return { type: "parent", index: at, id: outId };
     }
-    if (hasChild && !expanded && collapsible) return { type: "expand", index: at, id: id };
+    if (hasChild && !expanded && collapsible) return { type: "expand", index: at, id: outId };
     if (expanded) {
-      for (let i = at + 1; i < list.length; i += 1) {
-        if (list[i] && String(list[i].parentId || "") === id) return { type: "move", index: i };
+      if (id) {
+        for (let i = at + 1; i < list.length; i += 1) {
+          if (list[i] && rowId(list[i].parentId, MAX_FOLDER) === id && rowId(list[i].id, MAX_FOLDER) !== id) {
+            return { type: "move", index: i };
+          }
+        }
+        for (let i = 0; i < at; i += 1) {
+          if (list[i] && rowId(list[i].parentId, MAX_FOLDER) === id && rowId(list[i].id, MAX_FOLDER) !== id) {
+            return { type: "move", index: i };
+          }
+        }
       }
-      return { type: "child", index: at, id: id };
+      return { type: "child", index: at, id: outId };
     }
     return { type: "none" };
   }
@@ -156,24 +170,63 @@
   function visibleRows(tree, store, accountId) {
     const list = Array.isArray(tree) ? tree : [];
     const collapsed = new Set(idsFor(store, accountId));
-    const parents = new Set();
+    const parentById = new Map();
+    const expandedById = new Map();
+    const validIds = [];
     for (const folder of list) {
-      if (folder && folder.parentId) parents.add(String(folder.parentId));
+      if (!folder) continue;
+      const id = rowId(folder.id, MAX_FOLDER);
+      if (!id) continue;
+      if (!parentById.has(id)) {
+        const rawParent = rowId(folder.parentId, MAX_FOLDER);
+        parentById.set(id, rawParent && rawParent !== id ? rawParent : "");
+        expandedById.set(id, folder.collapsible === false || !collapsed.has(id));
+        validIds.push(id);
+      }
     }
-    const hidden = new Set();
+    const parents = new Set();
+    for (const id of validIds) {
+      const p = parentById.get(id);
+      if (!p || p === id) continue;
+      const seen = new Set([id]);
+      let anc = p;
+      let cyclic = false;
+      while (anc) {
+        if (anc === id) {
+          cyclic = true;
+          break;
+        }
+        if (seen.has(anc)) break;
+        seen.add(anc);
+        anc = parentById.get(anc) || "";
+      }
+      if (cyclic) {
+        parentById.set(id, "");
+      } else {
+        parents.add(p);
+      }
+    }
     const out = [];
     for (const folder of list) {
-      if (!folder || folder.id == null || folder.id === "") continue;
-      const id = String(folder.id);
-      const parentId = folder.parentId ? String(folder.parentId) : "";
-      if (parentId && hidden.has(parentId)) {
-        hidden.add(id);
-        continue;
+      if (!folder) continue;
+      const id = rowId(folder.id, MAX_FOLDER);
+      if (!id) continue;
+      let anc = parentById.get(id) || "";
+      let isHidden = false;
+      const seen = new Set([id]);
+      while (anc) {
+        if (seen.has(anc)) break;
+        seen.add(anc);
+        if (expandedById.has(anc) && expandedById.get(anc) === false) {
+          isHidden = true;
+          break;
+        }
+        anc = parentById.get(anc) || "";
       }
+      if (isHidden) continue;
       const hasChild = parents.has(id);
-      const expanded = !collapsed.has(id);
+      const expanded = folder.collapsible === false || !collapsed.has(id);
       out.push(Object.assign({}, folder, { hasChild: hasChild, expanded: expanded }));
-      if (hasChild && !expanded) hidden.add(id);
     }
     return out;
   }

@@ -17,6 +17,7 @@
   const FORMATTER_CACHE_LIMIT = 64;
   let cachedDtfCtor = null;
   const formatterCache = new Map();
+  const validZoneCache = new Map();
   let cachedZoneKey = "";
   let cachedZoneValue = "";
   let cachedZoneAt = 0;
@@ -34,6 +35,7 @@
     if (cachedDtfCtor !== Intl.DateTimeFormat) {
       cachedDtfCtor = Intl.DateTimeFormat;
       formatterCache.clear();
+      validZoneCache.clear();
       cachedZoneKey = "";
       cachedZoneValue = "";
       cachedZoneAt = 0;
@@ -44,9 +46,26 @@
     return options && typeof options.timeZone === "string" ? options.timeZone.trim() : "";
   }
 
+  function resolveTimeZone(options) {
+    const tz = explicitTimeZone(options);
+    if (!tz) return "";
+    ensureFormatterCache();
+    if (validZoneCache.has(tz)) return validZoneCache.get(tz);
+    let valid = "";
+    try {
+      new Intl.DateTimeFormat("en-US", { timeZone: tz });
+      valid = tz;
+    } catch {
+      valid = "";
+    }
+    if (validZoneCache.size >= FORMATTER_CACHE_LIMIT) validZoneCache.clear();
+    validZoneCache.set(tz, valid);
+    return valid;
+  }
+
   function getFormatter(locales, dtfOptions, options) {
     ensureFormatterCache();
-    const tz = explicitTimeZone(options);
+    const tz = resolveTimeZone(options);
     const opts = tz ? Object.assign({}, dtfOptions || {}, { timeZone: tz }) : dtfOptions;
     const localeKey = Array.isArray(locales) ? locales.join(",") : String(locales || "");
     const zoneKey = tz ? "tz:" + tz : ambientZoneKey();
@@ -111,10 +130,38 @@
     return getFormatter(localeList(options), { month: style }, options).format(date);
   }
 
+  function civilDateParts(date, options) {
+    const tz = resolveTimeZone(options);
+    if (!tz) {
+      return {
+        year: date.getFullYear(),
+        month: date.getMonth() + 1,
+        day: date.getDate(),
+      };
+    }
+    const fmt = getFormatter(
+      "en-US",
+      { calendar: "gregory", numberingSystem: "latn", year: "numeric", month: "2-digit", day: "2-digit" },
+      { timeZone: tz },
+    );
+    const parts = fmt.formatToParts(date);
+    let year = 0;
+    let month = 0;
+    let day = 0;
+    for (let i = 0; i < parts.length; i += 1) {
+      const part = parts[i];
+      if (part.type === "year") year = Number(part.value);
+      else if (part.type === "month") month = Number(part.value);
+      else if (part.type === "day") day = Number(part.value);
+    }
+    return { year, month, day };
+  }
+
   function presetDate(date, format, options) {
-    const day = date.getDate();
-    const month = date.getMonth() + 1;
-    const year = date.getFullYear();
+    const parts = civilDateParts(date, options);
+    const day = parts.day;
+    const month = parts.month;
+    const year = parts.year;
     if (format === "dd/mm/yyyy") return pad2(day) + "/" + pad2(month) + "/" + year;
     if (format === "mm/dd/yyyy") return pad2(month) + "/" + pad2(day) + "/" + year;
     if (format === "yyyy-mm-dd") return year + "-" + pad2(month) + "-" + pad2(day);
@@ -183,10 +230,14 @@
   function formatListWhen(date, now, prefs, options) {
     if (!isDate(date)) return "";
     const clock = isDate(now) ? now : new Date();
-    if (date.toDateString() === clock.toDateString()) return formatTime(date, prefs, options);
+    const dateParts = civilDateParts(date, options);
+    const clockParts = civilDateParts(clock, options);
+    if (dateParts.year === clockParts.year && dateParts.month === clockParts.month && dateParts.day === clockParts.day) {
+      return formatTime(date, prefs, options);
+    }
     const dateFormat = castDateFormat(prefs && prefs.dateFormat, true);
     if (dateFormat === "system") {
-      const sameYear = date.getFullYear() === clock.getFullYear();
+      const sameYear = dateParts.year === clockParts.year;
       return formatDate(date, prefs, Object.assign({}, options, { omitYear: sameYear, weekday: false }));
     }
     return formatDate(date, prefs, options);
@@ -202,17 +253,18 @@
     if (dateFormat === "d mmm yyyy") {
       return getFormatter(locales, { month: "short", year: "numeric" }, options).format(date);
     }
-    const month = pad2(date.getMonth() + 1);
-    const year = String(date.getFullYear());
+    const parts = civilDateParts(date, options);
+    const month = pad2(parts.month);
+    const year = String(parts.year);
     if (dateFormat === "yyyy-mm-dd") return year + "-" + month;
     return month + "/" + year;
   }
 
   function weekdayLabels(options) {
     const style = options && options.narrow ? "narrow" : "short";
-    const fmt = getFormatter(localeList(options), { weekday: style }, options);
+    const fmt = getFormatter(localeList(options), { weekday: style }, { timeZone: "UTC" });
     const labels = [];
-    for (let i = 0; i < 7; i += 1) labels.push(fmt.format(new Date(2023, 0, 1 + i)));
+    for (let i = 0; i < 7; i += 1) labels.push(fmt.format(new Date(Date.UTC(2023, 0, 1 + i, 12, 0, 0))));
     return labels;
   }
 
