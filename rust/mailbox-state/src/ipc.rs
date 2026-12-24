@@ -3,9 +3,10 @@ use morrow_ipc_dispatcher::{
     spoke::SpokeHost,
     Window,
 };
+use morrow_storage_core::MailDbEngine;
 use serde_json::Value;
 
-use crate::actions::{handle_action, StateError};
+use crate::actions::{handle_action_with_engine, StateError};
 
 /// Handles all 14 mailbox state IPC channels with window isolation and fail-closed admission.
 /// Returns `None` when the channel belongs elsewhere or comes from a non-mail window.
@@ -48,8 +49,12 @@ pub fn dispatch(host: &mut dyn SpokeHost, channel: &str, payload: &Value) -> Opt
             "Local mail is still opening. Try again when the mailbox is ready.",
         ))));
     };
+    let engine = host
+        .storage_handle()
+        .and_then(|handle| MailDbEngine::from_storage_handle(&handle));
+    let cancel = host.request_cancel_token();
     let mut emitted = Vec::<(String, Value)>::new();
-    let result = handle_action(&profile_dir, channel, payload, &mut |ch, pl| {
+    let result = handle_action_with_engine(&profile_dir, engine, cancel, channel, payload, &mut |ch, pl| {
         emitted.push((ch.to_string(), pl));
     });
     for (ev_ch, ev_pl) in emitted {
@@ -1934,5 +1939,125 @@ mod tests {
             .unwrap();
         assert_eq!(single_folder, "Archive");
         assert_eq!(a2_folder_after, "INBOX");
+    }
+
+    #[test]
+    fn dispatch_routes_foreground_actions_through_mail_db_engine_without_forcing_delete() {
+        use morrow_ipc_dispatcher::runtime_seam::StorageHandle;
+        use morrow_storage_core::{EffectiveJournalMode, JournalPolicy, MailDbConfig, ReadLane};
+        use std::sync::Arc;
+
+        struct EngineTestHost {
+            inner: TestHost,
+            engine: Arc<MailDbEngine>,
+        }
+
+        impl SpokeHost for EngineTestHost {
+            fn profile_dir(&self) -> Option<&Path> {
+                self.inner.profile_dir()
+            }
+            fn window(&self) -> Window {
+                Window::Main
+            }
+            fn reader_seed(&self) -> Option<&Value> {
+                None
+            }
+            fn emit_event(&mut self, channel: &str, payload: Value) {
+                self.inner.emit_event(channel, payload);
+            }
+            fn read_secret(&self, account: &str) -> Result<Option<String>, String> {
+                self.inner.read_secret(account)
+            }
+            fn write_secret(&mut self, account: &str, secret_json: &str) -> Result<(), String> {
+                self.inner.write_secret(account, secret_json)
+            }
+            fn delete_secret(&mut self, account: &str) -> Result<bool, String> {
+                self.inner.delete_secret(account)
+            }
+            fn diagnostics_note(&mut self, stage: &str, message: &str) {
+                self.inner.diagnostics_note(stage, message);
+            }
+            fn storage_handle(&self) -> Option<StorageHandle> {
+                Some(Arc::clone(&self.engine).into_storage_handle())
+            }
+        }
+
+        let inner = TestHost::new("engine-fg");
+        let engine = Arc::new(
+            MailDbEngine::open(
+                MailDbConfig::new(&inner.dir, "mail.sqlite").with_policy(JournalPolicy::LiveWal),
+            )
+            .expect("open MailDbEngine"),
+        );
+        let mut host = EngineTestHost {
+            inner,
+            engine: Arc::clone(&engine),
+        };
+
+        let mark = dispatch(
+            &mut host,
+            "mail:markRead",
+            &json!({ "emailId": "m_uid0", "isRead": true }),
+        )
+        .unwrap();
+        assert_eq!(mark["value"]["success"], true);
+
+        let arch = dispatch(&mut host, "mail:archive", &json!({ "emailId": "m_uid0" })).unwrap();
+        assert_eq!(arch["value"]["success"], true);
+
+        let del = dispatch(&mut host, "mail:delete", &json!({ "emailId": "m_uid5" })).unwrap();
+        assert_eq!(del["value"]["success"], true);
+
+        let future_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64
+            + 3_600_000;
+        let future_iso = crate::actions::format_iso8601_millis(future_ms);
+        let snooze = dispatch(
+            &mut host,
+            "mail:snoozeThread",
+            &json!({ "accountId": "a1", "threadId": "t1", "snoozedUntil": future_iso }),
+        )
+        .unwrap();
+        assert_eq!(snooze["value"]["success"], true);
+
+        let unsnooze = dispatch(
+            &mut host,
+            "mail:unsnoozeThread",
+            &json!({ "accountId": "a1", "threadId": "t1" }),
+        )
+        .unwrap();
+        assert_eq!(unsnooze["value"]["success"], true);
+
+        let stats = engine.stats();
+        assert!(
+            stats.writer.foreground_completed >= 5,
+            "expected foreground writes via MailDbEngine, got {:?}",
+            stats.writer
+        );
+        assert_eq!(stats.writer.background_completed, 0);
+        assert!(
+            stats.readers.fast_open,
+            "expected fast reader slot opened via MailDbEngine, got {:?}",
+            stats.readers
+        );
+        assert!(!host.inner.events.is_empty());
+
+        if stats.effective_mode == EffectiveJournalMode::LiveWal {
+            let mode: String = engine
+                .read(ReadLane::Fast, None, |conn| {
+                    Ok(conn
+                        .pragma_query_value(None, "journal_mode", |r| r.get::<_, String>(0))
+                        .unwrap_or_default())
+                })
+                .unwrap();
+            assert!(
+                mode.eq_ignore_ascii_case("wal"),
+                "mailbox-state must not downgrade WAL to DELETE; got {mode}"
+            );
+        }
+
+        let _ = engine.shutdown();
     }
 }
