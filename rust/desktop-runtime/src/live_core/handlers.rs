@@ -207,7 +207,13 @@ impl<E: PlatformEffects> SpokeHost for CoreSpokeHost<'_, E> {
     }
 
     fn request_cancel_token(&self) -> Option<CancelToken> {
-        Some(self.core.app_runtime.root_cancel_token().child())
+        Some(
+            self.core
+                .app_runtime
+                .cancel_tree()
+                .window("*", self.window_key)
+                .child(),
+        )
     }
 
     fn qos_lane(&self) -> Option<QoSLane> {

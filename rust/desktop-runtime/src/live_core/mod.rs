@@ -1238,7 +1238,7 @@ pub struct LiveCore<E: PlatformEffects> {
     updater_thread: Arc<Mutex<Option<UpdaterThreadGuard>>>,
     pub(crate) ai_http_client: Arc<Mutex<Option<ai_draft_write::SharedAiHttp>>>,
     pub(crate) bot_controller: Option<Arc<morrow_bot_server::runtime_bridge::ListenerController>>,
-    pub(crate) mail_db_engine: Option<Arc<MailDbEngine>>,
+    pub(crate) mail_db_engine: Arc<Mutex<Option<Arc<MailDbEngine>>>>,
     pub(crate) app_runtime: Arc<app_runtime::AppRuntime>,
     pub(crate) sidecar_mode: db::SidecarMode,
     pub(crate) live_sqlite: bool,
@@ -1290,7 +1290,7 @@ impl<E: PlatformEffects> Clone for LiveCore<E> {
             updater_thread: Arc::clone(&self.updater_thread),
             ai_http_client: Arc::clone(&self.ai_http_client),
             bot_controller: self.bot_controller.clone(),
-            mail_db_engine: self.mail_db_engine.clone(),
+            mail_db_engine: Arc::clone(&self.mail_db_engine),
             app_runtime: Arc::clone(&self.app_runtime),
             sidecar_mode: self.sidecar_mode,
             live_sqlite: self.live_sqlite,
@@ -1496,7 +1496,7 @@ impl<E: PlatformEffects> LiveCore<E> {
             updater_thread: Arc::new(Mutex::new(None)),
             ai_http_client: Arc::new(Mutex::new(None)),
             bot_controller,
-            mail_db_engine,
+            mail_db_engine: Arc::new(Mutex::new(mail_db_engine)),
             app_runtime,
             sidecar_mode,
             live_sqlite,
@@ -1663,7 +1663,7 @@ impl<E: PlatformEffects> LiveCore<E> {
             updater_thread: Arc::new(Mutex::new(None)),
             ai_http_client: Arc::clone(&self.ai_http_client),
             bot_controller: None,
-            mail_db_engine: self.mail_db_engine.clone(),
+            mail_db_engine: Arc::clone(&self.mail_db_engine),
             app_runtime: Arc::clone(&self.app_runtime),
             sidecar_mode: self.sidecar_mode,
             live_sqlite: self.live_sqlite,
@@ -1683,15 +1683,62 @@ impl<E: PlatformEffects> LiveCore<E> {
     }
 
     /// Returns the mounted [`MailDbEngine`] (present when `live_sqlite` is enabled).
-    pub fn mail_db_engine(&self) -> Option<&Arc<MailDbEngine>> {
-        self.mail_db_engine.as_ref()
+    /// Lazily remounts after `close_cached_db()` once `mail.db` exists and the update
+    /// quiescence gate is open.
+    pub fn mail_db_engine(&self) -> Option<Arc<MailDbEngine>> {
+        if !self.live_sqlite || self.is_update_gate_closed() {
+            return None;
+        }
+        {
+            let guard = match self.mail_db_engine.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            if let Some(engine) = guard.as_ref() {
+                return Some(Arc::clone(engine));
+            }
+        }
+        if !self.directory.join(MAIL_DB).exists() {
+            return None;
+        }
+        let cfg = MailDbConfig::new(&self.directory, MAIL_DB)
+            .with_policy(JournalPolicy::LiveDeleteFallback)
+            .with_mutation_sink(self.domain_mutation_sink());
+        let opened = match MailDbEngine::open(cfg) {
+            Ok(engine) => Arc::new(engine),
+            Err(err) => {
+                self.push_debug_line(
+                    "storage.engine",
+                    &format!(
+                        "MailDbEngine remount fallback ({}): {}",
+                        err.code, err.message
+                    ),
+                );
+                return None;
+            }
+        };
+        if self.is_update_gate_closed() {
+            let _ = opened.shutdown();
+            return None;
+        }
+        let mut guard = match self.mail_db_engine.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if let Some(existing) = guard.as_ref() {
+            let existing = Arc::clone(existing);
+            drop(guard);
+            let _ = opened.shutdown();
+            return Some(existing);
+        }
+        *guard = Some(Arc::clone(&opened));
+        Some(opened)
     }
 
     /// Returns a type-erased [`StorageHandle`] for `SpokeHost` consumers when mounted.
     pub fn storage_handle(&self) -> Option<StorageHandle> {
-        self.mail_db_engine
-            .as_ref()
-            .map(|engine| Arc::clone(engine).into_storage_handle())
+        self.mail_db_engine()
+            .map(MailDbEngine::into_storage_handle)
     }
 
     /// Returns a post-commit [`DomainMutationSink`] that invalidates read caches and queues
@@ -2318,6 +2365,16 @@ impl<E: PlatformEffects> LiveCore<E> {
             guard.close_all();
         }
         self.slow_db_pool.close_all_blocking();
+        let engine = {
+            let mut guard = match self.mail_db_engine.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.take()
+        };
+        if let Some(engine) = engine {
+            let _ = engine.shutdown();
+        }
     }
 
     pub(crate) fn mark_fts_dirty_ids(&self, ids: &[String]) {
