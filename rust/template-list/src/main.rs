@@ -198,19 +198,32 @@ fn scan_open_tag_end(tag: &str, rest: &str) -> Option<usize> {
     parse_attrs(tag, rest, true)
 }
 
+#[cfg(test)]
 fn valid_attrs(tag: &str, raw_attrs: &str) -> bool {
     parse_attrs(tag, raw_attrs, false) == Some(raw_attrs.len())
+}
+
+fn is_bidi_or_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061c}'
+            | '\u{200e}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{feff}'
+    )
 }
 
 fn parse_attrs(tag: &str, input: &str, stop_at_gt: bool) -> Option<usize> {
     let bytes = input.as_bytes();
     let mut i = 0;
-    if stop_at_gt {
-        if i >= bytes.len() || (!bytes[i].is_ascii_whitespace() && !matches!(bytes[i], b'/' | b'>'))
-        {
-            return None;
-        }
+    if stop_at_gt
+        && (i >= bytes.len()
+            || (!bytes[i].is_ascii_whitespace() && !matches!(bytes[i], b'/' | b'>')))
+    {
+        return None;
     }
+    let mut seen_attrs: Vec<String> = Vec::new();
     while i < bytes.len() {
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
@@ -247,9 +260,13 @@ fn parse_attrs(tag: &str, input: &str, stop_at_gt: bool) -> Option<usize> {
             i += 1;
         }
         let name = input[k_start..i].to_ascii_lowercase();
-        if name.is_empty() || !TEMPLATE_ATTRS.contains(&name.as_str()) {
+        if name.is_empty()
+            || !TEMPLATE_ATTRS.contains(&name.as_str())
+            || seen_attrs.contains(&name)
+        {
             return None;
         }
+        seen_attrs.push(name.clone());
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
@@ -327,39 +344,47 @@ fn is_safe_dir(tag: &str, val: &str) -> bool {
 
 fn is_safe_href(val: &str) -> bool {
     let has_forbidden = |s: &str| {
-        s.chars()
-            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '<' | '>'))
+        s.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || is_bidi_or_format_char(c)
+                || matches!(c, '"' | '\'' | '<' | '>' | '`' | '\\')
+        })
     };
     if has_forbidden(val) {
         return false;
     }
     let decoded = decode_html_entities(val);
-    if has_forbidden(&decoded) {
+    if has_forbidden(&decoded) || decoded.len() > 2000 {
         return false;
     }
     let lower = decoded.to_ascii_lowercase();
-    let rest = if let Some(r) = lower.strip_prefix("https://") {
-        r
-    } else if let Some(r) = lower.strip_prefix("http://") {
-        r
-    } else if let Some(r) = lower.strip_prefix("mailto:") {
-        r
-    } else {
-        return false;
-    };
-    !rest.is_empty()
+    if let Some(rest) = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+    {
+        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        return !authority.is_empty()
+            && !authority.contains('@')
+            && !authority.trim_matches('.').is_empty();
+    }
+    if let Some(rest) = lower.strip_prefix("mailto:") {
+        return !rest.is_empty() && decoded.len() <= 500;
+    }
+    false
 }
 
 fn has_unsafe_style(val: &str) -> bool {
-    if val.contains('\0') {
+    let has_ctrl_or_bidi = |s: &str| {
+        s.chars()
+            .any(|c| (c.is_control() && !matches!(c, '\t' | '\n' | '\r')) || is_bidi_or_format_char(c))
+    };
+    if has_ctrl_or_bidi(val) {
         return true;
     }
     let decoded = decode_html_entities(val);
-    if decoded.contains('\0')
-        || decoded
-            .bytes()
-            .any(|b| (b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r')) || b == 0x7f)
-    {
+    if has_ctrl_or_bidi(&decoded) {
         return true;
     }
     let lower = decoded.to_ascii_lowercase();
@@ -428,9 +453,7 @@ fn decode_entity_at(input: &str, start: usize) -> Option<(char, usize)> {
         let mut count = 0usize;
         while idx < bytes.len() {
             let d = match radix {
-                16 if bytes[idx].is_ascii_hexdigit() => {
-                    u32::from((bytes[idx] as char).to_digit(16)?)
-                }
+                16 if bytes[idx].is_ascii_hexdigit() => (bytes[idx] as char).to_digit(16)?,
                 10 if bytes[idx].is_ascii_digit() => u32::from(bytes[idx] - b'0'),
                 _ => break,
             };
@@ -519,7 +542,7 @@ fn named_ascii_entity(name: &str) -> Option<char> {
     })
 }
 
-fn validate_template_input(input: &[u8]) -> Result<(), Box<dyn Error>> {
+fn validate_template_value(input: &[u8]) -> Result<serde_json::Value, Box<dyn Error>> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Candidate {
@@ -527,13 +550,15 @@ fn validate_template_input(input: &[u8]) -> Result<(), Box<dyn Error>> {
         subject: Option<String>,
         html_body: Option<String>,
     }
+    const FIELDS_MSG: &str =
+        "Enter a template name and keep the formatted message under 100,000 characters.";
+    const MARKUP_MSG: &str = "Remove unsupported formatting and try saving again.";
     let item: Candidate = serde_json::from_slice(input)?;
     let (Some(name), Some(subject), Some(html)) = (item.name, item.subject, item.html_body) else {
-        serde_json::to_writer(
-            io::stdout().lock(),
-            &json!({ "success": false, "error": { "code": "template_fields", "status": 0, "retryable": false } }),
-        )?;
-        return Ok(());
+        return Ok(json!({
+            "success": false,
+            "error": { "code": "template_fields", "message": FIELDS_MSG, "status": 0, "retryable": false }
+        }));
     };
     if name.trim().is_empty()
         || name.chars().count() > 120
@@ -542,23 +567,23 @@ fn validate_template_input(input: &[u8]) -> Result<(), Box<dyn Error>> {
         || subject.contains(['\r', '\n', '\0'])
         || html.chars().count() > 100_000
     {
-        serde_json::to_writer(
-            io::stdout().lock(),
-            &json!({ "success": false, "error": { "code": "template_fields", "status": 0, "retryable": false } }),
-        )?;
-        return Ok(());
+        return Ok(json!({
+            "success": false,
+            "error": { "code": "template_fields", "message": FIELDS_MSG, "status": 0, "retryable": false }
+        }));
     }
     if !has_clean_template_markup(&html) {
-        serde_json::to_writer(
-            io::stdout().lock(),
-            &json!({ "success": false, "error": { "code": "template_markup", "status": 0, "retryable": false } }),
-        )?;
-        return Ok(());
+        return Ok(json!({
+            "success": false,
+            "error": { "code": "template_markup", "message": MARKUP_MSG, "status": 0, "retryable": false }
+        }));
     }
-    serde_json::to_writer(
-        io::stdout().lock(),
-        &json!({ "success": true, "data": true }),
-    )?;
+    Ok(json!({ "success": true, "data": true }))
+}
+
+fn validate_template_input(input: &[u8]) -> Result<(), Box<dyn Error>> {
+    let out = validate_template_value(input)?;
+    serde_json::to_writer(io::stdout().lock(), &out)?;
     Ok(())
 }
 
@@ -729,5 +754,86 @@ mod tests {
         assert!(valid_attrs("p", "dir=\"rtl\""));
         assert!(!valid_attrs("p", "dir=\"invalid\""));
         assert!(!valid_attrs("br", "dir=\"ltr\""));
+    }
+
+    #[test]
+    fn w20_template_markup_blocks_bidi_c1_userinfo_backslash_and_duplicate_attrs() {
+        let long_https = format!("<a href=\"https://example.test/{}\">L</a>", "a".repeat(2000));
+        let long_mailto = format!(
+            "<a href=\"mailto:{}@example.test\">M</a>",
+            "a".repeat(500)
+        );
+        for bad in [
+            "<a href=\"https://trusted.bank.com@evil.example/login\">Pay</a>",
+            "<a href=\"http://user:pass@evil.example/path\">Pay</a>",
+            "<a href=\"https://evil.example\\@trusted.example/\">Pay</a>",
+            "<a href=\"https://evil.example/`tick\">Pay</a>",
+            "<a href=\"https:///missing-host\">Pay</a>",
+            "<a href=\"https://.../\">Dots</a>",
+            "<a href=\"https://example.test/\u{202e}fdp.exe\">BiDi</a>",
+            "<a href=\"https://example.test/&#x202e;fdp.exe\">BiDiEnt</a>",
+            "<a href=\"https://example.test/\u{061c}x\">ALM</a>",
+            "<a href=\"https://example.test/\u{2066}x\">LRI</a>",
+            "<a href=\"https://example.test/\u{feff}x\">BOM</a>",
+            "<p style=\"color: red;\u{0085}x\">C1</p>",
+            "<p style=\"color: red;&#x85;x\">C1Ent</p>",
+            "<p style=\"color: red;\u{202e}x\">StyleBiDi</p>",
+            "<a href=\"https://a.test\" href=\"https://b.test\">Dup</a>",
+            "<p dir=\"ltr\" dir=\"rtl\">DupDir</p>",
+            "<p class=\"a\" CLASS=\"b\">DupCase</p>",
+            long_https.as_str(),
+            long_mailto.as_str(),
+        ] {
+            assert!(!has_clean_template_markup(bad), "expected rejection: {bad}");
+        }
+        assert!(!valid_attrs("a", "href=\"https://a.test\" href=\"https://b.test\""));
+        for good in [
+            "<a href=\"https://example.test/path?q=1#frag\">OK</a>",
+            "<a href=\"http://sub.example.test:8080/a\">OK</a>",
+            "<a href=\"mailto:alice@example.test?subject=Hi\">Mail</a>",
+        ] {
+            assert!(
+                has_clean_template_markup(good),
+                "expected acceptance: {good}"
+            );
+        }
+    }
+
+    #[test]
+    fn w20_validate_template_stdin_emits_error_message_parity() {
+        let missing = validate_template_value(br#"{"name":"Hi"}"#).unwrap();
+        assert_eq!(missing["success"], false);
+        assert_eq!(missing["error"]["code"], "template_fields");
+        assert_eq!(
+            missing["error"]["message"],
+            "Enter a template name and keep the formatted message under 100,000 characters."
+        );
+
+        let blank_name =
+            validate_template_value(br#"{"name":"  ","subject":"S","htmlBody":"<p>Hi</p>"}"#)
+                .unwrap();
+        assert_eq!(blank_name["success"], false);
+        assert_eq!(blank_name["error"]["code"], "template_fields");
+        assert_eq!(
+            blank_name["error"]["message"],
+            "Enter a template name and keep the formatted message under 100,000 characters."
+        );
+
+        let bad_markup = validate_template_value(
+            br#"{"name":"Bad","subject":"S","htmlBody":"<a href=\"https://trusted@evil.test\">X</a>"}"#,
+        )
+        .unwrap();
+        assert_eq!(bad_markup["success"], false);
+        assert_eq!(bad_markup["error"]["code"], "template_markup");
+        assert_eq!(
+            bad_markup["error"]["message"],
+            "Remove unsupported formatting and try saving again."
+        );
+
+        let ok_res =
+            validate_template_value(br#"{"name":"Good","subject":"S","htmlBody":"<p>Hi</p>"}"#)
+                .unwrap();
+        assert_eq!(ok_res["success"], true);
+        assert_eq!(ok_res["data"], true);
     }
 }
