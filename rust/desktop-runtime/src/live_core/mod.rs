@@ -1194,32 +1194,45 @@ pub(crate) struct SettingsCacheEntry {
 }
 
 struct WalSettleOnDrop {
-    db_path: PathBuf,
+    dir: PathBuf,
 }
 
 impl Drop for WalSettleOnDrop {
     fn drop(&mut self) {
-        if !self.db_path.exists() {
+        let db_path = self.dir.join(MAIL_DB);
+        let Ok(db_meta) = fs::symlink_metadata(&db_path) else {
+            return;
+        };
+        if db_meta.file_type().is_symlink() || !db_meta.is_file() {
             return;
         }
-        let wal_path = {
-            let mut os = self.db_path.as_os_str().to_os_string();
-            os.push("-wal");
-            PathBuf::from(os)
+        let wal_path = self.dir.join(format!("{MAIL_DB}-wal"));
+        let wal_present = match fs::symlink_metadata(&wal_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return;
+                }
+                true
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+            Err(_) => return,
         };
-        let needs_settle = wal_path.exists()
+        let needs_settle = wal_present
             || matches!(
-                morrow_storage_core::read_sqlite_header_versions(&self.db_path),
+                morrow_storage_core::read_sqlite_header_versions(&db_path),
                 Ok(hdr) if hdr != [1, 1]
             );
         if !needs_settle {
             return;
         }
-        if let Ok(conn) = rusqlite::Connection::open_with_flags(
-            &self.db_path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
-        ) {
-            let _ = conn.busy_timeout(Duration::from_secs(2));
+        let mut opts = morrow_fs_guard::sqlite::SqliteOpenOptions::read_write_create(
+            morrow_fs_guard::sqlite::SqliteSidecarMode::LiveSqlite,
+            2_000,
+        );
+        opts.flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW;
+        if let Ok(conn) = morrow_fs_guard::sqlite::open_sqlite_guarded(&self.dir, MAIL_DB, &opts) {
             let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
             let _ = conn.pragma_update(None, "journal_mode", "DELETE");
         }
@@ -1272,8 +1285,8 @@ pub struct LiveCore<E: PlatformEffects> {
     pub(crate) ai_http_client: Arc<Mutex<Option<ai_draft_write::SharedAiHttp>>>,
     pub(crate) bot_controller: Option<Arc<morrow_bot_server::runtime_bridge::ListenerController>>,
     pub(crate) mail_db_engine: Arc<Mutex<Option<Arc<MailDbEngine>>>>,
-    wal_settle_on_drop: Arc<Option<WalSettleOnDrop>>,
     pub(crate) app_runtime: Arc<app_runtime::AppRuntime>,
+    wal_settle_on_drop: Arc<Option<WalSettleOnDrop>>,
     pub(crate) sidecar_mode: db::SidecarMode,
     pub(crate) live_sqlite: bool,
     #[cfg(test)]
@@ -1325,8 +1338,8 @@ impl<E: PlatformEffects> Clone for LiveCore<E> {
             ai_http_client: Arc::clone(&self.ai_http_client),
             bot_controller: self.bot_controller.clone(),
             mail_db_engine: Arc::clone(&self.mail_db_engine),
-            wal_settle_on_drop: Arc::clone(&self.wal_settle_on_drop),
             app_runtime: Arc::clone(&self.app_runtime),
+            wal_settle_on_drop: Arc::clone(&self.wal_settle_on_drop),
             sidecar_mode: self.sidecar_mode,
             live_sqlite: self.live_sqlite,
             #[cfg(test)]
@@ -1511,10 +1524,10 @@ impl<E: PlatformEffects> LiveCore<E> {
             ai_http_client: Arc::new(Mutex::new(None)),
             bot_controller,
             mail_db_engine: Arc::new(Mutex::new(mail_db_engine)),
-            wal_settle_on_drop: Arc::new(live_sqlite.then(|| WalSettleOnDrop {
-                db_path: directory.join(MAIL_DB),
-            })),
             app_runtime,
+            wal_settle_on_drop: Arc::new(live_sqlite.then(|| WalSettleOnDrop {
+                dir: directory.clone(),
+            })),
             sidecar_mode,
             live_sqlite,
             #[cfg(test)]
@@ -1681,8 +1694,8 @@ impl<E: PlatformEffects> LiveCore<E> {
             ai_http_client: Arc::clone(&self.ai_http_client),
             bot_controller: None,
             mail_db_engine: Arc::clone(&self.mail_db_engine),
-            wal_settle_on_drop: Arc::new(None),
             app_runtime: Arc::clone(&self.app_runtime),
+            wal_settle_on_drop: Arc::new(None),
             sidecar_mode: self.sidecar_mode,
             live_sqlite: self.live_sqlite,
             #[cfg(test)]

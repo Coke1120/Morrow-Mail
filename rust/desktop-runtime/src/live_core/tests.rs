@@ -20794,3 +20794,119 @@ fn p1_w5_a_subprocess_hard_kill_crash_recovery_replays_wal_zero_loss() {
     assert!(!dir.path().join("mail.sqlite-wal").exists());
     assert!(!dir.path().join("mail.sqlite-shm").exists());
 }
+
+#[test]
+fn p1_w5_a_wal_settle_on_drop_settles_regular_wal_and_rejects_symlinks() {
+    use super::WalSettleOnDrop;
+    use morrow_storage_core::read_sqlite_header_versions;
+
+    let make_wal_db = |db_path: &Path| {
+        let conn = rusqlite::Connection::open(db_path).unwrap();
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode.to_ascii_lowercase(), "wal");
+        conn.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, val TEXT);
+             INSERT INTO t (id, val) VALUES (1, 'persisted-in-wal');",
+        )
+        .unwrap();
+        // Hold a second reader open while closing the writer so SQLite keeps the -wal file on disk.
+        let reader = rusqlite::Connection::open_with_flags(
+            db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let _tx = reader.unchecked_transaction().unwrap();
+        let _: i64 = reader
+            .query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0))
+            .unwrap();
+        drop(conn);
+        // Copy out the raw WAL state before dropping reader, or simply verify header [2, 2].
+        drop(_tx);
+        drop(reader);
+    };
+
+    // 1. Regular WAL database settles back to DELETE [1, 1] with zero sidecars and preserves data.
+    let normal_dir = tempfile::tempdir().unwrap();
+    let normal_db = normal_dir.path().join(MAIL_DB);
+    make_wal_db(&normal_db);
+    assert_eq!(read_sqlite_header_versions(&normal_db).unwrap(), [2, 2]);
+    drop(WalSettleOnDrop {
+        dir: normal_dir.path().to_path_buf(),
+    });
+    assert_eq!(read_sqlite_header_versions(&normal_db).unwrap(), [1, 1]);
+    assert!(!normal_dir.path().join("mail.sqlite-wal").exists());
+    assert!(!normal_dir.path().join("mail.sqlite-shm").exists());
+    {
+        let verify = rusqlite::Connection::open(&normal_db).unwrap();
+        let val: String = verify
+            .query_row("SELECT val FROM t WHERE id = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(val, "persisted-in-wal");
+    }
+
+    // 2. Unix symlink guards: neither symlinked mail.sqlite nor symlinked mail.sqlite-wal may be opened or modified.
+    #[cfg(unix)]
+    {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        // 2a. mail.sqlite is a symlink to an external WAL database.
+        let target_dir = tempfile::tempdir().unwrap();
+        let target_db = target_dir.path().join("external.sqlite");
+        make_wal_db(&target_db);
+        assert_eq!(read_sqlite_header_versions(&target_db).unwrap(), [2, 2]);
+
+        let link_dir = tempfile::tempdir().unwrap();
+        let link_db = link_dir.path().join(MAIL_DB);
+        symlink(&target_db, &link_db).unwrap();
+
+        drop(WalSettleOnDrop {
+            dir: link_dir.path().to_path_buf(),
+        });
+
+        assert!(fs::symlink_metadata(&link_db)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(
+            read_sqlite_header_versions(&target_db).unwrap(),
+            [2, 2],
+            "WalSettleOnDrop must refuse symlinked mail.sqlite and leave target untouched"
+        );
+
+        // 2b. mail.sqlite is a regular WAL database, but mail.sqlite-wal is a symlink.
+        let wal_link_dir = tempfile::tempdir().unwrap();
+        let wal_link_db = wal_link_dir.path().join(MAIL_DB);
+        make_wal_db(&wal_link_db);
+        assert_eq!(read_sqlite_header_versions(&wal_link_db).unwrap(), [2, 2]);
+
+        let external_wal = target_dir.path().join("external-sentinel.wal");
+        let sentinel = b"DO_NOT_TOUCH_WAL_SYMLINK_TARGET";
+        fs::write(&external_wal, sentinel).unwrap();
+        let link_wal = wal_link_dir.path().join("mail.sqlite-wal");
+        let _ = fs::remove_file(&link_wal);
+        symlink(&external_wal, &link_wal).unwrap();
+
+        drop(WalSettleOnDrop {
+            dir: wal_link_dir.path().to_path_buf(),
+        });
+
+        assert!(fs::symlink_metadata(&link_wal)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(
+            fs::read(&external_wal).unwrap(),
+            sentinel,
+            "WalSettleOnDrop must not touch symlinked mail.sqlite-wal target"
+        );
+        assert_eq!(
+            read_sqlite_header_versions(&wal_link_db).unwrap(),
+            [2, 2],
+            "WalSettleOnDrop must refuse settling when mail.sqlite-wal is a symlink"
+        );
+    }
+}
