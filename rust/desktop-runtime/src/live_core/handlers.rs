@@ -24,7 +24,13 @@ use morrow_calendar_dates::dates::local_timezone;
 
 use morrow_compose_assist::translate::language;
 use morrow_ipc_dispatcher::{
-    domain, event_bus::DocumentId, normalize_error,
+    cancel::CancelToken,
+    domain,
+    event_bus::DocumentId,
+    normalize_error,
+    runtime_seam::{
+        DomainMutationSink, HttpClientHandle, HttpProfile, QoSLane, RuntimeHandle, StorageHandle,
+    },
     session::{IpcSession, WindowKey},
     spoke::{validate_external_url, AsyncEventSink, HttpsProbeTransport, SpokeHost},
     Window,
@@ -193,11 +199,41 @@ impl<E: PlatformEffects> SpokeHost for CoreSpokeHost<'_, E> {
         timeout_ms: u64,
         max_bytes: usize,
     ) -> HttpsProbeTransport {
-        probe_https_get_impl(endpoint, timeout_ms, max_bytes)
+        probe_https_get_impl(&self.core.app_runtime, endpoint, timeout_ms, max_bytes)
     }
 
     fn active_request_cancellation(&self) -> Option<Arc<AtomicBool>> {
         self.cancellation.clone()
+    }
+
+    fn request_cancel_token(&self) -> Option<CancelToken> {
+        Some(
+            self.core
+                .app_runtime
+                .cancel_tree()
+                .window("*", self.window_key)
+                .child(),
+        )
+    }
+
+    fn qos_lane(&self) -> Option<QoSLane> {
+        Some(QoSLane::Foreground)
+    }
+
+    fn runtime_handle(&self) -> Option<RuntimeHandle> {
+        Some(self.core.app_runtime.as_runtime_handle())
+    }
+
+    fn storage_handle(&self) -> Option<StorageHandle> {
+        self.core.storage_handle()
+    }
+
+    fn http_client_handle(&self, profile: HttpProfile) -> Option<HttpClientHandle> {
+        Some(self.core.app_runtime.http_client_handle(profile))
+    }
+
+    fn domain_mutation_sink(&self) -> Option<DomainMutationSink> {
+        Some(self.core.domain_mutation_sink())
     }
 
     fn load_local_archive_message(
@@ -389,6 +425,7 @@ impl<E: PlatformEffects> morrow_mailbox_transfer::ipc::CrossMailboxImapTransport
 }
 
 pub(super) fn probe_https_get_impl(
+    app_runtime: &super::app_runtime::AppRuntime,
     endpoint: &str,
     timeout_ms: u64,
     max_bytes: usize,
@@ -400,81 +437,54 @@ pub(super) fn probe_https_get_impl(
     }
     let url = endpoint.to_owned();
     let timeout = Duration::from_millis(timeout_ms.clamp(1, 30_000));
-    let run_probe = move || {
-        let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        else {
-            return HttpsProbeTransport::Failed {
-                reason: "unreachable",
-            };
-        };
-        rt.block_on(async move {
-            let Ok(client) = reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(timeout)
+    let client = Arc::clone(app_runtime.standard_http());
+    app_runtime.block_on(async move {
+        let work = async {
+            let mut resp = match client
+                .get(&url)
                 .timeout(timeout)
-                .user_agent("MorrowBotProbe")
-                .build()
-            else {
-                return HttpsProbeTransport::Failed {
-                    reason: "unreachable",
-                };
+                .header(reqwest::header::USER_AGENT, "MorrowBotProbe")
+                .header(reqwest::header::ACCEPT, "application/json, text/html;q=0.1")
+                .send()
+                .await
+            {
+                Ok(resp) => resp,
+                Err(err) => {
+                    return HttpsProbeTransport::Failed {
+                        reason: classify_reqwest_error(&err),
+                    };
+                }
             };
-            let work = async {
-                let mut resp = match client
-                    .get(&url)
-                    .header(reqwest::header::ACCEPT, "application/json, text/html;q=0.1")
-                    .send()
-                    .await
-                {
-                    Ok(resp) => resp,
+            let status_code = resp.status().as_u16();
+            let mut body = Vec::with_capacity(max_bytes.min(8192));
+            loop {
+                match resp.chunk().await {
+                    Ok(Some(chunk)) => {
+                        if body.len().saturating_add(chunk.len()) > max_bytes {
+                            return HttpsProbeTransport::Failed {
+                                reason: "unreachable",
+                            };
+                        }
+                        body.extend_from_slice(&chunk);
+                    }
+                    Ok(None) => break,
                     Err(err) => {
                         return HttpsProbeTransport::Failed {
                             reason: classify_reqwest_error(&err),
                         };
                     }
-                };
-                let status_code = resp.status().as_u16();
-                let mut body = Vec::with_capacity(max_bytes.min(8192));
-                loop {
-                    match resp.chunk().await {
-                        Ok(Some(chunk)) => {
-                            if body.len().saturating_add(chunk.len()) > max_bytes {
-                                return HttpsProbeTransport::Failed {
-                                    reason: "unreachable",
-                                };
-                            }
-                            body.extend_from_slice(&chunk);
-                        }
-                        Ok(None) => break,
-                        Err(err) => {
-                            return HttpsProbeTransport::Failed {
-                                reason: classify_reqwest_error(&err),
-                            };
-                        }
-                    }
                 }
-                HttpsProbeTransport::Response {
-                    status_code,
-                    body: String::from_utf8_lossy(&body).into_owned(),
-                }
-            };
-            match tokio::time::timeout(timeout, work).await {
-                Ok(result) => result,
-                Err(_) => HttpsProbeTransport::Failed { reason: "timeout" },
             }
-        })
-    };
-    if tokio::runtime::Handle::try_current().is_ok() {
-        std::thread::spawn(run_probe)
-            .join()
-            .unwrap_or(HttpsProbeTransport::Failed {
-                reason: "unreachable",
-            })
-    } else {
-        run_probe()
-    }
+            HttpsProbeTransport::Response {
+                status_code,
+                body: String::from_utf8_lossy(&body).into_owned(),
+            }
+        };
+        match tokio::time::timeout(timeout, work).await {
+            Ok(result) => result,
+            Err(_) => HttpsProbeTransport::Failed { reason: "timeout" },
+        }
+    })
 }
 
 fn classify_reqwest_error(err: &reqwest::Error) -> &'static str {
@@ -9241,13 +9251,8 @@ async fn run_account_idle_task_with_retry_delay_ms<E: PlatformEffects>(
 }
 
 pub(crate) fn imap_idle_loop<E: PlatformEffects>(core: LiveCore<E>) {
-    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    else {
-        return;
-    };
-    rt.block_on(async move {
+    let app_rt = Arc::clone(&core.app_runtime);
+    app_rt.block_on(async move {
         if !core.with_state(|state| state.updater.startup_ready()) {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
             loop {
@@ -14599,17 +14604,14 @@ mod w3_s4_tests {
         let cfg = json!({ "imapPort": im_port, "microsoftTokenPort": tok_port }).to_string();
         std::env::set_var("MORROW_MAIL_TEST_LOOPBACK_JSON", &cfg);
 
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
         let task_cancel = morrow_mail_engine::transport::ImapIdleCancelHandle::default();
-        rt.block_on(run_account_idle_task_with_retry_delay_ms(
-            core.clone_without_scheduler(),
-            "acct-oa".to_owned(),
-            task_cancel,
-            15,
-        ));
+        core.app_runtime
+            .block_on(run_account_idle_task_with_retry_delay_ms(
+                core.clone_without_scheduler(),
+                "acct-oa".to_owned(),
+                task_cancel,
+                15,
+            ));
 
         drop(_restore_env);
         tok_stop.store(true, Ordering::SeqCst);
@@ -18085,17 +18087,14 @@ mod bg_body_2_tests {
         morrow_mail_engine::transport::set_online(true);
         let _lp = LoopbackGuard::set(&json!({ "imapPort": port }));
 
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
         let cancel = morrow_mail_engine::transport::ImapIdleCancelHandle::default();
-        rt.block_on(run_account_idle_task_with_retry_delay_ms(
-            core.clone_without_scheduler(),
-            "acct-pw-idle".to_owned(),
-            cancel,
-            15,
-        ));
+        core.app_runtime
+            .block_on(run_account_idle_task_with_retry_delay_ms(
+                core.clone_without_scheduler(),
+                "acct-pw-idle".to_owned(),
+                cancel,
+                15,
+            ));
 
         drop(_lp);
         stop.store(true, Ordering::SeqCst);
@@ -18154,17 +18153,14 @@ mod bg_body_2_tests {
         morrow_mail_engine::transport::set_online(true);
         let _lp = LoopbackGuard::set(&json!({ "imapPort": 1993 }));
 
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
         let cancel = morrow_mail_engine::transport::ImapIdleCancelHandle::default();
-        rt.block_on(run_account_idle_task_with_retry_delay_ms(
-            core.clone_without_scheduler(),
-            "acct-missing-cred".to_owned(),
-            cancel,
-            15,
-        ));
+        core.app_runtime
+            .block_on(run_account_idle_task_with_retry_delay_ms(
+                core.clone_without_scheduler(),
+                "acct-missing-cred".to_owned(),
+                cancel,
+                15,
+            ));
 
         drop(_lp);
 
@@ -18263,17 +18259,14 @@ mod bg_body_2_tests {
             let _ = release_tx.send(());
         });
 
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
         let cancel = morrow_mail_engine::transport::ImapIdleCancelHandle::default();
-        rt.block_on(run_account_idle_task_with_retry_delay_ms(
-            core.clone_without_scheduler(),
-            "acct-removed-idle".to_owned(),
-            cancel,
-            15,
-        ));
+        core.app_runtime
+            .block_on(run_account_idle_task_with_retry_delay_ms(
+                core.clone_without_scheduler(),
+                "acct-removed-idle".to_owned(),
+                cancel,
+                15,
+            ));
 
         remover.join().unwrap();
         drop(_lp);
@@ -19371,10 +19364,7 @@ mod bg_body_2_tests {
 
     #[test]
     fn w11_idle_blocking_helper_allows_nested_runtime_block_on_and_catches_panic() {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = super::super::app_runtime::AppRuntime::new().unwrap();
         let task_cancel = morrow_mail_engine::transport::ImapIdleCancelHandle::default();
         let idle_cancel = morrow_mail_engine::transport::ImapIdleCancelHandle::default();
 
@@ -19382,10 +19372,8 @@ mod bg_body_2_tests {
             &task_cancel,
             &idle_cancel,
             || {
-                let inner = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .expect("nested current_thread runtime must build on blocking thread");
+                let inner = super::super::app_runtime::AppRuntime::new()
+                    .expect("nested AppRuntime must build on blocking thread");
                 inner.block_on(async { 42u32 })
             },
         ));
@@ -19407,10 +19395,7 @@ mod bg_body_2_tests {
 
     #[test]
     fn w11_idle_blocking_helper_cancels_promptly_on_task_cancel_and_idle_cancel() {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = super::super::app_runtime::AppRuntime::new().unwrap();
 
         for use_idle_cancel in [false, true] {
             let task_cancel = morrow_mail_engine::transport::ImapIdleCancelHandle::default();

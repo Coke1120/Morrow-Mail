@@ -37,7 +37,9 @@ use morrow_updater_policy::{
 };
 #[cfg(test)]
 use morrow_updater_policy::manifest::{verify_manifest_with_key, TrustedKey};
-use reqwest::{redirect::Policy, Client, StatusCode, Url};
+#[cfg(test)]
+use reqwest::redirect::Policy;
+use reqwest::{Client, StatusCode, Url};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -97,13 +99,7 @@ fn read_bounded_journal_json(journal_path: &Path) -> Option<(SystemTime, Value)>
 }
 
 pub fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
-    #[cfg(windows)]
-    if let Some(raw) = path.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
-        if !raw.starts_with("UNC\\") {
-            return PathBuf::from(raw);
-        }
-    }
-    path
+    morrow_fs_guard::strip_windows_verbatim(path)
 }
 
 pub fn scan_startup_recovery(base_dir: &Path, platform: &str) -> RecoveryScan {
@@ -1564,6 +1560,7 @@ fn resolve_redirect_hop(
 async fn send_get_with_redirects(
     client: &Client,
     initial_url: &str,
+    timeout: Duration,
     #[cfg(test)] test_override: Option<&TestUpdaterOverride>,
 ) -> Result<reqwest::Response, String> {
     #[cfg(test)]
@@ -1572,7 +1569,7 @@ async fn send_get_with_redirects(
     let mut url = resolve_request_url(initial_url, false)?;
 
     for followed in 0..=MAX_REDIRECTS {
-        let mut req = client.get(url.clone());
+        let mut req = client.get(url.clone()).timeout(timeout);
         for &(k, v) in &REQUEST_HEADERS {
             req = req.header(k, v);
         }
@@ -1617,9 +1614,9 @@ async fn fetch_bounded_bytes(
     #[cfg(test)] test_override: Option<&TestUpdaterOverride>,
 ) -> Result<Vec<u8>, String> {
     #[cfg(test)]
-    let mut resp = send_get_with_redirects(client, url, test_override).await?;
+    let mut resp = send_get_with_redirects(client, url, FETCH_TIMEOUT, test_override).await?;
     #[cfg(not(test))]
-    let mut resp = send_get_with_redirects(client, url).await?;
+    let mut resp = send_get_with_redirects(client, url, FETCH_TIMEOUT).await?;
 
     let mut out = Vec::with_capacity(limit.min(8192));
     while let Some(chunk) = resp
@@ -1636,6 +1633,7 @@ async fn fetch_bounded_bytes(
 }
 
 pub(crate) fn fetch_and_verify_manifest(
+    app_runtime: &super::app_runtime::AppRuntime,
     ctx: &BackgroundCheckContext,
     wake: &UpdaterWake,
     check_epoch: Option<u64>,
@@ -1643,20 +1641,23 @@ pub(crate) fn fetch_and_verify_manifest(
     if wake.is_cancelled(check_epoch) {
         return Err("Update check cancelled.".to_owned());
     }
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|_| "Could not start update network runtime.".to_owned())?;
 
-    rt.block_on(async {
+    app_runtime.block_on(async {
         let work = async {
-            let client = Client::builder()
-            .redirect(Policy::none())
-            .connect_timeout(FETCH_TIMEOUT)
-            .timeout(FETCH_TIMEOUT)
-            .user_agent("MorrowUpdater")
-            .build()
-            .map_err(|_| "Could not configure update HTTP client.".to_owned())?;
+            #[cfg(test)]
+            let client: Client = if ctx.test_override.is_some() {
+                Client::builder()
+                    .redirect(Policy::none())
+                    .connect_timeout(FETCH_TIMEOUT)
+                    .timeout(FETCH_TIMEOUT)
+                    .user_agent("MorrowUpdater")
+                    .build()
+                    .map_err(|_| "Could not configure update HTTP client.".to_owned())?
+            } else {
+                (**app_runtime.updater_http()).clone()
+            };
+            #[cfg(not(test))]
+            let client: Client = (**app_runtime.updater_http()).clone();
 
         match &ctx.install_env {
             InstallEnv::PackagedMacApp { arch, .. } => {
@@ -1808,6 +1809,7 @@ fn apply_quarantine_for_artifact(
 }
 
 pub(crate) fn download_or_reuse_candidate(
+    app_runtime: &super::app_runtime::AppRuntime,
     ctx: &BackgroundCheckContext,
     artifact: DiscoveredArtifact,
     wake: &UpdaterWake,
@@ -1881,24 +1883,27 @@ pub(crate) fn download_or_reuse_candidate(
         let _ = fs::remove_file(&part_path);
     }
 
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|_| "Could not start update download runtime.".to_owned())?;
-
-    rt.block_on(async {
-        let client = Client::builder()
-            .redirect(Policy::none())
-            .connect_timeout(FETCH_TIMEOUT)
-            .timeout(DOWNLOAD_TIMEOUT)
-            .user_agent("MorrowUpdater")
-            .build()
-            .map_err(|_| "Could not configure download client.".to_owned())?;
+    app_runtime.handle().block_on(async {
+        #[cfg(test)]
+        let client: Client = if ctx.test_override.is_some() {
+            Client::builder()
+                .redirect(Policy::none())
+                .connect_timeout(FETCH_TIMEOUT)
+                .timeout(DOWNLOAD_TIMEOUT)
+                .user_agent("MorrowUpdater")
+                .build()
+                .map_err(|_| "Could not configure download client.".to_owned())?
+        } else {
+            (**app_runtime.updater_http()).clone()
+        };
+        #[cfg(not(test))]
+        let client: Client = (**app_runtime.updater_http()).clone();
 
         #[cfg(test)]
-        let resp_fut = send_get_with_redirects(&client, &url, ctx.test_override.as_ref());
+        let resp_fut =
+            send_get_with_redirects(&client, &url, DOWNLOAD_TIMEOUT, ctx.test_override.as_ref());
         #[cfg(not(test))]
-        let resp_fut = send_get_with_redirects(&client, &url);
+        let resp_fut = send_get_with_redirects(&client, &url, DOWNLOAD_TIMEOUT);
 
         let mut resp = tokio::select! {
             biased;
@@ -2407,7 +2412,8 @@ pub(crate) fn execute_single_check_cycle<E: PlatformEffects>(core: &super::LiveC
             || core.with_state(|state| state.updater.is_quiescent_or_installing())
     };
 
-    let discovered = fetch_and_verify_manifest(&ctx, &core.updater_wake, Some(check_epoch));
+    let discovered =
+        fetch_and_verify_manifest(&core.app_runtime, &ctx, &core.updater_wake, Some(check_epoch));
     if should_abort() {
         core.with_state(|state| state.updater.abort_background_check());
         return false;
@@ -2448,6 +2454,7 @@ pub(crate) fn execute_single_check_cycle<E: PlatformEffects>(core: &super::LiveC
             core.notify_event_wake();
 
             let download_res = download_or_reuse_candidate(
+                &core.app_runtime,
                 &ctx,
                 *artifact,
                 &core.updater_wake,

@@ -23,7 +23,6 @@ use morrow_ipc_dispatcher::{session::WindowKey, Window};
 use reqwest::{Client, Url};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use tokio::runtime::Builder;
 
 use super::{now_epoch_ms, LiveCore, PlatformEffects};
 
@@ -580,7 +579,7 @@ fn run_live_draft_write<E: PlatformEffects>(
 #[derive(Clone)]
 pub(crate) struct SharedAiHttp {
     pub(crate) client: Client,
-    pub(crate) rt: Arc<tokio::runtime::Runtime>,
+    pub(crate) rt: Arc<super::app_runtime::AppRuntime>,
 }
 
 pub(crate) fn build_ai_http_client() -> Result<Client, reqwest::Error> {
@@ -603,20 +602,12 @@ pub(crate) fn shared_or_build_ai_http<E: PlatformEffects>(
     if let Some(shared) = guard.as_ref() {
         return Ok(shared.clone());
     }
-    let rt = Builder::new_multi_thread()
-        .worker_threads(1)
-        .thread_name("morrow-ai-io")
-        .enable_all()
-        .build()
-        .map_err(|_| "Could not initialize AI network runtime.")?;
+    let rt = Arc::clone(&core.app_runtime);
     let client = {
-        let _enter = rt.enter();
+        let _enter = rt.handle().enter();
         build_ai_http_client().map_err(|_| "Could not initialize AI HTTP client.")?
     };
-    let shared = SharedAiHttp {
-        client,
-        rt: Arc::new(rt),
-    };
+    let shared = SharedAiHttp { client, rt };
     *guard = Some(shared.clone());
     Ok(shared)
 }
@@ -2876,10 +2867,7 @@ mod tests {
             let _ = stream.flush();
         });
 
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = crate::live_core::app_runtime::AppRuntime::new().unwrap();
         let result = rt.block_on(async {
             let client = reqwest::Client::builder().no_proxy().build().unwrap();
             let mut resp = client
