@@ -1,12 +1,15 @@
 use std::{
+    cell::RefCell,
     collections::{HashMap, HashSet},
-    fs::{self, OpenOptions},
-    io::{BufRead, BufReader, Read as _, Write as _},
+    fs,
+    io::{BufRead, BufReader, Write as _},
     net::{Ipv4Addr, TcpListener},
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+#[cfg(test)]
+use std::io::Read as _;
 
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -44,12 +47,36 @@ fn shared_runtime_handle() -> Result<&'static tokio::runtime::Handle, ApiError> 
         .map_err(|_| ApiError::new("provider", "Could not initialize async HTTP runtime."))
 }
 
+thread_local! {
+    static HOST_RUNTIME_HANDLE: RefCell<Option<tokio::runtime::Handle>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn with_runtime_handle<R>(
+    handle: Option<tokio::runtime::Handle>,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Guard(Option<tokio::runtime::Handle>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            HOST_RUNTIME_HANDLE.with(|cell| {
+                *cell.borrow_mut() = self.0.take();
+            });
+        }
+    }
+    let prev = HOST_RUNTIME_HANDLE.with(|cell| cell.replace(handle));
+    let _guard = Guard(prev);
+    f()
+}
+
 pub fn block_on<F>(fut: F) -> Result<F::Output, ApiError>
 where
     F: std::future::Future + Send + 'static,
     F::Output: Send + 'static,
 {
-    let handle = shared_runtime_handle()?;
+    let handle = match HOST_RUNTIME_HANDLE.with(|cell| cell.borrow().clone()) {
+        Some(h) => h,
+        None => shared_runtime_handle()?.clone(),
+    };
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     handle.spawn(async move {
         let _ = tx.send(fut.await);
@@ -409,121 +436,14 @@ pub(crate) async fn read_bounded_response(
 }
 
 fn is_regular_non_link_file(path: &Path) -> bool {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return false;
-    };
-    if meta.file_type().is_symlink()
-        || !meta.is_file()
-        || meta.len() > MAX_GOOGLE_OAUTH_FILE_BYTES as u64
-    {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        if meta.nlink() != 1 {
-            return false;
-        }
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt as _;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return false;
-        }
-    }
-    true
+    morrow_fs_guard::stat_regular_nofollow(path)
+        .is_ok_and(|id| id.size <= MAX_GOOGLE_OAUTH_FILE_BYTES as u64)
 }
 
 /// Reads a small regular config file without following symlinks, junctions, or hardlinks (`nlink == 1`).
 fn read_bounded_regular_file(path: &Path, max_bytes: usize) -> std::io::Result<String> {
-    let lmeta = fs::symlink_metadata(path)?;
-    if lmeta.file_type().is_symlink() || !lmeta.is_file() || lmeta.len() > max_bytes as u64 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "OAuth config must be a bounded regular file.",
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        if lmeta.nlink() != 1 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "OAuth config must not have multiple hardlinks.",
-            ));
-        }
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt as _;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (lmeta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "OAuth config must not be a reparse point.",
-            ));
-        }
-    }
-
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        #[cfg(target_os = "macos")]
-        opts.custom_flags(0x0100); // O_NOFOLLOW
-        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
-        opts.custom_flags(0o400000); // O_NOFOLLOW
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        opts.custom_flags(0o100000); // O_NOFOLLOW
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt as _;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-
-    let file = opts.open(path)?;
-    let fmeta = file.metadata()?;
-    if !fmeta.is_file() || fmeta.len() > max_bytes as u64 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "OAuth config must be a bounded regular file.",
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        if fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() || fmeta.nlink() != 1 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "OAuth config changed or has multiple hardlinks.",
-            ));
-        }
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt as _;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (fmeta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "OAuth config must not be a reparse point.",
-            ));
-        }
-    }
-
-    let mut buf = Vec::with_capacity((fmeta.len() as usize).min(max_bytes));
-    file.take(max_bytes as u64 + 1).read_to_end(&mut buf)?;
-    if buf.len() > max_bytes {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "OAuth config exceeded size limit.",
-        ));
-    }
+    let buf = morrow_fs_guard::read_regular_file_bounded(path, max_bytes)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err.message))?;
     String::from_utf8(buf).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
@@ -534,17 +454,7 @@ struct BundledOauthCandidate {
 }
 
 fn is_real_non_symlink_dir(path: &Path) -> bool {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return false;
-    };
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt as _;
-        if (meta.file_attributes() & 0x0400) != 0 {
-            return false;
-        }
-    }
-    meta.is_dir() && !meta.file_type().is_symlink()
+    morrow_fs_guard::ensure_clean_dir_chain(path).is_ok()
 }
 
 fn is_safe_bundled_candidate(candidate: &BundledOauthCandidate) -> bool {

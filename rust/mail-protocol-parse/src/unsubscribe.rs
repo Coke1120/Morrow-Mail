@@ -1,9 +1,9 @@
 //! RFC 8058 One-Click unsubscribe verification and credential-free HTTP POST transport.
 
 use std::{
+    cell::RefCell,
     collections::HashSet,
     fs,
-    io::Read,
     net::{IpAddr, SocketAddr, ToSocketAddrs},
     path::{Component, Path, PathBuf},
     sync::{
@@ -12,6 +12,8 @@ use std::{
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+#[cfg(test)]
+use std::io::Read;
 
 use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
@@ -33,6 +35,33 @@ const ONE_CLICK_BODY: &str = "List-Unsubscribe=One-Click";
 static ACTIVE_DNS_THREADS: AtomicUsize = AtomicUsize::new(0);
 static HTTP_REACTOR: OnceLock<Result<tokio::runtime::Handle, ()>> = OnceLock::new();
 static LOOPBACK_VERIFY_CLIENT: OnceLock<Option<reqwest::Client>> = OnceLock::new();
+
+thread_local! {
+    static HOST_RUNTIME_HANDLE: RefCell<Option<tokio::runtime::Handle>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn with_runtime_handle<R>(
+    handle: Option<tokio::runtime::Handle>,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Guard(Option<tokio::runtime::Handle>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            HOST_RUNTIME_HANDLE.with(|cell| {
+                *cell.borrow_mut() = self.0.take();
+            });
+        }
+    }
+    let prev = HOST_RUNTIME_HANDLE.with(|cell| cell.replace(handle));
+    let _guard = Guard(prev);
+    f()
+}
+
+fn resolve_http_reactor() -> Option<tokio::runtime::Handle> {
+    HOST_RUNTIME_HANDLE
+        .with(|cell| cell.borrow().clone())
+        .or_else(|| http_reactor_handle().cloned())
+}
 
 fn http_reactor_handle() -> Option<&'static tokio::runtime::Handle> {
     HTTP_REACTOR
@@ -68,7 +97,7 @@ where
     F: std::future::Future<Output = T> + Send + 'static,
     T: Send + 'static,
 {
-    let handle = http_reactor_handle()?;
+    let handle = resolve_http_reactor()?;
     let (tx, rx) = mpsc::sync_channel(1);
     handle.spawn(async move {
         let out = fut.await;
@@ -150,60 +179,12 @@ fn safe_text(value: &str, max: usize) -> bool {
         })
 }
 
-fn is_reparse_point(meta: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt as _;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return true;
-        }
-    }
-    let _ = meta;
-    false
-}
-
-fn apply_nofollow_open_flags(opts: &mut fs::OpenOptions) {
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd"
-    ))]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.custom_flags(0x0100 | 0x0004); // O_NOFOLLOW | O_NONBLOCK
-    }
-    #[cfg(all(
-        target_os = "linux",
-        any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64")
-    ))]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.custom_flags(0o400000 | 0o4000); // O_NOFOLLOW | O_NONBLOCK
-    }
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.custom_flags(0o100000 | 0o4000); // O_NOFOLLOW | O_NONBLOCK
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt as _;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x00200000;
-        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-}
-
 fn read_regular_nofollow_bounded(
     base_dir: &Path,
     rel_path: &Path,
     max_bytes: usize,
 ) -> Option<Vec<u8>> {
-    let base_meta = fs::symlink_metadata(base_dir).ok()?;
-    if !base_meta.is_dir() || base_meta.file_type().is_symlink() || is_reparse_point(&base_meta) {
-        return None;
-    }
+    let mut cur = morrow_fs_guard::ensure_clean_dir_chain(base_dir).ok()?;
     let mut parts = Vec::new();
     for component in rel_path.components() {
         match component {
@@ -212,52 +193,12 @@ fn read_regular_nofollow_bounded(
         }
     }
     let (file_part, dir_parts) = parts.split_last()?;
-    let mut cur = base_dir.to_path_buf();
     for dir_part in dir_parts {
         cur.push(dir_part);
-        let dmeta = fs::symlink_metadata(&cur).ok()?;
-        if !dmeta.is_dir() || dmeta.file_type().is_symlink() || is_reparse_point(&dmeta) {
-            return None;
-        }
+        cur = morrow_fs_guard::ensure_clean_dir_chain(&cur).ok()?;
     }
     cur.push(file_part);
-    let lmeta = fs::symlink_metadata(&cur).ok()?;
-    if !lmeta.is_file()
-        || lmeta.file_type().is_symlink()
-        || is_reparse_point(&lmeta)
-        || lmeta.len() > max_bytes as u64
-    {
-        return None;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        if lmeta.nlink() != 1 {
-            return None;
-        }
-    }
-    let mut opts = fs::OpenOptions::new();
-    opts.read(true);
-    apply_nofollow_open_flags(&mut opts);
-    let file = opts.open(&cur).ok()?;
-    let fmeta = file.metadata().ok()?;
-    if !fmeta.is_file() || is_reparse_point(&fmeta) || fmeta.len() > max_bytes as u64 {
-        return None;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        if fmeta.nlink() != 1 || fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() {
-            return None;
-        }
-    }
-    #[cfg(windows)]
-    if fmeta.len() != lmeta.len() {
-        return None;
-    }
-    let mut buf = Vec::new();
-    file.take(max_bytes as u64 + 1).read_to_end(&mut buf).ok()?;
-    (buf.len() <= max_bytes).then_some(buf)
+    morrow_fs_guard::read_regular_file_bounded(&cur, max_bytes).ok()
 }
 
 pub fn validate_source_record(
@@ -294,22 +235,16 @@ fn source_json_exists_nofollow_check(
         ));
     }
     let dir_path = profile_dir.join("unsubscribe-sources");
-    match fs::symlink_metadata(&dir_path) {
-        Ok(meta) => {
-            if !meta.is_dir() || meta.file_type().is_symlink() || is_reparse_point(&meta) {
-                return Err(UnsubscribeError::Unavailable(
-                    "This message has no supported unsubscribe option.",
-                ));
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+    let clean_dir = match morrow_fs_guard::ensure_clean_dir_chain(&dir_path) {
+        Ok(dir) => dir,
+        Err(err) if err.code == "ENOENT" => return Ok(false),
         Err(_) => {
             return Err(UnsubscribeError::Unavailable(
                 "This message has no supported unsubscribe option.",
             ));
         }
-    }
-    let file_path = dir_path.join(format!("{email_id}.json"));
+    };
+    let file_path = clean_dir.join(format!("{email_id}.json"));
     match fs::symlink_metadata(&file_path) {
         Ok(_) => Ok(true),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -1126,7 +1061,7 @@ pub fn post_one_click(
             "message": "The mailbox or message changed. Reopen it before trying again."
         });
     }
-    if http_reactor_handle().is_none() {
+    if resolve_http_reactor().is_none() {
         return json!({
             "status": "error",
             "issued": false,
@@ -2438,5 +2373,40 @@ mod tests {
                 is_domain: true,
             }
         );
+    }
+
+    #[test]
+    fn p1_w3_b_with_runtime_handle_routes_http_future_to_host_reactor_and_falls_back() {
+        let fallback_id = run_http_future(async { tokio::runtime::Handle::current().id() })
+            .expect("lazy fallback reactor must execute");
+
+        let (tx, rx) = mpsc::sync_channel(1);
+        let host_thread = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let handle = rt.handle().clone();
+            let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+            tx.send((handle, stop_tx)).unwrap();
+            let _ = rt.block_on(stop_rx);
+        });
+        let (host_handle, stop_tx) = rx.recv().unwrap();
+        let expected_id = host_handle.id();
+        assert_ne!(expected_id, fallback_id);
+
+        let observed_id = with_runtime_handle(Some(host_handle), || {
+            run_http_future(async { tokio::runtime::Handle::current().id() })
+        })
+        .expect("injected host reactor must execute");
+        assert_eq!(observed_id, expected_id);
+
+        // After scope exit, fallback reactor is restored cleanly.
+        let after_id = run_http_future(async { tokio::runtime::Handle::current().id() })
+            .expect("fallback reactor restored");
+        assert_eq!(after_id, fallback_id);
+
+        let _ = stop_tx.send(());
+        let _ = host_thread.join();
     }
 }

@@ -10,7 +10,7 @@ use std::{
     collections::HashSet,
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -171,15 +171,10 @@ fn verify_unaliased_dir(path: &Path) -> io::Result<fs::Metadata> {
 
 pub fn ensure_clean_path(path: &Path) -> Result<()> {
     let raw = path.to_str().ok_or(UNSAFE_PATH)?;
-    if raw.is_empty() || raw.contains('\0') || !path.is_absolute() {
+    if raw.is_empty() || raw.contains('\0') {
         return Err(UNSAFE_PATH);
     }
-    for component in path.components() {
-        if matches!(component, Component::ParentDir | Component::CurDir) {
-            return Err(UNSAFE_PATH);
-        }
-    }
-    Ok(())
+    morrow_fs_guard::ensure_clean_absolute_path(path).map_err(|_| UNSAFE_PATH)
 }
 
 #[cfg(unix)]
@@ -347,41 +342,18 @@ fn apply_nofollow_flags(opts: &mut OpenOptions) {
 
 pub(crate) fn open_regular_file_nofollow(path: &Path) -> Result<(File, fs::Metadata)> {
     ensure_clean_path(path)?;
-    let lmeta = fs::symlink_metadata(path).map_err(|_| UNSAFE_PATH)?;
-    if is_reparse_or_symlink(&lmeta) || !lmeta.is_file() {
-        return Err(UNSAFE_PATH);
-    }
-    #[cfg(unix)]
-    if lmeta.nlink() != 1 {
-        return Err(UNSAFE_PATH);
-    }
-
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    apply_nofollow_flags(&mut opts);
-
-    let file = opts.open(path).map_err(|_| UNSAFE_PATH)?;
+    let (file, _) = morrow_fs_guard::open_regular_file_nofollow(path).map_err(|_| UNSAFE_PATH)?;
     let fmeta = file.metadata().map_err(|_| UNSAFE_PATH)?;
-    if is_reparse_or_symlink(&fmeta) || !fmeta.is_file() || fmeta.len() != lmeta.len() {
-        return Err(UNSAFE_PATH);
-    }
-    #[cfg(unix)]
-    if fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() || fmeta.nlink() != 1 {
-        return Err(UNSAFE_PATH);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt as _;
-        if fmeta.creation_time() != lmeta.creation_time() {
-            return Err(UNSAFE_PATH);
-        }
-    }
     Ok((file, fmeta))
 }
 
 fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     ensure_clean_path(path)?;
     let parent = path.parent().ok_or(UNSAFE_PATH)?;
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or(UNSAFE_PATH)?;
     let parent_meta = fs::symlink_metadata(parent).map_err(|_| UNSAFE_PATH)?;
     if is_reparse_or_symlink(&parent_meta) || !parent_meta.is_dir() {
         return Err(UNSAFE_PATH);
@@ -391,35 +363,13 @@ fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
             return Err(UNSAFE_PATH);
         }
     }
-
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or(UNSAFE_PATH)?;
-    let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(".{name}.{}.{seq}.tmp", std::process::id()));
-
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    opts.mode(0o600);
-    let mut file = opts.open(&tmp_path).map_err(|_| UNSAFE_STAGING_PERMS)?;
-
-    let write_res = (|| -> io::Result<()> {
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    drop(file);
-    if write_res.is_err() {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(UNSAFE_STAGING_PERMS);
-    }
-
-    if fs::rename(&tmp_path, path).is_err() {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(UNSAFE_STAGING_PERMS);
-    }
+    morrow_fs_guard::write_file_atomic_nofollow(parent, name, bytes).map_err(|err| {
+        if matches!(err.code, "destination-changed" | "invalid") {
+            UNSAFE_PATH
+        } else {
+            UNSAFE_STAGING_PERMS
+        }
+    })?;
     Ok(())
 }
 
@@ -451,20 +401,8 @@ fn write_journal(staging: &Path, entry: JournalEntry<'_>) -> Result<()> {
 fn read_journal(staging: &Path, expected_uid: u32) -> Result<Value> {
     let journal_path = staging.join("journal.json");
     ensure_private_file(&journal_path, expected_uid, JOURNAL_LIMIT)?;
-    let (file, fmeta) = open_regular_file_nofollow(&journal_path)?;
-    #[cfg(unix)]
-    if fmeta.uid() != expected_uid || (fmeta.mode() & 0o077) != 0 || fmeta.nlink() != 1 {
-        return Err(UNSAFE_STAGING_PERMS);
-    }
-    #[cfg(not(unix))]
-    let _ = fmeta;
-    let mut bytes = Vec::with_capacity(JOURNAL_LIMIT as usize + 1);
-    file.take(JOURNAL_LIMIT + 1)
-        .read_to_end(&mut bytes)
+    let bytes = morrow_fs_guard::read_private_file_bounded(&journal_path, JOURNAL_LIMIT as usize)
         .map_err(|_| UNSAFE_STAGING_PERMS)?;
-    if bytes.len() as u64 > JOURNAL_LIMIT {
-        return Err(UNSAFE_STAGING_PERMS);
-    }
     serde_json::from_slice(&bytes).map_err(|_| UNSAFE_STAGING_PERMS)
 }
 
