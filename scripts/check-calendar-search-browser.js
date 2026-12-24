@@ -167,10 +167,12 @@ async function run() {
     await page.evaluate(() => { calendarCalls.length = 0; });
     await input.focus();
     await page.keyboard.type("loading dock");
+    await results.waitFor({ state: "visible" });
     assert.equal(await resultButtons.count(), 1);
     assert.equal(await resultButtons.nth(0).getAttribute("data-event-id"), "ev-venue");
 
     await input.fill("no-match-anywhere");
+    await results.locator(".calendar-search-empty").waitFor({ state: "visible" });
     assert.match(await results.innerText(), /No matching events in the loaded month/);
     assert.deepEqual(await page.evaluate(() => calendarCalls), []);
 
