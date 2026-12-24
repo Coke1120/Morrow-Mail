@@ -347,25 +347,47 @@
     const values = zip ? data.entries.map(entry => [entry.name, String(entry.bytes)]) : data.rows;
     const headings = zip ? ["Entry path", "Uncompressed bytes"]
       : Array.from({ length: data.columns }, (_, index) => String(index + 1));
+    const useFragment = typeof document.createDocumentFragment === "function";
     const tabular = document.createElement("table");
-    const caption = tabular.createCaption();
+    const caption = document.createElement("caption");
     caption.textContent = zip ? "ZIP directory"
       : data.type === "tsv" ? "TSV · Delimiter: tab" : "CSV · Delimiter: comma";
-    const header = tabular.createTHead().insertRow();
+    tabular.append(caption);
+
+    const thead = document.createElement("thead");
+    const headerRow = document.createElement("tr");
+    const headerTarget = useFragment ? document.createDocumentFragment() : headerRow;
     for (const label of headings) {
       const column = document.createElement("th");
       column.scope = "col";
       column.textContent = label;
-      header.append(column);
+      headerTarget.append(column);
     }
-    const body = tabular.createTBody();
+    if (useFragment) headerRow.append(headerTarget);
+    thead.append(headerRow);
+    tabular.append(thead);
+
+    const tbody = document.createElement("tbody");
+    const bodyTarget = useFragment ? document.createDocumentFragment() : tbody;
     for (const fields of values) {
-      const row = body.insertRow();
+      const row = document.createElement("tr");
       for (let column = 0; column < headings.length; column += 1) {
-        row.insertCell().textContent = fields[column] ?? "";
+        const cell = document.createElement("td");
+        cell.textContent = fields[column] ?? "";
+        row.append(cell);
       }
+      bodyTarget.append(row);
     }
-    container.replaceChildren(tabular);
+    if (useFragment) tbody.append(bodyTarget);
+    tabular.append(tbody);
+
+    if (useFragment) {
+      const fragment = document.createDocumentFragment();
+      fragment.append(tabular);
+      container.replaceChildren(fragment);
+    } else {
+      container.replaceChildren(tabular);
+    }
     container.hidden = false;
     if (!status) return;
     status.hidden = false;

@@ -381,9 +381,14 @@ async function renderPdfPages(options) {
     pages.removeAttribute("aria-busy");
     for (const entry of entries) {
       entry.dropped = true;
+      entry.painted = false;
       if (entry.renderTask) {
         try { entry.renderTask.cancel(); } catch { /* already finished */ }
         entry.renderTask = null;
+      }
+      if (entry.canvas) {
+        entry.canvas.width = 0;
+        entry.canvas.height = 0;
       }
     }
     const done = task ? task.destroy().catch(() => {}) : Promise.resolve();
@@ -722,12 +727,13 @@ async function renderPdfPages(options) {
       }
     })();
   } catch (error) {
-    if (!settled && !(signal && signal.aborted)) {
+    const clearPages = !settled && !(signal && signal.aborted);
+    shutdown();
+    if (clearPages) {
       pages.replaceChildren();
       pages.classList?.remove("is-revealed");
       pages.hidden = true;
     }
-    shutdown();
     throw error;
   } finally {
     if (!armed) shutdown();

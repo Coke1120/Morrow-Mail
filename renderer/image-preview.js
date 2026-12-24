@@ -23,6 +23,7 @@
     const zoomButtons = [zoomIn, zoomOut, actual, fit];
     let files = [];
     let index = -1;
+    let pendingIndex = -1;
     let key = "";
     let signature = "";
     let owner;
@@ -31,7 +32,9 @@
     let scale = 1;
     let drag;
     let suppressDblClick = false;
-    const resize = new ResizeObserver(sizeImage);
+    let previewToken = 0;
+    let activeToken = 0;
+    const resize = new ResizeObserver(() => sizeImage());
 
     function imagesOf(email) {
       return (email?.attachments || []).filter(file => file?.id && kindOf(file) === "image");
@@ -45,7 +48,7 @@
       return !!email && messageKey(email) === key && fileSignature(imagesOf(email)) === signature;
     }
 
-    function isCurrent(recheckFiles = false) {
+    function isOwnerCurrent(recheckFiles = false) {
       if (index < 0 || !dialog.open) return false;
       const email = owner();
       if (!recheckFiles && email && email === checkedEmail) return true;
@@ -54,9 +57,29 @@
       return true;
     }
 
+    function isTokenCurrent(token) {
+      if (index < 0 || activeToken !== previewToken) return false;
+      return token === undefined || token === previewToken;
+    }
+
+    function isCurrent(recheckFiles = false, token) {
+      if (!isOwnerCurrent(recheckFiles)) return false;
+      if (token !== undefined) return isTokenCurrent(token);
+      if (recheckFiles) return true;
+      return isTokenCurrent();
+    }
+
     function navigate(offset) {
-      const file = files[index + offset];
-      if (file && isCurrent()) selectFile(owner(), file, owner);
+      if (!isOwnerCurrent(false)) return;
+      const baseIndex = pendingIndex >= 0 ? pendingIndex : index;
+      const targetIndex = baseIndex + offset;
+      const file = files[targetIndex];
+      if (!file) return;
+      pendingIndex = targetIndex;
+      ++previewToken;
+      activeToken = 0;
+      resetImage();
+      selectFile(owner(), file, owner);
     }
 
     function endDrag() {
@@ -84,8 +107,11 @@
     }
 
     function clear() {
+      ++previewToken;
+      activeToken = 0;
       resetImage();
       index = -1;
+      pendingIndex = -1;
       files = [];
       key = signature = "";
       owner = checkedEmail = undefined;
@@ -96,6 +122,9 @@
 
     function show(email, file, getOwner) {
       resetImage();
+      pendingIndex = -1;
+      const token = ++previewToken;
+      activeToken = token;
       key = messageKey(email);
       files = imagesOf(email);
       index = files.findIndex(candidate => candidate.id === file.id);
@@ -113,6 +142,7 @@
       count.textContent = `Image ${index + 1} of ${files.length} · ${file.filename || "Attachment"}`;
       previous.setAttribute("aria-disabled", String(index === 0));
       next.setAttribute("aria-disabled", String(index === files.length - 1));
+      return token;
     }
 
     function fitScale(pixelRatio) {
@@ -120,7 +150,8 @@
         Math.max(1, stage.clientHeight - 2 * VIEW_PADDING) * pixelRatio / image.naturalHeight);
     }
 
-    function sizeImage() {
+    function sizeImage(token) {
+      if (!isTokenCurrent(token)) return;
       if (image.hidden || !image.naturalWidth) return;
       const pixelRatio = window.devicePixelRatio || 1;
       if (mode === "fit") scale = fitScale(pixelRatio);
@@ -136,14 +167,32 @@
       fit.setAttribute("aria-pressed", String(mode === "fit"));
     }
 
-    function ready() {
+    function ready(token) {
+      if (!isTokenCurrent(token)) return false;
+      const currentToken = previewToken;
       zoomButtons.forEach(button => button.setAttribute("aria-disabled", "false"));
-      sizeImage();
+      sizeImage(currentToken);
       resize.observe(stage);
+      return true;
+    }
+
+    async function decode(token) {
+      if (!isTokenCurrent(token)) return false;
+      const currentToken = previewToken;
+      if (typeof image.decode === "function") {
+        try {
+          await image.decode();
+        } catch (err) {
+          if (!isTokenCurrent(currentToken)) return false;
+          throw err;
+        }
+      }
+      if (!isTokenCurrent(currentToken)) return false;
+      return ready(currentToken);
     }
 
     function setZoom(value) {
-      if (image.hidden || !image.naturalWidth) return;
+      if (!isTokenCurrent() || image.hidden || !image.naturalWidth) return;
       if (value !== "fit") {
         if ((value <= scale && scale <= ZOOM_MIN) || (value >= scale && scale >= ZOOM_MAX)) return;
         const nextScale = Math.min(ZOOM_MAX, Math.max(Math.min(ZOOM_MIN, scale), value));
@@ -242,7 +291,7 @@
       stage.addEventListener(type, event => { if (event.pointerId === drag?.id) endDrag(); });
     }
 
-    return { show, clear, ready, isCurrent, matches, active: () => index >= 0 };
+    return { show, clear, ready, decode, isCurrent, matches, active: () => index >= 0, token: () => previewToken };
   }
 
   window.morrowImagePreview = { create };
