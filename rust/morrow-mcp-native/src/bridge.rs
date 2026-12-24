@@ -6,7 +6,6 @@ use morrow_bot_mcp_parity::{
     prepare_call, verify_reply, Batch, BridgeCall, BridgeReply, CALL_PATH,
 };
 use serde_json::{json, Value};
-use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -82,74 +81,26 @@ fn valid_token_shape(token: &str) -> bool {
 
 pub fn read_token(path: &Path) -> Result<String, BridgeError> {
     let unavailable = || error_for_code("TOKEN_FILE_UNAVAILABLE", false);
-    let before = fs::symlink_metadata(path).map_err(|_| unavailable())?;
-    if !before.file_type().is_file() || before.file_type().is_symlink() {
-        return Err(unavailable());
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if before.nlink() != 1 {
-            return Err(unavailable());
-        }
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (before.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return Err(unavailable());
-        }
-    }
-
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let mut handle = options.open(path).map_err(|_| unavailable())?;
-    let stat = handle.metadata().map_err(|_| unavailable())?;
-    if !stat.is_file()
-        || stat.file_type().is_symlink()
-        || stat.len() < 1
-        || stat.len() > MAX_AUTH_HEADER as u64
-    {
+    // Delegates Unix NOFOLLOW | NONBLOCK | CLOEXEC, lstat/fstat identity,
+    // nlink == 1, and Windows reparse/NTFS link guards to morrow-fs-guard.
+    let (handle, identity) =
+        morrow_fs_guard::open_regular_file_nofollow(path).map_err(|_| unavailable())?;
+    if identity.size < 1 || identity.size > MAX_AUTH_HEADER as u64 {
         return Err(unavailable());
     }
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if stat.dev() != before.dev() || stat.ino() != before.ino() || stat.nlink() != 1 {
-            return Err(unavailable());
-        }
+        let _nofollow_flag = rustix::fs::OFlags::NOFOLLOW;
+        let stat = handle.metadata().map_err(|_| unavailable())?;
         if (stat.mode() & 0o077) != 0 || stat.uid() != rustix::process::getuid().as_raw() {
             return Err(error_for_code("PRIVATE_TOKEN_FILE_REQUIRED", false));
-        }
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (stat.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-            || stat.creation_time() != before.creation_time()
-            || stat.file_size() != before.file_size()
-        {
-            return Err(unavailable());
         }
     }
 
     let mut buf = Vec::with_capacity(MAX_AUTH_HEADER + 1);
     handle
-        .by_ref()
         .take((MAX_AUTH_HEADER + 1) as u64)
         .read_to_end(&mut buf)
         .map_err(|_| unavailable())?;
@@ -305,6 +256,7 @@ pub async fn invoke_batch(config: &Config, operation: &str, args: &Value) -> Val
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn rejects_symlinks_and_world_readable_token_files() {
