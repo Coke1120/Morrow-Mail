@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::{
-    fs::{self, File},
+    fs::{self, File, OpenOptions},
     future::Future,
     io,
     path::{Component, Path, PathBuf},
@@ -698,15 +698,89 @@ fn open_regular_profile_file(directory: &Path, filename: &str) -> io::Result<Fil
         io::Error::new(kind, err.message)
     };
     let (canon_dir, _) = morrow_fs_guard::inspect_regular_dir(directory).map_err(map_err)?;
-    let target = canon_dir.join(filename);
-    if let Err(err) = fs::symlink_metadata(&target) {
-        if err.kind() == io::ErrorKind::NotFound {
-            return Err(err);
+
+    #[cfg(windows)]
+    {
+        use cap_fs_ext::{FollowSymlinks, MetadataExt as _, OpenOptionsFollowExt};
+        use cap_std::fs::{
+            Dir, MetadataExt as _, OpenOptions as CapOpenOptions, OpenOptionsExt as _,
+        };
+        use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+
+        let dir_file = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&canon_dir)?;
+        let dir_meta = dir_file.metadata()?;
+        if !dir_meta.is_dir() || (dir_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Live profile requires a regular directory without reparse points",
+            ));
         }
+        let dir = Dir::from_std_file(dir_file);
+        let file = dir.open_with(
+            filename,
+            CapOpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                .follow(FollowSymlinks::No)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT),
+        )?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file()
+            || (metadata.file_attributes()
+                & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY))
+                != 0
+            || metadata.nlink() > 1
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Live profile requires a regular file without extra links",
+            ));
+        }
+        Ok(file.into_std())
     }
-    morrow_fs_guard::open_regular_file_nofollow(&target)
-        .map(|(file, _)| file)
-        .map_err(map_err)
+
+    #[cfg(not(windows))]
+    {
+        let target = canon_dir.join(filename);
+        let lmeta = fs::symlink_metadata(&target)?;
+        #[cfg(unix)]
+        let lmeta_extra_links = {
+            use std::os::unix::fs::MetadataExt as _;
+            lmeta.nlink() > 1
+        };
+        #[cfg(not(unix))]
+        let lmeta_extra_links = false;
+        if lmeta.file_type().is_symlink() || !lmeta.is_file() || lmeta_extra_links {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Live profile requires a regular file without extra links",
+            ));
+        }
+        let file = OpenOptions::new().read(true).open(&target)?;
+        let fmeta = file.metadata()?;
+        #[cfg(unix)]
+        let identity_mismatch_or_links = {
+            use std::os::unix::fs::MetadataExt as _;
+            fmeta.nlink() > 1 || fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino()
+        };
+        #[cfg(not(unix))]
+        let identity_mismatch_or_links = false;
+        if !fmeta.is_file() || identity_mismatch_or_links {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Live profile requires a regular file without extra links",
+            ));
+        }
+        Ok(file)
+    }
 }
 
 pub(crate) fn is_reparse_point(meta: &fs::Metadata) -> bool {
@@ -947,7 +1021,7 @@ impl LiveProfile {
         self.core.smoke_clipboard_text()
     }
 
-    #[allow(dead_code)]
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn close_cached_db(&self) {
         self.core.close_cached_db();
     }
@@ -1062,6 +1136,11 @@ impl LiveProfile {
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fn set_event_wake(&self, wake: impl Fn() + Send + Sync + 'static) {
         self.core.set_event_wake(wake);
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn clear_event_wake(&self) {
+        self.core.clear_event_wake();
     }
 
     #[cfg_attr(not(windows), allow(dead_code))]

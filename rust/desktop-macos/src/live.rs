@@ -470,6 +470,9 @@ impl PlatformEffects for MacOsEffects {
     }
 
     fn open_regular_profile_file(&self, directory: &Path, filename: &str) -> io::Result<File> {
+        use rustix::fs::{open, Mode, OFlags};
+        use std::os::unix::fs::MetadataExt;
+
         if !is_allowed_readable_file(filename) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -486,14 +489,31 @@ impl PlatformEffects for MacOsEffects {
         };
         let (canon_dir, _) = morrow_fs_guard::inspect_regular_dir(directory).map_err(map_err)?;
         let target = canon_dir.join(filename);
-        if let Err(err) = fs::symlink_metadata(&target) {
-            if err.kind() == io::ErrorKind::NotFound {
-                return Err(err);
-            }
+        let lmeta = fs::symlink_metadata(&target)?;
+        if lmeta.file_type().is_symlink() || !lmeta.is_file() || lmeta.nlink() > 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Live profile requires a regular file without extra links",
+            ));
         }
-        morrow_fs_guard::open_regular_file_nofollow(&target)
-            .map(|(file, _)| file)
-            .map_err(map_err)
+        let fd = open(
+            &target,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
+        )?;
+        let file = File::from(fd);
+        let fmeta = file.metadata()?;
+        if !fmeta.is_file()
+            || fmeta.nlink() > 1
+            || fmeta.dev() != lmeta.dev()
+            || fmeta.ino() != lmeta.ino()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Live profile requires a regular file without extra links",
+            ));
+        }
+        Ok(file)
     }
 
     fn read_secret(&self, account: &str) -> Result<Option<String>, String> {
@@ -805,6 +825,10 @@ impl LiveProfile {
         self.core.set_event_wake(wake);
     }
 
+    pub fn clear_event_wake(&self) {
+        self.core.clear_event_wake();
+    }
+
     pub fn drain_all_events(&self) -> Vec<(WindowKey, Vec<Value>)> {
         self.core.drain_all_events()
     }
@@ -817,7 +841,6 @@ impl LiveProfile {
         self.core.smoke_clipboard_text()
     }
 
-    #[allow(dead_code)]
     pub fn close_cached_db(&self) {
         self.core.close_cached_db();
     }
@@ -2322,5 +2345,44 @@ mod tests {
         assert_eq!(arr.len(), 1);
         assert_eq!(arr[0]["staging"], ".morrow-update-v2.2.1");
         assert_eq!(arr[0]["state"], "rolled-back");
+    }
+
+    #[test]
+    fn p1_w5_a_macos_event_wake_exit_settles_mail_sqlite_to_delete_1_1() {
+        let dir = temp_profile();
+        let live = LiveProfile::new_with_mode(dir.path().to_path_buf(), false).unwrap();
+        let db_path = dir.path().join("mail.sqlite");
+
+        // Mirror main.rs wiring where the event_wake closure captures a LiveProfile clone.
+        let event_live = live.clone();
+        live.set_event_wake(move || {
+            let _ = event_live.drain_all_events();
+        });
+
+        // Exercise a live SQLite write/read so mail.sqlite is opened in LiveWal mode.
+        let _ = live.reply_for_key(
+            WindowKey::Main,
+            &json!({ "operation": "invoke", "channel": "mail:listAccounts", "payload": {} }),
+        );
+        assert!(db_path.exists(), "mail.sqlite must be initialized");
+
+        // Mirror main.rs shutdown: break the event_wake cycle and settle the cached DB.
+        live.clear_event_wake();
+        live.close_cached_db();
+        drop(live);
+
+        assert_eq!(
+            morrow_storage_core::read_sqlite_header_versions(&db_path).unwrap(),
+            [1, 1],
+            "macOS exit with event_wake must settle mail.sqlite back to DELETE [1, 1]"
+        );
+        assert!(
+            !dir.path().join("mail.sqlite-wal").exists(),
+            "mail.sqlite-wal must be removed on clean exit"
+        );
+        assert!(
+            !dir.path().join("mail.sqlite-shm").exists(),
+            "mail.sqlite-shm must be removed on clean exit"
+        );
     }
 }

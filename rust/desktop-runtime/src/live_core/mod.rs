@@ -1193,6 +1193,39 @@ pub(crate) struct SettingsCacheEntry {
     value: Value,
 }
 
+struct WalSettleOnDrop {
+    db_path: PathBuf,
+}
+
+impl Drop for WalSettleOnDrop {
+    fn drop(&mut self) {
+        if !self.db_path.exists() {
+            return;
+        }
+        let wal_path = {
+            let mut os = self.db_path.as_os_str().to_os_string();
+            os.push("-wal");
+            PathBuf::from(os)
+        };
+        let needs_settle = wal_path.exists()
+            || matches!(
+                morrow_storage_core::read_sqlite_header_versions(&self.db_path),
+                Ok(hdr) if hdr != [1, 1]
+            );
+        if !needs_settle {
+            return;
+        }
+        if let Ok(conn) = rusqlite::Connection::open_with_flags(
+            &self.db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        ) {
+            let _ = conn.busy_timeout(Duration::from_secs(2));
+            let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+            let _ = conn.pragma_update(None, "journal_mode", "DELETE");
+        }
+    }
+}
+
 pub struct LiveCore<E: PlatformEffects> {
     pub directory: PathBuf,
     pub effects: Arc<Mutex<E>>,
@@ -1239,6 +1272,7 @@ pub struct LiveCore<E: PlatformEffects> {
     pub(crate) ai_http_client: Arc<Mutex<Option<ai_draft_write::SharedAiHttp>>>,
     pub(crate) bot_controller: Option<Arc<morrow_bot_server::runtime_bridge::ListenerController>>,
     pub(crate) mail_db_engine: Arc<Mutex<Option<Arc<MailDbEngine>>>>,
+    wal_settle_on_drop: Arc<Option<WalSettleOnDrop>>,
     pub(crate) app_runtime: Arc<app_runtime::AppRuntime>,
     pub(crate) sidecar_mode: db::SidecarMode,
     pub(crate) live_sqlite: bool,
@@ -1291,6 +1325,7 @@ impl<E: PlatformEffects> Clone for LiveCore<E> {
             ai_http_client: Arc::clone(&self.ai_http_client),
             bot_controller: self.bot_controller.clone(),
             mail_db_engine: Arc::clone(&self.mail_db_engine),
+            wal_settle_on_drop: Arc::clone(&self.wal_settle_on_drop),
             app_runtime: Arc::clone(&self.app_runtime),
             sidecar_mode: self.sidecar_mode,
             live_sqlite: self.live_sqlite,
@@ -1470,12 +1505,15 @@ impl<E: PlatformEffects> LiveCore<E> {
             idle_thread: Arc::new(None),
             skill_schedule_wake: Arc::new(skill_scheduler::SkillScheduleWake::default()),
             skill_schedule_thread: Arc::new(None),
-            dry_run_cancel_guard: Arc::new(DryRunCancelGuard(directory)),
+            dry_run_cancel_guard: Arc::new(DryRunCancelGuard(directory.clone())),
             updater_wake: Arc::new(updater::UpdaterWake::default()),
             updater_thread: Arc::new(Mutex::new(None)),
             ai_http_client: Arc::new(Mutex::new(None)),
             bot_controller,
             mail_db_engine: Arc::new(Mutex::new(mail_db_engine)),
+            wal_settle_on_drop: Arc::new(live_sqlite.then(|| WalSettleOnDrop {
+                db_path: directory.join(MAIL_DB),
+            })),
             app_runtime,
             sidecar_mode,
             live_sqlite,
@@ -1643,6 +1681,7 @@ impl<E: PlatformEffects> LiveCore<E> {
             ai_http_client: Arc::clone(&self.ai_http_client),
             bot_controller: None,
             mail_db_engine: Arc::clone(&self.mail_db_engine),
+            wal_settle_on_drop: Arc::new(None),
             app_runtime: Arc::clone(&self.app_runtime),
             sidecar_mode: self.sidecar_mode,
             live_sqlite: self.live_sqlite,
@@ -2030,6 +2069,14 @@ impl<E: PlatformEffects> LiveCore<E> {
             Err(poisoned) => poisoned.into_inner(),
         };
         *guard = Some(Arc::new(wake));
+    }
+
+    pub fn clear_event_wake(&self) {
+        let mut guard = match self.event_wake.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *guard = None;
     }
 
     pub(crate) fn notify_event_wake(&self) {

@@ -69,7 +69,7 @@ fn map_fs_guard_err(err: morrow_fs_guard::FsGuardError) -> io::Error {
     io::Error::new(kind, err.message)
 }
 
-fn validate_dir(profile_dir: &Path) -> io::Result<()> {
+fn validate_dir(profile_dir: &Path) -> io::Result<PathBuf> {
     if profile_dir.as_os_str().is_empty()
         || profile_dir
             .components()
@@ -81,7 +81,7 @@ fn validate_dir(profile_dir: &Path) -> io::Result<()> {
         ));
     }
     morrow_fs_guard::inspect_regular_dir(profile_dir)
-        .map(|_| ())
+        .map(|(canon_dir, _)| canon_dir)
         .map_err(map_fs_guard_err)
 }
 
@@ -152,8 +152,13 @@ fn write_handoff_file(profile_dir: &Path, port: u16, token: &str) -> io::Result<
 }
 
 fn read_handoff_file(profile_dir: &Path) -> io::Result<(u16, Zeroizing<String>)> {
-    validate_dir(profile_dir)?;
-    let path = profile_dir.join(HANDOFF_FILE);
+    let canon_dir = validate_dir(profile_dir)?;
+    let path = canon_dir.join(HANDOFF_FILE);
+    if let Err(err) = fs::symlink_metadata(&path) {
+        if err.kind() == io::ErrorKind::NotFound {
+            return Err(err);
+        }
+    }
     let raw = Zeroizing::new(
         morrow_fs_guard::read_private_file_bounded(&path, MAX_HANDOFF_FILE_BYTES as usize)
             .map_err(map_fs_guard_err)?,
@@ -277,8 +282,8 @@ pub fn acquire_or_handoff<F>(
 where
     F: Fn(Vec<String>) + Send + 'static,
 {
-    validate_dir(profile_dir)?;
-    let lock_path = profile_dir.join(LOCK_FILE);
+    let canon_dir = validate_dir(profile_dir)?;
+    let lock_path = canon_dir.join(LOCK_FILE);
     if let Some(lock_file) = try_open_exclusive_lock(&lock_path)? {
         let token = generate_bearer_token()?;
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
@@ -393,5 +398,15 @@ mod tests {
             extract_message_link_args(&received),
             Some(Some(link.to_owned()))
         );
+    }
+
+    #[test]
+    fn read_handoff_file_missing_returns_not_found() {
+        let dir = tempfile::Builder::new()
+            .prefix("morrow-win-si-")
+            .tempdir()
+            .unwrap();
+        let err = read_handoff_file(dir.path()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
     }
 }

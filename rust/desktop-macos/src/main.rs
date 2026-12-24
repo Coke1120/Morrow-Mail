@@ -2222,7 +2222,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if served.is_err() {
         host.kill();
     }
-    let status = host.wait()?;
+    let status = host.wait();
+    if let Backend::Live(live) = &backend {
+        live.clear_event_wake();
+        live.close_cached_db();
+    }
+    let status = status?;
     let pending_update_install = served?;
     let mut live_profile_dir: Option<PathBuf> = None;
     let should_install_update = !smoke

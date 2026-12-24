@@ -288,8 +288,9 @@ pub(crate) fn sync_after_write<E: PlatformEffects>(
         collect_payload_ids(payload, &mut payload_ids);
         let res = engine.write_raw(WritePriority::Background, move |conn| {
             if !has_fts_tables(conn) {
-                return Ok((false, Vec::<String>::new()));
+                return Ok((false, false, false, Vec::<String>::new()));
             }
+            let mut ran_catch_up = false;
             let mut slice_remaining = false;
             let mut failed_ids = Vec::new();
             match ch.as_str() {
@@ -299,6 +300,7 @@ pub(crate) fn sync_after_write<E: PlatformEffects>(
                     {
                         failed_ids.extend(content_ids_owned);
                     }
+                    ran_catch_up = true;
                     match catch_up_slice_on_conn(conn, CATCH_UP_BATCH_LIMIT, CATCH_UP_SLICE_BUDGET)
                     {
                         Ok(report) => slice_remaining = report.remaining,
@@ -329,6 +331,7 @@ pub(crate) fn sync_after_write<E: PlatformEffects>(
                     if prune_all_orphan_fts_rows(conn, removed_account.as_deref()).is_err() {
                         slice_remaining = true;
                     }
+                    ran_catch_up = true;
                     match catch_up_slice_on_conn(conn, CATCH_UP_BATCH_LIMIT, CATCH_UP_SLICE_BUDGET)
                     {
                         Ok(report) => slice_remaining |= report.remaining,
@@ -354,6 +357,7 @@ pub(crate) fn sync_after_write<E: PlatformEffects>(
                     if !payload_ids.is_empty() {
                         let _ = prune_missing_ids(conn, &payload_ids);
                     }
+                    ran_catch_up = true;
                     match catch_up_slice_on_conn(conn, CATCH_UP_BATCH_LIMIT, CATCH_UP_SLICE_BUDGET)
                     {
                         Ok(report) => slice_remaining = report.remaining,
@@ -362,20 +366,27 @@ pub(crate) fn sync_after_write<E: PlatformEffects>(
                 }
                 _ => {}
             }
-            Ok((slice_remaining, failed_ids))
+            Ok((true, ran_catch_up, slice_remaining, failed_ids))
         });
         drop(gate);
         match res {
-            Ok((slice_remaining, failed_ids)) => {
+            Ok((false, _, _, _)) => return,
+            Ok((true, ran_catch_up, slice_remaining, failed_ids)) => {
                 if !failed_ids.is_empty() {
                     core.mark_fts_dirty_ids(&failed_ids);
                 }
-                let clean = !slice_remaining && core.fts_dirty_ids_empty();
-                core.fts_catch_up_clean.store(clean, Ordering::SeqCst);
                 if slice_remaining {
+                    core.fts_catch_up_clean.store(false, Ordering::SeqCst);
                     mark_catch_up_pending(core);
-                } else if core.has_pending_fts_resync() {
-                    core.notify_bg_sync_wake();
+                } else {
+                    if ran_catch_up {
+                        let clean =
+                            core.fts_dirty_ids_empty() && !core.has_pending_fts_resync();
+                        core.fts_catch_up_clean.store(clean, Ordering::SeqCst);
+                    }
+                    if core.has_pending_fts_resync() {
+                        core.notify_bg_sync_wake();
+                    }
                 }
             }
             Err(_) => {
@@ -1646,5 +1657,38 @@ mod tests {
         );
         assert!(core.has_pending_fts_resync());
         assert!(!core.fts_catch_up_clean.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn p1_w5_a_live_mail_send_preserves_fts_catch_up_clean_false() {
+        let dir = tempfile::tempdir().unwrap();
+        let effects = CountingMailOpenEffects {
+            secrets: MemorySandboxSecrets::default(),
+            mail_db_opens: Arc::new(AtomicUsize::new(0)),
+        };
+        mail_schema::ensure_live_mail_db(&effects, dir.path()).unwrap();
+        let raw_core =
+            LiveCore::new_with_options(dir.path().to_owned(), effects, false, true).unwrap();
+        let core = raw_core.clone_without_scheduler();
+        drop(raw_core);
+
+        assert!(
+            core.mail_db_engine().is_some(),
+            "live_sqlite=true must mount MailDbEngine"
+        );
+        core.fts_catch_up_clean.store(false, Ordering::SeqCst);
+        core.fts_resync_needed.store(false, Ordering::SeqCst);
+
+        sync_after_write(
+            &core,
+            "mail:send",
+            &json!({ "accountId": "acct-1", "draftId": "draft-1" }),
+            &json!({ "value": { "success": true, "data": { "emailId": "sent-1" } } }),
+        );
+
+        assert!(
+            !core.fts_catch_up_clean.load(Ordering::SeqCst),
+            "mail:send via MailDbEngine must not clobber fts_catch_up_clean to true"
+        );
     }
 }
