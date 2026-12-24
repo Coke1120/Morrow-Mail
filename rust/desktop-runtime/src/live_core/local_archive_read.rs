@@ -2776,7 +2776,8 @@ mod tests {
             .prefix("morrow-local-save-target-")
             .tempdir()
             .unwrap();
-        let real_dir = fs::canonicalize(dir.path()).unwrap();
+        let real_dir =
+            super::super::updater::strip_windows_verbatim(fs::canonicalize(dir.path()).unwrap());
         let payload = json!({ "directory": dir.path() });
 
         assert_eq!(
@@ -2841,7 +2842,8 @@ mod tests {
             .prefix("morrow-local-dl-dest-")
             .tempdir()
             .unwrap();
-        let real_dest = fs::canonicalize(dest.path()).unwrap();
+        let real_dest =
+            super::super::updater::strip_windows_verbatim(fs::canonicalize(dest.path()).unwrap());
 
         let long_ascii = format!("{}.pdf", "a".repeat(260));
         let long_utf8 = format!("{}.pdf", "報".repeat(90));
