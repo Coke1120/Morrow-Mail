@@ -583,46 +583,49 @@ pub fn handle_save_template(host: &mut dyn SpokeHost, payload: &Value) -> Value 
     };
     let payload_owned = payload.clone();
     match with_mail_write(host, WritePriority::Foreground, move |conn| {
-        Ok(handle_save_template_inner(&profile, conn, &payload_owned))
+        handle_save_template_inner(conn, &payload_owned)
     }) {
-        Ok(v) | Err(v) => v,
+        Ok((account_id, saved)) => {
+            sync_templates_snapshot_save(&profile, &account_id, &saved);
+            ok(saved)
+        }
+        Err(err) => err,
     }
 }
 
 fn handle_save_template_inner(
-    profile: &Path,
     conn: &mut Connection,
     payload: &Value,
-) -> Value {
+) -> Result<(String, Value), Value> {
     let Some(account_id) = payload.get("accountId").and_then(Value::as_str) else {
-        return fail(
+        return Err(fail(
             "template_mailbox",
             "Choose a connected mailbox for templates.",
-        );
+        ));
     };
     if !account_exists(conn, account_id) {
-        return fail(
+        return Err(fail(
             "template_mailbox",
             "Choose a connected mailbox for templates.",
-        );
+        ));
     }
     let id = match payload.get("id") {
         None | Some(Value::Null) => "",
         Some(Value::String(s)) => s.as_str(),
-        _ => return fail("template_id", "Invalid template ID."),
+        _ => return Err(fail("template_id", "Invalid template ID.")),
     };
     if !id.is_empty() && !is_valid_uuid_lower(id) {
-        return fail("template_id", "Invalid template ID.");
+        return Err(fail("template_id", "Invalid template ID."));
     }
     let (Some(name), Some(subject), Some(html_body)) = (
         payload.get("name").and_then(Value::as_str),
         payload.get("subject").and_then(Value::as_str),
         payload.get("htmlBody").and_then(Value::as_str),
     ) else {
-        return fail(
+        return Err(fail(
             "template_fields",
             "Enter a template name and keep the formatted message under 100,000 characters.",
-        );
+        ));
     };
     let trimmed_name = name.trim();
     if trimmed_name.is_empty()
@@ -632,23 +635,19 @@ fn handle_save_template_inner(
         || subject.contains(['\r', '\n', '\0'])
         || html_body.chars().count() > MAX_HTML_LEN
     {
-        return fail(
+        return Err(fail(
             "template_fields",
             "Enter a template name and keep the formatted message under 100,000 characters.",
-        );
+        ));
     }
     if !has_clean_template_markup(html_body) {
-        return fail(
+        return Err(fail(
             "template_markup",
             "Remove unsupported formatting and try saving again.",
-        );
+        ));
     }
-    let saved = match save_template_tx(conn, account_id, id, trimmed_name, subject, html_body) {
-        Ok(v) => v,
-        Err(err) => return err,
-    };
-    sync_templates_snapshot_save(profile, account_id, &saved);
-    ok(saved)
+    let saved = save_template_tx(conn, account_id, id, trimmed_name, subject, html_body)?;
+    Ok((account_id.to_owned(), saved))
 }
 
 fn save_template_tx(
@@ -725,43 +724,46 @@ pub fn handle_delete_template(host: &mut dyn SpokeHost, payload: &Value) -> Valu
     };
     let payload_owned = payload.clone();
     match with_mail_write(host, WritePriority::Foreground, move |conn| {
-        Ok(handle_delete_template_inner(&profile, conn, &payload_owned))
+        handle_delete_template_inner(conn, &payload_owned)
     }) {
-        Ok(v) | Err(v) => v,
+        Ok((account_id, id)) => {
+            sync_templates_snapshot_delete(&profile, &account_id, &id);
+            ok(json!(true))
+        }
+        Err(err) => err,
     }
 }
 
 fn handle_delete_template_inner(
-    profile: &Path,
     conn: &mut Connection,
     payload: &Value,
-) -> Value {
+) -> Result<(String, String), Value> {
     let Some(account_id) = payload.get("accountId").and_then(Value::as_str) else {
-        return fail(
+        return Err(fail(
             "template_mailbox",
             "Choose a connected mailbox for templates.",
-        );
+        ));
     };
     if !account_exists(conn, account_id) {
-        return fail(
+        return Err(fail(
             "template_mailbox",
             "Choose a connected mailbox for templates.",
-        );
+        ));
     }
     let id = match payload.get("id") {
         None | Some(Value::Null) => "",
         Some(Value::String(s)) => s.as_str(),
-        _ => return fail("template_id", "Invalid template ID."),
+        _ => return Err(fail("template_id", "Invalid template ID.")),
     };
     if id.is_empty() || !is_valid_uuid_lower(id) {
-        return fail(
+        return Err(fail(
             "template_id",
             if id.is_empty() {
                 "Choose a template to delete."
             } else {
                 "Invalid template ID."
             },
-        );
+        ));
     }
     let deleted = conn.transaction().and_then(|tx| {
         ensure_mail_templates_table(&tx)?;
@@ -772,10 +774,9 @@ fn handle_delete_template_inner(
         tx.commit()
     });
     if deleted.is_err() {
-        return fail("template_write", "Could not delete template.");
+        return Err(fail("template_write", "Could not delete template."));
     }
-    sync_templates_snapshot_delete(profile, account_id, id);
-    ok(json!(true))
+    Ok((account_id.to_owned(), id.to_owned()))
 }
 
 fn sync_templates_snapshot_save(profile: &Path, account_id: &str, saved: &Value) {

@@ -2377,4 +2377,101 @@ mod tests {
             .unwrap();
         assert_eq!(draft_count_after, 2);
     }
+
+    #[test]
+    fn w4b_live_mail_db_engine_end_to_end_write_read_and_shutdown() {
+        use morrow_ipc_dispatcher::runtime_seam::StorageHandle;
+        use morrow_storage_core::{MailDbConfig, MailDbEngine};
+        use std::sync::Arc;
+
+        struct LiveEngineHost {
+            base: TestHost,
+            storage: StorageHandle,
+        }
+
+        impl SpokeHost for LiveEngineHost {
+            fn profile_dir(&self) -> Option<&Path> {
+                self.base.profile_dir()
+            }
+            fn window(&self) -> Window {
+                self.base.window()
+            }
+            fn reader_seed(&self) -> Option<&Value> {
+                self.base.reader_seed()
+            }
+            fn emit_event(&mut self, channel: &str, payload: Value) {
+                self.base.emit_event(channel, payload);
+            }
+            fn read_secret(&self, account: &str) -> Result<Option<String>, String> {
+                self.base.read_secret(account)
+            }
+            fn write_secret(&mut self, account: &str, secret_json: &str) -> Result<(), String> {
+                self.base.write_secret(account, secret_json)
+            }
+            fn delete_secret(&mut self, account: &str) -> Result<bool, String> {
+                self.base.delete_secret(account)
+            }
+            fn diagnostics_note(&mut self, stage: &str, message: &str) {
+                self.base.diagnostics_note(stage, message);
+            }
+            fn storage_handle(&self) -> Option<StorageHandle> {
+                Some(self.storage.clone())
+            }
+        }
+
+        let base = setup_fixture_profile("w4b-live-engine");
+        let engine = Arc::new(
+            MailDbEngine::open(MailDbConfig::new(&base.dir, "mail.sqlite"))
+                .expect("MailDbEngine should open"),
+        );
+        let mut host = LiveEngineHost {
+            base,
+            storage: Arc::clone(&engine).into_storage_handle(),
+        };
+
+        let saved = dispatch(
+            &mut host,
+            "mail:saveTemplate",
+            &json!({
+                "accountId": "acct-1",
+                "name": "Engine Greeting",
+                "subject": "Hello",
+                "htmlBody": "<p>Hi via MailDbEngine</p>"
+            }),
+        )
+        .unwrap();
+        assert_eq!(saved["value"]["success"], true, "{saved}");
+
+        let listed = dispatch(
+            &mut host,
+            "mail:listTemplates",
+            &json!({ "accountId": "acct-1" }),
+        )
+        .unwrap();
+        assert_eq!(listed["value"]["success"], true, "{listed}");
+        let items = listed["value"]["data"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["name"], "Engine Greeting");
+
+        engine.shutdown().expect("MailDbEngine shutdown");
+        let stats = engine.stats();
+        assert!(stats.is_shut_down);
+        assert!(
+            stats.writer.foreground_completed >= 1,
+            "expected foreground write via MailDbEngine, got {:?}",
+            stats.writer
+        );
+
+        let after_shutdown = dispatch(
+            &mut host,
+            "mail:listTemplates",
+            &json!({ "accountId": "acct-1" }),
+        )
+        .unwrap();
+        assert_eq!(after_shutdown["value"]["success"], false);
+        assert_eq!(
+            after_shutdown["value"]["error"]["code"], "mail_shutdown",
+            "{after_shutdown}"
+        );
+    }
 }

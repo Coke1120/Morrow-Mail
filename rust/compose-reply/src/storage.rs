@@ -339,7 +339,10 @@ fn check_db_and_sidecars(
         SqliteSidecarMode::LiveSqlite,
         DEFAULT_DELETE_PENDING_RETRY_BUDGET,
     )
-    .map_err(|_| fail("unsafe_path", "Database directory or sidecar check failed."))?;
+    .map_err(|err| match err.code {
+        "mail_sidecar" | "mail_journal" => fail(err.code, &err.message),
+        _ => fail("unsafe_path", "Database directory or sidecar check failed."),
+    })?;
     let canon_db = canon_dir.join(db_name);
     match fs::symlink_metadata(&canon_db) {
         Err(err) if allow_missing && err.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -379,8 +382,19 @@ where
         return engine
             .write_raw(priority, move |conn| {
                 conn.set_prepared_statement_cache_capacity(PREPARED_STATEMENT_CACHE_CAPACITY);
-                let _ = conn.pragma_update(None, "foreign_keys", false);
-                Ok(f(conn))
+                let prev_fk = conn
+                    .query_row("PRAGMA foreign_keys", [], |row| row.get::<_, i64>(0))
+                    .ok()
+                    .unwrap_or(0)
+                    != 0;
+                if prev_fk {
+                    let _ = conn.pragma_update(None, "foreign_keys", false);
+                }
+                let res = f(conn);
+                if prev_fk {
+                    let _ = conn.pragma_update(None, "foreign_keys", true);
+                }
+                Ok(res)
             })
             .map_err(map_storage_error)?;
     }
@@ -442,7 +456,13 @@ pub fn open_mail_rw(profile: &Path) -> Result<Connection, Value> {
                 "Local mail is still opening. Try again when the mailbox is ready.",
             ));
         }
-        Err(_) => {
+        Err(err) => {
+            if matches!(
+                err.pointer("/value/error/code").and_then(Value::as_str),
+                Some("mail_sidecar" | "mail_journal")
+            ) {
+                return Err(err);
+            }
             return Err(fail("mail_db", "Local mail database path is unsafe."));
         }
     };
@@ -451,8 +471,10 @@ pub fn open_mail_rw(profile: &Path) -> Result<Connection, Value> {
     opts.flags = OpenFlags::SQLITE_OPEN_READ_WRITE
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
         | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-    let conn = open_sqlite_guarded(&canon_dir, MAIL_DB, &opts)
-        .map_err(|_| fail("mail_db", "Local mail database could not be opened."))?;
+    let conn = open_sqlite_guarded(&canon_dir, MAIL_DB, &opts).map_err(|err| match err.code {
+        "mail_sidecar" | "mail_journal" => fail(err.code, &err.message),
+        _ => fail("mail_db", "Local mail database could not be opened."),
+    })?;
     conn.set_prepared_statement_cache_capacity(PREPARED_STATEMENT_CACHE_CAPACITY);
     let _ = conn.pragma_update(None, "foreign_keys", false);
     Ok(conn)
@@ -462,13 +484,21 @@ pub fn open_mail_ro_if_present(profile: &Path) -> Result<Option<Connection>, Val
     let canon_dir = match check_db_and_sidecars(profile, MAIL_DB, true) {
         Ok(Some(dir)) => dir,
         Ok(None) => return Ok(None),
-        Err(_) => {
+        Err(err) => {
+            if matches!(
+                err.pointer("/value/error/code").and_then(Value::as_str),
+                Some("mail_sidecar" | "mail_journal")
+            ) {
+                return Err(err);
+            }
             return Err(fail("mail_db", "Local mail database path is unsafe."));
         }
     };
     let opts = SqliteOpenOptions::read_only(SqliteSidecarMode::LiveSqlite, SQLITE_BUSY_TIMEOUT_MS);
-    let conn = open_sqlite_guarded(&canon_dir, MAIL_DB, &opts)
-        .map_err(|_| fail("mail_db", "Local mail database could not be opened."))?;
+    let conn = open_sqlite_guarded(&canon_dir, MAIL_DB, &opts).map_err(|err| match err.code {
+        "mail_sidecar" | "mail_journal" => fail(err.code, &err.message),
+        _ => fail("mail_db", "Local mail database could not be opened."),
+    })?;
     conn.set_prepared_statement_cache_capacity(PREPARED_STATEMENT_CACHE_CAPACITY);
     Ok(Some(conn))
 }

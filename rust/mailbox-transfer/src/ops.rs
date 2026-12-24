@@ -331,7 +331,7 @@ impl Drop for HostContextGuard {
     }
 }
 
-pub(crate) fn with_host_context<T>(host: &dyn SpokeHost, f: impl FnOnce() -> T) -> T {
+pub fn with_host_context<T>(host: &dyn SpokeHost, f: impl FnOnce() -> T) -> T {
     let ctx = HostContext {
         storage: host
             .storage_handle()

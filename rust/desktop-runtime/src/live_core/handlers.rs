@@ -4111,7 +4111,7 @@ fn dispatch_mailbox_transfer_live<E: PlatformEffects>(
         Ok(Some(verified_secret_json)) => {
             let profile_dir = host.core.directory.clone();
             let mut emitted = Vec::<(String, Value)>::new();
-            let result = {
+            let result = morrow_mailbox_transfer::ops::with_host_context(host, || {
                 let read_secret = |key: &str| -> Result<Option<String>, String> {
                     if key.ends_with(":organize") || key.ends_with(":bundle") {
                         Ok(Some(verified_secret_json.clone()))
@@ -4123,55 +4123,58 @@ fn dispatch_mailbox_transfer_live<E: PlatformEffects>(
                     emitted.push((ev_ch.to_string(), ev_pl));
                 };
                 match channel {
-                    "mail:listProviderFolders" => {
+                    "mail:listProviderFolders" => Some(
                         morrow_mailbox_transfer::ops::handle_list_provider_folders(
                             &profile_dir,
                             payload,
                             &read_secret,
-                        )
-                    }
-                    "mail:createProviderFolder" => {
+                        ),
+                    ),
+                    "mail:createProviderFolder" => Some(
                         morrow_mailbox_transfer::ops::handle_create_provider_folder(
                             &profile_dir,
                             payload,
                             &read_secret,
                             &mut emit,
-                        )
-                    }
-                    "mail:renameProviderFolder" => {
+                        ),
+                    ),
+                    "mail:renameProviderFolder" => Some(
                         morrow_mailbox_transfer::ops::handle_rename_provider_folder(
                             &profile_dir,
                             payload,
                             &read_secret,
                             &mut emit,
-                        )
-                    }
-                    "mail:moveProviderFolder" => {
+                        ),
+                    ),
+                    "mail:moveProviderFolder" => Some(
                         morrow_mailbox_transfer::ops::handle_move_provider_folder(
                             &profile_dir,
                             payload,
                             &read_secret,
                             &mut emit,
-                        )
-                    }
-                    "mail:modifyMessageLabels" => {
+                        ),
+                    ),
+                    "mail:modifyMessageLabels" => Some(
                         morrow_mailbox_transfer::ops::handle_modify_message_labels(
                             &profile_dir,
                             payload,
                             &read_secret,
                             &mut emit,
-                        )
-                    }
-                    "mail:moveProviderMessage" => {
+                        ),
+                    ),
+                    "mail:moveProviderMessage" => Some(
                         morrow_mailbox_transfer::ops::handle_move_provider_message(
                             &profile_dir,
                             payload,
                             &read_secret,
                             &mut emit,
-                        )
-                    }
-                    _ => return morrow_mailbox_transfer::ipc::dispatch(host, channel, payload),
+                        ),
+                    ),
+                    _ => None,
                 }
+            });
+            let Some(result) = result else {
+                return morrow_mailbox_transfer::ipc::dispatch(host, channel, payload);
             };
             for (ev_ch, ev_pl) in emitted {
                 host.emit_event(&ev_ch, ev_pl);
@@ -6049,11 +6052,13 @@ impl<E: PlatformEffects> morrow_mailbox_transfer::ops::FolderSecretProvider
                 .unwrap_or_else(|| (format!("{account_id}:organize"), raw.clone()));
         let client = morrow_mail_engine::oauth_google::load_google_client(Some(&self.core.directory))
             .map(|cfg| (cfg.client_id, cfg.client_secret));
-        let refreshed_raw = morrow_mailbox_transfer::ops::refresh_google_secret_with_client(
-            &self.core.directory,
-            client,
-            &latest_raw,
-        )?;
+        let refreshed_raw = morrow_mailbox_transfer::ops::with_host_context(&host, || {
+            morrow_mailbox_transfer::ops::refresh_google_secret_with_client(
+                &self.core.directory,
+                client,
+                &latest_raw,
+            )
+        })?;
 
         self.core.release_cached_db_for_write();
         if let Some((created_before, auth_before, tx_before, _)) = inc_before {
@@ -6097,7 +6102,7 @@ fn dispatch_folder_management_live<E: PlatformEffects>(
         },
     );
     let mut emitted = Vec::<(String, Value)>::new();
-    let result = {
+    let result = morrow_mailbox_transfer::ops::with_host_context(host, || {
         let read_secret = |key: &str| -> Result<Option<String>, String> {
             if let Some(ref verified) = prepared_secret {
                 if key.ends_with(":organize") || key.ends_with(":bundle") {
@@ -6116,7 +6121,7 @@ fn dispatch_folder_management_live<E: PlatformEffects>(
             Some(provider),
             &mut emit,
         )
-    };
+    });
     for (ev_ch, ev_pl) in emitted {
         host.emit_event(&ev_ch, ev_pl);
     }

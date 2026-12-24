@@ -7,12 +7,15 @@ use crate::{
     reader,
     store::{
         apply_o_nofollow, canonical_dir_for_sqlite, check_dir_no_symlink,
-        check_regular_single_link, check_sqlite_sidecars, ensure_safe_path_shape,
+        check_regular_single_link, ensure_safe_path_shape,
         is_valid_job_id, open_existing_regular_nofollow, sync_dir, ImportErrorRecord,
         ImportFileRecord, ImportJobRecord, ImportSnapshot, LocalStore, StoreError, ACCOUNT_ID,
     },
 };
-use morrow_fs_guard::sqlite::{open_sqlite_guarded, SqliteOpenOptions, SqliteSidecarMode};
+use morrow_fs_guard::sqlite::{
+    open_sqlite_guarded, verify_sqlite_sidecars, SqliteOpenOptions, SqliteSidecarMode,
+    DEFAULT_DELETE_PENDING_RETRY_BUDGET,
+};
 use morrow_ipc_dispatcher::{
     domain::{error_envelope, wrap_live_result},
     event_bus::DocumentId,
@@ -1119,7 +1122,15 @@ fn handle_transfer_to_local(
         })())
     })
     .map_err(|err| {
-        if err.code == "local_archive" {
+        if matches!(
+            err.code,
+            "local_archive"
+                | "mail_shutdown"
+                | "mail_closed"
+                | "mail_cancelled"
+                | "mail_sidecar"
+                | "mail_journal"
+        ) {
             err
         } else {
             HandlerError::new(
@@ -1522,22 +1533,18 @@ fn with_eml_mail_read<T, F>(
 where
     F: FnOnce(&Connection) -> Result<T, HandlerError>,
 {
-    check_dir_no_symlink(profile)?;
-    transport.verify_regular_dir(profile).map_err(eml_error)?;
-    for name in ["mail.sqlite-wal", "mail.sqlite-shm", "mail.sqlite-journal"] {
-        let path = profile.join(name);
-        match fs::symlink_metadata(&path) {
-            Ok(meta) if !is_eml_link(&meta) => {
-                open_existing_regular_nofollow(&path)?;
-                transport
-                    .verify_regular_single_link(&path, None)
-                    .map_err(eml_error)?;
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            _ => return Err(eml_error("Refusing an unsafe mail database sidecar.")),
-        }
-    }
-    let path = profile.join("mail.sqlite");
+    let safe_dir = verify_sqlite_sidecars(
+        profile,
+        "mail.sqlite",
+        SqliteSidecarMode::LiveSqlite,
+        DEFAULT_DELETE_PENDING_RETRY_BUDGET,
+    )
+    .map_err(|err| match err.code {
+        "mail_sidecar" | "mail_journal" => HandlerError::new(err.code, err.message),
+        _ => eml_error(err.message),
+    })?;
+    transport.verify_regular_dir(&safe_dir).map_err(eml_error)?;
+    let path = safe_dir.join("mail.sqlite");
     if path.exists() {
         check_eml_path(&path, None, transport)?;
     }
@@ -3031,11 +3038,24 @@ where
     f(&mail_db).map(Some)
 }
 
+fn map_mail_fs_guard_error(err: morrow_fs_guard::FsGuardError) -> HandlerError {
+    match err.code {
+        "mail_sidecar" | "mail_journal" => HandlerError::new(err.code, err.message),
+        _ => HandlerError::new("local_archive", err.message),
+    }
+}
+
 fn open_readonly_mail_db(profile_dir: &Path) -> Result<Option<Connection>, HandlerError> {
     check_dir_no_symlink(profile_dir)?;
     let safe_dir = canonical_dir_for_sqlite(profile_dir)?;
     let mail_db_path = safe_dir.join("mail.sqlite");
-    check_sqlite_sidecars(&safe_dir, "mail.sqlite")?;
+    verify_sqlite_sidecars(
+        &safe_dir,
+        "mail.sqlite",
+        SqliteSidecarMode::LiveSqlite,
+        DEFAULT_DELETE_PENDING_RETRY_BUDGET,
+    )
+    .map_err(map_mail_fs_guard_error)?;
     match fs::symlink_metadata(&mail_db_path) {
         Ok(meta) => check_regular_single_link(&meta)?,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -3044,7 +3064,7 @@ fn open_readonly_mail_db(profile_dir: &Path) -> Result<Option<Connection>, Handl
     let _ = open_existing_regular_nofollow(&mail_db_path)?;
     let opts = SqliteOpenOptions::read_only(SqliteSidecarMode::LiveSqlite, 5_000);
     let mail_db = open_sqlite_guarded(&safe_dir, "mail.sqlite", &opts)
-        .map_err(|err| HandlerError::new("local_archive", err.message))?;
+        .map_err(map_mail_fs_guard_error)?;
     Ok(Some(mail_db))
 }
 
@@ -6013,6 +6033,113 @@ mod tests {
         assert_eq!(
             cache_len_before_mem, cache_len_after_mem,
             ":memory: DB must skip TABLE_COLUMN_CACHE"
+        );
+    }
+
+    #[test]
+    fn w4b_live_mail_db_engine_read_and_shutdown_cancel_passthrough() {
+        use morrow_ipc_dispatcher::cancel::CancelToken;
+        use morrow_ipc_dispatcher::runtime_seam::StorageHandle;
+        use morrow_storage_core::MailDbConfig;
+
+        struct LiveEngineHost {
+            base: TestHost,
+            storage: StorageHandle,
+            cancel: Option<CancelToken>,
+        }
+
+        impl SpokeHost for LiveEngineHost {
+            fn profile_dir(&self) -> Option<&Path> {
+                self.base.profile_dir()
+            }
+            fn window(&self) -> Window {
+                self.base.window()
+            }
+            fn reader_seed(&self) -> Option<&Value> {
+                self.base.reader_seed()
+            }
+            fn emit_event(&mut self, channel: &str, payload: Value) {
+                self.base.emit_event(channel, payload);
+            }
+            fn read_secret(&self, account: &str) -> Result<Option<String>, String> {
+                self.base.read_secret(account)
+            }
+            fn write_secret(&mut self, account: &str, secret_json: &str) -> Result<(), String> {
+                self.base.write_secret(account, secret_json)
+            }
+            fn delete_secret(&mut self, account: &str) -> Result<bool, String> {
+                self.base.delete_secret(account)
+            }
+            fn diagnostics_note(&mut self, stage: &str, message: &str) {
+                self.base.diagnostics_note(stage, message);
+            }
+            fn storage_handle(&self) -> Option<StorageHandle> {
+                Some(self.storage.clone())
+            }
+            fn request_cancel_token(&self) -> Option<CancelToken> {
+                self.cancel.clone()
+            }
+        }
+
+        let profile = TempProfile::new("w4b-live-engine");
+        seed_transfer_mail_db(&profile.dir, &["srv-1"]);
+        let engine = Arc::new(
+            MailDbEngine::open(MailDbConfig::new(&profile.dir, "mail.sqlite"))
+                .expect("MailDbEngine should open"),
+        );
+        let mut host = LiveEngineHost {
+            base: TestHost::new(&profile.dir),
+            storage: Arc::clone(&engine).into_storage_handle(),
+            cancel: None,
+        };
+
+        let live_read = dispatch(
+            &mut host,
+            "mail:getIncompleteBodyTarget",
+            &json!({ "accountId": "acct-1", "emailId": "srv-1" }),
+        )
+        .unwrap();
+        assert_eq!(live_read["value"]["success"], true, "{live_read}");
+
+        let cancelled_token = CancelToken::new_root();
+        cancelled_token.cancel();
+        host.cancel = Some(cancelled_token);
+        let cancelled_res = dispatch(
+            &mut host,
+            "mail:transferToLocal",
+            &json!({
+                "accountId": "acct-1",
+                "emailId": "srv-1",
+                "folderId": "local:inbox",
+                "mode": "copy"
+            }),
+        )
+        .unwrap();
+        assert_eq!(cancelled_res["value"]["success"], false);
+        assert_eq!(
+            cancelled_res["value"]["error"]["code"], "mail_cancelled",
+            "transferToLocal must preserve mail_cancelled: {cancelled_res}"
+        );
+
+        host.cancel = None;
+        engine.shutdown().expect("MailDbEngine shutdown");
+        assert!(engine.stats().is_shut_down);
+
+        let shutdown_res = dispatch(
+            &mut host,
+            "mail:transferToLocal",
+            &json!({
+                "accountId": "acct-1",
+                "emailId": "srv-1",
+                "folderId": "local:inbox",
+                "mode": "copy"
+            }),
+        )
+        .unwrap();
+        assert_eq!(shutdown_res["value"]["success"], false);
+        assert_eq!(
+            shutdown_res["value"]["error"]["code"], "mail_shutdown",
+            "transferToLocal must preserve mail_shutdown: {shutdown_res}"
         );
     }
 }
