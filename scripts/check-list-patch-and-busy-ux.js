@@ -180,6 +180,8 @@ function makeNode(tag, attrs = {}) {
         if (part === ".mail-reply-forward" && node.classList.contains("mail-reply-forward")) return true;
         if (part === 'button[data-action="read"]' && node.tagName === "BUTTON" && node.dataset.action === "read") return true;
         if (part === 'button[data-action="star"]' && node.tagName === "BUTTON" && node.dataset.action === "star") return true;
+        if (part === '[data-action="suggest"]' && node.dataset.action === "suggest") return true;
+        if (part === '[data-action="summary"]' && node.dataset.action === "summary") return true;
         if (part === "button.calendar-search-result" && node.tagName === "BUTTON" && node.classList.contains("calendar-search-result")) return true;
         if (part === '#message-list' && node.id === "message-list") return true;
       }
@@ -626,7 +628,111 @@ function makeNode(tag, attrs = {}) {
     assert.equal(syncRuns, 2, "coalesceResize must safely fall back synchronously when rAF is unavailable");
   }
 
-  console.log("PASS check-list-patch-and-busy-ux (6/6 groups)");
+  // 7. readerButton self-managed fire-and-forget actions (suggest / summary) must not prematurely unlock after 1 microtask.
+  {
+    const readerPane = makeNode("div", { id: "reader" });
+    const email = { id: "m-ai-1", accountId: "acc-1", bodyEpoch: 1 };
+    let resolveSuggest;
+    let resolveSummary;
+    const suggestGate = new Promise((r) => { resolveSuggest = r; });
+    const summaryGate = new Promise((r) => { resolveSummary = r; });
+
+    const rbSandbox = {
+      state: { busy: false, email, suggestions: null },
+      pendingOpenId: "",
+      messageSummary: null,
+      summarySeq: 0,
+      suggestGen: 0,
+      document: { createElement: (tag) => makeNode(tag) },
+      $: (id) => (id === "reader" ? readerPane : null),
+      readerIcon: () => null,
+      attachmentAction: (fn) => fn(),
+      showStatus: () => {},
+      paintSuggestions: () => {},
+      suggestionEmail: (e) => ({ id: e.id }),
+      suggestionItems: (d) => d?.items || [],
+      bodyIdentity: (e) => ({ key: `${e.accountId}:${e.id}`, accountId: e.accountId, id: e.id, bodyEpoch: e.bodyEpoch }),
+      summarySource: () => "body",
+      clearMessageSummary: () => { rbSandbox.messageSummary = null; },
+      summaryMatches: (e, view = rbSandbox.messageSummary) => !!(e && view && view.key === `${e.accountId}:${e.id}`),
+      summaryReplyMatches: () => true,
+      messageSummaryError: (view, error) => { view.error = error instanceof Error ? error.message : String(error); },
+      generateMessageSummary: async () => {},
+      call: (channel) => {
+        if (channel === "aiDraftWrite:replySuggestions") return suggestGate;
+        if (channel === "mail:prepareSummary") return summaryGate;
+        return Promise.resolve(null);
+      },
+    };
+    vm.createContext(rbSandbox);
+    vm.runInContext([
+      "const buttonBusyCounts = new WeakMap();",
+      extractFunction(appJs, "setButtonBusy"),
+      "const inFlightKeys = new Set();",
+      extractFunction(appJs, "guard"),
+      extractFunction(appJs, "readerButton"),
+      extractFunction(appJs, "requestReplySuggestions"),
+      extractFunction(appJs, "syncSuggestControl"),
+      extractFunction(appJs, "loadSuggestions"),
+      extractFunction(appJs, "paintMessageSummary"),
+      extractFunction(appJs, "finishMessageSummary"),
+      extractFunction(appJs, "requestMessageSummary"),
+    ].join("\n"), rbSandbox);
+
+    const suggestBtn = rbSandbox.readerButton("suggest", "Suggest", () => {
+      rbSandbox.requestReplySuggestions(email);
+    });
+    const summaryBtn = rbSandbox.readerButton("summary", "Summary", () => {
+      rbSandbox.requestMessageSummary(email);
+    });
+    let releaseStar;
+    const starGate = new Promise((r) => { releaseStar = r; });
+    const starBtn = rbSandbox.readerButton("star", "Star", () => starGate);
+    readerPane.appendChild(suggestBtn);
+    readerPane.appendChild(summaryBtn);
+    readerPane.appendChild(starBtn);
+
+    // Click suggest (fire-and-forget): must stay disabled + aria-busy="true" past microtasks until IPC settles
+    suggestBtn.dispatchEvent({ type: "click" });
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(rbSandbox.state.busy, false, "suggest must not hold global state.busy while AI IPC is pending");
+    assert.equal(suggestBtn.disabled, true, "suggest button must stay disabled after 1 microtask while request is pending");
+    assert.equal(suggestBtn.getAttribute("aria-busy"), "true", "suggest button must keep aria-busy=true after 1 microtask while request is pending");
+    resolveSuggest({ items: ["Sounds good!"] });
+    await suggestGate;
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(suggestBtn.disabled, false, "suggest button must unlock once request settles");
+    assert.equal(suggestBtn.getAttribute("aria-busy"), "false", "suggest button must clear aria-busy once request settles");
+
+    // Click summary (fire-and-forget): must stay disabled + aria-busy="true" past microtasks until IPC settles
+    summaryBtn.dispatchEvent({ type: "click" });
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(rbSandbox.state.busy, false, "summary must not hold global state.busy while AI IPC is pending");
+    assert.equal(summaryBtn.disabled, true, "summary button must stay disabled after 1 microtask while request is pending");
+    assert.equal(summaryBtn.getAttribute("aria-busy"), "true", "summary button must keep aria-busy=true after 1 microtask while request is pending");
+    resolveSummary({ planId: "plan-1", needsReview: true, full: { available: true }, excerpt: { available: true }, warnings: [] });
+    await summaryGate;
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(summaryBtn.disabled, false, "summary button must unlock once prepareSummary settles");
+    assert.equal(summaryBtn.getAttribute("aria-busy"), "false", "summary button must clear aria-busy once prepareSummary settles");
+
+    // Keyed readerButton (star) still uses guard's scoped aria-busy + disabled lifecycle
+    starBtn.dispatchEvent({ type: "click" });
+    assert.equal(starBtn.disabled, true);
+    assert.equal(starBtn.getAttribute("aria-busy"), "true");
+    releaseStar();
+    await starGate;
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(starBtn.disabled, false);
+    assert.equal(starBtn.getAttribute("aria-busy"), "false");
+  }
+
+  console.log("PASS check-list-patch-and-busy-ux (7/7 groups)");
 })().catch((err) => {
   console.error(err);
   process.exit(1);

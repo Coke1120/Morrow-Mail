@@ -12779,7 +12779,13 @@ function readerButton(action, label, run, iconNode) {
       const key = keyedActions.includes(action)
         ? `msg-action:${action}:${state.email?.accountId || ""}\0${state.email?.id || ""}`
         : "";
-      guard(run, key ? { key, button } : { button });
+      const selfManagedBusyActions = ["suggest", "summary"];
+      const scopeOpts = key
+        ? { key, button }
+        : selfManagedBusyActions.includes(action)
+          ? null
+          : { button };
+      guard(run, scopeOpts);
     }
   });
   return button;
