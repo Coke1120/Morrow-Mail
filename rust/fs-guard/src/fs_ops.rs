@@ -218,6 +218,7 @@ pub fn create_private_dir_nofollow(dir: &Path) -> Result<PathBuf, FsGuardError> 
                 .parent()
                 .ok_or_else(|| FsGuardError::new("invalid", "Invalid private directory path."))?;
             ensure_clean_dir_chain(parent)?;
+            #[cfg_attr(not(unix), allow(unused_mut))]
             let mut builder = fs::DirBuilder::new();
             #[cfg(unix)]
             {
