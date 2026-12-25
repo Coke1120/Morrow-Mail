@@ -247,6 +247,36 @@ async function checkPreload() {
   assert.equal(arrangeCall.operation, "invoke");
   assert.equal(arrangeCall.channel, "reader:arrangePair");
   assert.equal("payload" in arrangeCall, false, "Zero-arg invoke must omit payload");
+  // Native host external-link channel must be accepted on main/reader preloads.
+  for (const href of [entry, entry + "?role=reader"]) {
+    const extWin = load(href, { reply: () => ({ value: true }) });
+    assert.equal(
+      await extWin.window.morrow.invoke("reader:openExternalLink", { url: "https://example.com" }),
+      true,
+      href,
+    );
+    assert.deepEqual(extWin.calls.pop(), {
+      id: 1,
+      operation: "invoke",
+      channel: "reader:openExternalLink",
+      payload: { url: "https://example.com" },
+    });
+  }
+  // Reader/translate secondary windows must route window.close() to host:closeSecondaryWindow; main/compose must not override window.close.
+  for (const href of [entry + "?role=reader", entry + "?role=translate"]) {
+    const secWin = load(href, { reply: () => ({ value: true }) });
+    assert.equal(typeof secWin.window.close, "function", `${href} must define window.close`);
+    secWin.window.close();
+    assert.deepEqual(secWin.calls.pop(), {
+      id: 1,
+      operation: "invoke",
+      channel: "host:closeSecondaryWindow",
+    });
+  }
+  for (const href of [entry, entry + "?role=compose"]) {
+    const nonSecWin = load(href, { reply: () => ({ value: true }) });
+    assert.equal(nonSecWin.window.close, undefined, `${href} must not override window.close`);
+  }
   // Empty nonce must be dropped in replyUpdatePreparation.
   const callsBeforeNonce = calls.length;
   window.morrow.replyUpdatePreparation({ nonce: "", ok: true });

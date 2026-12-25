@@ -321,6 +321,8 @@ const GENERIC_INVOKE_CHANNELS = [
   "translate:open",
   "translate:pullSeed",
   "translate:report",
+  // Native host channel registered in rust/ipc-bridge/src/registry.rs
+  "reader:openExternalLink",
 ];
 const GENERIC_INVOKE_SET = new Set(GENERIC_INVOKE_CHANNELS);
 const SMOKE_INVOKE_SET = new Set([
@@ -913,6 +915,16 @@ if (window === window.top && [mainEntry, readerEntry, composeEntry, translateEnt
         on: subscribe,
       }),
     });
+
+    if (location.href === readerEntry || location.href === translateEntry) {
+      Object.defineProperty(window, "close", {
+        configurable: true,
+        writable: true,
+        value: () => {
+          invoke("host:closeSecondaryWindow").catch(() => {});
+        },
+      });
+    }
   }
 
   // The development host appends this hook only for --smoke.
