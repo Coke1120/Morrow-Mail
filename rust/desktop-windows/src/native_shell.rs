@@ -810,19 +810,7 @@ pub fn is_safe_regular_dir(path: &Path) -> bool {
     fs::symlink_metadata(&clean).is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir())
 }
 
-#[cfg(windows)]
 pub fn is_safe_regular_single_link_file(path: &Path) -> bool {
-    use cap_fs_ext::MetadataExt as _;
-    use cap_std::fs::MetadataExt as _;
-    use std::{
-        fs::OpenOptions,
-        os::windows::fs::{MetadataExt as _, OpenOptionsExt as _},
-    };
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    };
-
     let Some(clean) = normalize_clean_path(path) else {
         return false;
     };
@@ -832,49 +820,7 @@ pub fn is_safe_regular_single_link_file(path: &Path) -> bool {
     if !is_safe_regular_dir(parent) {
         return false;
     }
-    let Ok(lmeta) = fs::symlink_metadata(&clean) else {
-        return false;
-    };
-    if lmeta.file_type().is_symlink()
-        || !lmeta.is_file()
-        || (lmeta.file_attributes() & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY))
-            != 0
-    {
-        return false;
-    }
-    let Ok(file) = OpenOptions::new()
-        .access_mode(FILE_READ_ATTRIBUTES)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(&clean)
-    else {
-        return false;
-    };
-    let Ok(cap_meta) = cap_std::fs::File::from_std(file).metadata() else {
-        return false;
-    };
-    let attrs = cap_meta.file_attributes();
-    cap_meta.is_file()
-        && (attrs & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) == 0
-        && cap_meta.nlink() == 1
-}
-
-#[cfg(not(windows))]
-pub fn is_safe_regular_single_link_file(path: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt as _;
-    let Some(clean) = normalize_clean_path(path) else {
-        return false;
-    };
-    let Some(parent) = clean.parent() else {
-        return false;
-    };
-    if !is_safe_regular_dir(parent) {
-        return false;
-    }
-    let Ok(meta) = fs::symlink_metadata(&clean) else {
-        return false;
-    };
-    !meta.file_type().is_symlink() && meta.is_file() && meta.nlink() == 1
+    morrow_fs_guard::stat_regular_nofollow(&clean).is_ok()
 }
 
 pub fn is_safe_save_target_path(path: &Path) -> bool {

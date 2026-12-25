@@ -1234,6 +1234,52 @@ pub(crate) struct SettingsCacheEntry {
     value: Value,
 }
 
+struct WalSettleOnDrop {
+    dir: PathBuf,
+}
+
+impl Drop for WalSettleOnDrop {
+    fn drop(&mut self) {
+        let db_path = self.dir.join(MAIL_DB);
+        let Ok(db_meta) = fs::symlink_metadata(&db_path) else {
+            return;
+        };
+        if db_meta.file_type().is_symlink() || !db_meta.is_file() {
+            return;
+        }
+        let wal_path = self.dir.join(format!("{MAIL_DB}-wal"));
+        let wal_present = match fs::symlink_metadata(&wal_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return;
+                }
+                true
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+            Err(_) => return,
+        };
+        let needs_settle = wal_present
+            || matches!(
+                morrow_storage_core::read_sqlite_header_versions(&db_path),
+                Ok(hdr) if hdr != [1, 1]
+            );
+        if !needs_settle {
+            return;
+        }
+        let mut opts = morrow_fs_guard::sqlite::SqliteOpenOptions::read_write_create(
+            morrow_fs_guard::sqlite::SqliteSidecarMode::LiveSqlite,
+            2_000,
+        );
+        opts.flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW;
+        if let Ok(conn) = morrow_fs_guard::sqlite::open_sqlite_guarded(&self.dir, MAIL_DB, &opts) {
+            let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+            let _ = conn.pragma_update(None, "journal_mode", "DELETE");
+        }
+    }
+}
+
 pub struct LiveCore<E: PlatformEffects> {
     pub directory: PathBuf,
     pub effects: Arc<Mutex<E>>,
@@ -1280,8 +1326,10 @@ pub struct LiveCore<E: PlatformEffects> {
     pub(crate) ai_http_client: Arc<Mutex<Option<ai_draft_write::SharedAiHttp>>>,
     pub(crate) bot_controller: Option<Arc<morrow_bot_server::runtime_bridge::ListenerController>>,
     pub(crate) bg_db_gate: Arc<BgDbGate>,
+    pub(crate) mail_db_mount_lock: Arc<Mutex<()>>,
     pub(crate) mail_db_engine: Arc<Mutex<Option<Arc<MailDbEngine>>>>,
     pub(crate) app_runtime: Arc<app_runtime::AppRuntime>,
+    wal_settle_on_drop: Arc<Option<WalSettleOnDrop>>,
     pub(crate) sidecar_mode: db::SidecarMode,
     pub(crate) live_sqlite: bool,
     #[cfg(test)]
@@ -1333,8 +1381,10 @@ impl<E: PlatformEffects> Clone for LiveCore<E> {
             ai_http_client: Arc::clone(&self.ai_http_client),
             bot_controller: self.bot_controller.clone(),
             bg_db_gate: Arc::clone(&self.bg_db_gate),
+            mail_db_mount_lock: Arc::clone(&self.mail_db_mount_lock),
             mail_db_engine: Arc::clone(&self.mail_db_engine),
             app_runtime: Arc::clone(&self.app_runtime),
+            wal_settle_on_drop: Arc::clone(&self.wal_settle_on_drop),
             sidecar_mode: self.sidecar_mode,
             live_sqlite: self.live_sqlite,
             #[cfg(test)]
@@ -1418,43 +1468,22 @@ impl<E: PlatformEffects> LiveCore<E> {
         let app_runtime = Arc::new(app_runtime::AppRuntime::new()?);
         let cancel_on_drop = Arc::new(Some(AppRuntimeCancelGuard(Arc::clone(&app_runtime))));
         let db_cache_epoch = Arc::new(AtomicU64::new(0));
+        let recipient_index = Arc::new(Mutex::new(recipient_index::RecipientIndex::default()));
         let fts_catch_up_clean = Arc::new(AtomicBool::new(false));
         let fts_resync_needed = Arc::new(AtomicBool::new(false));
         let fts_dirty_ids = Arc::new(Mutex::new(Vec::new()));
         let bg_sync_wake = Arc::new(ScheduledWake::default());
         let (mail_db_engine, engine_note) = if live_sqlite {
-            let sink_epoch = Arc::clone(&db_cache_epoch);
-            let sink_clean = Arc::clone(&fts_catch_up_clean);
-            let sink_resync = Arc::clone(&fts_resync_needed);
-            let sink_dirty = Arc::clone(&fts_dirty_ids);
-            let sink_bg_wake = Arc::clone(&bg_sync_wake);
-            let mutation_sink: DomainMutationSink = Arc::new(move |mutation: DomainMutation| {
-                // Runs strictly AFTER tx.commit() releases SQLite locks. Never triggers UI observers under a DB lock.
-                sink_epoch.fetch_add(1, Ordering::SeqCst);
-                let dirty_ids: &[String] = match &mutation {
-                    DomainMutation::MessagesUpserted { message_ids, .. }
-                    | DomainMutation::FlagsChanged { message_ids, .. }
-                    | DomainMutation::MessagesDeleted { message_ids, .. } => message_ids,
-                    DomainMutation::DraftChanged { .. } | DomainMutation::FoldersChanged { .. } => &[],
-                };
-                if !dirty_ids.is_empty() {
-                    let mut guard = match sink_dirty.lock() {
-                        Ok(g) => g,
-                        Err(p) => p.into_inner(),
-                    };
-                    for id in dirty_ids {
-                        if !id.is_empty() && !guard.contains(id) {
-                            guard.push(id.clone());
-                        }
-                    }
-                    drop(guard);
-                    sink_resync.store(true, Ordering::SeqCst);
-                    sink_clean.store(false, Ordering::SeqCst);
-                    sink_bg_wake.notify();
-                }
-            });
+            let mutation_sink = Self::build_domain_mutation_sink(
+                Arc::clone(&db_cache_epoch),
+                Arc::clone(&recipient_index),
+                Arc::clone(&fts_catch_up_clean),
+                Arc::clone(&fts_resync_needed),
+                Arc::clone(&fts_dirty_ids),
+                Arc::clone(&bg_sync_wake),
+            );
             let cfg = MailDbConfig::new(&directory, MAIL_DB)
-                .with_policy(JournalPolicy::LiveDeleteFallback)
+                .with_policy(JournalPolicy::LiveWal)
                 .with_mutation_sink(mutation_sink);
             match MailDbEngine::open(cfg) {
                 Ok(engine) => (Some(Arc::new(engine)), None),
@@ -1506,7 +1535,7 @@ impl<E: PlatformEffects> LiveCore<E> {
             fast_db_cache: Arc::new(Mutex::new(fast_db_cache)),
             slow_db_pool: Arc::new(slow_db_pool),
             db_cache_epoch,
-            recipient_index: Arc::new(Mutex::new(recipient_index::RecipientIndex::default())),
+            recipient_index,
             query_interrupts: Arc::new(QueryInterrupts::default()),
             active_spokes: Arc::new(AtomicUsize::new(0)),
             foreground_mail_activity: Arc::new(AtomicUsize::new(0)),
@@ -1534,14 +1563,18 @@ impl<E: PlatformEffects> LiveCore<E> {
             idle_thread: Arc::new(None),
             skill_schedule_wake: Arc::new(skill_scheduler::SkillScheduleWake::default()),
             skill_schedule_thread: Arc::new(None),
-            dry_run_cancel_guard: Arc::new(DryRunCancelGuard(directory)),
+            dry_run_cancel_guard: Arc::new(DryRunCancelGuard(directory.clone())),
             updater_wake: Arc::new(updater::UpdaterWake::default()),
             updater_thread: Arc::new(Mutex::new(None)),
             ai_http_client: Arc::new(Mutex::new(None)),
             bot_controller,
             bg_db_gate: Arc::new(BgDbGate::default()),
+            mail_db_mount_lock: Arc::new(Mutex::new(())),
             mail_db_engine: Arc::new(Mutex::new(mail_db_engine)),
             app_runtime,
+            wal_settle_on_drop: Arc::new(live_sqlite.then(|| WalSettleOnDrop {
+                dir: directory.clone(),
+            })),
             sidecar_mode,
             live_sqlite,
             #[cfg(test)]
@@ -1708,8 +1741,10 @@ impl<E: PlatformEffects> LiveCore<E> {
             ai_http_client: Arc::clone(&self.ai_http_client),
             bot_controller: None,
             bg_db_gate: Arc::clone(&self.bg_db_gate),
+            mail_db_mount_lock: Arc::clone(&self.mail_db_mount_lock),
             mail_db_engine: Arc::clone(&self.mail_db_engine),
             app_runtime: Arc::clone(&self.app_runtime),
+            wal_settle_on_drop: Arc::new(None),
             sidecar_mode: self.sidecar_mode,
             live_sqlite: self.live_sqlite,
             #[cfg(test)]
@@ -1764,6 +1799,9 @@ impl<E: PlatformEffects> LiveCore<E> {
         {
             return;
         }
+        if self.live_sqlite && self.mount_mail_db_engine_inner().is_none() {
+            return;
+        }
         if self.bg_db_gate.detached.swap(false, Ordering::SeqCst) {
             self.notify_scheduled_wake();
             self.notify_action_wake();
@@ -1773,10 +1811,10 @@ impl<E: PlatformEffects> LiveCore<E> {
         }
     }
 
-    /// Returns the mounted [`MailDbEngine`] (present when `live_sqlite` is enabled).
-    /// Lazily remounts after `close_cached_db()` once `mail.db` exists and the update
-    /// quiescence gate is open.
-    pub fn mail_db_engine(&self) -> Option<Arc<MailDbEngine>> {
+    /// Non-recursive internal helper that lazily mounts [`MailDbEngine`] in `LiveWal`
+    /// mode while serialized by `mail_db_mount_lock`. Never calls
+    /// `reattach_bg_db_if_needed()`, preventing re-entrancy or lock-order inversion.
+    fn mount_mail_db_engine_inner(&self) -> Option<Arc<MailDbEngine>> {
         if !self.live_sqlite || self.is_update_gate_closed() {
             return None;
         }
@@ -1801,8 +1839,45 @@ impl<E: PlatformEffects> LiveCore<E> {
         if Self::in_bg_db_tick() && self.is_bg_db_detached() {
             return None;
         }
+
+        // Serialize remounts so only one thread transitions a self-healed DELETE DB to
+        // LiveWal, avoiding concurrent PRAGMA journal_mode=WAL races and avoiding a
+        // loser calling opened.shutdown() (which would settle WAL back to DELETE).
+        let _mount_guard = match self.mail_db_mount_lock.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+
+        if self.with_state(|state| state.updater.gate_closed())
+            || (Self::in_bg_db_tick() && self.is_bg_db_detached())
+        {
+            return None;
+        }
+        {
+            let guard = match self.mail_db_engine.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            if let Some(engine) = guard.as_ref() {
+                return Some(Arc::clone(engine));
+            }
+        }
+        if !self.directory.join(MAIL_DB).exists() {
+            return None;
+        }
+
+        // Close idle read caches before switching a self-healed DELETE DB to LiveWal.
+        {
+            let mut guard = match self.fast_db_cache.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            guard.close_all();
+        }
+        self.slow_db_pool.try_close_idle();
+
         let cfg = MailDbConfig::new(&self.directory, MAIL_DB)
-            .with_policy(JournalPolicy::LiveDeleteFallback)
+            .with_policy(JournalPolicy::LiveWal)
             .with_mutation_sink(self.domain_mutation_sink());
         let opened = match MailDbEngine::open(cfg) {
             Ok(engine) => Arc::new(engine),
@@ -1817,26 +1892,33 @@ impl<E: PlatformEffects> LiveCore<E> {
                 return None;
             }
         };
-        if self.is_update_gate_closed() || (Self::in_bg_db_tick() && self.is_bg_db_detached()) {
+        if self.with_state(|state| state.updater.gate_closed())
+            || (Self::in_bg_db_tick() && self.is_bg_db_detached())
+        {
             let _ = opened.shutdown();
             return None;
         }
-        let mounted = {
-            let mut guard = match self.mail_db_engine.lock() {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
-            };
-            if let Some(existing) = guard.as_ref() {
-                let existing = Arc::clone(existing);
-                drop(guard);
-                let _ = opened.shutdown();
-                existing
-            } else {
-                *guard = Some(Arc::clone(&opened));
-                opened
-            }
+        let mut guard = match self.mail_db_engine.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
         };
-        if !Self::in_bg_db_tick() {
+        if let Some(existing) = guard.as_ref() {
+            let existing = Arc::clone(existing);
+            drop(guard);
+            let _ = opened.shutdown();
+            Some(existing)
+        } else {
+            *guard = Some(Arc::clone(&opened));
+            Some(opened)
+        }
+    }
+
+    /// Returns the mounted [`MailDbEngine`] (present when `live_sqlite` is enabled).
+    /// Lazily remounts after `close_cached_db()` once `mail.db` exists and the update
+    /// quiescence gate is open.
+    pub fn mail_db_engine(&self) -> Option<Arc<MailDbEngine>> {
+        let mounted = self.mount_mail_db_engine_inner()?;
+        if !Self::in_bg_db_tick() && self.is_bg_db_detached() {
             self.reattach_bg_db_if_needed();
         }
         Some(mounted)
@@ -1848,28 +1930,49 @@ impl<E: PlatformEffects> LiveCore<E> {
             .map(MailDbEngine::into_storage_handle)
     }
 
-    /// Returns a post-commit [`DomainMutationSink`] that invalidates read caches and queues
-    /// FTS updates strictly outside SQLite write locks.
-    pub fn domain_mutation_sink(&self) -> DomainMutationSink {
-        let sink_epoch = Arc::clone(&self.db_cache_epoch);
-        let sink_clean = Arc::clone(&self.fts_catch_up_clean);
-        let sink_resync = Arc::clone(&self.fts_resync_needed);
-        let sink_dirty = Arc::clone(&self.fts_dirty_ids);
-        let sink_bg_wake = Arc::clone(&self.bg_sync_wake);
+    /// Builds a post-commit [`DomainMutationSink`] that invalidates read caches,
+    /// marks `RecipientIndex` dirty, and queues `fts_sync` updates strictly outside
+    /// SQLite write locks (never holding a DB lock across `.await` or UI observers).
+    fn build_domain_mutation_sink(
+        sink_epoch: Arc<AtomicU64>,
+        sink_recipients: Arc<Mutex<recipient_index::RecipientIndex>>,
+        sink_clean: Arc<AtomicBool>,
+        sink_resync: Arc<AtomicBool>,
+        sink_dirty: Arc<Mutex<Vec<String>>>,
+        sink_bg_wake: Arc<ScheduledWake>,
+    ) -> DomainMutationSink {
         Arc::new(move |mutation: DomainMutation| {
+            // Runs strictly AFTER tx.commit() releases SQLite locks.
+            // Never triggers UI observers or awaits under a DB lock.
             sink_epoch.fetch_add(1, Ordering::SeqCst);
-            let dirty_ids: &[String] = match &mutation {
+            {
+                let mut idx = match sink_recipients.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                idx.on_domain_mutation(&mutation);
+            }
+            let (dirty_ids, needs_full_resync): (Vec<String>, bool) = match &mutation {
                 DomainMutation::MessagesUpserted { message_ids, .. }
                 | DomainMutation::FlagsChanged { message_ids, .. }
-                | DomainMutation::MessagesDeleted { message_ids, .. } => message_ids,
-                DomainMutation::DraftChanged { .. } | DomainMutation::FoldersChanged { .. } => &[],
+                | DomainMutation::MessagesDeleted { message_ids, .. } => {
+                    (message_ids.clone(), message_ids.is_empty())
+                }
+                DomainMutation::DraftChanged { draft_id, .. } => {
+                    if draft_id.is_empty() {
+                        (Vec::new(), true)
+                    } else {
+                        (vec![draft_id.clone()], false)
+                    }
+                }
+                DomainMutation::FoldersChanged { .. } => (Vec::new(), true),
             };
             if !dirty_ids.is_empty() {
                 let mut guard = match sink_dirty.lock() {
                     Ok(g) => g,
                     Err(p) => p.into_inner(),
                 };
-                for id in dirty_ids {
+                for id in &dirty_ids {
                     if !id.is_empty() && !guard.contains(id) {
                         guard.push(id.clone());
                     }
@@ -1878,8 +1981,25 @@ impl<E: PlatformEffects> LiveCore<E> {
                 sink_resync.store(true, Ordering::SeqCst);
                 sink_clean.store(false, Ordering::SeqCst);
                 sink_bg_wake.notify();
+            } else if needs_full_resync {
+                sink_resync.store(true, Ordering::SeqCst);
+                sink_clean.store(false, Ordering::SeqCst);
+                sink_bg_wake.notify();
             }
         })
+    }
+
+    /// Returns a post-commit [`DomainMutationSink`] that invalidates read caches,
+    /// notifies `RecipientIndex`, and queues FTS updates strictly outside SQLite write locks.
+    pub fn domain_mutation_sink(&self) -> DomainMutationSink {
+        Self::build_domain_mutation_sink(
+            Arc::clone(&self.db_cache_epoch),
+            Arc::clone(&self.recipient_index),
+            Arc::clone(&self.fts_catch_up_clean),
+            Arc::clone(&self.fts_resync_needed),
+            Arc::clone(&self.fts_dirty_ids),
+            Arc::clone(&self.bg_sync_wake),
+        )
     }
 
     pub(crate) fn ensure_updater_thread(&self) {
@@ -2122,6 +2242,14 @@ impl<E: PlatformEffects> LiveCore<E> {
             Err(poisoned) => poisoned.into_inner(),
         };
         *guard = Some(Arc::new(wake));
+    }
+
+    pub fn clear_event_wake(&self) {
+        let mut guard = match self.event_wake.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *guard = None;
     }
 
     pub(crate) fn notify_event_wake(&self) {
@@ -2511,6 +2639,10 @@ impl<E: PlatformEffects> LiveCore<E> {
             }
         }
         self.db_cache_epoch.fetch_add(1, Ordering::SeqCst);
+        let _mount_guard = match self.mail_db_mount_lock.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
         {
             let mut guard = match self.fast_db_cache.lock() {
                 Ok(guard) => guard,
