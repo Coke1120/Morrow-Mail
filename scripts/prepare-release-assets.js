@@ -18,7 +18,16 @@ async function digest(file, algorithm = 'sha256', encoding = 'hex') {
 function namesFor(platform, version) {
   if (!/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(version)) throw Error('Stable version required.');
   // Filenames omit the version. The GitHub tag isolates each release.
-  if (platform === 'windows') return ['Morrow-Mail-Setup.exe', 'Morrow-Mail-Setup.exe.blockmap', 'Morrow-Mail.exe', 'latest.yml'];
+  if (platform === 'windows') {
+    return [
+      'Morrow-Mail-Setup.exe',
+      'Morrow-Mail-Setup.exe.blockmap',
+      'Morrow-Mail.exe',
+      'latest.yml',
+      'update-manifest-windows-x64.json',
+      'update-manifest-windows-x64.json.sig',
+    ];
+  }
   if (platform === 'macos') {
     const zip = macZipName('arm64');
     return [zip, `${zip}.blockmap`, 'latest-mac.yml', 'update-manifest-macos-arm64.json', 'update-manifest-macos-arm64.json.sig'];
@@ -42,6 +51,12 @@ async function validateMacManifest(directory, version, publicKey) {
   const manifest = verifyManifest(bytes, sig, { publicKey, currentVersion: '0.0.0', expectedVersion: version, platform: 'darwin', arch: 'arm64' });
   await validateArtifact(path.join(directory, namesFor('macos', version)[0]), manifest);
 }
+async function validateWindowsManifest(directory, version, publicKey) {
+  const bytes = await fs.readFile(path.join(directory, 'update-manifest-windows-x64.json'));
+  const sig = await fs.readFile(path.join(directory, 'update-manifest-windows-x64.json.sig'), 'utf8');
+  const manifest = verifyManifest(bytes, sig, { publicKey, currentVersion: '0.0.0', expectedVersion: version, platform: 'win32', arch: 'x64' });
+  await validateArtifact(path.join(directory, namesFor('windows', version)[0]), manifest);
+}
 async function prepare({ platform, version, commit, runId, runAttempt, dist = 'dist', output, publicKey }) {
   if (!/^[a-f0-9]{40}$/.test(commit || '') || !/^\d+$/.test(String(runId)) || !/^\d+$/.test(String(runAttempt))) throw Error('Release provenance is missing.');
   const names = namesFor(platform, version);
@@ -59,6 +74,7 @@ async function prepare({ platform, version, commit, runId, runAttempt, dist = 'd
   }
   await validateFeed(output, platform, version);
   if (platform === 'macos') await validateMacManifest(output, version, publicKey);
+  if (platform === 'windows') await validateWindowsManifest(output, version, publicKey);
   const files = [];
   for (const name of names) { const data = await digest(path.join(output, name)); files.push({ name, size: data.size, sha256: data.hash }); }
   const provenance = { schemaVersion: 1, platform, version, commit, runId: String(runId), runAttempt: String(runAttempt), files };
@@ -75,4 +91,4 @@ async function main() {
   console.log('Validated and staged ' + args[1] + ' release artifacts.');
 }
 if (require.main === module) main().catch(error => { console.error(error.message); process.exitCode = 1; });
-module.exports = { prepare, namesFor, digest, validateFeed, validateMacManifest };
+module.exports = { prepare, namesFor, digest, validateFeed, validateMacManifest, validateWindowsManifest };

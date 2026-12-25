@@ -5,6 +5,7 @@ use std::{
 };
 
 use morrow_ipc_dispatcher::{
+    runtime_seam::HttpProfile,
     spoke::{validate_external_url, SpokeHost},
     Window,
 };
@@ -12,8 +13,8 @@ use serde_json::{json, Value};
 
 use crate::{
     calendar_api::{
-        build_http_client, create_event, delete_event, list_calendars, list_events_for_ids,
-        selected_calendar_ids, update_event, valid_availability_request, CalendarEndpoints,
+        create_event, delete_event, list_calendars, list_events_for_ids, selected_calendar_ids,
+        shared_http_client, update_event, valid_availability_request, CalendarEndpoints,
     },
     dates::month_window,
     oauth::{
@@ -35,6 +36,12 @@ pub trait CalendarHost {
     }
     fn oauth_endpoints(&self) -> OAuthEndpoints {
         OAuthEndpoints::default()
+    }
+    fn runtime_handle(&self) -> Option<tokio::runtime::Handle> {
+        None
+    }
+    fn http_client(&self) -> Option<reqwest::Client> {
+        None
     }
 }
 
@@ -68,6 +75,22 @@ impl CalendarHost for SpokeCalendarAdapter<'_> {
     fn open_external_url(&mut self, url: &str) -> Result<(), String> {
         let validated = validate_external_url(url)?;
         self.0.open_external_url(validated)
+    }
+
+    fn runtime_handle(&self) -> Option<tokio::runtime::Handle> {
+        self.0
+            .runtime_handle()
+            .and_then(|handle| handle.downcast_ref::<tokio::runtime::Handle>().cloned())
+    }
+
+    fn http_client(&self) -> Option<reqwest::Client> {
+        self.0
+            .http_client_handle(HttpProfile::StandardNoRedirect)
+            .and_then(|handle| {
+                handle
+                    .downcast_ref::<reqwest::Client>(HttpProfile::StandardNoRedirect)
+                    .cloned()
+            })
     }
 }
 
@@ -165,20 +188,23 @@ pub fn dispatch_with_host(
     channel: &str,
     payload: &Value,
 ) -> Option<Value> {
-    let result = match channel {
-        "calendar:status" => handle_status(host),
-        "calendar:connect" => handle_connect(host, payload),
-        "calendar:list" => handle_list(host, payload),
-        "calendar:createEvent" => handle_create_event(host, payload),
-        "calendar:updateEvent" => handle_update_event(host, payload),
-        "calendar:deleteEvent" => handle_delete_event(host, payload),
-        _ => return None,
-    };
-    let envelope = match result {
-        Ok(val) => val,
-        Err(err) => err.to_envelope(),
-    };
-    Some(json!({ "value": envelope }))
+    let runtime = host.runtime_handle();
+    crate::oauth::with_runtime_handle(runtime, || {
+        let result = match channel {
+            "calendar:status" => handle_status(host),
+            "calendar:connect" => handle_connect(host, payload),
+            "calendar:list" => handle_list(host, payload),
+            "calendar:createEvent" => handle_create_event(host, payload),
+            "calendar:updateEvent" => handle_update_event(host, payload),
+            "calendar:deleteEvent" => handle_delete_event(host, payload),
+            _ => return None,
+        };
+        let envelope = match result {
+            Ok(val) => val,
+            Err(err) => err.to_envelope(),
+        };
+        Some(json!({ "value": envelope }))
+    })
 }
 
 struct GrantSnapshot {
@@ -273,7 +299,10 @@ fn handle_connect(host: &mut dyn CalendarHost, params: &Value) -> Result<Value, 
     let force = params.get("forceReauthorize") == Some(&Value::Bool(true));
     let profile_dir = host.profile_dir().map(Path::to_path_buf);
     let endpoints = host.oauth_endpoints();
-    let http = build_http_client()?;
+    let http = match host.http_client() {
+        Some(client) => client,
+        None => shared_http_client()?.clone(),
+    };
 
     // Capture a live GrantSnapshot before opening the browser so concurrent account or secret
     // changes during PKCE are detected before any credentials are persisted.
@@ -617,7 +646,10 @@ where
         .filter(|g| !g.refresh_token.is_empty())
         .ok_or_else(|| ApiError::new("needs_auth", "Calendar needs a calendar grant."))?;
 
-    let http = build_http_client()?;
+    let http = match host.http_client() {
+        Some(client) => client,
+        None => shared_http_client()?.clone(),
+    };
     let cal_endpoints = host.calendar_endpoints();
     let oauth_endpoints = host.oauth_endpoints();
 
@@ -765,7 +797,7 @@ mod tests {
                     cb.query_pairs_mut()
                         .append_pair("code", &code)
                         .append_pair("state", &state);
-                    let _ = block_on(reqwest::get(cb.as_str()));
+                    let _ = block_on(reqwest::get(cb));
                 });
             }
             Ok(())
@@ -1710,7 +1742,7 @@ mod tests {
             }
             (404, vec![], "{}".to_owned())
         });
-        let http = build_http_client().unwrap();
+        let http = shared_http_client().unwrap().clone();
         let endpoints = OAuthEndpoints {
             google_authorize: format!("{base}/oauth/auth"),
             google_token: format!("{base}/oauth/token"),
@@ -1917,5 +1949,96 @@ mod tests {
             Some(concurrent_grant.as_str()),
             "concurrently saved secret must not be overwritten by stale PKCE completion"
         );
+    }
+
+    #[test]
+    fn p1_w3_b_spoke_adapter_uses_shared_runtime_and_enforces_http_profile_isolation() {
+        use morrow_ipc_dispatcher::runtime_seam::{HttpClientHandle, HttpProfile, RuntimeHandle};
+        use std::sync::Arc;
+
+        struct RuntimeSpokeHost {
+            runtime: RuntimeHandle,
+            http_profile: HttpProfile,
+            http_client: Arc<reqwest::Client>,
+        }
+
+        impl SpokeHost for RuntimeSpokeHost {
+            fn profile_dir(&self) -> Option<&Path> {
+                None
+            }
+            fn window(&self) -> Window {
+                Window::Main
+            }
+            fn reader_seed(&self) -> Option<&Value> {
+                None
+            }
+            fn emit_event(&mut self, _channel: &str, _payload: Value) {}
+            fn read_secret(&self, _account: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn write_secret(&mut self, _account: &str, _secret_json: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn delete_secret(&mut self, _account: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
+            fn runtime_handle(&self) -> Option<RuntimeHandle> {
+                Some(self.runtime.clone())
+            }
+            fn http_client_handle(&self, _profile: HttpProfile) -> Option<HttpClientHandle> {
+                Some(HttpClientHandle::new(
+                    self.http_profile,
+                    Arc::clone(&self.http_client),
+                ))
+            }
+        }
+
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let rt_thread = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let handle = rt.handle().clone();
+            let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+            tx.send((handle, stop_tx)).unwrap();
+            let _ = rt.block_on(stop_rx);
+        });
+        let (handle, stop_tx) = rx.recv().unwrap();
+        let expected_id = handle.id();
+        let client = Arc::new(
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap(),
+        );
+
+        let mut std_host = RuntimeSpokeHost {
+            runtime: RuntimeHandle::new(Arc::new(handle.clone())),
+            http_profile: HttpProfile::StandardNoRedirect,
+            http_client: Arc::clone(&client),
+        };
+        let adapter = SpokeCalendarAdapter(&mut std_host);
+        let injected_rt = adapter.runtime_handle().expect("runtime handle");
+        assert_eq!(injected_rt.id(), expected_id);
+        assert!(adapter.http_client().is_some());
+
+        let observed_id = crate::oauth::with_runtime_handle(Some(injected_rt), || {
+            crate::oauth::block_on(async { tokio::runtime::Handle::current().id() }).unwrap()
+        });
+        assert_eq!(observed_id, expected_id);
+
+        // UpdaterBoundedRedirect must never be accepted by calendar-dates.
+        let mut updater_host = RuntimeSpokeHost {
+            runtime: RuntimeHandle::new(Arc::new(handle)),
+            http_profile: HttpProfile::UpdaterBoundedRedirect,
+            http_client: client,
+        };
+        let bad_adapter = SpokeCalendarAdapter(&mut updater_host);
+        assert!(bad_adapter.http_client().is_none());
+
+        let _ = stop_tx.send(());
+        let _ = rt_thread.join();
     }
 }

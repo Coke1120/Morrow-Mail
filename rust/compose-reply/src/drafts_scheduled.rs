@@ -5,9 +5,10 @@ use crate::reply;
 use crate::storage::{
     append_morrowj1_record, draft_revision, encode_hex, fail, folder_by_well_known, format_iso_utc,
     get_account, get_message, insert_message_row, json_string_array, load_settings, message_detail,
-    now_iso, now_ms, ok, open_mail_ro_if_present, open_mail_rw, outgoing_has_file_attachments,
+    now_iso, now_ms, ok, outgoing_has_file_attachments,
     parse_timestamp_ms, profile_dir, random_hex, rfc_message_id, sha256_hex, strip_html_plain,
-    table_has_column, AccountRow, ATTACHMENT_CAP,
+    table_has_column, with_mail_read, with_mail_read_if_present, with_mail_write, AccountRow,
+    ATTACHMENT_CAP,
 };
 use morrow_ipc_dispatcher::recipients::{
     parse_outgoing_recipients, OutgoingRecipient, MAX_OUTGOING_RECIPIENTS,
@@ -16,10 +17,12 @@ use morrow_ipc_dispatcher::spoke::SpokeHost;
 use morrow_ipc_dispatcher::Window;
 use morrow_mail_rules::confirmed_writes::MutationState;
 use morrow_mail_rules::queue::{Enqueue, Queue};
+use morrow_storage_core::WritePriority;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 const MAX_WORDING_BYTES: usize = 500_000;
 const MAX_OUTBOX_DELAY_MS: i64 = 31_000;
@@ -1042,6 +1045,128 @@ mod blob_ownership_tests {
             .to_owned();
         assert_ne!(rev2, rev3);
     }
+
+    #[test]
+    fn cancel_scheduled_db_locked_returns_mail_db_instead_of_not_found() {
+        let dir = setup_scheduled_test_profile("cancel-sched-locked");
+        let mut host = DraftTestHost::new(dir.clone());
+        let future_ms = now_ms() + 120_000;
+
+        let scheduled = crate::ipc::dispatch(
+            &mut host,
+            "mail:scheduleSend",
+            &json!({
+                "accountId": "acct-1",
+                "fromAddress": "owner@example.test",
+                "to": ["alice@example.test"],
+                "subject": "Locked cancel",
+                "body": "<p>Body</p>",
+                "sendAt": future_ms,
+            }),
+        )
+        .unwrap();
+        assert_eq!(scheduled["value"]["success"], true);
+        let sched_id = scheduled["value"]["data"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let blocker = Connection::open(dir.join("mail.sqlite")).unwrap();
+        blocker.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+        let mut conn = Connection::open(dir.join("mail.sqlite")).unwrap();
+        conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let mut events = Vec::new();
+        let res =
+            handle_cancel_scheduled_inner(&dir, &mut conn, &json!({ "id": sched_id }), &mut events);
+        assert_eq!(res["value"]["success"], false);
+        assert_eq!(
+            res["value"]["error"]["code"], "mail_db",
+            "locked DB cancel must return mail_db instead of not-found, got {res:?}"
+        );
+        assert!(events.is_empty());
+
+        blocker.execute_batch("ROLLBACK;").unwrap();
+        drop(blocker);
+        drop(conn);
+
+        let canceled = crate::ipc::dispatch(
+            &mut host,
+            "mail:cancelScheduled",
+            &json!({ "id": sched_id }),
+        )
+        .unwrap();
+        assert_eq!(canceled["value"]["success"], true);
+    }
+
+    #[test]
+    fn edit_scheduled_db_locked_returns_mail_db_instead_of_sending() {
+        let dir = setup_scheduled_test_profile("edit-sched-locked");
+        let mut host = DraftTestHost::new(dir.clone());
+        let future_ms = now_ms() + 120_000;
+
+        let scheduled = crate::ipc::dispatch(
+            &mut host,
+            "mail:scheduleSend",
+            &json!({
+                "accountId": "acct-1",
+                "fromAddress": "owner@example.test",
+                "to": ["alice@example.test"],
+                "subject": "Locked edit",
+                "body": "<p>Body</p>",
+                "sendAt": future_ms,
+            }),
+        )
+        .unwrap();
+        assert_eq!(scheduled["value"]["success"], true);
+        let sched_id = scheduled["value"]["data"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let blocker = Connection::open(dir.join("mail.sqlite")).unwrap();
+        blocker.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+        let mut conn = Connection::open(dir.join("mail.sqlite")).unwrap();
+        conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let mut events = Vec::new();
+        let res =
+            handle_edit_scheduled_inner(&dir, &mut conn, &json!({ "id": sched_id }), &mut events);
+        assert_eq!(res["value"]["success"], false);
+        assert_eq!(
+            res["value"]["error"]["code"], "mail_db",
+            "locked DB edit must return mail_db instead of sending, got {res:?}"
+        );
+        assert!(events.is_empty());
+
+        blocker.execute_batch("ROLLBACK;").unwrap();
+        drop(blocker);
+
+        // Also verify DELETE error inside the Immediate transaction maps to mail_db and rolls back.
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER fail_sched_delete BEFORE DELETE ON scheduled_sends BEGIN SELECT RAISE(ABORT, 'delete failed'); END;",
+        )
+        .unwrap();
+        let res_del =
+            handle_edit_scheduled_inner(&dir, &mut conn, &json!({ "id": sched_id }), &mut events);
+        assert_eq!(res_del["value"]["success"], false);
+        assert_eq!(
+            res_del["value"]["error"]["code"], "mail_db",
+            "DELETE error in edit must return mail_db instead of sending, got {res_del:?}"
+        );
+        let draft_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM messages WHERE is_draft = 1", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(draft_count, 0, "failed DELETE must roll back draft insert");
+        drop(conn);
+
+        let edited =
+            crate::ipc::dispatch(&mut host, "mail:editScheduled", &json!({ "id": sched_id }))
+                .unwrap();
+        assert_eq!(edited["value"]["success"], true);
+    }
 }
 
 struct ValidatedRecipients {
@@ -1280,17 +1405,21 @@ fn validate_outgoing_identity(
 
 pub fn handle_get_compose_context(host: &mut dyn SpokeHost, payload: &Value) -> Value {
     let profile = match profile_dir(host) {
-        Ok(p) => p,
+        Ok(p) => p.to_path_buf(),
         Err(err) => return err,
     };
-    let conn = match open_mail_rw(profile) {
-        Ok(c) => c,
-        Err(err) => return err,
-    };
+    match with_mail_read(host, |conn| {
+        Ok(handle_get_compose_context_inner(&profile, conn, payload))
+    }) {
+        Ok(v) | Err(v) => v,
+    }
+}
+
+fn handle_get_compose_context_inner(profile: &Path, conn: &Connection, payload: &Value) -> Value {
     let Some(account_id) = payload.get("accountId").and_then(Value::as_str) else {
         return fail("not-found", "Choose a connected mailbox.");
     };
-    let Some(account) = get_account(&conn, account_id) else {
+    let Some(account) = get_account(conn, account_id) else {
         return fail("not-found", "Choose a connected mailbox.");
     };
     let settings = load_settings(profile);
@@ -1311,7 +1440,7 @@ pub fn handle_get_compose_context(host: &mut dyn SpokeHost, payload: &Value) -> 
     }
     let message = match payload.get("sourceMessageId").and_then(Value::as_str) {
         Some(source_id) if !source_id.is_empty() => {
-            let Some(row) = get_message(&conn, source_id) else {
+            let Some(row) = get_message(conn, source_id) else {
                 return fail(
                     "invalid",
                     "The source message does not belong to this mailbox.",
@@ -1391,14 +1520,15 @@ pub fn handle_prepare_draft(host: &mut dyn SpokeHost, payload: &Value) -> Value 
     if payload.get("inboxAttachmentReview").is_some() || payload.get("strictLocal").is_some() {
         return handle_prepare_draft_inbox_attachments(host, payload);
     }
-    let profile = match profile_dir(host) {
-        Ok(p) => p,
-        Err(err) => return err,
-    };
-    let mut conn = match open_mail_rw(profile) {
-        Ok(c) => c,
-        Err(err) => return err,
-    };
+    let payload_owned = payload.clone();
+    match with_mail_write(host, WritePriority::Foreground, move |conn| {
+        Ok(handle_prepare_draft_inner(conn, &payload_owned))
+    }) {
+        Ok(v) | Err(v) => v,
+    }
+}
+
+fn handle_prepare_draft_inner(conn: &mut Connection, payload: &Value) -> Value {
     let Some(email_id) = payload.get("emailId").and_then(Value::as_str) else {
         return fail("draft_prepare", "That draft is no longer available.");
     };
@@ -1453,17 +1583,34 @@ pub fn handle_prepare_draft(host: &mut dyn SpokeHost, payload: &Value) -> Value 
 
 pub fn handle_upsert_draft(host: &mut dyn SpokeHost, payload: &Value) -> Value {
     let profile = match profile_dir(host) {
-        Ok(p) => p,
+        Ok(p) => p.to_path_buf(),
         Err(err) => return err,
     };
-    let mut conn = match open_mail_rw(profile) {
-        Ok(c) => c,
+    let payload_owned = payload.clone();
+    let (reply, events) = match with_mail_write(host, WritePriority::Foreground, move |conn| {
+        let mut events = Vec::new();
+        let reply = handle_upsert_draft_inner(&profile, conn, &payload_owned, &mut events);
+        Ok((reply, events))
+    }) {
+        Ok(res) => res,
         Err(err) => return err,
     };
+    for (channel, event_payload) in events {
+        host.emit_event(channel, event_payload);
+    }
+    reply
+}
+
+fn handle_upsert_draft_inner(
+    profile: &Path,
+    conn: &mut Connection,
+    payload: &Value,
+    events: &mut Vec<(&'static str, Value)>,
+) -> Value {
     let Some(account_id) = payload.get("accountId").and_then(Value::as_str) else {
         return fail("not-found", "Choose an account before saving a draft.");
     };
-    let Some(account) = get_account(&conn, account_id) else {
+    let Some(account) = get_account(conn, account_id) else {
         return fail("not-found", "Choose an account before saving a draft.");
     };
     let settings = load_settings(profile);
@@ -1472,7 +1619,7 @@ pub fn handle_upsert_draft(host: &mut dyn SpokeHost, payload: &Value) -> Value {
             Ok(pair) => pair,
             Err(err) => return err,
         };
-    let Some(drafts_path) = folder_by_well_known(&conn, &account.id, "drafts") else {
+    let Some(drafts_path) = folder_by_well_known(conn, &account.id, "drafts") else {
         return fail("not-found", "This account has no Drafts folder.");
     };
     let requested_email_id = payload
@@ -1485,7 +1632,7 @@ pub fn handle_upsert_draft(host: &mut dyn SpokeHost, payload: &Value) -> Value {
         .filter(|s| !s.is_empty());
     let email_id =
         requested_email_id.map_or_else(|| format!("m-draft-{}", random_hex(9)), str::to_owned);
-    let existing = get_message(&conn, &email_id);
+    let existing = get_message(conn, &email_id);
     if let Some(ref row) = existing {
         if row.account_id != account.id || row.is_draft == 0 {
             return fail("invalid", "That draft does not belong to this mailbox.");
@@ -1506,7 +1653,7 @@ pub fn handle_upsert_draft(host: &mut dyn SpokeHost, payload: &Value) -> Value {
     }
 
     let (attachments, _) =
-        match resolve_attachments(&conn, &account.id, payload.get("attachments"), None) {
+        match resolve_attachments(conn, &account.id, payload.get("attachments"), None) {
             Ok(v) => v,
             Err(err) => return err,
         };
@@ -1697,11 +1844,11 @@ pub fn handle_upsert_draft(host: &mut dyn SpokeHost, payload: &Value) -> Value {
         MutationState::Confirmed,
         Some(revision.clone()),
     );
-    host.emit_event(
+    events.push((
         "mail:emailsUpdated",
         json!({ "accountId": account.id, "folderId": drafts_path }),
-    );
-    host.emit_event("mail:accountsUpdated", json!({ "accountId": account.id }));
+    ));
+    events.push(("mail:accountsUpdated", json!({ "accountId": account.id })));
     ok(json!({
         "emailId": email_id,
         "draftId": email_id,
@@ -1804,29 +1951,27 @@ fn update_draft_row_in_tx(tx: &Connection, p: &DraftSaveParams<'_>) -> Result<()
 }
 
 pub fn handle_read_draft_wording(host: &mut dyn SpokeHost, payload: &Value) -> Value {
-    let profile = match profile_dir(host) {
-        Ok(p) => p,
-        Err(err) => return err,
-    };
-    let conn = match open_mail_rw(profile) {
-        Ok(c) => c,
-        Err(err) => return err,
-    };
+    match with_mail_read(host, |conn| Ok(handle_read_draft_wording_inner(conn, payload))) {
+        Ok(v) | Err(v) => v,
+    }
+}
+
+fn handle_read_draft_wording_inner(conn: &Connection, payload: &Value) -> Value {
     let email_id = payload.get("emailId").and_then(Value::as_str).unwrap_or("");
     let account_id = payload
         .get("accountId")
         .and_then(Value::as_str)
         .unwrap_or("");
-    let Some(row) = get_message(&conn, email_id) else {
+    let Some(row) = get_message(conn, email_id) else {
         return fail(
             "draft_unavailable",
             "That draft is no longer available in this mailbox.",
         );
     };
-    let drafts_path = folder_by_well_known(&conn, &row.account_id, "drafts").unwrap_or_default();
+    let drafts_path = folder_by_well_known(conn, &row.account_id, "drafts").unwrap_or_default();
     if row.is_draft == 0
         || row.account_id != account_id
-        || get_account(&conn, account_id).is_none()
+        || get_account(conn, account_id).is_none()
         || row.folder_path != drafts_path
     {
         return fail(
@@ -2088,16 +2233,17 @@ fn empty_list_scheduled_reply(summary_mode: bool) -> Value {
 
 pub fn handle_list_scheduled(host: &mut dyn SpokeHost, payload: &Value) -> Value {
     let summary_mode = payload.get("summary").and_then(Value::as_bool) == Some(true);
-    let profile = match profile_dir(host) {
-        Ok(p) => p,
-        Err(err) => return err,
-    };
-    let conn = match open_mail_ro_if_present(profile) {
-        Ok(Some(c)) => c,
-        Ok(None) => return empty_list_scheduled_reply(summary_mode),
-        Err(err) => return err,
-    };
-    if !has_scheduled_sends_table(&conn) {
+    match with_mail_read_if_present(host, |conn| {
+        Ok(handle_list_scheduled_inner(conn, payload, summary_mode))
+    }) {
+        Ok(Some(v)) => v,
+        Ok(None) => empty_list_scheduled_reply(summary_mode),
+        Err(err) => err,
+    }
+}
+
+fn handle_list_scheduled_inner(conn: &Connection, payload: &Value, summary_mode: bool) -> Value {
+    if !has_scheduled_sends_table(conn) {
         return empty_list_scheduled_reply(summary_mode);
     }
 
@@ -2145,7 +2291,7 @@ pub fn handle_list_scheduled(host: &mut dyn SpokeHost, payload: &Value) -> Value
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let has_summary_col = table_has_column(&conn, "scheduled_sends", "summary_json");
+    let has_summary_col = table_has_column(conn, "scheduled_sends", "summary_json");
     let json_col = if has_summary_col && !outbox_only {
         "COALESCE(NULLIF(summary_json, ''), payload_json)"
     } else {
@@ -2193,7 +2339,7 @@ pub fn handle_list_scheduled(host: &mut dyn SpokeHost, payload: &Value) -> Value
     }
 
     let selected = selected_id
-        .and_then(|sel_id| query_scheduled(&conn, sel_id))
+        .and_then(|sel_id| query_scheduled(conn, sel_id))
         .map(|row| scheduled_list_item(&row, true))
         .unwrap_or(Value::Null);
 
@@ -2227,17 +2373,34 @@ fn scheduled_summary_json(raw: &str) -> String {
 
 pub fn handle_schedule_send(host: &mut dyn SpokeHost, payload: &Value) -> Value {
     let profile = match profile_dir(host) {
-        Ok(p) => p,
+        Ok(p) => p.to_path_buf(),
         Err(err) => return err,
     };
-    let conn = match open_mail_rw(profile) {
-        Ok(c) => c,
+    let payload_owned = payload.clone();
+    let (reply, events) = match with_mail_write(host, WritePriority::Foreground, move |conn| {
+        let mut events = Vec::new();
+        let reply = handle_schedule_send_inner(&profile, conn, &payload_owned, &mut events);
+        Ok((reply, events))
+    }) {
+        Ok(res) => res,
         Err(err) => return err,
     };
+    for (channel, event_payload) in events {
+        host.emit_event(channel, event_payload);
+    }
+    reply
+}
+
+fn handle_schedule_send_inner(
+    profile: &Path,
+    conn: &Connection,
+    payload: &Value,
+    events: &mut Vec<(&'static str, Value)>,
+) -> Value {
     let Some(account_id) = payload.get("accountId").and_then(Value::as_str) else {
         return fail("not-found", "Choose an account before scheduling.");
     };
-    let Some(account) = get_account(&conn, account_id) else {
+    let Some(account) = get_account(conn, account_id) else {
         return fail("not-found", "Choose an account before scheduling.");
     };
     let settings = load_settings(profile);
@@ -2275,7 +2438,7 @@ pub fn handle_schedule_send(host: &mut dyn SpokeHost, payload: &Value) -> Value 
     }
 
     let (attachments, _) =
-        match resolve_attachments(&conn, &account.id, payload.get("attachments"), None) {
+        match resolve_attachments(conn, &account.id, payload.get("attachments"), None) {
             Ok(v) => v,
             Err(err) => return err,
         };
@@ -2350,7 +2513,7 @@ pub fn handle_schedule_send(host: &mut dyn SpokeHost, payload: &Value) -> Value 
         return err;
     }
 
-    let has_summary = table_has_column(&conn, "scheduled_sends", "summary_json");
+    let has_summary = table_has_column(conn, "scheduled_sends", "summary_json");
     let inserted = if has_summary {
         conn.execute(
             "INSERT INTO scheduled_sends (id, account_id, payload_json, send_at, status, error, message_id, receipt_json, summary_json, created_at)
@@ -2376,8 +2539,8 @@ pub fn handle_schedule_send(host: &mut dyn SpokeHost, payload: &Value) -> Value 
         MutationState::Confirmed,
         Some(sched_id.clone()),
     );
-    host.emit_event("mail:accountsUpdated", json!({ "scheduledUpdated": true }));
-    match query_scheduled(&conn, &sched_id) {
+    events.push(("mail:accountsUpdated", json!({ "scheduledUpdated": true })));
+    match query_scheduled(conn, &sched_id) {
         Some(row) => ok(public_scheduled(&row)),
         None => fail("mail_db", "Scheduled send could not be read back."),
     }
@@ -2385,15 +2548,32 @@ pub fn handle_schedule_send(host: &mut dyn SpokeHost, payload: &Value) -> Value 
 
 pub fn handle_cancel_scheduled(host: &mut dyn SpokeHost, payload: &Value) -> Value {
     let profile = match profile_dir(host) {
-        Ok(p) => p,
+        Ok(p) => p.to_path_buf(),
         Err(err) => return err,
     };
-    let conn = match open_mail_rw(profile) {
-        Ok(c) => c,
+    let payload_owned = payload.clone();
+    let (reply, events) = match with_mail_write(host, WritePriority::Foreground, move |conn| {
+        let mut events = Vec::new();
+        let reply = handle_cancel_scheduled_inner(&profile, conn, &payload_owned, &mut events);
+        Ok((reply, events))
+    }) {
+        Ok(res) => res,
         Err(err) => return err,
     };
+    for (channel, event_payload) in events {
+        host.emit_event(channel, event_payload);
+    }
+    reply
+}
+
+fn handle_cancel_scheduled_inner(
+    profile: &Path,
+    conn: &mut Connection,
+    payload: &Value,
+    events: &mut Vec<(&'static str, Value)>,
+) -> Value {
     let id = payload.get("id").and_then(Value::as_str).unwrap_or("");
-    let Some(row) = query_scheduled(&conn, id) else {
+    let Some(row) = query_scheduled(conn, id) else {
         return fail("not-found", "That scheduled send is gone.");
     };
     if row.status == "sending" {
@@ -2404,7 +2584,7 @@ pub fn handle_cancel_scheduled(host: &mut dyn SpokeHost, payload: &Value) -> Val
     }
     let snapshot = scheduled_snapshot(&row);
     if payload.get("recoverDraft").and_then(Value::as_bool) == Some(true) {
-        let recovered = handle_edit_scheduled(host, payload);
+        let recovered = handle_edit_scheduled_inner(profile, conn, payload, events);
         if recovered["value"]["success"] != true {
             return recovered;
         }
@@ -2415,18 +2595,19 @@ pub fn handle_cancel_scheduled(host: &mut dyn SpokeHost, payload: &Value) -> Val
         }
         return ok(combined);
     }
-    let changes = conn
-        .execute(
-            "DELETE FROM scheduled_sends WHERE id = ?1 AND status <> 'sending'",
-            [id],
-        )
-        .unwrap_or(0);
+    let changes = match conn.execute(
+        "DELETE FROM scheduled_sends WHERE id = ?1 AND status <> 'sending'",
+        [id],
+    ) {
+        Ok(n) => n,
+        Err(_) => return fail("mail_db", "Could not cancel scheduled send."),
+    };
     if changes == 0 {
         return fail("not-found", "That scheduled send is gone.");
     }
     let parsed: Value = serde_json::from_str(&row.payload_json).unwrap_or_default();
     if parsed.get("outbox").and_then(Value::as_bool) == Some(true) {
-        host.emit_event("mail:accountsUpdated", json!({ "scheduledUpdated": true }));
+        events.push(("mail:accountsUpdated", json!({ "scheduledUpdated": true })));
     }
     ok(json!({ "id": id, "snapshot": snapshot }))
 }
@@ -2441,13 +2622,30 @@ fn is_valid_sched_id(id: &str) -> bool {
 
 pub fn handle_restore_scheduled(host: &mut dyn SpokeHost, payload: &Value) -> Value {
     let profile = match profile_dir(host) {
-        Ok(p) => p,
+        Ok(p) => p.to_path_buf(),
         Err(err) => return err,
     };
-    let conn = match open_mail_rw(profile) {
-        Ok(c) => c,
+    let payload_owned = payload.clone();
+    let (reply, events) = match with_mail_write(host, WritePriority::Foreground, move |conn| {
+        let mut events = Vec::new();
+        let reply = handle_restore_scheduled_inner(&profile, conn, &payload_owned, &mut events);
+        Ok((reply, events))
+    }) {
+        Ok(res) => res,
         Err(err) => return err,
     };
+    for (channel, event_payload) in events {
+        host.emit_event(channel, event_payload);
+    }
+    reply
+}
+
+fn handle_restore_scheduled_inner(
+    profile: &Path,
+    conn: &Connection,
+    payload: &Value,
+    events: &mut Vec<(&'static str, Value)>,
+) -> Value {
     let Some(snap) = payload.get("snapshot").filter(|v| v.is_object()) else {
         return fail("invalid", "That scheduled send cannot be restored.");
     };
@@ -2456,10 +2654,10 @@ pub fn handle_restore_scheduled(host: &mut dyn SpokeHost, payload: &Value) -> Va
         return fail("invalid", "That scheduled send cannot be restored.");
     }
     let account_id = snap.get("accountId").and_then(Value::as_str).unwrap_or("");
-    let Some(account) = get_account(&conn, account_id) else {
+    let Some(account) = get_account(conn, account_id) else {
         return fail("not-found", "That mailbox is no longer connected.");
     };
-    if query_scheduled(&conn, id).is_some() {
+    if query_scheduled(conn, id).is_some() {
         return fail("conflict", "That scheduled send is already queued.");
     }
     let raw = snap
@@ -2522,7 +2720,7 @@ pub fn handle_restore_scheduled(host: &mut dyn SpokeHost, payload: &Value) -> Va
         }
     }
     let (attachments, _) =
-        match resolve_attachments(&conn, &account.id, parsed_payload.get("attachments"), None) {
+        match resolve_attachments(conn, &account.id, parsed_payload.get("attachments"), None) {
             Ok(v) => v,
             Err(err) => return err,
         };
@@ -2571,7 +2769,7 @@ pub fn handle_restore_scheduled(host: &mut dyn SpokeHost, payload: &Value) -> Va
         return err;
     }
 
-    let has_summary = table_has_column(&conn, "scheduled_sends", "summary_json");
+    let has_summary = table_has_column(conn, "scheduled_sends", "summary_json");
     let inserted = if has_summary {
         conn.execute(
             "INSERT INTO scheduled_sends (id, account_id, payload_json, send_at, status, error, message_id, receipt_json, summary_json, created_at)
@@ -2618,8 +2816,8 @@ pub fn handle_restore_scheduled(host: &mut dyn SpokeHost, payload: &Value) -> Va
         MutationState::Confirmed,
         Some(id.to_owned()),
     );
-    host.emit_event("mail:accountsUpdated", json!({ "scheduledUpdated": true }));
-    match query_scheduled(&conn, id) {
+    events.push(("mail:accountsUpdated", json!({ "scheduledUpdated": true })));
+    match query_scheduled(conn, id) {
         Some(row) => ok(public_scheduled(&row)),
         None => fail("mail_db", "Restored scheduled send missing."),
     }
@@ -2627,15 +2825,32 @@ pub fn handle_restore_scheduled(host: &mut dyn SpokeHost, payload: &Value) -> Va
 
 pub fn handle_edit_scheduled(host: &mut dyn SpokeHost, payload: &Value) -> Value {
     let profile = match profile_dir(host) {
-        Ok(p) => p,
+        Ok(p) => p.to_path_buf(),
         Err(err) => return err,
     };
-    let mut conn = match open_mail_rw(profile) {
-        Ok(c) => c,
+    let payload_owned = payload.clone();
+    let (reply, events) = match with_mail_write(host, WritePriority::Foreground, move |conn| {
+        let mut events = Vec::new();
+        let reply = handle_edit_scheduled_inner(&profile, conn, &payload_owned, &mut events);
+        Ok((reply, events))
+    }) {
+        Ok(res) => res,
         Err(err) => return err,
     };
+    for (channel, event_payload) in events {
+        host.emit_event(channel, event_payload);
+    }
+    reply
+}
+
+fn handle_edit_scheduled_inner(
+    _profile: &Path,
+    conn: &mut Connection,
+    payload: &Value,
+    events: &mut Vec<(&'static str, Value)>,
+) -> Value {
     let id = payload.get("id").and_then(Value::as_str).unwrap_or("");
-    let Some(row) = query_scheduled(&conn, id) else {
+    let Some(row) = query_scheduled(conn, id) else {
         return fail(
             "not-found",
             "That scheduled send is gone. Refresh the queue and check Sent.",
@@ -2654,13 +2869,13 @@ pub fn handle_edit_scheduled(host: &mut dyn SpokeHost, payload: &Value) -> Value
             "Check Sent first. Recovering this copy and sending it may duplicate an earlier delivery.",
         );
     }
-    let Some(account) = get_account(&conn, &row.account_id) else {
+    let Some(account) = get_account(conn, &row.account_id) else {
         return fail(
             "not-found",
             "This mailbox has no Drafts folder. The queued message is unchanged.",
         );
     };
-    let Some(drafts_path) = folder_by_well_known(&conn, &account.id, "drafts") else {
+    let Some(drafts_path) = folder_by_well_known(conn, &account.id, "drafts") else {
         return fail(
             "not-found",
             "This mailbox has no Drafts folder. The queued message is unchanged.",
@@ -2684,7 +2899,7 @@ pub fn handle_edit_scheduled(host: &mut dyn SpokeHost, payload: &Value) -> Value
         }
     }
     let (attachments, _) =
-        match resolve_attachments(&conn, &account.id, parsed_payload.get("attachments"), None) {
+        match resolve_attachments(conn, &account.id, parsed_payload.get("attachments"), None) {
             Ok(v) => v,
             Err(err) => return err,
         };
@@ -2745,7 +2960,7 @@ pub fn handle_edit_scheduled(host: &mut dyn SpokeHost, payload: &Value) -> Value
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let tx = match conn.transaction() {
+    let tx = match conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
         Ok(t) => t,
         Err(_) => return fail("mail_db", "Could not recover scheduled draft."),
     };
@@ -2832,14 +3047,14 @@ pub fn handle_edit_scheduled(host: &mut dyn SpokeHost, payload: &Value) -> Value
         }
         new_id
     };
-    if tx
-        .execute(
-            "DELETE FROM scheduled_sends WHERE id = ?1 AND status <> 'sending'",
-            [id],
-        )
-        .unwrap_or(0)
-        == 0
-    {
+    let deleted = match tx.execute(
+        "DELETE FROM scheduled_sends WHERE id = ?1 AND status <> 'sending'",
+        [id],
+    ) {
+        Ok(n) => n,
+        Err(_) => return fail("mail_db", "Could not recover scheduled draft."),
+    };
+    if deleted == 0 {
         return fail(
             "sending",
             "Delivery has started. Check Sent before retrying.",
@@ -2853,14 +3068,14 @@ pub fn handle_edit_scheduled(host: &mut dyn SpokeHost, payload: &Value) -> Value
          WHERE account_id = ?1 AND path = ?2",
         params![account.id, drafts_path],
     );
-    host.emit_event(
+    events.push((
         "mail:emailsUpdated",
         json!({ "accountId": account.id, "folderId": drafts_path }),
-    );
-    host.emit_event(
+    ));
+    events.push((
         "mail:accountsUpdated",
         json!({ "accountId": account.id, "scheduledUpdated": true }),
-    );
+    ));
     let warning = if !partial_warning.is_empty() {
         partial_warning
     } else if matches!(row.status.as_str(), "unknown" | "sent") {
@@ -3437,24 +3652,36 @@ fn handle_prepare_draft_inbox_attachments(host: &mut dyn SpokeHost, payload: &Va
         Ok(v) => v,
         Err(err) => return err,
     };
-    let profile = match profile_dir(host) {
-        Ok(p) => p,
-        Err(err) => return err,
-    };
-    let Some(conn) = (match open_mail_ro_if_present(profile) {
-        Ok(c) => c,
-        Err(err) => return err,
-    }) else {
-        return fail(
+    match with_mail_read_if_present(host, |conn| {
+        Ok(handle_prepare_draft_inbox_attachments_inner(
+            conn,
+            &review,
+            pin,
+            existing_bytes,
+            &parts,
+        ))
+    }) {
+        Ok(Some(v)) => v,
+        Ok(None) => fail(
             "mail_not_ready",
             "Local mail is still opening. Try again when the mailbox is ready.",
-        );
-    };
-    let (account, inbox) = match load_inbox_review_target(&conn, &review) {
+        ),
+        Err(err) => err,
+    }
+}
+
+fn handle_prepare_draft_inbox_attachments_inner(
+    conn: &Connection,
+    review: &InboxReviewInput,
+    pin: bool,
+    existing_bytes: u64,
+    parts: &[InboxPartRequest],
+) -> Value {
+    let (account, inbox) = match load_inbox_review_target(conn, review) {
         Ok(v) => v,
         Err(err) => return err,
     };
-    if !has_table(&conn, "blobs") {
+    if !has_table(conn, "blobs") {
         return fail(
             "inbox_attachment",
             "An Inbox message or attachment changed. Open the picker again to review its files.",
@@ -3468,7 +3695,7 @@ fn handle_prepare_draft_inbox_attachments(host: &mut dyn SpokeHost, payload: &Va
         )
     };
     let has_gmail_messages =
-        table_has_column(&conn, "messages", "gmail_id") && has_table(&conn, "gmail_messages");
+        table_has_column(conn, "messages", "gmail_id") && has_table(conn, "gmail_messages");
     let expected_validity = if account.mail_transport == "gmail_api" {
         account.gmail_generation.unwrap_or(0)
     } else {
@@ -3491,9 +3718,9 @@ fn handle_prepare_draft_inbox_attachments(host: &mut dyn SpokeHost, payload: &Va
     let mut resolved: Vec<ResolvedSelection> = Vec::with_capacity(parts.len());
     let mut total_bytes: u64 = existing_bytes;
 
-    for req in &parts {
+    for req in parts {
         if !source_cache.contains_key(&req.email_id) {
-            let row = match load_inbox_source_row(&conn, &req.email_id) {
+            let row = match load_inbox_source_row(conn, &req.email_id) {
                 Ok(Some(r)) => r,
                 Ok(None) => return changed(),
                 Err(err) => return err,
@@ -3588,7 +3815,7 @@ fn handle_prepare_draft_inbox_attachments(host: &mut dyn SpokeHost, payload: &Va
             }
         }
         let expected_proof = compute_inbox_attachment_proof(
-            &review,
+            review,
             &account,
             msg,
             &InboxBlobPartMeta {

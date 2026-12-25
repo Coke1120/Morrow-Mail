@@ -7,6 +7,12 @@
   else root.morrowChangelog = api;
 })(typeof window === "object" ? window : globalThis, function () {
   const NOTES = {
+    "2.4.0": [
+      "Unify mail database access, runtime lifecycle, and file safety across all core and spoke crates with MailDbEngine dual-priority R/W routing, shared AppRuntime, morrow-fs-guard, IMMEDIATE write transactions, and SQLite hotspot/partial-index optimizations with incremental DomainMutation push updates.",
+      "Deliver near-instant browsing, search, and triage with 60ms host push deltas, 0ms optimistic local Move with Undo grace window, ±2 neighbor message prefetching, FTS Top-K early termination, 1-RTT next-unread jump, hierarchical CancelTree request cancellation, and modular mail-list, reader, and attachment-preview controllers.",
+      "Harden desktop security and resilience with dual-platform macOS and Windows WebView crash recovery, least-privilege Reader/Compose/Translate IPC channel whitelists with a 256 KiB payload tier, and Windows updater Ed25519 .sig cryptographic verification with anti-replay protection.",
+      "Upgrade AI, Calendar, and everyday UX with real calendar skill events, enforced manual AI consent, Outlook full-body retrieval, IME-safe Escape handling, draft safety guards, PDF preview throttling, read-only INBOX rule preview and batch apply, dark-mode contrast fixes, and broad sync, rules, archive, and protocol reliability fixes.",
+    ],
     "2.3.18": [
       "Speed up mail list browsing, filtering, and All Inbox views with zero-DDL Rust cache queries, SQLite UNION ALL merge-sorting, cached virtual folder totals, and guarded handling of interrupted list requests.",
       "Keep foreground reading and switching snappy during background sync with micro-batched sync writes, prepared statement caching, single-init mailbox action schemas with batch-end folder recomputes, warmed read-only cache pools with idle cleanup, asynchronous delete FTS updates, and INBOX-first multi-account sync.",

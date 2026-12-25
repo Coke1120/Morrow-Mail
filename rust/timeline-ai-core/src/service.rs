@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -6,9 +6,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, SecondsFormat};
 use morrow_ipc_dispatcher::{
+    runtime_seam::HttpProfile,
     spoke::{AsyncEventSink, SpokeHost},
     Window,
 };
+use morrow_storage_core::{MailDbEngine, ReadLane, WritePriority};
 use rusqlite::Connection;
 use serde_json::{json, Value};
 
@@ -16,10 +18,11 @@ use crate::crypto::{is_valid_uuid, new_uuid_v4, write_atomic_nofollow};
 use crate::db_store::{
     accounts_by_ids_batch, delete_timeline, finish_job, get_timeline, inspect_search_tokens,
     list_timelines, load_ai_status, lookup_public_identity, messages_by_ids_batch, migrate,
-    namespace, open_timeline_db_readonly, open_timeline_db_unmigrated, public_identity_key,
-    query_data_version, resolve_public_identities_batch, save_timeline, search_messages,
+    namespace, open_timeline_db_readonly, public_identity_key, query_data_version,
+    reap_stale_running_jobs, resolve_public_identities_batch, save_timeline, search_messages,
     source_records, start_job, table_exists, thread_messages, verify_db_sidecars_and_path,
-    AccountRow, AiEndpointConfig, CachedSchema, MailRow,
+    with_timeline_db_read, with_timeline_db_write, AccountRow, AiEndpointConfig, CachedSchema,
+    MailRow,
 };
 use crate::export::{export_html, export_json, export_markdown, export_pdf_bytes};
 use crate::extract::{
@@ -39,6 +42,9 @@ const MAX_TIMELINE_CONCURRENCY: usize = 4;
 const MAX_TIMELINE_CACHE_ENTRIES: usize = 16;
 const TIMELINE_CACHE_TTL: Duration = Duration::from_secs(600);
 const MIN_OUTPUT_TOKENS_RESERVE: usize = 512;
+const MAX_PENDING_EVENTS: usize = 256;
+const MAX_PENDING_JOB_FINISHES: usize = 32;
+const FINISH_JOB_RETRY_DELAYS_MS: [u64; 3] = [0, 50, 150];
 
 static RUNTIME: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<ProfileTimelineState>>>>> =
     OnceLock::new();
@@ -156,13 +162,21 @@ impl TimelineResultCache {
     }
 }
 
+#[derive(Debug, Clone)]
+struct PendingJobFinish {
+    job_id: String,
+    state: String,
+    calls: usize,
+}
+
 struct ProfileTimelineState {
     session_nonce: String,
     migrated_db_path: Option<PathBuf>,
     manifests: HashMap<String, ManifestEntry>,
     jobs: HashMap<String, ActiveJob>,
     result_cache: TimelineResultCache,
-    pending_events: Arc<Mutex<Vec<Value>>>,
+    pending_events: Arc<Mutex<VecDeque<Value>>>,
+    pending_job_finishes: VecDeque<PendingJobFinish>,
 }
 
 impl ProfileTimelineState {
@@ -174,9 +188,51 @@ impl ProfileTimelineState {
             manifests: HashMap::new(),
             jobs: HashMap::new(),
             result_cache: TimelineResultCache::default(),
-            pending_events: Arc::new(Mutex::new(Vec::new())),
+            pending_events: Arc::new(Mutex::new(VecDeque::new())),
+            pending_job_finishes: VecDeque::new(),
         })
     }
+}
+
+#[derive(Clone, Default)]
+struct HostRuntimeHandles {
+    engine: Option<Arc<MailDbEngine>>,
+    runtime: Option<tokio::runtime::Handle>,
+    http_client: Option<reqwest::Client>,
+}
+
+impl HostRuntimeHandles {
+    fn from_host(host: &dyn SpokeHost) -> Self {
+        let engine = host
+            .storage_handle()
+            .and_then(|h| MailDbEngine::from_storage_handle(&h));
+        let runtime = host
+            .runtime_handle()
+            .and_then(|h| h.downcast_ref::<tokio::runtime::Handle>().cloned());
+        let http_client = host
+            .http_client_handle(HttpProfile::StandardNoRedirect)
+            .and_then(|h| {
+                h.downcast_ref::<reqwest::Client>(HttpProfile::StandardNoRedirect)
+                    .cloned()
+            });
+        Self {
+            engine,
+            runtime,
+            http_client,
+        }
+    }
+}
+
+fn storage_engine(host: &dyn SpokeHost) -> Option<Arc<MailDbEngine>> {
+    host.storage_handle()
+        .and_then(|h| MailDbEngine::from_storage_handle(&h))
+}
+
+fn is_https_url(url: &str) -> bool {
+    url.trim_start()
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"https://"))
 }
 
 fn build_timeline_http_client() -> Result<reqwest::Client, TimelineError> {
@@ -188,20 +244,32 @@ fn build_timeline_http_client() -> Result<reqwest::Client, TimelineError> {
         .map_err(|_| TimelineError::new("timeline-failed", "HTTP client error."))
 }
 
-fn ensure_timeline_db_ready(
+fn resolve_timeline_http_client(
+    shared: Option<&reqwest::Client>,
+    base_url: &str,
+) -> Result<reqwest::Client, TimelineError> {
+    if is_https_url(base_url) {
+        if let Some(client) = shared {
+            return Ok(client.clone());
+        }
+    }
+    build_timeline_http_client()
+}
+
+fn ensure_timeline_db_migrated(
+    conn: &Connection,
     profile_dir: &Path,
     st: &Arc<Mutex<ProfileTimelineState>>,
-) -> Result<Connection, TimelineError> {
+) -> Result<(), TimelineError> {
     let canon_db = verify_db_sidecars_and_path(profile_dir)?;
-    let conn = open_timeline_db_unmigrated(profile_dir)?;
     let mut lock = st.lock().unwrap_or_else(|e| e.into_inner());
-    let needs_migrate = !table_exists(&conn, "timelines")
+    let needs_migrate = !table_exists(conn, "timelines")
         || (lock.jobs.is_empty() && lock.migrated_db_path.as_ref() != Some(&canon_db));
     if needs_migrate {
-        migrate(&conn)?;
+        migrate(conn)?;
         lock.migrated_db_path = Some(canon_db);
     }
-    Ok(conn)
+    Ok(())
 }
 
 fn sources_content_len(sources: &[SourceItem]) -> usize {
@@ -238,7 +306,7 @@ pub fn drain_progress_events(host: &mut dyn SpokeHost) {
         let lock = st.lock().unwrap_or_else(|e| e.into_inner());
         Arc::clone(&lock.pending_events)
     };
-    let events: Vec<Value> = {
+    let events: VecDeque<Value> = {
         let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut *q)
     };
@@ -580,26 +648,67 @@ fn db_file_identity(_path: &Path) -> Option<(u64, u64)> {
 
 struct LiveManifestGuard {
     profile_dir: PathBuf,
+    engine: Option<Arc<MailDbEngine>>,
     canon_db: PathBuf,
-    ro_conn: Connection,
-    ro_schema: CachedSchema,
+    ro_conn: Option<Connection>,
+    ro_schema: Option<CachedSchema>,
     last_data_version: i64,
     file_identity: Option<(u64, u64)>,
 }
 
 impl LiveManifestGuard {
+    #[cfg(test)]
     fn new(profile_dir: &Path, entry: &ManifestEntry) -> Result<Self, TimelineError> {
+        Self::new_with_engine(profile_dir, None, entry)
+    }
+
+    fn new_with_engine(
+        profile_dir: &Path,
+        engine: Option<Arc<MailDbEngine>>,
+        entry: &ManifestEntry,
+    ) -> Result<Self, TimelineError> {
         let canon_db = verify_db_sidecars_and_path(profile_dir)?;
         let file_identity = db_file_identity(&canon_db);
+        if let Some(ref eng) = engine {
+            let mut outcome: Option<Result<i64, TimelineError>> = None;
+            eng.read(ReadLane::Pooled, None, |conn| {
+                let schema = CachedSchema::load(conn);
+                let res = query_data_version(conn).and_then(|dv| {
+                    assert_manifest_live_batch(conn, &schema, entry)?;
+                    Ok(dv)
+                });
+                outcome = Some(res);
+                Ok(())
+            })
+            .map_err(|_| {
+                TimelineError::new("timeline-failed", "Mailbox database could not be opened.")
+            })?;
+            let last_data_version = outcome.unwrap_or_else(|| {
+                Err(TimelineError::new(
+                    "timeline-failed",
+                    "Mailbox database could not be opened.",
+                ))
+            })?;
+            return Ok(Self {
+                profile_dir: profile_dir.to_path_buf(),
+                engine,
+                canon_db,
+                ro_conn: None,
+                ro_schema: None,
+                last_data_version,
+                file_identity,
+            });
+        }
         let ro_conn = open_timeline_db_readonly(profile_dir)?;
         let ro_schema = CachedSchema::load(&ro_conn);
         let last_data_version = query_data_version(&ro_conn)?;
         assert_manifest_live_batch(&ro_conn, &ro_schema, entry)?;
         Ok(Self {
             profile_dir: profile_dir.to_path_buf(),
+            engine: None,
             canon_db,
-            ro_conn,
-            ro_schema,
+            ro_conn: Some(ro_conn),
+            ro_schema: Some(ro_schema),
             last_data_version,
             file_identity,
         })
@@ -612,19 +721,42 @@ impl LiveManifestGuard {
                 "Timeline preparation expired. Review the selection again.",
             ));
         }
+        if let Some(ref eng) = self.engine {
+            let mut outcome: Option<Result<(), TimelineError>> = None;
+            eng.read(ReadLane::Pooled, None, |conn| {
+                let schema = CachedSchema::load(conn);
+                outcome = Some(assert_manifest_live_batch(conn, &schema, entry));
+                Ok(())
+            })
+            .map_err(|_| {
+                TimelineError::new("timeline-failed", "Mailbox database could not be opened.")
+            })?;
+            return outcome.unwrap_or_else(|| {
+                Err(TimelineError::new(
+                    "timeline-failed",
+                    "Mailbox database could not be opened.",
+                ))
+            });
+        }
         let cur_canon = verify_db_sidecars_and_path(&self.profile_dir)?;
         let cur_id = db_file_identity(&cur_canon);
-        if cur_canon != self.canon_db || cur_id != self.file_identity {
-            self.ro_conn = open_timeline_db_readonly(&self.profile_dir)?;
-            self.ro_schema = CachedSchema::load(&self.ro_conn);
+        if cur_canon != self.canon_db || cur_id != self.file_identity || self.ro_conn.is_none() {
+            let ro_conn = open_timeline_db_readonly(&self.profile_dir)?;
+            let ro_schema = CachedSchema::load(&ro_conn);
+            let dv = query_data_version(&ro_conn)?;
+            assert_manifest_live_batch(&ro_conn, &ro_schema, entry)?;
+            self.ro_conn = Some(ro_conn);
+            self.ro_schema = Some(ro_schema);
             self.canon_db = cur_canon;
             self.file_identity = cur_id;
-            self.last_data_version = query_data_version(&self.ro_conn)?;
-            return assert_manifest_live_batch(&self.ro_conn, &self.ro_schema, entry);
+            self.last_data_version = dv;
+            return Ok(());
         }
-        let cur_dv = query_data_version(&self.ro_conn)?;
+        let ro_conn = self.ro_conn.as_ref().expect("checked above");
+        let ro_schema = self.ro_schema.as_ref().expect("checked above");
+        let cur_dv = query_data_version(ro_conn)?;
         if cur_dv != self.last_data_version {
-            assert_manifest_live_batch(&self.ro_conn, &self.ro_schema, entry)?;
+            assert_manifest_live_batch(ro_conn, ro_schema, entry)?;
             self.last_data_version = cur_dv;
         }
         Ok(())
@@ -660,15 +792,25 @@ pub fn handle_prepare(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value
         .profile_dir()
         .ok_or_else(|| TimelineError::new("timeline-failed", "Profile directory unavailable."))?
         .to_path_buf();
+    let engine = storage_engine(host);
     let st = state_for_profile(Some(&profile_dir))?;
-    let conn = ensure_timeline_db_ready(&profile_dir, &st)?;
-    let schema = CachedSchema::load(&conn);
     let secret_reader = |acct: &str| host.read_secret(acct);
     let session_nonce = {
         let lock = st.lock().unwrap_or_else(|e| e.into_inner());
         lock.session_nonce.clone()
     };
     let ai_status = load_ai_status(Some(&profile_dir), &secret_reader, &session_nonce)?;
+    let obj_owned = obj.clone();
+    let profile_dir_for_db = profile_dir.clone();
+    with_timeline_db_write(
+        engine.as_deref(),
+        &profile_dir,
+        WritePriority::Foreground,
+        move |conn| {
+            let obj = &obj_owned;
+            let profile_dir = &profile_dir_for_db;
+            ensure_timeline_db_migrated(conn, profile_dir, &st)?;
+            let schema = CachedSchema::load(conn);
 
     let prev_tok = obj
         .get("manifestToken")
@@ -676,7 +818,7 @@ pub fn handle_prepare(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value
         .transpose()?;
     let prev_entry = if let Some(tok) = prev_tok.as_deref() {
         let lock = st.lock().unwrap_or_else(|e| e.into_inner());
-        Some(get_live_manifest(&conn, &lock.manifests, tok)?.clone())
+        Some(get_live_manifest(conn, &lock.manifests, tok)?.clone())
     } else {
         None
     };
@@ -769,7 +911,7 @@ pub fn handle_prepare(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value
             .iter()
             .filter_map(|r| r["messageId"].as_str())
             .collect();
-        let seed_map = messages_by_ids_batch(&conn, &schema, &seed_ids)?;
+        let seed_map = messages_by_ids_batch(conn, &schema, &seed_ids)?;
         for r in ref_msgs {
             let mid = r["messageId"].as_str().unwrap_or("");
             let acct = r["accountId"].as_str().unwrap_or("");
@@ -792,7 +934,7 @@ pub fn handle_prepare(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value
         let q = search_val["query"].as_str().unwrap_or("");
         let acct = search_val.get("accountId").and_then(Value::as_str);
         let toks = inspect_search_tokens(q)?;
-        let found = search_messages(&conn, acct, &toks)?;
+        let found = search_messages(conn, acct, &toks)?;
         if found.len() > MESSAGES_LIMIT {
             return Err(TimelineError::new(
                 "timeline-selection-limit",
@@ -829,7 +971,7 @@ pub fn handle_prepare(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value
             ));
         }
         let thread_rows = if expand && !seed.thread_id.is_empty() {
-            thread_messages(&conn, &seed.account_id, &seed.thread_id)?
+            thread_messages(conn, &seed.account_id, &seed.thread_id)?
         } else {
             if from_search {
                 search_hydrate_ids.push(seed.id.clone());
@@ -848,7 +990,7 @@ pub fn handle_prepare(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value
     }
     if !search_hydrate_ids.is_empty() {
         let hydrate_refs: Vec<&str> = search_hydrate_ids.iter().map(String::as_str).collect();
-        let hydrated = messages_by_ids_batch(&conn, &schema, &hydrate_refs)?;
+        let hydrated = messages_by_ids_batch(conn, &schema, &hydrate_refs)?;
         for (id, full) in hydrated {
             if collected.contains_key(&id) {
                 collected.insert(id, full);
@@ -858,7 +1000,7 @@ pub fn handle_prepare(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value
 
     let rows = dedupe_rows(collected.into_values().collect());
     let row_id_refs: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
-    let fresh_rows = messages_by_ids_batch(&conn, &schema, &row_id_refs)?;
+    let fresh_rows = messages_by_ids_batch(conn, &schema, &row_id_refs)?;
     let mut ordered_rows: Vec<&MailRow> = Vec::with_capacity(rows.len());
     let mut acct_id_refs: Vec<&str> = Vec::new();
     let mut seen_accts: HashSet<&str> = HashSet::new();
@@ -871,7 +1013,7 @@ pub fn handle_prepare(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value
             acct_id_refs.push(row.account_id.as_str());
         }
     }
-    let account_map = accounts_by_ids_batch(&conn, &schema, &acct_id_refs)?;
+    let account_map = accounts_by_ids_batch(conn, &schema, &acct_id_refs)?;
     let mut account_order: Vec<String> = Vec::with_capacity(acct_id_refs.len());
     for acct_id in acct_id_refs {
         let acct = account_map
@@ -1052,7 +1194,7 @@ pub fn handle_prepare(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value
         .iter()
         .map(|(a, k, id)| (*a, *k, id.as_str()))
         .collect();
-    let resolved_idents = resolve_public_identities_batch(&conn, &ident_refs)?;
+    let resolved_idents = resolve_public_identities_batch(conn, &ident_refs)?;
 
     let mut deduper = IncrementalQuoteDeduper::default();
     let mut capture_blocked: Option<BudgetDetail> = None;
@@ -1439,6 +1581,8 @@ pub fn handle_prepare(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value
         reply["budget"] = json!({ "kind": b.kind, "actual": b.actual, "limit": b.limit });
     }
     Ok(reply)
+        },
+    )
 }
 
 pub fn handle_check(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value, TimelineError> {
@@ -1451,11 +1595,14 @@ pub fn handle_check(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value, 
     let profile_dir = host
         .profile_dir()
         .ok_or_else(|| TimelineError::new("timeline-failed", "Profile directory unavailable."))?;
-    let conn = open_timeline_db_readonly(profile_dir)?;
+    let engine = storage_engine(host);
+    let cancel = host.request_cancel_token();
     let st = state_for_profile(Some(profile_dir))?;
-    let lock = st.lock().unwrap_or_else(|e| e.into_inner());
-    let _ = get_live_manifest(&conn, &lock.manifests, &tok)?;
-    Ok(json!({ "valid": true }))
+    with_timeline_db_read(engine.as_deref(), cancel.as_ref(), profile_dir, |conn| {
+        let lock = st.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = get_live_manifest(conn, &lock.manifests, &tok)?;
+        Ok(json!({ "valid": true }))
+    })
 }
 
 pub fn handle_search(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value, TimelineError> {
@@ -1478,17 +1625,19 @@ pub fn handle_search(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value,
     let profile_dir = host
         .profile_dir()
         .ok_or_else(|| TimelineError::new("timeline-failed", "Profile directory unavailable."))?;
-    let conn = open_timeline_db_readonly(profile_dir)?;
+    let engine = storage_engine(host);
+    let cancel = host.request_cancel_token();
     let st = state_for_profile(Some(profile_dir))?;
-    let root_account_id = {
-        let lock = st.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = get_live_manifest(&conn, &lock.manifests, &tok)?;
-        entry.root_account_id.clone().ok_or_else(|| {
-            TimelineError::new("timeline-query", "Case search requires one mailbox.")
-        })?
-    };
-
-    let found = search_messages(&conn, Some(&root_account_id), &toks)?;
+    let found = with_timeline_db_read(engine.as_deref(), cancel.as_ref(), profile_dir, |conn| {
+        let root_account_id = {
+            let lock = st.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = get_live_manifest(conn, &lock.manifests, &tok)?;
+            entry.root_account_id.clone().ok_or_else(|| {
+                TimelineError::new("timeline-query", "Case search requires one mailbox.")
+            })?
+        };
+        search_messages(conn, Some(&root_account_id), &toks)
+    })?;
     let limited = found.len() > 100;
     let query_capped = found.len() > MESSAGES_LIMIT;
     let matched = found.len();
@@ -1530,119 +1679,122 @@ pub fn handle_source(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value,
     let profile_dir = host
         .profile_dir()
         .ok_or_else(|| TimelineError::new("timeline-failed", "Profile directory unavailable."))?;
-    let conn = open_timeline_db_readonly(profile_dir)?;
-    let schema = CachedSchema::load(&conn);
+    let engine = storage_engine(host);
+    let cancel = host.request_cancel_token();
     let st = state_for_profile(Some(profile_dir))?;
 
-    let row = if let Some(tok_val) = obj.get("manifestToken") {
-        if obj.contains_key("id") || obj.contains_key("sourceMessageId") {
-            return Err(TimelineError::new(
-                "timeline-input",
-                "Conflicting source parameters.",
-            ));
-        }
-        let tok = validate_token_str(Some(tok_val))?;
-        let mid = validate_token_str(obj.get("messageId"))?;
-        let (root_acct, allowed_accounts, recorded_msgs) = {
-            let lock = st.lock().unwrap_or_else(|e| e.into_inner());
-            let entry = get_live_manifest(&conn, &lock.manifests, &tok)?;
-            (
-                entry.root_account_id.clone(),
-                entry
-                    .account_stamps
-                    .iter()
-                    .map(|(acct_id, _, _)| acct_id.clone())
-                    .collect::<HashSet<String>>(),
-                entry
-                    .records
-                    .iter()
-                    .map(|r| (r.id.clone(), r.account_id.clone()))
-                    .collect::<HashSet<(String, String)>>(),
-            )
-        };
-        let row = messages_by_ids_batch(&conn, &schema, &[mid.as_str()])?
-            .remove(&mid)
-            .ok_or_else(|| {
-                TimelineError::new("timeline-source-changed", "Source message unavailable.")
-            })?;
-        let authorized = match root_acct.as_deref() {
-            Some(root) if allowed_accounts.len() <= 1 => row.account_id == root,
-            _ => {
-                allowed_accounts.contains(&row.account_id)
-                    && recorded_msgs.contains(&(row.id.clone(), row.account_id.clone()))
+    let row = with_timeline_db_read(engine.as_deref(), cancel.as_ref(), profile_dir, |conn| {
+        let schema = CachedSchema::load(conn);
+        if let Some(tok_val) = obj.get("manifestToken") {
+            if obj.contains_key("id") || obj.contains_key("sourceMessageId") {
+                return Err(TimelineError::new(
+                    "timeline-input",
+                    "Conflicting source parameters.",
+                ));
             }
-        };
-        if !authorized {
-            return Err(TimelineError::new(
-                "timeline-source-changed",
-                "Message does not belong to context account.",
-            ));
-        }
-        row
-    } else {
-        if obj.contains_key("messageId") {
-            return Err(TimelineError::new(
-                "timeline-input",
-                "Unexpected messageId.",
-            ));
-        }
-        let id = validate_token_str(obj.get("id"))?;
-        let src_id = validate_token_str(obj.get("sourceMessageId"))?;
-        let (doc, _) = get_timeline(&conn, &id)?;
-        let cited = doc["events"].as_array().is_some_and(|evs| {
-            evs.iter()
-                .any(|e| e["source_message_id"].as_str() == Some(&src_id))
-        });
-        if !cited {
-            return Err(TimelineError::new(
-                "timeline-not-found",
-                "Source message is not in this timeline.",
-            ));
-        }
-        let recs = source_records(&conn, &id)?;
-        let msg_ids: Vec<&str> = recs.iter().map(|(mid, _, _, _)| mid.as_str()).collect();
-        let acct_ids: Vec<&str> = recs.iter().map(|(_, aid, _, _)| aid.as_str()).collect();
-        let mut msg_map = messages_by_ids_batch(&conn, &schema, &msg_ids)?;
-        let acct_map = accounts_by_ids_batch(&conn, &schema, &acct_ids)?;
-        let mut found: Option<MailRow> = None;
-        for (rec_msg_id, rec_acct_id, _, rec_fp) in recs {
-            let Some(candidate) = msg_map.get(&rec_msg_id) else {
-                continue;
+            let tok = validate_token_str(Some(tok_val))?;
+            let mid = validate_token_str(obj.get("messageId"))?;
+            let (root_acct, allowed_accounts, recorded_msgs) = {
+                let lock = st.lock().unwrap_or_else(|e| e.into_inner());
+                let entry = get_live_manifest(conn, &lock.manifests, &tok)?;
+                (
+                    entry.root_account_id.clone(),
+                    entry
+                        .account_stamps
+                        .iter()
+                        .map(|(acct_id, _, _)| acct_id.clone())
+                        .collect::<HashSet<String>>(),
+                    entry
+                        .records
+                        .iter()
+                        .map(|r| (r.id.clone(), r.account_id.clone()))
+                        .collect::<HashSet<(String, String)>>(),
+                )
             };
-            let Some(acct) = acct_map.get(&rec_acct_id) else {
-                continue;
+            let row = messages_by_ids_batch(conn, &schema, &[mid.as_str()])?
+                .remove(&mid)
+                .ok_or_else(|| {
+                    TimelineError::new("timeline-source-changed", "Source message unavailable.")
+                })?;
+            let authorized = match root_acct.as_deref() {
+                Some(root) if allowed_accounts.len() <= 1 => row.account_id == root,
+                _ => {
+                    allowed_accounts.contains(&row.account_id)
+                        && recorded_msgs.contains(&(row.id.clone(), row.account_id.clone()))
+                }
             };
-            if candidate.account_id != rec_acct_id || candidate.fingerprint() != rec_fp {
-                continue;
+            if !authorized {
+                return Err(TimelineError::new(
+                    "timeline-source-changed",
+                    "Message does not belong to context account.",
+                ));
             }
-            let is_provider = candidate.draft_pending == 0
-                && candidate.gmail_id.as_deref().is_some_and(|g| !g.is_empty());
-            let Some(pub_id) = lookup_public_identity(
-                &conn,
-                acct,
-                if is_provider {
-                    "provider-message"
-                } else {
-                    "local-message"
-                },
-                if is_provider {
-                    candidate.gmail_id.as_deref().unwrap_or("")
-                } else {
-                    candidate.id.as_str()
-                },
-            )?
-            else {
-                continue;
-            };
-            if pub_id == src_id {
-                found = msg_map.remove(&rec_msg_id);
-                break;
+            Ok(row)
+        } else {
+            if obj.contains_key("messageId") {
+                return Err(TimelineError::new(
+                    "timeline-input",
+                    "Unexpected messageId.",
+                ));
             }
+            let id = validate_token_str(obj.get("id"))?;
+            let src_id = validate_token_str(obj.get("sourceMessageId"))?;
+            let (doc, _) = get_timeline(conn, &id)?;
+            let cited = doc["events"].as_array().is_some_and(|evs| {
+                evs.iter()
+                    .any(|e| e["source_message_id"].as_str() == Some(&src_id))
+            });
+            if !cited {
+                return Err(TimelineError::new(
+                    "timeline-not-found",
+                    "Source message is not in this timeline.",
+                ));
+            }
+            let recs = source_records(conn, &id)?;
+            let msg_ids: Vec<&str> = recs.iter().map(|(mid, _, _, _)| mid.as_str()).collect();
+            let acct_ids: Vec<&str> = recs.iter().map(|(_, aid, _, _)| aid.as_str()).collect();
+            let mut msg_map = messages_by_ids_batch(conn, &schema, &msg_ids)?;
+            let acct_map = accounts_by_ids_batch(conn, &schema, &acct_ids)?;
+            let mut found: Option<MailRow> = None;
+            for (rec_msg_id, rec_acct_id, _, rec_fp) in recs {
+                let Some(candidate) = msg_map.get(&rec_msg_id) else {
+                    continue;
+                };
+                let Some(acct) = acct_map.get(&rec_acct_id) else {
+                    continue;
+                };
+                if candidate.account_id != rec_acct_id || candidate.fingerprint() != rec_fp {
+                    continue;
+                }
+                let is_provider = candidate.draft_pending == 0
+                    && candidate.gmail_id.as_deref().is_some_and(|g| !g.is_empty());
+                let Some(pub_id) = lookup_public_identity(
+                    conn,
+                    acct,
+                    if is_provider {
+                        "provider-message"
+                    } else {
+                        "local-message"
+                    },
+                    if is_provider {
+                        candidate.gmail_id.as_deref().unwrap_or("")
+                    } else {
+                        candidate.id.as_str()
+                    },
+                )?
+                else {
+                    continue;
+                };
+                if pub_id == src_id {
+                    found = msg_map.remove(&rec_msg_id);
+                    break;
+                }
+            }
+            found.ok_or_else(|| {
+                TimelineError::new("timeline-source-changed", "Original source changed.")
+            })
         }
-        found.ok_or_else(|| {
-            TimelineError::new("timeline-source-changed", "Original source changed.")
-        })?
-    };
+    })?;
 
     let to = parse_mailboxes(&row.to_json).unwrap_or_default();
     let cc = parse_mailboxes(&row.cc_json).unwrap_or_default();
@@ -1663,8 +1815,8 @@ pub fn handle_download(host: &mut dyn SpokeHost, payload: &Value) -> Result<Valu
     let profile_dir = host
         .profile_dir()
         .ok_or_else(|| TimelineError::new("timeline-failed", "Profile directory unavailable."))?;
-    let conn = open_timeline_db_readonly(profile_dir)?;
-    let schema = CachedSchema::load(&conn);
+    let engine = storage_engine(host);
+    let cancel = host.request_cancel_token();
     let st = state_for_profile(Some(profile_dir))?;
 
     let entry = {
@@ -1687,60 +1839,70 @@ pub fn handle_download(host: &mut dyn SpokeHost, payload: &Value) -> Result<Valu
         ));
     }
 
-    let acct_ids: Vec<&str> = entry
-        .account_stamps
-        .iter()
-        .map(|(id, _, _)| id.as_str())
-        .collect();
-    let accts = accounts_by_ids_batch(&conn, &schema, &acct_ids)?;
-    for (acct_id, stamp, _) in &entry.account_stamps {
-        let acct = accts
-            .get(acct_id)
-            .ok_or_else(|| TimelineError::new("timeline-source-changed", "Mailbox changed."))?;
-        if &account_stamp(acct) != stamp {
-            return Err(TimelineError::new(
-                "timeline-source-changed",
-                "Mailbox changed.",
-            ));
-        }
-    }
+    let refreshed_records = with_timeline_db_read(
+        engine.as_deref(),
+        cancel.as_ref(),
+        profile_dir,
+        |conn| {
+            let schema = CachedSchema::load(conn);
+            let acct_ids: Vec<&str> = entry
+                .account_stamps
+                .iter()
+                .map(|(id, _, _)| id.as_str())
+                .collect();
+            let accts = accounts_by_ids_batch(conn, &schema, &acct_ids)?;
+            for (acct_id, stamp, _) in &entry.account_stamps {
+                let acct = accts.get(acct_id).ok_or_else(|| {
+                    TimelineError::new("timeline-source-changed", "Mailbox changed.")
+                })?;
+                if &account_stamp(acct) != stamp {
+                    return Err(TimelineError::new(
+                        "timeline-source-changed",
+                        "Mailbox changed.",
+                    ));
+                }
+            }
 
-    let all_msg_ids: Vec<&str> = entry.records.iter().map(|r| r.id.as_str()).collect();
-    let msg_map = messages_by_ids_batch(&conn, &schema, &all_msg_ids)?;
-    let omitted_ids: HashSet<&str> = entry.omitted.iter().map(|(_, mid)| mid.as_str()).collect();
-    for rec in &entry.records {
-        if omitted_ids.contains(rec.id.as_str()) {
-            continue;
-        }
-        let row = msg_map.get(&rec.id).ok_or_else(|| {
-            TimelineError::new("timeline-source-changed", "Selected message changed.")
-        })?;
-        if row.account_id != rec.account_id || row.fingerprint() != rec.fingerprint {
-            return Err(TimelineError::new(
-                "timeline-source-changed",
-                "Selected message changed.",
-            ));
-        }
-    }
+            let all_msg_ids: Vec<&str> = entry.records.iter().map(|r| r.id.as_str()).collect();
+            let msg_map = messages_by_ids_batch(conn, &schema, &all_msg_ids)?;
+            let omitted_ids: HashSet<&str> =
+                entry.omitted.iter().map(|(_, mid)| mid.as_str()).collect();
+            for rec in &entry.records {
+                if omitted_ids.contains(rec.id.as_str()) {
+                    continue;
+                }
+                let row = msg_map.get(&rec.id).ok_or_else(|| {
+                    TimelineError::new("timeline-source-changed", "Selected message changed.")
+                })?;
+                if row.account_id != rec.account_id || row.fingerprint() != rec.fingerprint {
+                    return Err(TimelineError::new(
+                        "timeline-source-changed",
+                        "Selected message changed.",
+                    ));
+                }
+            }
 
-    let mut refreshed_records = entry.records.clone();
-    for (acct_id, msg_id) in &entry.omitted {
-        let row = msg_map.get(msg_id).ok_or_else(|| {
-            TimelineError::new(
-                "timeline-source-changed",
-                "Message vanished during download.",
-            )
-        })?;
-        if &row.account_id != acct_id {
-            return Err(TimelineError::new(
-                "timeline-source-changed",
-                "Message account changed.",
-            ));
-        }
-        if let Some(rec) = refreshed_records.iter_mut().find(|r| r.id == row.id) {
-            rec.fingerprint = row.fingerprint();
-        }
-    }
+            let mut refreshed = entry.records.clone();
+            for (acct_id, msg_id) in &entry.omitted {
+                let row = msg_map.get(msg_id).ok_or_else(|| {
+                    TimelineError::new(
+                        "timeline-source-changed",
+                        "Message vanished during download.",
+                    )
+                })?;
+                if &row.account_id != acct_id {
+                    return Err(TimelineError::new(
+                        "timeline-source-changed",
+                        "Message account changed.",
+                    ));
+                }
+                if let Some(rec) = refreshed.iter_mut().find(|r| r.id == row.id) {
+                    rec.fingerprint = row.fingerprint();
+                }
+            }
+            Ok(refreshed)
+        },
+    )?;
 
     {
         let mut lock = st.lock().unwrap_or_else(|e| e.into_inner());
@@ -1800,8 +1962,8 @@ pub fn handle_generate(host: &mut dyn SpokeHost, payload: &Value) -> Result<Valu
         .profile_dir()
         .ok_or_else(|| TimelineError::new("timeline-failed", "Profile directory unavailable."))?
         .to_path_buf();
+    let host_handles = HostRuntimeHandles::from_host(host);
     let st = state_for_profile(Some(&profile_dir))?;
-    let conn = ensure_timeline_db_ready(&profile_dir, &st)?;
     let secret_reader = |acct: &str| host.read_secret(acct);
     let session_nonce = {
         let lock = st.lock().unwrap_or_else(|e| e.into_inner());
@@ -1815,119 +1977,139 @@ pub fn handle_generate(host: &mut dyn SpokeHost, payload: &Value) -> Result<Valu
         ));
     }
 
-    let (entry, ns, focus, total_chunks, job_id, cancelled, notify, events_buf) = {
-        let mut lock = st.lock().unwrap_or_else(|e| e.into_inner());
-        let active_entry = get_live_manifest(&conn, &lock.manifests, &tok)?;
-        if active_entry.context_only
-            || active_entry.consumed
-            || active_entry.options_digest != opts_digest
-        {
-            return Err(TimelineError::new(
-                "timeline-manifest",
-                "Prepare the timeline again.",
-            ));
-        }
-        if active_entry.options.get("mode").and_then(Value::as_str) == Some("case") && !reviewed {
-            return Err(TimelineError::new(
-                "timeline-input",
-                "Review Case sources before generating.",
-            ));
-        }
-        if let Some(b) = &active_entry.blocked {
-            return Err(TimelineError::budget(b.kind, b.actual, b.limit));
-        }
-        let omitted_count = active_entry.coverage["omitted_message_count"]
-            .as_u64()
-            .unwrap_or(0);
-        if active_entry.sources.is_empty() || (omitted_count > 0 && !accept_partial) {
-            return Err(TimelineError::new(
-                "timeline-partial",
-                "Review omitted messages before generating.",
-            ));
-        }
-        if !lock.jobs.is_empty() {
-            return Err(TimelineError::new(
-                "timeline-busy",
-                "Another timeline generation is running.",
-            ));
-        }
-        if active_entry.consent_token != ai_status.token {
-            return Err(TimelineError::new(
-                "ai-consent-required",
-                "AI consent changed.",
-            ));
-        }
+    let st_start = Arc::clone(&st);
+    let tok_start = tok.clone();
+    let opts_digest_start = opts_digest.clone();
+    let consent_token_start = ai_status.token.clone();
+    let profile_dir_start = profile_dir.clone();
+    let (entry, ns, focus, total_chunks, job_id, cancelled, notify, events_buf) =
+        with_timeline_db_write(
+            host_handles.engine.as_deref(),
+            &profile_dir,
+            WritePriority::Foreground,
+            move |conn| {
+                ensure_timeline_db_migrated(conn, &profile_dir_start, &st_start)?;
+                let mut lock = st_start.lock().unwrap_or_else(|e| e.into_inner());
+                let active_entry = get_live_manifest(conn, &lock.manifests, &tok_start)?;
+                if active_entry.context_only
+                    || active_entry.consumed
+                    || active_entry.options_digest != opts_digest_start
+                {
+                    return Err(TimelineError::new(
+                        "timeline-manifest",
+                        "Prepare the timeline again.",
+                    ));
+                }
+                if active_entry.options.get("mode").and_then(Value::as_str) == Some("case")
+                    && !reviewed
+                {
+                    return Err(TimelineError::new(
+                        "timeline-input",
+                        "Review Case sources before generating.",
+                    ));
+                }
+                if let Some(b) = &active_entry.blocked {
+                    return Err(TimelineError::budget(b.kind, b.actual, b.limit));
+                }
+                let omitted_count = active_entry.coverage["omitted_message_count"]
+                    .as_u64()
+                    .unwrap_or(0);
+                if active_entry.sources.is_empty() || (omitted_count > 0 && !accept_partial) {
+                    return Err(TimelineError::new(
+                        "timeline-partial",
+                        "Review omitted messages before generating.",
+                    ));
+                }
+                if !lock.jobs.is_empty() {
+                    return Err(TimelineError::new(
+                        "timeline-busy",
+                        "Another timeline generation is running.",
+                    ));
+                }
+                if active_entry.consent_token != consent_token_start {
+                    return Err(TimelineError::new(
+                        "ai-consent-required",
+                        "AI consent changed.",
+                    ));
+                }
 
-        let ns = namespace(&conn)?;
-        let lang = active_entry.options["language"]
-            .as_str()
-            .unwrap_or("en")
-            .to_string();
-        let focus = json!({
-            "keywords": active_entry.options.get("keywords").and_then(Value::as_str).unwrap_or(""),
-            "contact_emails": active_entry.options.get("contactEmails").cloned().unwrap_or_else(|| json!([])),
-        });
-        let case_mode = active_entry.case_scope.is_some();
-        let (cached_plan, total_chunks) = match active_entry.plan.as_ref() {
-            Some(p)
-                if sources_content_len(&active_entry.sources)
-                    == active_entry.planned_sources_len =>
-            {
-                (Some(Arc::clone(p)), p.chunks.len())
-            }
-            _ => {
-                let chunks = plan_chunks(&active_entry.sources, &lang, Some(&focus), case_mode)?;
-                let len = chunks.len();
-                (None, len)
-            }
-        };
+                let ns = namespace(conn)?;
+                let lang = active_entry.options["language"]
+                    .as_str()
+                    .unwrap_or("en")
+                    .to_string();
+                let focus = json!({
+                    "keywords": active_entry.options.get("keywords").and_then(Value::as_str).unwrap_or(""),
+                    "contact_emails": active_entry.options.get("contactEmails").cloned().unwrap_or_else(|| json!([])),
+                });
+                let case_mode = active_entry.case_scope.is_some();
+                let (cached_plan, total_chunks) = match active_entry.plan.as_ref() {
+                    Some(p)
+                        if sources_content_len(&active_entry.sources)
+                            == active_entry.planned_sources_len =>
+                    {
+                        (Some(Arc::clone(p)), p.chunks.len())
+                    }
+                    _ => {
+                        let chunks =
+                            plan_chunks(&active_entry.sources, &lang, Some(&focus), case_mode)?;
+                        let len = chunks.len();
+                        (None, len)
+                    }
+                };
 
-        let job_id = new_uuid_v4()
-            .map_err(|_| TimelineError::new("timeline-failed", "System CSPRNG unavailable."))?;
-        start_job(&conn, &job_id, 1, &now_iso_utc())?;
+                let job_id = new_uuid_v4().map_err(|_| {
+                    TimelineError::new("timeline-failed", "System CSPRNG unavailable.")
+                })?;
+                flush_pending_job_finishes_on_conn(conn, &mut lock.pending_job_finishes);
+                reap_stale_running_jobs(conn, &[])?;
+                start_job(conn, &job_id, 1, &now_iso_utc())?;
 
-        let cloned = {
-            let m = lock.manifests.get_mut(&tok).expect("checked");
-            m.consumed = true;
-            m.expires_at = Instant::now() + Duration::from_millis(JOB_MS + 300_000);
-            if cached_plan.is_none() {
-                m.plan = None;
-            }
-            m.clone()
-        };
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let notify = Arc::new(tokio::sync::Notify::new());
-        lock.jobs.insert(
-            job_id.clone(),
-            ActiveJob {
-                manifest_token: tok.clone(),
-                cancelled: Arc::clone(&cancelled),
-                notify: Arc::clone(&notify),
+                let cloned = {
+                    let m = lock.manifests.get_mut(&tok_start).expect("checked");
+                    m.consumed = true;
+                    m.expires_at = Instant::now() + Duration::from_millis(JOB_MS + 300_000);
+                    if cached_plan.is_none() {
+                        m.plan = None;
+                    }
+                    m.clone()
+                };
+                let cancelled = Arc::new(AtomicBool::new(false));
+                let notify = Arc::new(tokio::sync::Notify::new());
+                lock.jobs.insert(
+                    job_id.clone(),
+                    ActiveJob {
+                        manifest_token: tok_start,
+                        cancelled: Arc::clone(&cancelled),
+                        notify: Arc::clone(&notify),
+                    },
+                );
+                let events_buf = Arc::clone(&lock.pending_events);
+                Ok((
+                    cloned,
+                    ns,
+                    focus,
+                    total_chunks,
+                    job_id,
+                    cancelled,
+                    notify,
+                    events_buf,
+                ))
             },
-        );
-        let events_buf = Arc::clone(&lock.pending_events);
-        (
-            cloned,
-            ns,
-            focus,
-            total_chunks,
-            job_id,
-            cancelled,
-            notify,
-            events_buf,
-        )
-    };
+        )?;
     let async_sink = host.async_event_sink();
     let start_gate = Arc::new((Mutex::new(false), Condvar::new()));
     let gate_bg = Arc::clone(&start_gate);
     let st_bg = Arc::clone(&st);
     let tok_bg = tok.clone();
     let job_id_bg = job_id.clone();
+    let handles_bg = host_handles.clone();
+    let profile_dir_bg = profile_dir.clone();
     if std::thread::Builder::new()
         .name("timeline-ai-worker".to_owned())
         .spawn(move || {
             run_generation_worker(
-                profile_dir,
+                profile_dir_bg,
                 st_bg,
                 tok_bg,
                 job_id_bg,
@@ -1940,11 +2122,19 @@ pub fn handle_generate(host: &mut dyn SpokeHost, payload: &Value) -> Result<Valu
                 events_buf,
                 async_sink,
                 gate_bg,
+                handles_bg,
             );
         })
         .is_err()
     {
-        finish_job(&conn, &job_id, "failed", 0);
+        finish_job_with_retry(
+            host_handles.engine.as_deref(),
+            &profile_dir,
+            &st,
+            &job_id,
+            "failed",
+            0,
+        );
         let mut lock = st.lock().unwrap_or_else(|e| e.into_inner());
         lock.jobs.remove(&job_id);
         if let Some(m) = lock.manifests.get_mut(&tok) {
@@ -1980,25 +2170,151 @@ pub fn handle_generate(host: &mut dyn SpokeHost, payload: &Value) -> Result<Valu
 
 fn emit_timeline_progress_event(
     async_sink: Option<&AsyncEventSink>,
-    events_buf: &Mutex<Vec<Value>>,
+    events_buf: &Mutex<VecDeque<Value>>,
     val: Value,
 ) {
     if let Some(sink) = async_sink {
         sink("timeline:progress", val);
     } else {
         let mut q = events_buf.lock().unwrap_or_else(|e| e.into_inner());
-        q.push(val);
+        while q.len() >= MAX_PENDING_EVENTS {
+            q.pop_front();
+        }
+        q.push_back(val);
     }
+}
+
+fn record_pending_job_finish(
+    st: &Arc<Mutex<ProfileTimelineState>>,
+    job_id: &str,
+    state: &str,
+    calls: usize,
+) {
+    let mut lock = st.lock().unwrap_or_else(|e| e.into_inner());
+    lock.pending_job_finishes
+        .retain(|item| item.job_id != job_id);
+    while lock.pending_job_finishes.len() >= MAX_PENDING_JOB_FINISHES {
+        lock.pending_job_finishes.pop_front();
+    }
+    lock.pending_job_finishes.push_back(PendingJobFinish {
+        job_id: job_id.to_owned(),
+        state: state.to_owned(),
+        calls,
+    });
+}
+
+fn flush_pending_job_finishes_on_conn(
+    conn: &Connection,
+    pending: &mut VecDeque<PendingJobFinish>,
+) -> usize {
+    let mut applied = 0;
+    let mut remaining = VecDeque::with_capacity(pending.len());
+    while let Some(item) = pending.pop_front() {
+        match finish_job(conn, &item.job_id, &item.state, item.calls) {
+            Ok(()) => applied += 1,
+            Err(err) => {
+                eprintln!(
+                    "timeline-ai-core: deferred finish_job failed for job_id={} state={} calls={}: {} ({})",
+                    item.job_id, item.state, item.calls, err.code, err.message
+                );
+                remaining.push_back(item);
+            }
+        }
+    }
+    *pending = remaining;
+    applied
+}
+
+fn finish_job_with_retry_delays(
+    engine: Option<&MailDbEngine>,
+    profile_dir: &Path,
+    st: &Arc<Mutex<ProfileTimelineState>>,
+    job_id: &str,
+    state_str: &str,
+    calls: usize,
+    delays_ms: &[u64],
+) -> bool {
+    let mut last_err: Option<TimelineError> = None;
+    for (attempt, &delay_ms) in delays_ms.iter().enumerate() {
+        if delay_ms > 0 {
+            std::thread::sleep(Duration::from_millis(delay_ms));
+        }
+        let job_id_owned = job_id.to_owned();
+        let state_owned = state_str.to_owned();
+        let st_flush = Arc::clone(st);
+        match with_timeline_db_write(
+            engine,
+            profile_dir,
+            WritePriority::Background,
+            move |conn| {
+                finish_job(conn, &job_id_owned, &state_owned, calls)?;
+                let mut lock = st_flush.lock().unwrap_or_else(|e| e.into_inner());
+                if !lock.pending_job_finishes.is_empty() {
+                    flush_pending_job_finishes_on_conn(conn, &mut lock.pending_job_finishes);
+                }
+                Ok(())
+            },
+        ) {
+            Ok(()) => {
+                if attempt > 0 {
+                    eprintln!(
+                        "timeline-ai-core: finish_job succeeded on retry attempt {} for job_id={} state={} calls={}",
+                        attempt + 1,
+                        job_id,
+                        state_str,
+                        calls
+                    );
+                }
+                return true;
+            }
+            Err(err) => {
+                last_err = Some(err);
+            }
+        }
+    }
+    if let Some(err) = last_err {
+        eprintln!(
+            "timeline-ai-core: finish_job failed after {} attempt(s) for job_id={} state={} calls={}: {} ({})",
+            delays_ms.len(),
+            job_id,
+            state_str,
+            calls,
+            err.code,
+            err.message
+        );
+    }
+    record_pending_job_finish(st, job_id, state_str, calls);
+    false
+}
+
+fn finish_job_with_retry(
+    engine: Option<&MailDbEngine>,
+    profile_dir: &Path,
+    st: &Arc<Mutex<ProfileTimelineState>>,
+    job_id: &str,
+    state_str: &str,
+    calls: usize,
+) -> bool {
+    finish_job_with_retry_delays(
+        engine,
+        profile_dir,
+        st,
+        job_id,
+        state_str,
+        calls,
+        &FINISH_JOB_RETRY_DELAYS_MS,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
 struct ActiveJobGuard {
     profile_dir: PathBuf,
+    engine: Option<Arc<MailDbEngine>>,
     st: Arc<Mutex<ProfileTimelineState>>,
     manifest_token: String,
     job_id: String,
     async_sink: Option<AsyncEventSink>,
-    events_buf: Arc<Mutex<Vec<Value>>>,
+    events_buf: Arc<Mutex<VecDeque<Value>>>,
     calls: usize,
     live_calls: Arc<AtomicUsize>,
     finished: bool,
@@ -2011,9 +2327,14 @@ impl ActiveJobGuard {
         }
         self.finished = true;
         self.calls = calls;
-        if let Ok(conn) = open_timeline_db_unmigrated(&self.profile_dir) {
-            finish_job(&conn, &self.job_id, state_str, calls);
-        }
+        finish_job_with_retry(
+            self.engine.as_deref(),
+            &self.profile_dir,
+            &self.st,
+            &self.job_id,
+            state_str,
+            calls,
+        );
         let mut lock = self.st.lock().unwrap_or_else(|e| e.into_inner());
         lock.jobs.remove(&self.job_id);
         if let Some(m) = lock.manifests.get_mut(&self.manifest_token) {
@@ -2645,13 +2966,15 @@ fn run_generation_worker(
     focus: Value,
     cancelled: Arc<AtomicBool>,
     notify: Arc<tokio::sync::Notify>,
-    events_buf: Arc<Mutex<Vec<Value>>>,
+    events_buf: Arc<Mutex<VecDeque<Value>>>,
     async_sink: Option<AsyncEventSink>,
     start_gate: Arc<(Mutex<bool>, Condvar)>,
+    host_handles: HostRuntimeHandles,
 ) {
     let live_calls = Arc::new(AtomicUsize::new(0));
     let mut job_guard = ActiveJobGuard {
         profile_dir: profile_dir.clone(),
+        engine: host_handles.engine.clone(),
         st: Arc::clone(&st),
         manifest_token: manifest_token.clone(),
         job_id: job_id.clone(),
@@ -2699,7 +3022,11 @@ fn run_generation_worker(
         let case_mode = entry.case_scope.is_some();
         let mode = if case_mode { "case" } else { "thread" };
 
-        let live_guard = Arc::new(Mutex::new(LiveManifestGuard::new(&profile_dir, &entry)?));
+        let live_guard = Arc::new(Mutex::new(LiveManifestGuard::new_with_engine(
+            &profile_dir,
+            host_handles.engine.clone(),
+            &entry,
+        )?));
         let cache_key = hash_json(&json!([
             PROMPT_VERSION,
             entry.snapshot_digest,
@@ -2738,9 +3065,6 @@ fn run_generation_worker(
                     }
                 }
             }
-            let conn = open_timeline_db_unmigrated(&profile_dir)?;
-            let rw_schema = CachedSchema::load(&conn);
-            assert_manifest_live_batch(&conn, &rw_schema, &entry)?;
             let rec_tuples: Vec<(String, String, String, String)> = entry
                 .records
                 .iter()
@@ -2761,13 +3085,23 @@ fn run_generation_worker(
                 "reportedInputTokens": 0,
                 "reportedOutputTokens": 0,
             });
-            save_timeline(
-                &conn,
-                &cached_doc,
-                &rec_tuples,
-                &entry.snapshot_digest,
-                PROMPT_VERSION,
-                &cache_usage_val,
+            let entry_for_save = entry.clone();
+            with_timeline_db_write(
+                host_handles.engine.as_deref(),
+                &profile_dir,
+                WritePriority::Background,
+                move |conn| {
+                    let rw_schema = CachedSchema::load(conn);
+                    assert_manifest_live_batch(conn, &rw_schema, &entry_for_save)?;
+                    save_timeline(
+                        conn,
+                        &cached_doc,
+                        &rec_tuples,
+                        &entry_for_save.snapshot_digest,
+                        PROMPT_VERSION,
+                        &cache_usage_val,
+                    )
+                },
             )?;
             return Ok(timeline_id);
         }
@@ -2798,11 +3132,10 @@ fn run_generation_worker(
             )?)),
         };
 
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|_| TimelineError::new("timeline-failed", "Async runtime error."))?;
-        let client = build_timeline_http_client()?;
+        let client = resolve_timeline_http_client(
+            host_handles.http_client.as_ref(),
+            &ai_cfg.base_url,
+        )?;
 
         let source_texts = Arc::new(
             entry
@@ -2815,7 +3148,7 @@ fn run_generation_worker(
         let sem = Arc::new(tokio::sync::Semaphore::new(MAX_TIMELINE_CONCURRENCY));
         let ai_cfg_arc = Arc::new(ai_cfg);
 
-        let async_outcome = rt.block_on(async {
+        let async_fut = async {
             let total_chunks = plan_chunks_ref.chunks().len();
             let mut all_candidates: Vec<Candidate> = Vec::new();
             if total_chunks > 0 {
@@ -2899,11 +3232,26 @@ fn run_generation_worker(
                 }
             }
 
+            let mut candidates_by_source: HashMap<String, Vec<Candidate>> =
+                HashMap::with_capacity(entry.sources.len());
+            for candidate in all_candidates {
+                if let Some((source_id, _)) = candidate.source_token.rsplit_once(':') {
+                    candidates_by_source
+                        .entry(source_id.to_owned())
+                        .or_default()
+                        .push(candidate);
+                }
+            }
+
             let mut events_slots: Vec<Option<Event>> =
                 (0..entry.sources.len()).map(|_| None).collect();
             let mut cons_jobs: Vec<(usize, String, Vec<PartEntry>)> = Vec::new();
             for (m_idx, src) in entry.sources.iter().enumerate() {
-                let item = merge_parts(&src.source_message_id, &all_candidates)
+                let source_candidates = candidates_by_source
+                    .get(&src.source_message_id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let item = merge_parts(&src.source_message_id, source_candidates)
                     .map_err(|code| TimelineError::new(code, "Missing extraction result."))?;
                 let summary = item.summary;
                 let open_actions: Vec<String> =
@@ -3031,13 +3379,20 @@ fn run_generation_worker(
             let mut events: Vec<Event> = events_slots.into_iter().flatten().collect();
             sort_events(&mut events);
 
+            let mut events_by_id: HashMap<&str, &Event> = HashMap::with_capacity(events.len());
+            for ev in &events {
+                events_by_id
+                    .entry(ev.source_message_id.as_str())
+                    .or_insert(ev);
+            }
+
             let events_json: Vec<Value> = entry
                 .sources
                 .iter()
                 .filter_map(|src| {
-                    events
-                        .iter()
-                        .find(|e| e.source_message_id == src.source_message_id)
+                    events_by_id
+                        .get(src.source_message_id.as_str())
+                        .copied()
                         .map(|e| (src, e))
                 })
                 .map(|(src, ev)| {
@@ -3102,9 +3457,19 @@ fn run_generation_worker(
             };
 
             Ok::<_, TimelineError>((sorted_events_json, case_report))
-        });
+        };
+        let async_outcome = if let Some(shared_handle) = &host_handles.runtime {
+            shared_handle.block_on(async_fut)
+        } else {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|_| TimelineError::new("timeline-failed", "Async runtime error."))?;
+            let out = rt.block_on(async_fut);
+            drop(rt);
+            out
+        };
         drop(client);
-        drop(rt);
         let (sorted_events_json, case_report) = async_outcome?;
 
         let schema_version = if case_mode { "1.1.0" } else { "1.0.0" };
@@ -3132,9 +3497,6 @@ fn run_generation_worker(
             doc["case_report"] = report;
         }
 
-        let conn = open_timeline_db_unmigrated(&profile_dir)?;
-        let rw_schema = CachedSchema::load(&conn);
-        assert_manifest_live_batch(&conn, &rw_schema, &entry)?;
         let rec_tuples: Vec<(String, String, String, String)> = entry
             .records
             .iter()
@@ -3148,13 +3510,24 @@ fn run_generation_worker(
             })
             .collect();
         let usage_val = usage.snapshot_usage_json();
-        save_timeline(
-            &conn,
-            &doc,
-            &rec_tuples,
-            &entry.snapshot_digest,
-            PROMPT_VERSION,
-            &usage_val,
+        let doc_for_save = doc.clone();
+        let entry_for_save = entry.clone();
+        with_timeline_db_write(
+            host_handles.engine.as_deref(),
+            &profile_dir,
+            WritePriority::Background,
+            move |conn| {
+                let rw_schema = CachedSchema::load(conn);
+                assert_manifest_live_batch(conn, &rw_schema, &entry_for_save)?;
+                save_timeline(
+                    conn,
+                    &doc_for_save,
+                    &rec_tuples,
+                    &entry_for_save.snapshot_digest,
+                    PROMPT_VERSION,
+                    &usage_val,
+                )
+            },
         )?;
         {
             let mut lock = st.lock().unwrap_or_else(|e| e.into_inner());
@@ -3625,8 +3998,14 @@ async fn call_model_with_retry<T>(
     for attempt in 0..2 {
         usage.check_active()?;
         {
-            let mut lg = live_guard.lock().unwrap_or_else(|e| e.into_inner());
-            lg.check_live(entry)?;
+            let lg_arc = Arc::clone(live_guard);
+            let entry_clone = entry.clone();
+            tokio::task::spawn_blocking(move || {
+                let mut lg = lg_arc.lock().unwrap_or_else(|e| e.into_inner());
+                lg.check_live(&entry_clone)
+            })
+            .await
+            .map_err(|_| TimelineError::new("timeline-failed", "Live manifest check failed."))??;
         }
 
         let messages = build_msgs(attempt > 0, retry_cat)?;
@@ -3925,8 +4304,9 @@ pub fn handle_list(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value, T
     let profile_dir = host
         .profile_dir()
         .ok_or_else(|| TimelineError::new("timeline-failed", "Profile directory unavailable."))?;
-    let conn = open_timeline_db_readonly(profile_dir)?;
-    list_timelines(&conn)
+    let engine = storage_engine(host);
+    let cancel = host.request_cancel_token();
+    with_timeline_db_read(engine.as_deref(), cancel.as_ref(), profile_dir, list_timelines)
 }
 
 pub fn handle_get(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value, TimelineError> {
@@ -3939,8 +4319,11 @@ pub fn handle_get(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value, Ti
     let profile_dir = host
         .profile_dir()
         .ok_or_else(|| TimelineError::new("timeline-failed", "Profile directory unavailable."))?;
-    let conn = open_timeline_db_readonly(profile_dir)?;
-    let (doc, rev) = get_timeline(&conn, &id)?;
+    let engine = storage_engine(host);
+    let cancel = host.request_cancel_token();
+    let (doc, rev) = with_timeline_db_read(engine.as_deref(), cancel.as_ref(), profile_dir, |conn| {
+        get_timeline(conn, &id)
+    })?;
     Ok(json!({ "document": doc, "revision": rev }))
 }
 
@@ -3953,20 +4336,32 @@ pub fn handle_delete(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value,
     let id = validate_token_str(obj.get("id"))?;
     let profile_dir = host
         .profile_dir()
-        .ok_or_else(|| TimelineError::new("timeline-failed", "Profile directory unavailable."))?;
-    let st = state_for_profile(Some(profile_dir))?;
-    let conn = ensure_timeline_db_ready(profile_dir, &st)?;
-    let deleted_digest: Option<String> = if table_exists(&conn, "timelines") {
-        conn.query_row(
-            "SELECT digest FROM main.timelines WHERE id COLLATE BINARY = ?1",
-            [id.as_str()],
-            |r| r.get::<_, String>(0),
-        )
-        .ok()
-    } else {
-        None
-    };
-    delete_timeline(&conn, &id)?;
+        .ok_or_else(|| TimelineError::new("timeline-failed", "Profile directory unavailable."))?
+        .to_path_buf();
+    let engine = storage_engine(host);
+    let st = state_for_profile(Some(&profile_dir))?;
+    let st_del = Arc::clone(&st);
+    let profile_dir_del = profile_dir.clone();
+    let deleted_digest = with_timeline_db_write(
+        engine.as_deref(),
+        &profile_dir,
+        WritePriority::Foreground,
+        move |conn| {
+            ensure_timeline_db_migrated(conn, &profile_dir_del, &st_del)?;
+            let digest: Option<String> = if table_exists(conn, "timelines") {
+                conn.query_row(
+                    "SELECT digest FROM main.timelines WHERE id COLLATE BINARY = ?1",
+                    [id.as_str()],
+                    |r| r.get::<_, String>(0),
+                )
+                .ok()
+            } else {
+                None
+            };
+            delete_timeline(conn, &id)?;
+            Ok(digest)
+        },
+    )?;
     if let Some(digest) = deleted_digest {
         let mut lock = st.lock().unwrap_or_else(|e| e.into_inner());
         lock.result_cache.invalidate_digest(&digest);
@@ -4018,8 +4413,12 @@ pub fn handle_export(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value,
     let profile_dir = host
         .profile_dir()
         .ok_or_else(|| TimelineError::new("timeline-failed", "Profile directory unavailable."))?;
-    let conn = open_timeline_db_readonly(profile_dir)?;
-    let (doc, current_rev) = get_timeline(&conn, &id)?;
+    let engine = storage_engine(host);
+    let cancel = host.request_cancel_token();
+    let (doc, current_rev) =
+        with_timeline_db_read(engine.as_deref(), cancel.as_ref(), profile_dir, |conn| {
+            get_timeline(conn, &id)
+        })?;
     if current_rev != rev {
         return Err(TimelineError::new(
             "timeline-revision",
@@ -4062,7 +4461,10 @@ pub fn handle_export(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value,
         let dest = PathBuf::from(target_str);
         let written = write_atomic_nofollow(&dest, &bytes)
             .map_err(|_| TimelineError::new("timeline-failed", "Failed to write exported file."))?;
-        let (_, latest_rev) = get_timeline(&conn, &id)?;
+        let (_, latest_rev) =
+            with_timeline_db_read(engine.as_deref(), cancel.as_ref(), profile_dir, |conn| {
+                get_timeline(conn, &id)
+            })?;
         if latest_rev != rev {
             return Err(TimelineError::new(
                 "timeline-revision",
@@ -5074,6 +5476,7 @@ mod tests {
         let handle = std::thread::spawn(move || {
             let _guard = ActiveJobGuard {
                 profile_dir: profile_bg,
+                engine: None,
                 st: st_bg,
                 manifest_token: tok_bg,
                 job_id: job_bg,
@@ -6631,7 +7034,11 @@ mod tests {
 
             // Extraction
             let has_focus = msgs.len() > 2;
-            if has_focus && !is_schema_retry && !ext_flag.swap(true, Ordering::SeqCst) {
+            if has_focus
+                && !is_schema_retry
+                && msg_bytes > 15_000
+                && !ext_flag.swap(true, Ordering::SeqCst)
+            {
                 return (
                     200,
                     json!({
@@ -8111,5 +8518,123 @@ mod tests {
         assert!(ev_short["calls"].as_u64().unwrap() <= 12);
 
         stop_concurrent_http_test_server(addr, &stop, server);
+    }
+
+    #[test]
+    fn pending_events_ring_buffer_caps_at_256_and_retains_newest() {
+        let profile = TestProfile::new();
+        let st = state_for_profile(Some(&profile.0)).unwrap();
+        let events_buf = {
+            let lock = st.lock().unwrap();
+            Arc::clone(&lock.pending_events)
+        };
+        let total = MAX_PENDING_EVENTS + 44;
+        for seq in 0..total {
+            emit_timeline_progress_event(None, &events_buf, json!({ "seq": seq }));
+        }
+        {
+            let q = events_buf.lock().unwrap();
+            assert_eq!(q.len(), MAX_PENDING_EVENTS);
+            assert_eq!(q.front().unwrap()["seq"], 44);
+            assert_eq!(q.back().unwrap()["seq"], total - 1);
+        }
+
+        struct RecordingHost {
+            profile: PathBuf,
+            events: Vec<(String, Value)>,
+        }
+        impl SpokeHost for RecordingHost {
+            fn profile_dir(&self) -> Option<&Path> {
+                Some(&self.profile)
+            }
+            fn window(&self) -> Window {
+                Window::Main
+            }
+            fn reader_seed(&self) -> Option<&Value> {
+                None
+            }
+            fn emit_event(&mut self, channel: &str, payload: Value) {
+                self.events.push((channel.to_owned(), payload));
+            }
+            fn read_secret(&self, _account: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn write_secret(&mut self, _account: &str, _secret_json: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn delete_secret(&mut self, _account: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
+        }
+
+        let mut host = RecordingHost {
+            profile: profile.0.clone(),
+            events: Vec::new(),
+        };
+        drain_progress_events(&mut host);
+        assert_eq!(host.events.len(), MAX_PENDING_EVENTS);
+        assert_eq!(host.events.first().unwrap().0, "timeline:progress");
+        assert_eq!(host.events.first().unwrap().1["seq"], 44);
+        assert_eq!(host.events.last().unwrap().1["seq"], total - 1);
+        assert!(events_buf.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn finish_job_retry_records_deferred_finish_and_recovers_stale_running_job() {
+        let profile = TestProfile::new();
+        let db_path = profile.0.join("mail.sqlite");
+        let backup_path = profile.0.join("mail.sqlite.hidden");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            migrate(&conn).unwrap();
+            start_job(&conn, "job-stuck-1", 1, "2026-12-25T00:00:00Z").unwrap();
+        }
+        let st = state_for_profile(Some(&profile.0)).unwrap();
+
+        // Hide mail.sqlite so finish_job fails across all retry attempts.
+        std::fs::rename(&db_path, &backup_path).unwrap();
+        let ok = finish_job_with_retry_delays(
+            None,
+            &profile.0,
+            &st,
+            "job-stuck-1",
+            "completed",
+            7,
+            &[0, 1, 1],
+        );
+        assert!(!ok, "expected finish_job_with_retry_delays to return false when DB unavailable");
+        {
+            let lock = st.lock().unwrap();
+            assert_eq!(lock.pending_job_finishes.len(), 1);
+            assert_eq!(lock.pending_job_finishes[0].job_id, "job-stuck-1");
+            assert_eq!(lock.pending_job_finishes[0].state, "completed");
+            assert_eq!(lock.pending_job_finishes[0].calls, 7);
+        }
+
+        // Restore mail.sqlite and verify deferred flush updates the stuck running row accurately.
+        std::fs::rename(&backup_path, &db_path).unwrap();
+        let conn = open_timeline_db(&profile.0).unwrap();
+        // Reset row back to running (migrate marks running -> interrupted) to verify deferred flush directly.
+        conn.execute(
+            "UPDATE main.timeline_jobs SET state = 'running', calls = 0 WHERE id = 'job-stuck-1'",
+            [],
+        )
+        .unwrap();
+        {
+            let mut lock = st.lock().unwrap();
+            let applied = flush_pending_job_finishes_on_conn(&conn, &mut lock.pending_job_finishes);
+            assert_eq!(applied, 1);
+            assert!(lock.pending_job_finishes.is_empty());
+        }
+        let (state_row, calls_row): (String, i64) = conn
+            .query_row(
+                "SELECT state, calls FROM main.timeline_jobs WHERE id = 'job-stuck-1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(state_row, "completed");
+        assert_eq!(calls_row, 7);
     }
 }

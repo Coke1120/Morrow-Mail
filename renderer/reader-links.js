@@ -4,12 +4,16 @@
   let mounted;
   const dialogId = "reader-links-dialog";
   const clipped = /^(hidden|clip)$/;
+  const asciiEdgeSpace = /^[ \t\r\n\f]+|[ \t\r\n\f]+$/g;
+  const idnDomainChars = /^[a-z0-9.\-\u0080-\u{10ffff}]+$/iu;
   const unsafeLinkText = /[\p{Cc}\p{Cf}\u2028\u2029]/u;
   const unsafeBodyText = /(?![\t\n\r])[\p{Cc}\p{Cf}\u2028\u2029]/u;
+  const trimAscii = value => String(value || "").replace(asciiEdgeSpace, "");
 
-  function mailtoSeed(address) {
+  function mailtoSeed(rawAddress) {
     const invalid = new Error("Invalid email link.");
-    if (address.length > 4096 || /[\s#]/u.test(address)) throw invalid;
+    const address = trimAscii(rawAddress);
+    if (!/^mailto:/i.test(address) || address.length > 4096 || /[\s#]/u.test(address)) throw invalid;
     const decode = (text, allowBodyWhitespace = false) => {
       let decoded;
       try { decoded = decodeURIComponent(text); } catch { throw invalid; }
@@ -21,17 +25,26 @@
       return decoded;
     };
     const recipients = text => text.split(",").map(part => {
-      const mailbox = decode(part);
+      const mailbox = decode(part).trim();
       const policy = window.morrowComposePolicy;
       const at = mailbox.lastIndexOf("@");
-      if (mailbox.startsWith("//") || policy.address(mailbox) !== mailbox.toLowerCase()
-        || at < 1 || !policy.domain(mailbox.slice(at + 1))) throw invalid;
-      return mailbox;
+      if (mailbox.startsWith("//") || at < 1) throw invalid;
+      const local = mailbox.slice(0, at);
+      const rawDomain = mailbox.slice(at + 1);
+      let asciiDomain = rawDomain;
+      if (/[^\x00-\x7f]/.test(rawDomain)) {
+        if (!idnDomainChars.test(rawDomain)) throw invalid;
+        try { asciiDomain = new URL("https://" + rawDomain).hostname; } catch { throw invalid; }
+      }
+      const normalized = local + "@" + asciiDomain;
+      if (!policy.domain(asciiDomain) || policy.address(normalized) !== normalized.toLowerCase()) throw invalid;
+      return normalized;
     }).join(", ");
     const target = address.slice("mailto:".length);
     const queryStart = target.indexOf("?");
     const path = queryStart < 0 ? target : target.slice(0, queryStart);
-    const params = queryStart < 0 ? [] : target.slice(queryStart + 1).split("&");
+    const query = queryStart < 0 ? "" : target.slice(queryStart + 1);
+    const params = query ? query.split("&") : [];
     const fields = { kind: "new", to: path ? recipients(path) : "" };
     const seen = new Set();
     for (const param of params) {
@@ -50,21 +63,54 @@
   }
 
   function visibleLinks(root) {
+    if (!root || !root.isConnected) return [];
     const doc = root.ownerDocument;
     const styles = new Map();
+    const hiddenBoxes = new Map();
     function styleOf(node) {
       if (!styles.has(node)) styles.set(node, doc.defaultView.getComputedStyle(node));
       return styles.get(node);
     }
 
-    function hiddenBox(node) {
+    function hasHiddenAncestorAttr(link) {
+      for (let node = link; node; node = node.parentElement) {
+        if (node.hidden) return true;
+        if (node === root) break;
+      }
+      return false;
+    }
+
+    function isStyleHidden(node) {
       const style = styleOf(node);
       return node.hidden || style.display === "none" || style.opacity === "0"
-        || style.contentVisibility === "hidden"
-        || (style.display !== "" && style.display !== "inline" && (
-          (clipped.test(style.overflowX) && node.clientWidth === 0)
-          || (clipped.test(style.overflowY) && node.clientHeight === 0)
-        ));
+        || style.contentVisibility === "hidden";
+    }
+
+    function isClippedZeroBox(node) {
+      const style = styleOf(node);
+      return style.display !== "" && style.display !== "inline" && (
+        (clipped.test(style.overflowX || style.overflow) && node.clientWidth === 0)
+        || (clipped.test(style.overflowY || style.overflow) && node.clientHeight === 0)
+      );
+    }
+
+    function hiddenBox(node) {
+      if (hiddenBoxes.has(node)) return hiddenBoxes.get(node);
+      const hidden = isStyleHidden(node) || isClippedZeroBox(node);
+      hiddenBoxes.set(node, hidden);
+      return hidden;
+    }
+
+    function isHiddenInTree(link) {
+      for (let node = link; node; node = node.parentElement) {
+        if (isStyleHidden(node)) return true;
+        if (node === root) break;
+      }
+      for (let node = link; node; node = node.parentElement) {
+        if (hiddenBox(node)) return true;
+        if (node === root) break;
+      }
+      return false;
     }
 
     function labelOf(node) {
@@ -79,17 +125,15 @@
     const links = [];
     // Read only the already-sanitized, rendered body, in its original DOM order.
     for (const link of root.querySelectorAll('a[href][target="_blank"]')) {
-      if (styleOf(link).visibility !== "visible"
-        || !Array.from(link.getClientRects()).some(rect => rect.width > 0 && rect.height > 0)) continue;
-      let visible = true;
-      for (let node = link; node; node = node.parentElement) {
-        if (hiddenBox(node)) { visible = false; break; }
-        if (node === root) break;
-      }
-      if (!visible) continue;
-      const address = link.getAttribute("href");
+      if (!link.isConnected) continue;
+      const address = trimAscii(link.getAttribute("href"));
+      if (!address) continue;
       let target;
       try { target = new URL(address); } catch { continue; }
+      if (hasHiddenAncestorAttr(link)) continue;
+      if (styleOf(link).visibility !== "visible") continue;
+      if (isHiddenInTree(link)) continue;
+      if (!Array.from(link.getClientRects()).some(rect => rect.width > 0 && rect.height > 0)) continue;
       const label = labelOf(link).replace(/\s+/g, " ").trim();
       links.push({ link, label: label || "Unlabelled link", address,
         host: target.protocol === "mailto:" ? "Email address" : target.hostname });
@@ -132,7 +176,8 @@
       if (result?.ok !== true) throw new Error("Compose could not be opened.");
     }
 
-    async function openLink(link, address) {
+    async function openLink(link, rawAddress) {
+      const address = trimAscii(rawAddress);
       if (/^mailto:/i.test(address)) {
         await openEmailLink(address);
         return;
@@ -154,7 +199,7 @@
 
     async function onBodyLink(event) {
       const link = event.target.closest?.('a[href][target="_blank"]');
-      const address = link?.getAttribute("href");
+      const address = trimAscii(link?.getAttribute("href"));
       if (!address || !/^mailto:/i.test(address) || !root.contains(link) || !isCurrent()
         || event.defaultPrevented) return;
       event.preventDefault();

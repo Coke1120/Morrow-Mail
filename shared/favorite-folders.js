@@ -97,10 +97,34 @@
     return on;
   }
 
+  function firstText(...values) {
+    for (const value of values) {
+      if (typeof value !== "string" && typeof value !== "number") continue;
+      const text = String(value).trim();
+      if (text) return text;
+    }
+    return "";
+  }
+
+  function accountIdOf(account) {
+    if (!account || (typeof account.id !== "string" && typeof account.id !== "number")) return "";
+    return cleanId(String(account.id), MAX_ACCOUNT);
+  }
+
+  function folderIdOf(folder) {
+    if (!folder || (typeof folder.id !== "string" && typeof folder.id !== "number")) return "";
+    return cleanId(String(folder.id), MAX_FOLDER);
+  }
+
+  function providerIdOf(folder) {
+    if (!folder || (typeof folder.providerId !== "string" && typeof folder.providerId !== "number")) return "";
+    return cleanId(String(folder.providerId), MAX_FOLDER);
+  }
+
   function isPinned(list, accountId, folderId, providerId = "") {
-    const acct = cleanId(String(accountId || ""), MAX_ACCOUNT);
-    const fold = cleanId(String(folderId || ""), MAX_FOLDER);
-    const prov = cleanId(String(providerId || ""), MAX_FOLDER);
+    const acct = cleanId(accountId, MAX_ACCOUNT);
+    const fold = cleanId(folderId, MAX_FOLDER);
+    const prov = cleanId(providerId, MAX_FOLDER);
     if (!acct || !fold) return false;
     return normalize(list).some((item) => sameTarget(item, acct, fold, prov));
   }
@@ -109,17 +133,28 @@
     const item = normalizeItem(entry);
     const current = normalize(list);
     if (!item) return current;
-    if (current.some((row) => sameTarget(row, item.accountId, item.folderId, item.providerId || ""))) {
-      return current;
+    const idx = current.findIndex((row) => sameTarget(row, item.accountId, item.folderId, item.providerId || ""));
+    if (idx >= 0) {
+      const row = current[idx];
+      const shouldBackfillProvider = !row.providerId && !!item.providerId;
+      const shouldRefreshFolder = !!(item.providerId && row.providerId === item.providerId && row.folderId !== item.folderId);
+      if (!shouldBackfillProvider && !shouldRefreshFolder) return current;
+      const next = current.slice();
+      next[idx] = {
+        accountId: row.accountId,
+        folderId: shouldRefreshFolder ? item.folderId : row.folderId,
+        providerId: row.providerId || item.providerId,
+      };
+      return normalize(next);
     }
     if (current.length >= MAX_FAVORITES) return current;
     return current.concat([item]);
   }
 
   function unpin(list, accountId, folderId, providerId = "") {
-    const acct = cleanId(String(accountId || ""), MAX_ACCOUNT);
-    const fold = cleanId(String(folderId || ""), MAX_FOLDER);
-    const prov = cleanId(String(providerId || ""), MAX_FOLDER);
+    const acct = cleanId(accountId, MAX_ACCOUNT);
+    const fold = cleanId(folderId, MAX_FOLDER);
+    const prov = cleanId(providerId, MAX_FOLDER);
     if (!acct || !fold) return normalize(list);
     return normalize(list).filter((item) => !sameTarget(item, acct, fold, prov));
   }
@@ -139,27 +174,27 @@
 
   function findFolderInAccount(folders, folderId, providerId, isVirtual) {
     const list = Array.isArray(folders) ? folders : [];
-    const real = list.filter((folder) => folder && folder.id != null && folder.id !== "" && (!isVirtual || !isVirtual(folder)));
-    const exact = real.find((folder) => String(folder.id) === folderId);
+    const real = list.filter((folder) => folder && folderIdOf(folder) && (!isVirtual || !isVirtual(folder)));
+    const exact = real.find((folder) => folderIdOf(folder) === folderId);
     if (exact) return exact;
     if (!providerId) return null;
-    const byProvider = real.filter((folder) => cleanId(String(folder.providerId || ""), MAX_FOLDER) === providerId);
+    const byProvider = real.filter((folder) => providerIdOf(folder) === providerId);
     return byProvider.length === 1 ? byProvider[0] : null;
   }
 
   function defaultMailboxName(account) {
     if (!account) return "";
-    if (account.isLocal) return String(account.label || account.name || "Local Folders").trim() || "Local Folders";
-    return String(account.label || account.email || account.displayEmail || account.name || account.id || "").trim();
+    if (account.isLocal) return firstText(account.label, account.name, "Local Folders");
+    return firstText(account.label, account.email, account.displayEmail, account.name, accountIdOf(account), account.id);
   }
 
   function defaultFullMailboxName(account) {
     if (!account) return "";
-    if (account.isLocal) return String(account.label || account.name || "Local Folders").trim() || "Local Folders";
-    const email = String(account.email || account.displayEmail || "").trim();
-    const name = String(account.label || account.name || "").trim();
+    if (account.isLocal) return firstText(account.label, account.name, "Local Folders");
+    const email = firstText(account.email, account.displayEmail);
+    const name = firstText(account.label, account.name);
     if (name && email && name !== email) return name + " · " + email;
-    return email || name || String(account.id || "");
+    return email || name || firstText(accountIdOf(account), account.id);
   }
 
   function resolve(list, entries, options = {}) {
@@ -168,13 +203,13 @@
     const isVirtual = typeof options.isVirtual === "function" ? options.isVirtual : (folder) => folder?.type === "virtual";
     const labelForFolder = typeof options.labelForFolder === "function"
       ? options.labelForFolder
-      : (folder) => String(folder?.label || folder?.name || folder?.id || "");
+      : (folder) => firstText(folder?.label, folder?.name, folderIdOf(folder), folder?.id);
     const mailboxNameFor = typeof options.mailboxNameFor === "function" ? options.mailboxNameFor : defaultMailboxName;
     const fullMailboxNameFor = typeof options.fullMailboxNameFor === "function" ? options.fullMailboxNameFor : defaultFullMailboxName;
 
     const byAccount = new Map();
     for (const entry of Array.isArray(entries) ? entries : []) {
-      const id = entry && entry.account && entry.account.id ? String(entry.account.id) : "";
+      const id = accountIdOf(entry?.account);
       if (id && !byAccount.has(id)) byAccount.set(id, entry);
     }
 
@@ -185,23 +220,31 @@
         ? findFolderInAccount(accountEntry.folders, pinItem.folderId, pinItem.providerId || "", isVirtual)
         : null;
       const available = !!(account && matched);
-      const label = available ? String(labelForFolder(matched, account) || matched.name || matched.id) : "Unavailable folder";
-      const mailboxLabel = account ? String(mailboxNameFor(account) || account.id) : "Unavailable mailbox";
-      const fullMailboxLabel = account ? String(fullMailboxNameFor(account) || mailboxLabel) : pinItem.accountId;
+      const matchedFolderId = matched ? folderIdOf(matched) : "";
+      const matchedProviderId = matched ? providerIdOf(matched) : "";
+      const label = available
+        ? firstText(labelForFolder(matched, account), matched.name, matchedFolderId, matched.id)
+        : "Unavailable folder";
+      const mailboxLabel = account
+        ? firstText(mailboxNameFor(account), accountIdOf(account), account.id)
+        : "Unavailable mailbox";
+      const fullMailboxLabel = account
+        ? firstText(fullMailboxNameFor(account), mailboxLabel, accountIdOf(account), account.id)
+        : pinItem.accountId;
       const rawCount = matched ? Number(matched.unreadCount) : 0;
       const unreadCount = Number.isFinite(rawCount) && rawCount > 0 ? Math.floor(rawCount) : 0;
       return {
         index,
         accountId: pinItem.accountId,
-        folderId: matched ? String(matched.id) : pinItem.folderId,
+        folderId: matched ? matchedFolderId : pinItem.folderId,
         storedFolderId: pinItem.folderId,
-        providerId: matched && matched.providerId ? String(matched.providerId) : (pinItem.providerId || ""),
+        providerId: matchedProviderId || (pinItem.providerId || ""),
         available,
         accountMissing: !account,
         account,
         folder: matched,
         label,
-        rawName: matched ? String(matched.name || matched.id || "") : "",
+        rawName: matched ? firstText(matched.name, matchedFolderId, matched.id) : "",
         mailboxLabel,
         fullMailboxLabel,
         unreadCount,

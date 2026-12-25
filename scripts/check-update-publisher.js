@@ -6,7 +6,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { spawnSync } = require('node:child_process');
 const { ARCHIVE_LIMIT, verifyManifest, validateArtifact } = require('./lib/update-manifest');
-const { createManifest, MANIFEST_NAME, SIGNATURE_NAME } = require('./create-update-manifest');
+const { createManifest, MANIFEST_NAME, SIGNATURE_NAME, WINDOWS_MANIFEST_NAME, WINDOWS_SIGNATURE_NAME } = require('./create-update-manifest');
 
 (async () => {
   const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'morrow-publisher-test-'));
@@ -31,6 +31,19 @@ const { createManifest, MANIFEST_NAME, SIGNATURE_NAME } = require('./create-upda
     assert.equal(result.size, payload.length);
     assert.equal(result.sha256, crypto.createHash('sha256').update(payload).digest('hex'));
     assert.equal(result.url, 'https://github.com/Coke1120/Morrow-Mail/releases/download/v0.2.6/Morrow-Mail-arm64-mac.zip');
+    // Windows x64 signed manifest generation and cross-platform/replay rejection.
+    const winOutDir = path.join(temp, 'signed-win');
+    const winResult = await createManifest({ ...base, outputDir: winOutDir, platform: 'win32', arch: 'x64' });
+    const winBytes = await fs.readFile(path.join(winOutDir, WINDOWS_MANIFEST_NAME));
+    const winSig = Buffer.from((await fs.readFile(path.join(winOutDir, WINDOWS_SIGNATURE_NAME), 'utf8')).trim(), 'base64');
+    assert.equal(crypto.verify(null, winBytes, pair.publicKey, winSig), true);
+    assert.deepEqual(JSON.parse(winBytes), winResult);
+    assert.equal(winResult.url, 'https://github.com/Coke1120/Morrow-Mail/releases/download/v0.2.6/Morrow-Mail-Setup.exe');
+    const winAccepted = verifyManifest(winBytes, winSig.toString('base64'), { publicKey, currentVersion: '0.2.5', platform: 'win32', arch: 'x64' });
+    assert.deepEqual(winAccepted, winResult);
+    assert.equal(await validateArtifact(artifact, winAccepted), true);
+    assert.throws(() => verifyManifest(winBytes, winSig.toString('base64'), { publicKey, currentVersion: '0.2.5', platform: 'darwin', arch: 'arm64' }), /platform/);
+    assert.throws(() => verifyManifest(winBytes, winSig.toString('base64'), { publicKey, currentVersion: '0.2.5', highestAcceptedVersion: '0.2.6', platform: 'win32', arch: 'x64' }), /replay/);
     assert.equal(crypto.verify(null, Buffer.concat([bytes, Buffer.from(' ')]), pair.publicKey, sig), false);
     const other = crypto.generateKeyPairSync('ed25519');
     assert.equal(crypto.verify(null, bytes, other.publicKey, sig), false);

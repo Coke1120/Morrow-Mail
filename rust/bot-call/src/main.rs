@@ -4,8 +4,7 @@ use reqwest::{redirect, retry, Client, Url};
 use serde_json::json;
 use std::{
     env,
-    fs::{self, OpenOptions},
-    io::Read,
+    path::{Component, Path, PathBuf},
     process::ExitCode,
     time::Duration,
 };
@@ -30,80 +29,32 @@ struct Call {
     send: bool,
 }
 
+fn resolve_guard_path(raw: &str) -> Option<PathBuf> {
+    let path = Path::new(raw);
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+    let mut out = if path.is_absolute() {
+        PathBuf::new()
+    } else {
+        env::current_dir().ok()?
+    };
+    for component in path.components() {
+        match component {
+            Component::ParentDir => return None,
+            Component::CurDir => continue,
+            other => out.push(other.as_os_str()),
+        }
+    }
+    Some(out)
+}
+
 fn read_token_file(path: &str) -> Result<String, String> {
     let unreadable = || "Could not read the token file.".to_owned();
-    let before = fs::symlink_metadata(path).map_err(|_| unreadable())?;
-    if !before.file_type().is_file() || before.file_type().is_symlink() {
-        return Err(unreadable());
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if before.nlink() != 1 {
-            return Err(unreadable());
-        }
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (before.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return Err(unreadable());
-        }
-    }
-
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let handle = options.open(path).map_err(|_| unreadable())?;
-    let stat = handle.metadata().map_err(|_| unreadable())?;
-    if !stat.is_file()
-        || stat.file_type().is_symlink()
-        || stat.len() < 1
-        || stat.len() > MAX_TOKEN_BYTES as u64
-    {
-        return Err(unreadable());
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if stat.dev() != before.dev()
-            || stat.ino() != before.ino()
-            || stat.nlink() != 1
-            || (stat.mode() & 0o077) != 0
-            || stat.uid() != rustix::process::getuid().as_raw()
-        {
-            return Err(unreadable());
-        }
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (stat.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-            || stat.creation_time() != before.creation_time()
-            || stat.file_size() != before.file_size()
-        {
-            return Err(unreadable());
-        }
-    }
-
-    let mut buf = Vec::with_capacity(MAX_TOKEN_BYTES + 1);
-    handle
-        .take((MAX_TOKEN_BYTES + 1) as u64)
-        .read_to_end(&mut buf)
+    let resolved = resolve_guard_path(path).ok_or_else(unreadable)?;
+    let buf = morrow_fs_guard::read_private_file_bounded(&resolved, MAX_TOKEN_BYTES)
         .map_err(|_| unreadable())?;
-    if buf.len() > MAX_TOKEN_BYTES {
+    if buf.is_empty() {
         return Err(unreadable());
     }
     let text = String::from_utf8(buf).map_err(|_| unreadable())?;
@@ -117,18 +68,17 @@ fn read_token_file(path: &str) -> Result<String, String> {
 }
 
 fn read_params_file(path: &str) -> Result<serde_json::Value, String> {
-    let file = OpenOptions::new()
-        .read(true)
-        .open(path)
-        .map_err(|_| "Could not read the params file.".to_owned())?;
-    let mut bytes = Vec::new();
-    file.take((MAX_PARAMS_FILE_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)
-        .map_err(|_| "Could not read the params file.".to_owned())?;
-    if bytes.len() > MAX_PARAMS_FILE_BYTES {
-        return Err("The request is too large.".into());
-    }
-    serde_json::from_slice(&bytes).map_err(|_| "Could not read the params file.".to_owned())
+    let unreadable = || "Could not read the params file.".to_owned();
+    let resolved = resolve_guard_path(path).ok_or_else(unreadable)?;
+    let bytes = morrow_fs_guard::read_regular_file_bounded(&resolved, MAX_PARAMS_FILE_BYTES)
+        .map_err(|err| {
+            if err.code == "too-large" {
+                "The request is too large.".to_owned()
+            } else {
+                unreadable()
+            }
+        })?;
+    serde_json::from_slice(&bytes).map_err(|_| unreadable())
 }
 
 impl Call {
@@ -322,9 +272,9 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::io::{Read, Write};
     use std::net::TcpListener;
-    use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::thread;
 

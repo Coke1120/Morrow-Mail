@@ -1,6 +1,6 @@
 {
   "name": "morrow-mail",
-  "version": "2.3.18",
+  "version": "2.4.0",
   "description": "Morrow Mail. Open-source native Rust mail client for Windows and macOS. Connect your own accounts, read and send mail, and install from GitHub Releases.",
   "private": true,
   "author": "Leo Ho",

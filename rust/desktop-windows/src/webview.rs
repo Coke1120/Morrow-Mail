@@ -26,9 +26,10 @@ use crate::{
     templates::Desktop,
     translate::{reply_translate_boot, TranslateOrigin, TranslateWindows, OPEN_FAILED},
     webview_policy::{
-        asset_content_security_policy, read_asset_bytes, replace_pending_slot, resolve_main_close,
-        ChildWindowCounts, MainClosePlan, SecondInstanceAction, ShellLifecycle,
-        READER_OPEN_CLOSED_ERROR, READER_OPEN_SUPERSEDED_ERROR,
+        asset_content_security_policy, classify_new_window_external_url, extract_reader_target_ids,
+        read_asset_bytes, replace_pending_slot, resolve_main_close, write_pdf_bytes_safely,
+        ChildWindowCounts, MainClosePlan, RecoveryDecision, SecondInstanceAction, ShellLifecycle,
+        WebViewRecoveryTracker, READER_OPEN_CLOSED_ERROR, READER_OPEN_SUPERSEDED_ERROR,
     },
     webview_profile,
     windows_protocol::{register_message_link_protocol, Win32ProtocolRegistry},
@@ -372,8 +373,23 @@ enum HostEvent {
     ReceiptRenderTitle(u64, String),
     ReceiptRenderProbe(u64, String),
     ReceiptRenderProbeError(u64, String),
+    ReaderSavePdfMenu(u64),
+    ReceiptPdfCaptured(u64, Result<Vec<u8>, String>),
+    ReceiptPdfSaved {
+        token: u64,
+        generation: u64,
+        id: Option<u64>,
+        reply: Value,
+        saved: bool,
+    },
+    CloseSecondaryWindow(Source),
+    WebViewProcessFailed {
+        source: Source,
+        kind: i32,
+    },
     #[allow(dead_code)]
     NotificationClicked(String),
+    NewWindowExternalUrl(String),
     OpenExternalUrl {
         url: String,
         reply: std::sync::mpsc::Sender<Result<ExternalUrlWaitFn, String>>,
@@ -874,6 +890,7 @@ struct ReceiptRenderWindow {
     generation: u64,
     webview: WebView,
     _window: Window,
+    for_pdf_export: bool,
     loaded: bool,
     raw_probe: Option<String>,
     probe_error: Option<String>,
@@ -903,6 +920,8 @@ struct Reader {
     generation: u64,
     webview: WebView,
     window: Window,
+    account_id: Option<String>,
+    email_id: Option<String>,
 }
 
 struct TranslateWindow {
@@ -957,6 +976,8 @@ fn build_webview(
     let navigated = Cell::new(false);
     let title_proxy = proxy.clone();
     let load_proxy = proxy.clone();
+    let new_window_proxy = proxy.clone();
+    let process_failed_proxy = proxy.clone();
     let builder = locked_webview(context)
         .with_https_scheme(true)
         .with_custom_protocol("morrow".into(), move |_, request| {
@@ -964,6 +985,13 @@ fn build_webview(
         })
         .with_initialization_script(preload)
         .with_navigation_handler(move |url| url == entry && (!receipt || !navigated.replace(true)))
+        .with_new_window_req_handler(move |url, _| {
+            if let Some(valid_url) = classify_new_window_external_url(&url, receipt) {
+                let _ = new_window_proxy
+                    .send_event(HostEvent::NewWindowExternalUrl(valid_url.to_owned()));
+            }
+            NewWindowResponse::Deny
+        })
         .with_document_title_changed_handler(move |title| {
             if let Source::Reader(generation) = source {
                 let _ = title_proxy.send_event(HostEvent::ReaderTitle(generation, title));
@@ -985,13 +1013,23 @@ fn build_webview(
             }
         })
         .with_url(entry.replacen("https://morrow.", "morrow://", 1));
-    if receipt {
+    let webview = if receipt {
         builder
             .with_download_started_handler(|_, _| false)
-            .build(window)
+            .build(window)?
     } else {
-        builder.build(window)
-    }
+        builder.build(window)?
+    };
+    let _ = crate::os_dialogs_ffi::attach_process_failed_handler(
+        &webview,
+        Box::new(move |kind| {
+            let _ = process_failed_proxy.send_event(HostEvent::WebViewProcessFailed {
+                source,
+                kind,
+            });
+        }),
+    );
+    Ok(webview)
 }
 
 /// Build an isolated receipt-HTML rendering WebView2 with JavaScript disabled (`SetIsScriptEnabled(false)`).
@@ -1107,6 +1145,13 @@ fn open_reader_window(
         &reader_displays,
     );
     let child_window = reader_builder.build(target)?;
+    let menu_proxy = proxy.clone();
+    let _ = crate::os_dialogs_ffi::install_reader_pdf_menu(
+        child_window.hwnd(),
+        Box::new(move || {
+            let _ = menu_proxy.send_event(HostEvent::ReaderSavePdfMenu(current_gen));
+        }),
+    );
     let child_webview = build_webview(
         context,
         &child_window,
@@ -1120,7 +1165,15 @@ fn open_reader_window(
         generation: current_gen,
         webview: child_webview,
         window: child_window,
+        account_id: None,
+        email_id: None,
     })
+}
+
+fn reply_bridge(webview: &WebView, id: u64, reply: &Value) {
+    if let Ok(script) = build_reply_script(Some(id), reply, &[]) {
+        let _ = webview.evaluate_script(&script);
+    }
 }
 
 fn close_receipt(
@@ -1508,7 +1561,9 @@ fn finalize_bridge_reply(
     saved_locations: &mut SavedLocationLru,
     eml_locations: &mut SavedLocationLru,
     active_dialogs: &mut ActiveDialogTracker,
+    pending_receipt_close: &mut bool,
     pending_main_exit: &mut bool,
+    recovery_tracker: &mut WebViewRecoveryTracker,
     fail_next_shell_action: &mut bool,
     last_shell_action: &mut Option<Value>,
     smoke: bool,
@@ -1612,13 +1667,29 @@ fn finalize_bridge_reply(
             }
         }
     } else if response.remove("openReader").is_some() {
+        let reader_target = response.remove("readerTarget");
+        let (target_acct, target_email) = extract_reader_target_ids(reader_target.as_ref());
         if !matches!(source, Source::ReceiptPdf(_)) {
-            close_receipt(receipt, receipts, backend);
+            if active_dialogs.cancel_slot(
+                DialogSlot::ReceiptPdf,
+                crate::os_dialogs_ffi::cancel_owned_dialog,
+            ) {
+                *pending_receipt_close = true;
+            } else {
+                close_receipt(receipt, receipts, backend);
+            }
         }
         let closed_existing = if matches!(source, Source::Reader(_)) {
             !active_dialogs.is_slot_occupied(DialogSlot::Reader)
         } else {
-            close_reader_window(reader, backend, active_dialogs)
+            let closing_gen = reader.as_ref().map(|r| r.generation);
+            let closed = close_reader_window(reader, backend, active_dialogs);
+            if closed {
+                if let Some(gen_id) = closing_gen {
+                    recovery_tracker.clear(WindowKey::Reader(gen_id));
+                }
+            }
+            closed
         };
         if !closed_existing {
             reply = serde_json::json!({ "error": "Close the open Reader dialog before opening another message." });
@@ -1626,8 +1697,11 @@ fn finalize_bridge_reply(
             match open_reader_window(
                 context, target, generation, backend, window, root, preload, proxy,
             ) {
-                Ok(child) => {
+                Ok(mut child) => {
+                    child.account_id = target_acct;
+                    child.email_id = target_email;
                     if let Some(prev) = reader.replace(child) {
+                        recovery_tracker.clear(WindowKey::Reader(prev.generation));
                         save_window_state(&prev.window, WindowKind::Reader, backend);
                         if let Backend::Live(live) = &*backend {
                             live.close_window(WindowKey::Reader(prev.generation));
@@ -1831,27 +1905,36 @@ fn finalize_bridge_reply(
         let _ = proxy.send_event(HostEvent::FlushEvents);
     }
     if cancel_receipt {
-        close_receipt(receipt, receipts, backend);
-        if !shell_lifecycle.is_shell_closed() {
-            window.set_focus();
-            let _ = webview.focus();
-        } else if shell_lifecycle.should_exit(child_window_counts(
-            reader,
-            link_notice,
-            receipt,
-            compose_windows,
-            translate_windows,
-        )) {
-            request_exit_when_dialogs_clear(active_dialogs, pending_main_exit, control);
+        if active_dialogs.cancel_slot(
+            DialogSlot::ReceiptPdf,
+            crate::os_dialogs_ffi::cancel_owned_dialog,
+        ) {
+            *pending_receipt_close = true;
+        } else {
+            close_receipt(receipt, receipts, backend);
+            if !shell_lifecycle.is_shell_closed() {
+                window.set_focus();
+                let _ = webview.focus();
+            } else if shell_lifecycle.should_exit(child_window_counts(
+                reader,
+                link_notice,
+                receipt,
+                compose_windows,
+                translate_windows,
+            )) {
+                request_exit_when_dialogs_clear(active_dialogs, pending_main_exit, control);
+            }
         }
     }
     if let Some(id) = close_translate {
         drop(translate_windows.remove(&id));
         translate.remove(id);
+        recovery_tracker.clear(WindowKey::Translate(id));
     }
     if let Some(id) = close_id {
         drop(compose_windows.remove(&id));
         compose.remove(id);
+        recovery_tracker.clear(WindowKey::Compose(id));
         if let Backend::Live(live) = backend {
             live.close_window(WindowKey::Compose(id));
         }
@@ -2251,7 +2334,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let open_receipt_render = |render_context: &mut LazyReceiptRenderContext,
                                target: &EventLoopWindowTarget<HostEvent>,
                                render_generation: &mut u64,
-                               html: &str|
+                               html: &str,
+                               for_pdf_export: bool|
      -> Result<ReceiptRenderWindow, Box<dyn std::error::Error>> {
         *render_generation = render_generation
             .checked_add(1)
@@ -2275,6 +2359,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             generation: gen,
             webview: render_webview,
             _window: render_window,
+            for_pdf_export,
             loaded: false,
             raw_probe: None,
             probe_error: None,
@@ -2284,21 +2369,31 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let open_receipt = |context: &mut WebContext,
                         target: &EventLoopWindowTarget<HostEvent>,
                         receipts: &mut ReceiptWindows,
-                        backend: &mut Backend|
+                        backend: &mut Backend,
+                        pdf_bytes: Option<Vec<u8>>|
      -> Result<ReceiptWindow, Box<dyn std::error::Error>> {
+        let byte_len = pdf_bytes.as_ref().map_or_else(sample_pdf_len, Vec::len);
+        let is_live_pdf = pdf_bytes.is_some();
         if let Backend::Live(live) = backend {
-            let started = live.start_receipt_preview(sample_pdf_len());
+            let started = live.start_receipt_preview(byte_len);
             if let Some(err) = started["error"].as_str() {
                 return Err(err.into());
             }
         }
-        let generation = receipts
-            .start()
-            .ok_or("A fixture receipt is already open")?;
+        let generation = match pdf_bytes {
+            Some(bytes) => receipts.start_with_bytes(bytes),
+            None => receipts.start(),
+        }
+        .ok_or("A receipt PDF preview is already open")?;
+        let title = if is_live_pdf {
+            "Save message as PDF — Morrow Mail"
+        } else {
+            "Message PDF preview — synthetic fixture"
+        };
         let opened = (|| {
             let child_window = WindowBuilder::new()
                 .with_owner_window(window.hwnd())
-                .with_title("Message PDF preview — synthetic fixture")
+                .with_title(title)
                 .with_inner_size(LogicalSize::new(840, 680))
                 .build(target)?;
             let child_webview = build_webview(
@@ -2331,9 +2426,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             &event_loop,
             &mut receipts,
             &mut backend,
+            None,
         )?);
     }
     let mut shell_lifecycle = ShellLifecycle::default();
+    let mut recovery_tracker = WebViewRecoveryTracker::default();
+    let mut pending_recoveries: Vec<(Instant, Source, u8)> = Vec::new();
     let mut quit_guard = QuitGuard::default();
     let mut saved_locations = SavedLocationLru::default();
     let mut eml_locations = SavedLocationLru::default();
@@ -2342,6 +2440,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut pending_main_close = false;
     let mut pending_main_exit = false;
     let mut pending_reader_close = false;
+    let mut pending_receipt_close = false;
     let mut pending_second_instance: Option<Vec<String>> = None;
     let mut pending_reader_open: Option<(Source, Option<u64>, BridgeRequest)> = None;
     let mut smoke_native_panel_queue = VecDeque::<Value>::new();
@@ -2390,11 +2489,54 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         let dialog_cancel_wait = active_dialogs
             .has_pending_cancellations()
             .then(|| now + Duration::from_millis(50));
-        let next_wait = [deadline, quit_guard.prompt_deadline, dialog_cancel_wait]
-            .into_iter()
-            .flatten()
-            .min();
+        let recovery_wait = pending_recoveries.iter().map(|(at, _, _)| *at).min();
+        let next_wait = [
+            deadline,
+            quit_guard.prompt_deadline,
+            dialog_cancel_wait,
+            recovery_wait,
+        ]
+        .into_iter()
+        .flatten()
+        .min();
         *control = next_wait.map_or(ControlFlow::Wait, ControlFlow::WaitUntil);
+        if !pending_recoveries.is_empty() {
+            let mut due = Vec::new();
+            pending_recoveries.retain(|entry| {
+                if now >= entry.0 {
+                    due.push((entry.1, entry.2));
+                    false
+                } else {
+                    true
+                }
+            });
+            for (rec_source, attempt) in due {
+                recovery_tracker.finish_recovery(rec_source.key());
+                let target_view: Option<(&WebView, &str)> = match rec_source {
+                    Source::Main if !shell_lifecycle.is_shell_closed() => Some((&webview, ENTRY)),
+                    Source::Reader(gen_id) => reader
+                        .as_ref()
+                        .filter(|r| r.generation == gen_id)
+                        .map(|r| (&r.webview, READER_ENTRY)),
+                    Source::Compose(id) => compose_windows
+                        .get(&id)
+                        .map(|c| (&c.webview, COMPOSE_ENTRY)),
+                    Source::Translate(id) => translate_windows
+                        .get(&id)
+                        .map(|t| (&t.webview, TRANSLATE_ENTRY)),
+                    _ => None,
+                };
+                if let Some((view, entry_url)) = target_view {
+                    eprintln!(
+                        "WebView2 process recovered in-place (attempt {attempt}/{})",
+                        crate::webview_policy::MAX_WEBVIEW_RECOVERY_ATTEMPTS
+                    );
+                    if view.reload().is_err() {
+                        let _ = view.load_url(&entry_url.replacen("https://morrow.", "morrow://", 1));
+                    }
+                }
+            }
+        }
         if active_dialogs.has_pending_cancellations() {
             active_dialogs.retry_cancellations(crate::os_dialogs_ffi::cancel_owned_dialog);
         }
@@ -2466,12 +2608,17 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 ) {
                     pending_reader_close = true;
                 } else {
-                    close_reader(
+                    let closing_gen = reader.as_ref().map(|child| child.generation);
+                    if close_reader(
                         &mut reader,
                         &mut backend,
                         &active_dialogs,
                         !shell_lifecycle.is_shell_closed(),
-                    );
+                    ) {
+                        if let Some(gen_id) = closing_gen {
+                            recovery_tracker.clear(WindowKey::Reader(gen_id));
+                        }
+                    }
                     if shell_lifecycle.should_exit(child_window_counts(
                         &reader,
                         &link_notice,
@@ -2506,22 +2653,29 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     return;
                 }
                 if receipt.as_ref().is_some_and(|child| child.window.id() == window_id) {
-                    close_receipt(&mut receipt, &mut receipts, &mut backend);
-                    if !shell_lifecycle.is_shell_closed() {
-                        window.set_focus();
-                        let _ = webview.focus();
-                    } else if shell_lifecycle.should_exit(child_window_counts(
-                        &reader,
-                        &link_notice,
-                        &receipt,
-                        &compose_windows,
-                        &translate_windows,
-                    )) {
-                        request_exit_when_dialogs_clear(
-                            &mut active_dialogs,
-                            &mut pending_main_exit,
-                            control,
-                        );
+                    if active_dialogs.cancel_slot(
+                        DialogSlot::ReceiptPdf,
+                        crate::os_dialogs_ffi::cancel_owned_dialog,
+                    ) {
+                        pending_receipt_close = true;
+                    } else {
+                        close_receipt(&mut receipt, &mut receipts, &mut backend);
+                        if !shell_lifecycle.is_shell_closed() {
+                            window.set_focus();
+                            let _ = webview.focus();
+                        } else if shell_lifecycle.should_exit(child_window_counts(
+                            &reader,
+                            &link_notice,
+                            &receipt,
+                            &compose_windows,
+                            &translate_windows,
+                        )) {
+                            request_exit_when_dialogs_clear(
+                                &mut active_dialogs,
+                                &mut pending_main_exit,
+                                control,
+                            );
+                        }
                     }
                     return;
                 }
@@ -2531,6 +2685,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 if let Some(id) = translate_id {
                     drop(translate_windows.remove(&id));
                     translate.remove(id);
+                    recovery_tracker.clear(WindowKey::Translate(id));
                     if let Backend::Live(live) = &mut backend {
                         live.close_window(WindowKey::Translate(id));
                     }
@@ -2611,7 +2766,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                             Backend::Fixture(_) => None,
                         };
                         match open_res {
-                            Some(Ok(_)) => match open_reader_window(
+                            Some(Ok(seed)) => match open_reader_window(
                                 &mut context,
                                 target,
                                 &mut generation,
@@ -2621,7 +2776,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 &preload,
                                 &proxy,
                             ) {
-                                Ok(child) => reader = Some(child),
+                                Ok(mut child) => {
+                                    let (acct, email) = extract_reader_target_ids(Some(&seed));
+                                    child.account_id = acct;
+                                    child.email_id = email;
+                                    reader = Some(child);
+                                }
                                 Err(_) => {
                                     if let Backend::Live(live) = &mut backend {
                                         live.close_reader(Some(generation));
@@ -2701,15 +2861,267 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             Event::UserEvent(HostEvent::ReceiptRenderLoaded(gen)) => {
                 if let Some(render) = receipt_render.as_mut().filter(|r| r.generation == gen) {
-                    let probe_guard = ReceiptProbeGuard::new(proxy.clone(), gen);
-                    if let Err(error) = render
-                        .webview
-                        .evaluate_script_with_callback("document.title", move |raw| {
-                            probe_guard.complete(raw);
-                        })
-                    {
-                        render.probe_error = Some(error.to_string());
-                        render.loaded = true;
+                    if render.for_pdf_export {
+                        let pdf_proxy = proxy.clone();
+                        crate::os_dialogs_ffi::print_webview_to_pdf_bytes(
+                            &render.webview,
+                            Box::new(move |outcome| {
+                                let _ = pdf_proxy
+                                    .send_event(HostEvent::ReceiptPdfCaptured(gen, outcome));
+                            }),
+                        );
+                    } else {
+                        let probe_guard = ReceiptProbeGuard::new(proxy.clone(), gen);
+                        if let Err(error) = render
+                            .webview
+                            .evaluate_script_with_callback("document.title", move |raw| {
+                                probe_guard.complete(raw);
+                            })
+                        {
+                            render.probe_error = Some(error.to_string());
+                            render.loaded = true;
+                        }
+                    }
+                }
+            }
+            Event::UserEvent(HostEvent::ReaderSavePdfMenu(gen_id)) => {
+                let target_ids = reader
+                    .as_ref()
+                    .filter(|r| r.generation == gen_id)
+                    .map(|r| (r.account_id.clone(), r.email_id.clone()));
+                if target_ids.is_none() || receipt.is_some() || receipt_render.is_some() {
+                    return;
+                }
+                match (&mut backend, target_ids.unwrap()) {
+                    (Backend::Live(live), (Some(acct), Some(email))) => {
+                        let mut prepared = live.prepare_receipt_pdf(&acct, &email, "html");
+                        if prepared["value"]["html"]
+                            .as_str()
+                            .is_none_or(str::is_empty)
+                        {
+                            prepared = live.prepare_receipt_pdf(&acct, &email, "plain");
+                        }
+                        if let Some(html) = prepared["value"]["html"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                        {
+                            match open_receipt_render(
+                                &mut render_context,
+                                target,
+                                &mut render_generation,
+                                html,
+                                true,
+                            ) {
+                                Ok(render) => receipt_render = Some(render),
+                                Err(err) => {
+                                    eprintln!("Could not prepare receipt PDF render: {err}");
+                                }
+                            }
+                        }
+                    }
+                    (Backend::Live(_), _) => {
+                        // Live mode without valid target IDs fails silently; never fall back to synthetic fixture PDF.
+                    }
+                    (Backend::Fixture(_), _) => {
+                        if let Ok(child) = open_receipt(
+                            &mut context,
+                            target,
+                            &mut receipts,
+                            &mut backend,
+                            None,
+                        ) {
+                            receipt = Some(child);
+                        }
+                    }
+                }
+            }
+            Event::UserEvent(HostEvent::ReceiptPdfCaptured(gen, outcome)) => {
+                if receipt_render.as_ref().is_some_and(|r| r.generation == gen) {
+                    drop(receipt_render.take());
+                } else {
+                    return;
+                }
+                if reader.is_none() || receipt.is_some() || shell_lifecycle.is_shell_closed() {
+                    return;
+                }
+                match outcome {
+                    Ok(pdf_bytes) => {
+                        match open_receipt(
+                            &mut context,
+                            target,
+                            &mut receipts,
+                            &mut backend,
+                            Some(pdf_bytes),
+                        ) {
+                            Ok(child) => receipt = Some(child),
+                            Err(err) => eprintln!("Could not open receipt PDF preview: {err}"),
+                        }
+                    }
+                    Err(err) => eprintln!("Could not capture receipt PDF: {err}"),
+                }
+            }
+            Event::UserEvent(HostEvent::ReceiptPdfSaved {
+                token,
+                generation: gen_id,
+                id,
+                mut reply,
+                mut saved,
+            }) => {
+                let was_cancelled = active_dialogs
+                    .complete(DialogSlot::ReceiptPdf, token)
+                    .is_some_and(|entry| entry.cancel_requested.load(Ordering::Acquire));
+                if was_cancelled {
+                    reply = json!({ "value": {} });
+                    saved = false;
+                }
+                if let Some(child) = receipt.as_ref().filter(|c| c.generation == gen_id) {
+                    if let Some(req_id) = id {
+                        reply_bridge(&child.webview, req_id, &reply);
+                    }
+                }
+                if (saved || pending_receipt_close)
+                    && !active_dialogs.is_slot_occupied(DialogSlot::ReceiptPdf)
+                {
+                    pending_receipt_close = false;
+                    close_receipt(&mut receipt, &mut receipts, &mut backend);
+                    if !shell_lifecycle.is_shell_closed() {
+                        window.set_focus();
+                        let _ = webview.focus();
+                    } else if shell_lifecycle.should_exit(child_window_counts(
+                        &reader,
+                        &link_notice,
+                        &receipt,
+                        &compose_windows,
+                        &translate_windows,
+                    )) {
+                        request_exit_when_dialogs_clear(
+                            &mut active_dialogs,
+                            &mut pending_main_exit,
+                            control,
+                        );
+                    }
+                }
+                if pending_main_close && !active_dialogs.any_active() {
+                    try_close_main_window(
+                        &window,
+                        &webview,
+                        &mut backend,
+                        &mut quit_guard,
+                        smoke,
+                        &mut receipt_render,
+                        &mut reader,
+                        &mut link_notice,
+                        &mut receipt,
+                        &mut receipts,
+                        &mut compose_windows,
+                        &mut translate,
+                        &mut translate_windows,
+                        &mut shell_lifecycle,
+                        &mut active_dialogs,
+                        &mut pending_main_close,
+                        &mut pending_main_exit,
+                        &mut pending_reader_close,
+                        &mut pending_reader_open,
+                        control,
+                    );
+                }
+                if pending_main_exit && !active_dialogs.any_active() {
+                    *control = ControlFlow::Exit;
+                }
+            }
+            Event::UserEvent(HostEvent::CloseSecondaryWindow(close_source)) => match close_source {
+                Source::Reader(gen_id)
+                    if reader.as_ref().is_some_and(|child| child.generation == gen_id) =>
+                {
+                    if active_dialogs.cancel_slot(
+                        DialogSlot::Reader,
+                        crate::os_dialogs_ffi::cancel_owned_dialog,
+                    ) {
+                        pending_reader_close = true;
+                    } else {
+                        close_reader(
+                            &mut reader,
+                            &mut backend,
+                            &active_dialogs,
+                            !shell_lifecycle.is_shell_closed(),
+                        );
+                        recovery_tracker.clear(WindowKey::Reader(gen_id));
+                        if shell_lifecycle.should_exit(child_window_counts(
+                            &reader,
+                            &link_notice,
+                            &receipt,
+                            &compose_windows,
+                            &translate_windows,
+                        )) {
+                            request_exit_when_dialogs_clear(
+                                &mut active_dialogs,
+                                &mut pending_main_exit,
+                                control,
+                            );
+                        }
+                    }
+                }
+                Source::Translate(id) if translate_windows.contains_key(&id) => {
+                    drop(translate_windows.remove(&id));
+                    translate.remove(id);
+                    recovery_tracker.clear(WindowKey::Translate(id));
+                    if let Backend::Live(live) = &mut backend {
+                        live.close_window(WindowKey::Translate(id));
+                    }
+                    if shell_lifecycle.should_exit(child_window_counts(
+                        &reader,
+                        &link_notice,
+                        &receipt,
+                        &compose_windows,
+                        &translate_windows,
+                    )) {
+                        request_exit_when_dialogs_clear(
+                            &mut active_dialogs,
+                            &mut pending_main_exit,
+                            control,
+                        );
+                    }
+                }
+                _ => {}
+            },
+            Event::UserEvent(HostEvent::WebViewProcessFailed {
+                source: failed_source,
+                kind,
+            }) => {
+                if smoke {
+                    result = Err(format!("WebView2 content process failed (kind={kind})"));
+                    *control = ControlFlow::Exit;
+                    return;
+                }
+                if matches!(failed_source, Source::ReceiptPdf(_)) {
+                    if active_dialogs.cancel_slot(
+                        DialogSlot::ReceiptPdf,
+                        crate::os_dialogs_ffi::cancel_owned_dialog,
+                    ) {
+                        pending_receipt_close = true;
+                    } else {
+                        close_receipt(&mut receipt, &mut receipts, &mut backend);
+                    }
+                    return;
+                }
+                match recovery_tracker.record_failure(failed_source.key(), kind, Instant::now()) {
+                    RecoveryDecision::Ignore => {}
+                    RecoveryDecision::BrowserProcessExited => {
+                        eprintln!(
+                            "WebView2 browser process exited (kind={kind}); existing controller is invalidated and cannot reload in-place"
+                        );
+                    }
+                    RecoveryDecision::ReloadAfter { attempt, delay } => {
+                        eprintln!(
+                            "WebView2 process exited (kind={kind}); scheduling in-place recovery {attempt}/{}",
+                            crate::webview_policy::MAX_WEBVIEW_RECOVERY_ATTEMPTS
+                        );
+                        pending_recoveries.push((Instant::now() + delay, failed_source, attempt));
+                    }
+                    RecoveryDecision::Exhausted => {
+                        eprintln!(
+                            "WebView2 process failed repeatedly (kind={kind}); auto-reload paused to preserve window state"
+                        );
                     }
                 }
             }
@@ -2808,7 +3220,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     &mut saved_locations,
                     &mut eml_locations,
                     &mut active_dialogs,
+                    &mut pending_receipt_close,
                     &mut pending_main_exit,
+                    &mut recovery_tracker,
                     &mut fail_next_shell_action,
                     &mut last_shell_action,
                     smoke,
@@ -2918,7 +3332,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                             &mut saved_locations,
                             &mut eml_locations,
                             &mut active_dialogs,
+                            &mut pending_receipt_close,
                             &mut pending_main_exit,
+                            &mut recovery_tracker,
                             &mut fail_next_shell_action,
                             &mut last_shell_action,
                             smoke,
@@ -2929,12 +3345,17 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 if pending_reader_close && !active_dialogs.is_slot_occupied(DialogSlot::Reader) {
                     pending_reader_close = false;
-                    close_reader(
+                    let closing_gen = reader.as_ref().map(|child| child.generation);
+                    if close_reader(
                         &mut reader,
                         &mut backend,
                         &active_dialogs,
                         !shell_lifecycle.is_shell_closed(),
-                    );
+                    ) {
+                        if let Some(gen_id) = closing_gen {
+                            recovery_tracker.clear(WindowKey::Reader(gen_id));
+                        }
+                    }
                     if shell_lifecycle.should_exit(child_window_counts(
                         &reader,
                         &link_notice,
@@ -3057,6 +3478,76 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let body = &bridge.wire[bridge.body_span];
                 let request = bridge.value;
                 let channel = request["channel"].as_str().unwrap_or_default();
+                let op_name = request["operation"].as_str().unwrap_or_default();
+                if matches!(source, Source::Main | Source::Reader(_))
+                    && op_name == "invoke"
+                    && channel == "reader:openExternalLink"
+                {
+                    let ext_reply = if body.len() > max_payload_bytes(channel) {
+                        json!({ "error": "Invalid bridge request" })
+                    } else {
+                        let raw = request
+                            .pointer("/payload/url")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        match &backend {
+                            Backend::Fixture(_) => {
+                                match morrow_ipc_dispatcher::spoke::validate_external_url(raw) {
+                                    Ok(_) => json!({ "value": true }),
+                                    Err(err) => json!({ "error": err }),
+                                }
+                            }
+                            Backend::Live(live) => match live.open_external_url(raw) {
+                                Ok(_) => json!({ "value": true }),
+                                Err(err) => json!({ "error": err }),
+                            },
+                        }
+                    };
+                    if let Some(req_id) = id {
+                        let target_wv = match source {
+                            Source::Main => (!shell_lifecycle.is_shell_closed()).then_some(&webview),
+                            Source::Reader(gen_id) => reader
+                                .as_ref()
+                                .filter(|r| r.generation == gen_id)
+                                .map(|r| &r.webview),
+                            _ => None,
+                        };
+                        if let Some(wv) = target_wv {
+                            let _ = reply_bridge(wv, req_id, &ext_reply);
+                        }
+                    }
+                    return;
+                }
+                if matches!(source, Source::Reader(_) | Source::Translate(_))
+                    && op_name == "invoke"
+                    && channel == "host:closeSecondaryWindow"
+                {
+                    let close_reply = if body.len() > max_payload_bytes(channel) {
+                        json!({ "error": "Invalid bridge request" })
+                    } else {
+                        if smoke && matches!(source, Source::Reader(_)) {
+                            smoke_readers_closed += 1;
+                        }
+                        let _ = proxy.send_event(HostEvent::CloseSecondaryWindow(source));
+                        json!({ "value": true })
+                    };
+                    if let Some(req_id) = id {
+                        let target_wv = match source {
+                            Source::Reader(gen_id) => reader
+                                .as_ref()
+                                .filter(|r| r.generation == gen_id)
+                                .map(|r| &r.webview),
+                            Source::Translate(tid) => {
+                                translate_windows.get(&tid).map(|t| &t.webview)
+                            }
+                            _ => None,
+                        };
+                        if let Some(wv) = target_wv {
+                            let _ = reply_bridge(wv, req_id, &close_reply);
+                        }
+                    }
+                    return;
+                }
                 let smoke_hook = smoke && id.is_some() && request["operation"] == "invoke"
                     && matches!((source, channel),
                         (Source::Main, "reader:smokeStatus")
@@ -3076,7 +3567,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let unsupported = || json!({ "error": "Unsupported channel" });
                 let mut close_translate = None;
                 let mut cancel_receipt = false;
-                let op_name = request["operation"].as_str().unwrap_or_default();
                 let mut deferred = false;
                 let allow_main_draft_epoch = !smoke && matches!(&backend, Backend::Live(_));
                 let reply = if matches!(op_name, "subscribe" | "unsubscribe" | "navigate")
@@ -3159,7 +3649,113 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                             let Source::ReceiptPdf(generation) = source else { return };
                             let command = InvokeChannel::try_from(channel).expect("routed receipt channel");
                             cancel_receipt = command == InvokeChannel::ReceiptPdfCancel;
-                            json!({ "value": receipts.reply(generation, command).expect("current receipt") })
+                            if command == InvokeChannel::ReceiptPdfSave
+                                && !smoke
+                                && matches!(&backend, Backend::Live(_))
+                            {
+                                if let Some(pdf_bytes) = receipts.pdf_bytes(generation) {
+                                    active_dialogs.reclaim_finished(DialogSlot::ReceiptPdf);
+                                    let owner_hwnd = receipt
+                                        .as_ref()
+                                        .filter(|c| c.generation == generation)
+                                        .map_or(0, |c| c.window.hwnd());
+                                    if active_dialogs.is_slot_occupied(DialogSlot::ReceiptPdf)
+                                        || owner_hwnd == 0
+                                    {
+                                        json!({ "value": {} })
+                                    } else {
+                                        dialog_seq = dialog_seq.wrapping_add(1);
+                                        let token = dialog_seq;
+                                        let cancel_requested = Arc::new(AtomicBool::new(false));
+                                        let finished = Arc::new(AtomicBool::new(false));
+                                        let thread_cancel = Arc::clone(&cancel_requested);
+                                        let thread_finished = Arc::clone(&finished);
+                                        let bytes_owned = pdf_bytes.to_vec();
+                                        let save_proxy = proxy.clone();
+                                        match std::thread::Builder::new()
+                                            .name("morrow-receipt-pdf-save".to_owned())
+                                            .spawn(move || {
+                                                let spec = NativeDialogKind::SaveFile {
+                                                    default_name: "message-receipt.pdf".to_owned(),
+                                                    target_key: crate::native_shell::SaveTargetKey::FilePath,
+                                                    allow_cancelled_flag: false,
+                                                };
+                                                let outcome = crate::os_dialogs_ffi::run_native_dialog(
+                                                    owner_hwnd, &spec,
+                                                );
+                                                let (reply, saved) =
+                                                    if thread_cancel.load(Ordering::Acquire) {
+                                                        (json!({ "value": {} }), false)
+                                                    } else {
+                                                        match outcome {
+                                                            NativeDialogOutcome::SinglePath(path) => {
+                                                                match write_pdf_bytes_safely(
+                                                                    &path,
+                                                                    &bytes_owned,
+                                                                ) {
+                                                                    Ok(clean_dest) => (
+                                                                        json!({
+                                                                            "value": {
+                                                                                "ok": true,
+                                                                                "saved": true,
+                                                                                "path": clean_dest.to_string_lossy(),
+                                                                            }
+                                                                        }),
+                                                                        true,
+                                                                    ),
+                                                                    Err(msg) => (
+                                                                        json!({ "value": { "error": msg } }),
+                                                                        false,
+                                                                    ),
+                                                                }
+                                                            }
+                                                            NativeDialogOutcome::Cancelled => {
+                                                                (json!({ "value": {} }), false)
+                                                            }
+                                                            NativeDialogOutcome::ValidationError(msg) => (
+                                                                json!({ "value": { "error": msg } }),
+                                                                false,
+                                                            ),
+                                                            _ => (json!({ "value": {} }), false),
+                                                        }
+                                                    };
+                                                thread_finished.store(true, Ordering::Release);
+                                                let _ = save_proxy.send_event(
+                                                    HostEvent::ReceiptPdfSaved {
+                                                        token,
+                                                        generation,
+                                                        id,
+                                                        reply,
+                                                        saved,
+                                                    },
+                                                );
+                                            }) {
+                                            Ok(handle) => {
+                                                active_dialogs.insert(
+                                                    DialogSlot::ReceiptPdf,
+                                                    ActiveDialogEntry {
+                                                        token,
+                                                        owner_hwnd,
+                                                        request_id: None,
+                                                        cancel_requested,
+                                                        finished,
+                                                        handle: Some(handle),
+                                                    },
+                                                );
+                                                deferred = true;
+                                                Value::Null
+                                            }
+                                            Err(_) => json!({
+                                                "value": { "error": "The PDF could not be saved. Try again." }
+                                            }),
+                                        }
+                                    }
+                                } else {
+                                    json!({ "value": receipts.reply(generation, command).expect("current receipt") })
+                                }
+                            } else {
+                                json!({ "value": receipts.reply(generation, command).expect("current receipt") })
+                            }
                         }
                         Ok(Some(Owner::Bus | Owner::Main | Owner::Reader | Owner::AiSetup)) => {
                             if matches!(source, Source::Main) && channel == "app:quitScheduledShown" {
@@ -3494,6 +4090,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                                         target,
                                         &mut render_generation,
                                         html,
+                                        false,
                                     ) {
                                         Ok(render) => {
                                             receipt_render = Some(render);
@@ -3513,6 +4110,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                                     target,
                                     &mut render_generation,
                                     hostile,
+                                    false,
                                 ) {
                                     Ok(render) => {
                                         receipt_render = Some(render);
@@ -3569,7 +4167,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                                             &preload,
                                             &proxy,
                                         ) {
-                                            Ok(child) => {
+                                            Ok(mut child) => {
+                                                let (acct, email) =
+                                                    extract_reader_target_ids(Some(&seed));
+                                                child.account_id = acct;
+                                                child.email_id = email;
                                                 reader = Some(child);
                                                 json!({ "value": { "ok": true, "keepUnread": seed["keepUnread"] } })
                                             }
@@ -3653,7 +4255,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     Ok(None) if channel == "receipt-pdf:smokeWindow" => {
                         let payload = &request["payload"];
                         if payload["open"] == true {
-                            match open_receipt(&mut context, target, &mut receipts, &mut backend) {
+                            match open_receipt(&mut context, target, &mut receipts, &mut backend, None) {
                                 Ok(child) => {
                                     let generation = child.generation;
                                     receipt = Some(child);
@@ -3733,7 +4335,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     &mut saved_locations,
                     &mut eml_locations,
                     &mut active_dialogs,
+                    &mut pending_receipt_close,
                     &mut pending_main_exit,
+                    &mut recovery_tracker,
                     &mut fail_next_shell_action,
                     &mut last_shell_action,
                     smoke,
@@ -3741,6 +4345,14 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     control,
                 );
             }
+            Event::UserEvent(HostEvent::NewWindowExternalUrl(url)) => match &backend {
+                Backend::Fixture(_) => {
+                    let _ = morrow_ipc_dispatcher::spoke::validate_external_url(&url);
+                }
+                Backend::Live(live) => {
+                    let _ = live.open_external_url(&url);
+                }
+            },
             Event::UserEvent(HostEvent::OpenExternalUrl { url, reply }) => {
                 let _ = reply.send(start_windows_external_url_op(&url));
             }

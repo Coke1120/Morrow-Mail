@@ -7,30 +7,143 @@
   const EXTRA_SIGHTING_MS = 7 * 24 * 60 * 60 * 1000;
   const SUGGEST_LIMIT = 8;
 
+  const UNQUOTED_BARE_EMAIL = /(?:^|\s)[^\s<>@,;:"\\()]+@[^\s<>@,;:"\\()]+\.[^\s<>@,;:"\\()]+(?:\s|$)/;
+
   function cleanName(value) {
     if (typeof value !== "string") return "";
-    const text = value.trim().replace(/^"(.*)"$/, "$1").trim();
+    const trimmed = value.trim();
+    if (!trimmed) return "";
+    const text = /^"(?:[^"\\]|\\.)*"$/.test(trimmed)
+      ? trimmed.slice(1, -1).replace(/\\(.)/g, "$1").trim()
+      : trimmed.replace(/^"(.*)"$/, "$1").trim();
     if (!text || text.length > 200 || /[\u0000-\u001f\u007f]/.test(text)) return "";
     return text;
   }
 
+  function stripCommentsOutsideQuotes(value) {
+    let out = "";
+    let quote = false;
+    let commentDepth = 0;
+    for (let i = 0; i < value.length; i += 1) {
+      const ch = value[i];
+      if (quote) {
+        out += ch;
+        if (ch === "\\" && i + 1 < value.length) {
+          i += 1;
+          out += value[i];
+        } else if (ch === '"') {
+          quote = false;
+        }
+        continue;
+      }
+      if (commentDepth > 0) {
+        if (ch === "\\") {
+          if (i + 1 >= value.length) return "";
+          i += 1;
+          continue;
+        }
+        if (ch === "(") commentDepth += 1;
+        else if (ch === ")") {
+          commentDepth -= 1;
+          if (commentDepth === 0) out += " ";
+        }
+        continue;
+      }
+      if (ch === '"') { quote = true; out += ch; continue; }
+      if (ch === "(") { commentDepth = 1; continue; }
+      out += ch;
+    }
+    if (quote || commentDepth > 0) return "";
+    return out.trim();
+  }
+
+  function hasUnquotedBareEmail(rawPrefix) {
+    let out = "";
+    let quote = false;
+    let angle = false;
+    for (let i = 0; i < rawPrefix.length; i += 1) {
+      const ch = rawPrefix[i];
+      if (quote) {
+        if (ch === "\\" && i + 1 < rawPrefix.length) i += 1;
+        else if (ch === '"') { quote = false; out += " "; }
+        continue;
+      }
+      if (angle) {
+        if (ch === ">") { angle = false; out += " "; }
+        continue;
+      }
+      if (ch === '"') { quote = true; out += " "; continue; }
+      if (ch === "<") { angle = true; out += " "; continue; }
+      out += ch;
+    }
+    return UNQUOTED_BARE_EMAIL.test(out);
+  }
+
   function nameFromHeader(value, email) {
-    const text = String(value || "").trim();
-    const match = text.match(/^(.*)<[^<>]+>\s*$/);
-    if (!match) return "";
-    const name = cleanName(match[1]);
+    const stripped = stripCommentsOutsideQuotes(String(value || ""));
+    if (!stripped) return "";
+    let quote = false;
+    let inAngle = false;
+    let angleStart = -1;
+    let lastAngle = null;
+    let hasTrailing = false;
+    for (let i = 0; i < stripped.length; i += 1) {
+      const ch = stripped[i];
+      if (quote) {
+        if (ch === "\\") {
+          if (i + 1 >= stripped.length) return "";
+          i += 1;
+          continue;
+        }
+        if (ch === '"') quote = false;
+        continue;
+      }
+      if (inAngle) {
+        if (ch === "<") return "";
+        if (ch === ">") {
+          lastAngle = { start: angleStart, end: i };
+          inAngle = false;
+          hasTrailing = false;
+        }
+        continue;
+      }
+      if (ch === '"') {
+        quote = true;
+        if (lastAngle) hasTrailing = true;
+        continue;
+      }
+      if (ch === "<") {
+        inAngle = true;
+        angleStart = i;
+        continue;
+      }
+      if (lastAngle && !/\s/.test(ch)) hasTrailing = true;
+    }
+    if (quote || inAngle || !lastAngle || hasTrailing) return "";
+    const rawPrefix = stripped.slice(0, lastAngle.start);
+    if (hasUnquotedBareEmail(rawPrefix)) return "";
+    const name = cleanName(rawPrefix);
     if (!name || name.toLowerCase() === email) return "";
     return name;
   }
 
   function people(row) {
     const out = [];
-    const fromEmail = policy.address(row.from_address) || policy.address(row.from_addr);
-    if (fromEmail) {
+    const directFrom = policy.address(row.from_address);
+    if (directFrom) {
       const name = typeof row.from_display_name === "string"
         ? cleanName(row.from_display_name)
-        : nameFromHeader(row.from_addr, fromEmail);
-      out.push({ email: fromEmail, name });
+        : nameFromHeader(row.from_addr, directFrom);
+      out.push({ email: directFrom, name });
+    } else if (row.from_addr) {
+      const entries = policy.splitAddresses(row.from_addr);
+      const useRowName = entries.length === 1 && typeof row.from_display_name === "string";
+      for (const entry of entries) {
+        const email = policy.address(entry);
+        if (!email) continue;
+        const name = useRowName ? cleanName(row.from_display_name) : nameFromHeader(entry, email);
+        out.push({ email, name });
+      }
     }
     for (const field of ["to_json", "cc_json", "bcc_json"]) {
       let list = row[field];
@@ -89,50 +202,54 @@
   function* recipientRanges(text, { trailingComments = false } = {}) {
     let quote = false;
     let angle = false;
+    let commentDepth = 0;
     let mailboxEnd;
     let checkedBarePrefix = false;
-    let comment = false;
-    let malformedComment = false;
     let start = 0;
     for (let i = 0; i < text.length; i++) {
       const ch = text[i];
-      if (comment) {
+      if (commentDepth > 0) {
         if (ch === "\\") i += 1;
-        else if (ch === ")") comment = false;
-        // Nodemailer closes a header comment at the first unescaped ")".
-        else if (ch === "(") malformedComment = true;
+        else if (ch === "(") commentDepth += 1;
+        else if (ch === ")") commentDepth -= 1;
         continue;
       }
-      if (trailingComments && !checkedBarePrefix && !quote && !angle && ch === "(") {
-        checkedBarePrefix = true;
-        if (mailboxEnd === undefined) {
-          const prefix = text.slice(start, i).trim();
-          if (prefix && !/[()]/.test(prefix) && policy.address(prefix) === prefix.toLowerCase()) mailboxEnd = i;
+      if (quote) {
+        if (ch === "\\") { i += 1; continue; }
+        if (ch === '"') quote = false;
+        continue;
+      }
+      if (!angle && ch === "(") {
+        if (trailingComments && !checkedBarePrefix) {
+          checkedBarePrefix = true;
+          if (mailboxEnd === undefined) {
+            const prefix = text.slice(start, i).trim();
+            if (prefix && !/[()]/.test(prefix) && policy.address(prefix) === prefix.toLowerCase()) mailboxEnd = i;
+          }
         }
+        commentDepth = 1;
+        continue;
       }
       if (mailboxEnd !== undefined) {
-        if (ch === "(") { comment = true; continue; }
         if (/\s/.test(ch)) continue;
         if (ch !== "," && ch !== ";") mailboxEnd = undefined;
       }
-      if (quote && ch === "\\") { i += 1; continue; }
-      if (ch === '"') { quote = !quote; continue; }
-      if (!quote && ch === "<") { angle = true; continue; }
-      if (!quote && ch === ">") {
+      if (ch === '"') { quote = true; continue; }
+      if (ch === "<") { angle = true; continue; }
+      if (ch === ">") {
         if (trailingComments && angle) mailboxEnd = i + 1;
         angle = false;
         continue;
       }
-      if (!quote && !angle && (ch === "," || ch === ";")) {
-        yield mailboxEnd !== undefined && !malformedComment ? { start, end: i, mailboxEnd } : { start, end: i };
+      if (!angle && (ch === "," || ch === ";")) {
+        yield mailboxEnd !== undefined ? { start, end: i, mailboxEnd } : { start, end: i };
         start = i + 1;
         mailboxEnd = undefined;
         checkedBarePrefix = false;
-        malformedComment = false;
       }
     }
     const end = text.length;
-    yield mailboxEnd !== undefined && !comment && !malformedComment ? { start, end, mailboxEnd } : { start, end };
+    yield mailboxEnd !== undefined && commentDepth === 0 ? { start, end, mailboxEnd } : { start, end };
   }
 
   function recipientAt(value, selectionStart, selectionEnd = selectionStart) {

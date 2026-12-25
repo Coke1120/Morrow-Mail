@@ -17,11 +17,17 @@ use morrow_attachment_store::{
     body_progress::Identity as BodyIdentity,
     preview::{self as att_preview, Preview as AttPreview},
 };
-use morrow_ipc_dispatcher::domain::{self, BotAccountEntry};
+use morrow_ipc_dispatcher::{
+    cancel::CancelToken,
+    domain::{self, BotAccountEntry},
+};
 use morrow_mail_engine::transport::TestLoopbackEndpoints;
 use morrow_mail_protocol_parse::list::project_action as project_unsubscribe_action;
 use morrow_receipt_pdf::document;
-use morrow_sqlite_fts::{build_query, inspect_terms, Search, SortField};
+use morrow_sqlite_fts::{
+    build_query_cancellable, inspect_terms, Search, SearchExecutionError, SortField,
+};
+use morrow_storage_core::{MailDbEngine, ReadLane};
 use rusqlite::{
     functions::FunctionFlags, params, params_from_iter, Connection, OpenFlags, OptionalExtension,
     Row,
@@ -64,6 +70,8 @@ const ATT_KIND_IMAGES: u8 = 1 << 3;
 const ATT_KIND_ZIP: u8 = 1 << 4;
 const ATT_KIND_DOCUMENTS: u8 = 1 << 5;
 pub(crate) const QUERY_INTERRUPTED_CODE: &str = "__query_interrupted__";
+pub(crate) const READ_CACHED_BODY_BATCH_MAX_ITEMS: usize = 4;
+pub(crate) const READ_CACHED_BODY_MAX_BYTES_PER_ITEM: usize = 512 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SidecarMode {
@@ -1628,6 +1636,16 @@ pub(crate) fn ensure_deferred_mail_indexes(conn: &Connection) -> Result<usize, S
              ON mail_actions(message_id, phase) WHERE phase <> 'closed';\n",
         );
         count += 2;
+        if has_column(conn, "mail_actions", "account_id")
+            && has_column(conn, "mail_actions", "created_at")
+        {
+            ddl.push_str(
+                "CREATE INDEX IF NOT EXISTS idx_mail_actions_open_phase_account \
+                 ON mail_actions(phase, account_id, created_at ASC, generation ASC) \
+                 WHERE phase <> 'closed';\n",
+            );
+            count += 1;
+        }
     }
     if !ddl.is_empty() {
         conn.execute_batch(&ddl)
@@ -1635,6 +1653,39 @@ pub(crate) fn ensure_deferred_mail_indexes(conn: &Connection) -> Result<usize, S
     }
     count += ensure_message_fts_covering_index(conn)?;
     Ok(count)
+}
+
+pub(crate) fn ensure_mail_actions_maintenance(conn: &Connection) -> Result<usize, String> {
+    if !has_table(conn, "mail_actions") {
+        return Ok(0);
+    }
+    let mut work = 0usize;
+    if has_column(conn, "mail_actions", "phase")
+        && has_column(conn, "mail_actions", "account_id")
+        && has_column(conn, "mail_actions", "created_at")
+        && has_column(conn, "mail_actions", "generation")
+    {
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_mail_actions_open_phase_account \
+             ON mail_actions(phase, account_id, created_at ASC, generation ASC) \
+             WHERE phase <> 'closed';",
+        )
+        .map_err(|err| format!("Failed to ensure mail_actions open-phase account index: {err}"))?;
+        work += 1;
+    }
+    if has_column(conn, "mail_actions", "phase")
+        && has_column(conn, "mail_actions", "prior_row_json")
+    {
+        let cleared = conn
+            .execute(
+                "UPDATE mail_actions SET prior_row_json = NULL \
+                 WHERE phase = 'closed' AND prior_row_json IS NOT NULL",
+                [],
+            )
+            .map_err(|err| format!("Failed to prune closed mail_actions prior_row_json: {err}"))?;
+        work += cleared;
+    }
+    Ok(work)
 }
 
 pub(crate) fn ensure_body_fill_mail_index(conn: &Connection) -> Result<usize, String> {
@@ -1705,22 +1756,19 @@ pub(crate) fn normalize_live_sqlite_dbs_with_options(
         {
             continue;
         }
-        let canon_db = canon_dir.join(db_name);
-        let Ok(conn) = Connection::open_with_flags(
-            &canon_db,
-            OpenFlags::SQLITE_OPEN_READ_WRITE
+        let opts = morrow_fs_guard::sqlite::SqliteOpenOptions {
+            mode: morrow_fs_guard::sqlite::SqliteSidecarMode::LiveSqlite,
+            flags: OpenFlags::SQLITE_OPEN_READ_WRITE
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX
                 | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        ) else {
+            busy_timeout_ms: READONLY_BUSY_TIMEOUT_MS,
+            cache_size_kib: None,
+            delete_pending_retry_budget: TRANSIENT_SIDECAR_MAX_WAIT,
+        };
+        let Ok(conn) = morrow_fs_guard::sqlite::open_sqlite_guarded(&canon_dir, db_name, &opts)
+        else {
             continue;
         };
-        if conn
-            .busy_timeout(Duration::from_millis(READONLY_BUSY_TIMEOUT_MS))
-            .is_err()
-            || conn.pragma_update(None, "trusted_schema", false).is_err()
-        {
-            continue;
-        }
         if matches!(
             ensure_delete_journal_mode(&conn, directory, db_name),
             Ok(true)
@@ -1741,7 +1789,16 @@ pub fn open_readonly_db(
 }
 
 pub fn open_mail_db(effects: &dyn PlatformEffects, directory: &Path) -> Result<Connection, Value> {
-    let db = open_readonly_db(effects, directory, MAIL_DB)?;
+    open_mail_db_with_mode(effects, directory, SidecarMode::StrictSynthetic)
+}
+
+pub(crate) fn open_mail_db_with_mode(
+    effects: &dyn PlatformEffects,
+    directory: &Path,
+    mode: SidecarMode,
+) -> Result<Connection, Value> {
+    check_db_sidecars_with_mode(effects, directory, MAIL_DB, mode).map_err(|(err, _)| err)?;
+    let db = open_readonly_db_after_sidecar_check(effects, directory, MAIL_DB)?;
     register_sqlite_functions(&db)
         .map_err(|_| error_envelope("mail_db", "Synthetic mailbox functions failed."))?;
     Ok(db)
@@ -3487,13 +3544,13 @@ pub fn read_full_email(
     );
     let mut stmt = db
         .prepare_cached(&full_sql)
-        .map_err(|_| error_envelope("mail_db", "Message query failed."))?;
+        .map_err(|err| map_db_err(err, "mail_db", "Message query failed."))?;
     let mut rows = stmt
         .query(params![email_id, account_id])
-        .map_err(|_| error_envelope("mail_db", "Message query failed."))?;
+        .map_err(|err| map_db_err(err, "mail_db", "Message query failed."))?;
     let Some(row) = rows
         .next()
-        .map_err(|_| error_envelope("mail_db", "Message query failed."))?
+        .map_err(|err| map_db_err(err, "mail_db", "Message query failed."))?
     else {
         return Ok(None);
     };
@@ -5864,11 +5921,32 @@ pub(crate) fn build_primary_union_phase1_sql(
     direction: &str,
     limit_offset: Option<(i64, i64)>,
 ) -> (String, Vec<rusqlite::types::Value>) {
+    build_primary_union_phase1_sql_with_unread(
+        pairs,
+        extra_where_sql,
+        base_bindings,
+        order_col,
+        direction,
+        limit_offset,
+        false,
+    )
+}
+
+fn build_primary_union_phase1_sql_with_unread(
+    pairs: &[(String, String)],
+    extra_where_sql: &str,
+    base_bindings: &[rusqlite::types::Value],
+    order_col: &str,
+    direction: &str,
+    limit_offset: Option<(i64, i64)>,
+    include_unread: bool,
+) -> (String, Vec<rusqlite::types::Value>) {
     let mut union_bindings = Vec::with_capacity(
         base_bindings.len() + pairs.len() * 2 + usize::from(limit_offset.is_some()) * 2,
     );
     union_bindings.extend_from_slice(base_bindings);
     let is_date_sort = order_col == "list_sort_ts";
+    let unread_col = if include_unread { ", unread" } else { "" };
     let mut branches = Vec::with_capacity(pairs.len());
     for (acct, path) in pairs {
         union_bindings.push(acct.clone().into());
@@ -5884,11 +5962,11 @@ pub(crate) fn build_primary_union_phase1_sql(
         };
         if is_date_sort {
             branches.push(format!(
-                "SELECT id, list_sort_ts FROM main.messages WHERE {branch_where}"
+                "SELECT id{unread_col}, list_sort_ts FROM main.messages WHERE {branch_where}"
             ));
         } else {
             branches.push(format!(
-                "SELECT id, {order_col} AS sort_key, list_sort_ts FROM main.messages WHERE {branch_where}"
+                "SELECT id{unread_col}, {order_col} AS sort_key, list_sort_ts FROM main.messages WHERE {branch_where}"
             ));
         }
     }
@@ -5987,6 +6065,7 @@ pub(crate) fn handle_list_from_cache_with_db_and_dirty(
         retain_ids: Option<Vec<String>>,
         known_total: Option<i64>,
         reveal_id: Option<String>,
+        find_next_unread_after_offset: Option<u32>,
     }
     fn default_list_limit() -> u32 {
         200
@@ -6047,6 +6126,11 @@ pub(crate) fn handle_list_from_cache_with_db_and_dirty(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    let find_next_unread_after = if reveal_id.is_none() {
+        query.find_next_unread_after_offset
+    } else {
+        None
+    };
 
     let mut where_parts: Vec<String> = Vec::new();
     let mut bindings: Vec<rusqlite::types::Value> = Vec::new();
@@ -6671,7 +6755,250 @@ pub(crate) fn handle_list_from_cache_with_db_and_dirty(
         (allow_known_total && query.offset > 0 && query.known_total.is_some_and(|n| n >= 0))
             || cached_total.is_some();
 
-    let (total, effective_offset, page_ids): (i64, usize, Vec<String>) = if reveal_id.is_some()
+    let mut next_unread_result: Option<Option<String>> = None;
+    let (total, effective_offset, page_ids): (i64, usize, Vec<String>) = if let Some(after_u32) =
+        find_next_unread_after
+    {
+        let after_offset = after_u32 as usize;
+        let can_use_keyset =
+            primary_union_pairs.is_none() && order_col == "list_sort_ts" && !has_expensive_filter;
+        let mut keyset_outcome: Option<(i64, usize, Vec<String>, Option<String>)> = None;
+        if can_use_keyset {
+            let total = if let Some(known) = query
+                .known_total
+                .filter(|&n| allow_known_total && query.offset > 0 && n >= 0)
+            {
+                known
+            } else if let Some(cached_total) = cached_total {
+                cached_total
+            } else {
+                let count_sql = format!("SELECT COUNT(*) FROM main.messages WHERE {where_sql}");
+                let computed: i64 = cached
+                    .conn
+                    .prepare_cached(&count_sql)
+                    .map_err(|err| map_db_err(err, "mail_db", "Message count failed."))?
+                    .query_row(params_from_iter(&bindings), |row| row.get(0))
+                    .map_err(|err| map_db_err(err, "mail_db", "Message count failed."))?;
+                if snooze_probe_ok {
+                    cached.insert_count(count_scope.clone(), computed, next_snooze_until.clone());
+                }
+                computed
+            };
+
+            if (after_offset as i64) >= total {
+                keyset_outcome = Some((total, query.offset as usize, Vec::new(), None));
+            } else {
+                let cmp_after = if direction == "ASC" { ">" } else { "<" };
+                let cmp_before = if direction == "ASC" { "<" } else { ">" };
+                let bound_row: Option<(Option<i64>, String)> = if after_offset == 0 {
+                    None
+                } else {
+                    let mut bound_bindings = bindings.clone();
+                    let po = push_param(&mut bound_bindings, ((after_offset - 1) as i64).into());
+                    let bound_sql = format!(
+                        "SELECT list_sort_ts, id FROM main.messages WHERE {where_sql}
+                         ORDER BY list_sort_ts {direction}, id COLLATE BINARY {direction}
+                         LIMIT 1 OFFSET {po}"
+                    );
+                    cached
+                        .conn
+                        .prepare_cached(&bound_sql)
+                        .map_err(|err| map_db_err(err, "mail_db", "Next unread boundary query failed."))?
+                        .query_row(params_from_iter(&bound_bindings), |row| {
+                            Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, String>(1)?))
+                        })
+                        .optional()
+                        .map_err(|err| map_db_err(err, "mail_db", "Next unread boundary query failed."))?
+                };
+                if after_offset > 0 && bound_row.is_none() {
+                    keyset_outcome = Some((total, query.offset as usize, Vec::new(), None));
+                } else if after_offset == 0 || bound_row.as_ref().is_some_and(|(ts, _)| ts.is_some())
+                {
+                    let unread_row: Option<(Option<i64>, String)> = if let Some((
+                        Some(bound_ts),
+                        bound_id,
+                    )) = bound_row
+                    {
+                        let mut unread_bindings = bindings.clone();
+                        let pts = push_param(&mut unread_bindings, bound_ts.into());
+                        let pid = push_param(&mut unread_bindings, bound_id.into());
+                        let unread_sql = format!(
+                            "SELECT list_sort_ts, id FROM main.messages
+                             WHERE ({where_sql})
+                               AND unread = 1
+                               AND (list_sort_ts {cmp_after} {pts}
+                                    OR (list_sort_ts = {pts} AND id COLLATE BINARY {cmp_after} {pid}))
+                             ORDER BY list_sort_ts {direction}, id COLLATE BINARY {direction}
+                             LIMIT 1"
+                        );
+                        cached
+                            .conn
+                            .prepare_cached(&unread_sql)
+                            .map_err(|err| map_db_err(err, "mail_db", "Next unread query failed."))?
+                            .query_row(params_from_iter(&unread_bindings), |row| {
+                                Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, String>(1)?))
+                            })
+                            .optional()
+                            .map_err(|err| map_db_err(err, "mail_db", "Next unread query failed."))?
+                    } else {
+                        let unread_sql = format!(
+                            "SELECT list_sort_ts, id FROM main.messages
+                             WHERE ({where_sql}) AND unread = 1
+                             ORDER BY list_sort_ts {direction}, id COLLATE BINARY {direction}
+                             LIMIT 1"
+                        );
+                        cached
+                            .conn
+                            .prepare_cached(&unread_sql)
+                            .map_err(|err| map_db_err(err, "mail_db", "Next unread query failed."))?
+                            .query_row(params_from_iter(&bindings), |row| {
+                                Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, String>(1)?))
+                            })
+                            .optional()
+                            .map_err(|err| map_db_err(err, "mail_db", "Next unread query failed."))?
+                    };
+                    match unread_row {
+                        None => {
+                            keyset_outcome = Some((total, query.offset as usize, Vec::new(), None));
+                        }
+                        Some((Some(target_ts), target_id)) => {
+                            let mut rank_bindings = bindings.clone();
+                            let pts = push_param(&mut rank_bindings, target_ts.into());
+                            let pid = push_param(&mut rank_bindings, target_id.clone().into());
+                            let rank_sql = format!(
+                                "SELECT COUNT(*) FROM main.messages
+                                 WHERE ({where_sql})
+                                   AND (list_sort_ts {cmp_before} {pts}
+                                        OR (list_sort_ts = {pts} AND id COLLATE BINARY {cmp_before} {pid}))"
+                            );
+                            let idx: i64 = cached
+                                .conn
+                                .prepare_cached(&rank_sql)
+                                .map_err(|err| {
+                                    map_db_err(err, "mail_db", "Next unread rank query failed.")
+                                })?
+                                .query_row(params_from_iter(&rank_bindings), |row| row.get(0))
+                                .map_err(|err| {
+                                    map_db_err(err, "mail_db", "Next unread rank query failed.")
+                                })?;
+                            let eff_off = (usize::try_from(idx.max(0)).unwrap_or(0) / limit_usize)
+                                * limit_usize;
+                            let mut page_bindings = bindings.clone();
+                            let pl = push_param(&mut page_bindings, i64::from(query.limit).into());
+                            let po = push_param(&mut page_bindings, (eff_off as i64).into());
+                            let id_sql = format!(
+                                "SELECT id FROM main.messages WHERE {where_sql}
+                                 ORDER BY list_sort_ts {direction}, id COLLATE BINARY {direction}
+                                 LIMIT {pl} OFFSET {po}"
+                            );
+                            let ids: Vec<String> = {
+                                let mut stmt = cached.conn.prepare_cached(&id_sql).map_err(|err| {
+                                    map_db_err(err, "mail_db", "Message list query failed.")
+                                })?;
+                                let rows = stmt
+                                    .query_map(params_from_iter(&page_bindings), |row| {
+                                        row.get::<_, String>(0)
+                                    })
+                                    .map_err(|err| {
+                                        map_db_err(err, "mail_db", "Message list query failed.")
+                                    })?
+                                    .collect::<rusqlite::Result<Vec<_>>>()
+                                    .map_err(|err| {
+                                        map_db_err(err, "mail_db", "Message list query failed.")
+                                    })?;
+                                rows
+                            };
+                            keyset_outcome = Some((total, eff_off, ids, Some(target_id)));
+                        }
+                        Some((None, _)) => {
+                            // NULL list_sort_ts falls through to streaming scan.
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((total, eff_off, ids, found_id)) = keyset_outcome {
+            next_unread_result = Some(found_id);
+            (total, eff_off, ids)
+        } else {
+            let (full_id_sql, stream_bindings) = if let Some(ref union_pairs) = primary_union_pairs
+            {
+                build_primary_union_phase1_sql_with_unread(
+                    union_pairs,
+                    &where_sql,
+                    &bindings,
+                    order_col,
+                    direction,
+                    None,
+                    true,
+                )
+            } else {
+                (
+                    format!(
+                        "SELECT id, unread FROM main.messages WHERE {where_sql}
+                         ORDER BY {order_col} {direction}, id COLLATE BINARY {direction}"
+                    ),
+                    bindings.clone(),
+                )
+            };
+            let mut total_len: usize = 0;
+            let mut eff_off = query.offset as usize;
+            let mut found_id: Option<String> = None;
+            let page_ids: Vec<String> = {
+                let mut stmt = cached
+                    .conn
+                    .prepare_cached(&full_id_sql)
+                    .map_err(|err| map_db_err(err, "mail_db", "Message list query failed."))?;
+                let mut rows = stmt
+                    .query(params_from_iter(&stream_bindings))
+                    .map_err(|err| map_db_err(err, "mail_db", "Message list query failed."))?;
+                let cap = limit_usize.min(256);
+                let mut current_window: Vec<String> = Vec::with_capacity(cap);
+                let mut locked_page: Vec<String> = Vec::new();
+                while let Some(row) = rows
+                    .next()
+                    .map_err(|err| map_db_err(err, "mail_db", "Message list query failed."))?
+                {
+                    let idx = total_len;
+                    total_len += 1;
+                    if found_id.is_some() {
+                        if locked_page.len() < limit_usize && idx < eff_off + limit_usize {
+                            let id = row.get::<_, String>(0).map_err(|err| {
+                                map_db_err(err, "mail_db", "Message list query failed.")
+                            })?;
+                            locked_page.push(id);
+                        }
+                        continue;
+                    }
+                    let id_str = row
+                        .get_ref(0)
+                        .map_err(|err| map_db_err(err, "mail_db", "Message list query failed."))?
+                        .as_str()
+                        .map_err(|err| {
+                            map_db_err(err.into(), "mail_db", "Message list query failed.")
+                        })?;
+                    let is_unread = row.get::<_, i64>(1).unwrap_or(0) != 0;
+                    if idx.is_multiple_of(limit_usize) {
+                        current_window.clear();
+                    }
+                    let id_owned = id_str.to_owned();
+                    current_window.push(id_owned.clone());
+                    if idx >= after_offset && is_unread {
+                        found_id = Some(id_owned);
+                        eff_off = (idx / limit_usize) * limit_usize;
+                        locked_page = std::mem::take(&mut current_window);
+                    }
+                }
+                locked_page
+            };
+            let total_len_i64 = total_len as i64;
+            if snooze_probe_ok {
+                cached.insert_count(count_scope, total_len_i64, next_snooze_until);
+            }
+            next_unread_result = Some(found_id);
+            (total_len_i64, eff_off, page_ids)
+        }
+    } else if reveal_id.is_some()
         || (has_expensive_filter && !can_reuse_total)
     {
         // Single-pass Phase 1 streaming count + O(limit) page slice / revealId rolling window.
@@ -6732,7 +7059,7 @@ pub(crate) fn handle_list_from_cache_with_db_and_dirty(
                         .map_err(|err| {
                             map_db_err(err.into(), "mail_db", "Message list query failed.")
                         })?;
-                    if idx % limit_usize == 0 {
+                    if idx.is_multiple_of(limit_usize) {
                         current_window.clear();
                     }
                     let id_owned = id_str.to_owned();
@@ -6950,8 +7277,15 @@ pub(crate) fn handle_list_from_cache_with_db_and_dirty(
         "initialSyncDone": folder_initial_sync_done,
         "hasMoreInCache": has_more,
     });
-    if reveal_id.is_some() {
+    if reveal_id.is_some() || next_unread_result.is_some() {
         resp["offset"] = json!(effective_offset);
+    }
+    if let Some(found_id) = next_unread_result {
+        resp["nextUnreadFound"] = json!(found_id.is_some());
+        resp["nextUnreadId"] = match found_id {
+            Some(id) => json!(id),
+            None => Value::Null,
+        };
     }
     Ok(resp)
 }
@@ -7184,9 +7518,29 @@ fn handle_search_inner(
                 row.get::<_, i64>(0).map(|n| n as u64)
             })
         };
-        if let Some(mut planned) = build_query(&options, count)
-            .map_err(|err| map_db_err(err, "search_index", "Search index query failed."))?
-        {
+        let active_cancel = active_request_cancel_token();
+        let planned_opt = match build_query_cancellable(
+            &options,
+            || {
+                active_cancel
+                    .as_ref()
+                    .is_some_and(CancelToken::is_cancelled)
+            },
+            count,
+        ) {
+            Ok(planned) => planned,
+            Err(SearchExecutionError::Cancelled) => {
+                return Err(error_envelope(QUERY_INTERRUPTED_CODE, "Search cancelled."));
+            }
+            Err(SearchExecutionError::Backend(err)) => {
+                return Err(map_db_err(
+                    err,
+                    "search_index",
+                    "Search index query failed.",
+                ));
+            }
+        };
+        if let Some(mut planned) = planned_opt {
             let fts_att_filtered = inject_attachment_filter_into_fts_query(
                 &mut planned,
                 cols,
@@ -7284,7 +7638,7 @@ fn handle_search_inner(
                 &[],
                 req.filter_attachments,
                 attachment_kind,
-                100,
+                limit as i64,
             )?;
             merge_fallback_search_ids(
                 &tx,
@@ -8513,6 +8867,12 @@ fn resolve_epoch_ms_date_bounds(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_WARM_ATTACHMENT_AFTER_FETCH_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        std::cell::RefCell::new(None);
+}
+
 fn warm_attachment_meta_cache(
     tx: &rusqlite::Transaction<'_>,
     cols: SummaryColumns,
@@ -8559,6 +8919,7 @@ fn warm_attachment_meta_cache(
         }
         guard.gen = guard.gen.wrapping_add(1).max(1);
         cur_gen = guard.gen;
+        guard.warm_data_version = None;
         guard.uncacheable_ids.clear();
         guard.overflowed = false;
 
@@ -8635,9 +8996,19 @@ fn warm_attachment_meta_cache(
         }
     }
 
+    #[cfg(test)]
+    TEST_WARM_ATTACHMENT_AFTER_FETCH_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() {
+            hook();
+        }
+    });
+
     let Ok(mut guard) = cache_arc.lock() else {
         return Ok(false);
     };
+    if guard.gen != cur_gen {
+        return Ok(!guard.overflowed && guard.warm_data_version == Some(data_version));
+    }
     for (id, entry, cacheable) in parsed_new {
         if cacheable {
             guard.entries.insert(id.into_boxed_str(), entry);
@@ -9398,6 +9769,149 @@ pub(crate) fn email_remote_fetch_target(
     (row.1 > 0 && has_imap_target).then(|| (account_id.to_owned(), false))
 }
 
+pub(crate) fn is_batch_read_cached_body_payload(payload: &Value) -> bool {
+    let has_single_id = payload["emailId"]
+        .as_str()
+        .is_some_and(|s| !s.trim().is_empty());
+    !has_single_id
+        && payload
+            .get("emailIds")
+            .and_then(Value::as_array)
+            .is_some()
+}
+
+fn measure_cached_body_bytes(
+    db: &Connection,
+    account_id: &str,
+    email_id: &str,
+) -> Result<Option<usize>, Value> {
+    let total_bytes: Option<i64> = db
+        .prepare_cached(
+            "SELECT COALESCE(LENGTH(CAST(html_body AS BLOB)), 0)
+                  + COALESCE(LENGTH(CAST(text_body AS BLOB)), 0)
+             FROM main.messages
+             WHERE id COLLATE BINARY = ?1 AND account_id COLLATE BINARY = ?2",
+        )
+        .map_err(|err| map_db_err(err, "mail_db", "Cached body size lookup failed."))?
+        .query_row(params![email_id, account_id], |row| row.get(0))
+        .optional()
+        .map_err(|err| map_db_err(err, "mail_db", "Cached body size lookup failed."))?;
+    Ok(total_bytes.map(|n| usize::try_from(n.max(0)).unwrap_or(usize::MAX)))
+}
+
+fn warm_oversize_body_page_cache(
+    db: &Connection,
+    account_id: &str,
+    email_id: &str,
+) -> Result<(), Value> {
+    // Touch the tail character of each body column so SQLite traverses overflow pages into the
+    // page cache without allocating multi-megabyte strings in Rust or JS.
+    let _tail: Option<(String, String)> = db
+        .prepare_cached(
+            "SELECT substr(COALESCE(html_body, ''), -1, 1),
+                    substr(COALESCE(text_body, ''), -1, 1)
+             FROM main.messages
+             WHERE id COLLATE BINARY = ?1 AND account_id COLLATE BINARY = ?2",
+        )
+        .map_err(|err| map_db_err(err, "mail_db", "Oversize body page-cache warm failed."))?
+        .query_row(params![email_id, account_id], |row| {
+            Ok((
+                row.get::<_, String>(0).unwrap_or_default(),
+                row.get::<_, String>(1).unwrap_or_default(),
+            ))
+        })
+        .optional()
+        .map_err(|err| map_db_err(err, "mail_db", "Oversize body page-cache warm failed."))?;
+    Ok(())
+}
+
+fn active_request_cancel_token() -> Option<CancelToken> {
+    super::ACTIVE_REQUEST_CANCEL_TOKEN.with(|cell| cell.borrow().clone())
+}
+
+fn read_cached_body_batch_with_db(
+    db: &Connection,
+    payload: &Value,
+    cancel_token: Option<&CancelToken>,
+) -> Result<Value, Value> {
+    if cancel_token.is_some_and(CancelToken::is_cancelled) {
+        return Err(error_envelope(QUERY_INTERRUPTED_CODE, "Read cancelled."));
+    }
+    if let Some(epoch_val) = payload.get("bodyEpoch").filter(|v| !v.is_null()) {
+        if epoch_val.as_i64() != Some(0) {
+            return Err(error_envelope(
+                "message_changed",
+                "The mailbox connection changed. Reopen the message.",
+            ));
+        }
+    }
+    let Some(account_id) = payload["accountId"].as_str().filter(|s| !s.is_empty()) else {
+        return Err(error_envelope(
+            "email-gone",
+            "That message is no longer in this mailbox.",
+        ));
+    };
+    let raw_ids = payload
+        .get("emailIds")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut selected_ids: Vec<&str> = Vec::with_capacity(READ_CACHED_BODY_BATCH_MAX_ITEMS);
+    let mut truncated = false;
+    for raw in raw_ids {
+        let Some(id) = raw.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if !seen.insert(id) {
+            continue;
+        }
+        if selected_ids.len() >= READ_CACHED_BODY_BATCH_MAX_ITEMS {
+            truncated = true;
+            break;
+        }
+        selected_ids.push(id);
+    }
+
+    let mut bodies: Vec<Value> = Vec::with_capacity(selected_ids.len());
+    for email_id in selected_ids {
+        if cancel_token.is_some_and(CancelToken::is_cancelled) {
+            return Err(error_envelope(QUERY_INTERRUPTED_CODE, "Read cancelled."));
+        }
+        let Some(total_bytes) = measure_cached_body_bytes(db, account_id, email_id)? else {
+            continue;
+        };
+        if total_bytes > READ_CACHED_BODY_MAX_BYTES_PER_ITEM {
+            warm_oversize_body_page_cache(db, account_id, email_id)?;
+            bodies.push(json!({
+                "id": email_id,
+                "accountId": account_id,
+                "oversizeSkipped": true,
+                "byteLength": total_bytes,
+                "pageCacheWarmed": true,
+            }));
+            continue;
+        }
+        let Some(mut email) = read_full_email(db, Some(account_id), email_id)? else {
+            continue;
+        };
+        if let Some(obj) = email.as_object_mut() {
+            obj.insert("byteLength".to_owned(), json!(total_bytes));
+            obj.insert("oversizeSkipped".to_owned(), json!(false));
+        }
+        bodies.push(email);
+    }
+
+    Ok(json!({
+        "accountId": account_id,
+        "bodies": bodies,
+        "batchLimit": READ_CACHED_BODY_BATCH_MAX_ITEMS,
+        "maxBytesPerItem": READ_CACHED_BODY_MAX_BYTES_PER_ITEM,
+        "truncated": truncated,
+    }))
+}
+
 pub fn handle_read_cached_body(
     effects: &dyn PlatformEffects,
     directory: &Path,
@@ -9417,11 +9931,26 @@ pub(crate) fn handle_read_cached_body_with_db(
     db: &Connection,
     payload: &Value,
 ) -> Result<Value, Value> {
+    let cancel_token = active_request_cancel_token();
+    handle_read_cached_body_with_db_cancellable(db, payload, cancel_token.as_ref())
+}
+
+pub(crate) fn handle_read_cached_body_with_db_cancellable(
+    db: &Connection,
+    payload: &Value,
+    cancel_token: Option<&CancelToken>,
+) -> Result<Value, Value> {
     if payload.get("contextOwners").is_some() {
         return Err(error_envelope(
             "invalid_context",
             "This reviewed message action is invalid. Close it and review the messages again.",
         ));
+    }
+    if is_batch_read_cached_body_payload(payload) {
+        return read_cached_body_batch_with_db(db, payload, cancel_token);
+    }
+    if cancel_token.is_some_and(CancelToken::is_cancelled) {
+        return Err(error_envelope(QUERY_INTERRUPTED_CODE, "Read cancelled."));
     }
     let account_id = payload["accountId"].as_str().filter(|s| !s.is_empty());
     let email_id = payload["emailId"].as_str().filter(|s| !s.is_empty());
@@ -9444,6 +9973,52 @@ pub(crate) fn handle_read_cached_body_with_db(
         ));
     }
     Ok(json!({ "email": email }))
+}
+
+/// Executes `mail:readCachedBody` against [`MailDbEngine`], routing optional `emailIds`
+/// neighbor prefetch batches exclusively to [`ReadLane::Pooled`] with cooperative cancellation
+/// so prefetching never contends with [`ReadLane::Fast`].
+#[allow(dead_code)]
+pub(crate) fn handle_read_cached_body_with_engine(
+    engine: &MailDbEngine,
+    cancel_token: Option<&CancelToken>,
+    payload: &Value,
+) -> Result<Value, Value> {
+    if payload.get("contextOwners").is_some() {
+        return Err(error_envelope(
+            "invalid_context",
+            "This reviewed message action is invalid. Close it and review the messages again.",
+        ));
+    }
+    let scoped_cancel = active_request_cancel_token();
+    let effective_cancel = cancel_token.or(scoped_cancel.as_ref());
+    if effective_cancel.is_some_and(CancelToken::is_cancelled) {
+        return Err(error_envelope(QUERY_INTERRUPTED_CODE, "Read cancelled."));
+    }
+    let lane = if is_batch_read_cached_body_payload(payload) {
+        ReadLane::Pooled
+    } else {
+        ReadLane::Fast
+    };
+    let engine_res = engine.read(lane, effective_cancel, |conn| {
+        let out = handle_read_cached_body_with_db_cancellable(conn, payload, effective_cancel);
+        if effective_cancel.is_some_and(CancelToken::is_cancelled) {
+            // Drain any latched sqlite3_interrupt flag before returning the pooled connection.
+            let _ = conn.query_row("SELECT 1", [], |_| Ok(()));
+            return Ok(Err(error_envelope(
+                QUERY_INTERRUPTED_CODE,
+                "Read cancelled.",
+            )));
+        }
+        Ok(out)
+    });
+    match engine_res {
+        Ok(inner) => inner,
+        Err(err) if err.code == "mail_cancelled" => {
+            Err(error_envelope(QUERY_INTERRUPTED_CODE, "Read cancelled."))
+        }
+        Err(err) => Err(error_envelope(err.code, &err.message)),
+    }
 }
 
 pub fn handle_list_thread_messages(
@@ -9524,6 +10099,591 @@ pub(crate) fn handle_search_sender_with_cache_and_dirty(
     )
 }
 
+struct AccountFolderRoles {
+    sent_paths: Vec<String>,
+    sent_set: HashSet<String>,
+    excluded_paths: HashSet<String>,
+    explicit_paths: HashSet<String>,
+}
+
+impl AccountFolderRoles {
+    fn folder_last_segment(raw: &str) -> &str {
+        let trimmed = raw.trim();
+        trimmed.rsplit(['/', '.', '\\']).next().unwrap_or(trimmed)
+    }
+
+    fn is_sent_role_key(key: &str) -> bool {
+        matches!(key, "sent" | "sentitems" | "sentmail" | "sentmessages")
+    }
+
+    fn is_excluded_role_key(key: &str) -> bool {
+        matches!(
+            key,
+            "draft"
+                | "drafts"
+                | "trash"
+                | "deleteditems"
+                | "deletedmessages"
+                | "bin"
+                | "outbox"
+                | "scheduled"
+                | "spam"
+                | "junk"
+                | "junkemail"
+        )
+    }
+
+    fn load(tx: &Connection, account_id: &str) -> Result<Self, Value> {
+        let mut roles = Self {
+            sent_paths: Vec::new(),
+            sent_set: HashSet::new(),
+            excluded_paths: HashSet::new(),
+            explicit_paths: HashSet::new(),
+        };
+        if !has_table(tx, "folders") {
+            return Ok(roles);
+        }
+        let has_wk = has_column(tx, "folders", "well_known");
+        let has_pid = has_column(tx, "folders", "provider_id");
+        let wk_expr = if has_wk { "well_known" } else { "NULL" };
+        let pid_expr = if has_pid { "provider_id" } else { "NULL" };
+        let sql = format!(
+            "SELECT path, {wk_expr}, {pid_expr}
+             FROM main.folders
+             WHERE account_id COLLATE BINARY = ?1
+             ORDER BY path COLLATE BINARY ASC"
+        );
+        let mut stmt = tx
+            .prepare_cached(&sql)
+            .map_err(|err| map_db_err(err, "mail_db", "Sender history folder lookup failed."))?;
+        let mut rows = stmt
+            .query([account_id])
+            .map_err(|err| map_db_err(err, "mail_db", "Sender history folder lookup failed."))?;
+        while let Some(row) = rows
+            .next()
+            .map_err(|err| map_db_err(err, "mail_db", "Sender history folder lookup failed."))?
+        {
+            let path: String = row.get(0).unwrap_or_default();
+            if path.is_empty() {
+                continue;
+            }
+            let wk: Option<String> = row.get(1).unwrap_or(None);
+            let pid: Option<String> = row.get(2).unwrap_or(None);
+            if let Some(wk_val) = wk.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                roles.explicit_paths.insert(path.clone());
+                let key = normalize_well_known_key(wk_val);
+                if Self::is_sent_role_key(&key) {
+                    if roles.sent_set.insert(path.clone()) {
+                        roles.sent_paths.push(path);
+                    }
+                } else if Self::is_excluded_role_key(&key) {
+                    roles.excluded_paths.insert(path);
+                }
+                continue;
+            }
+            let pid_key = pid
+                .as_deref()
+                .map(Self::folder_last_segment)
+                .map(normalize_well_known_key)
+                .filter(|k| !k.is_empty());
+            let path_key = normalize_well_known_key(Self::folder_last_segment(&path));
+            let key = pid_key.as_deref().unwrap_or(path_key.as_str());
+            if Self::is_sent_role_key(key) || Self::is_sent_role_key(&path_key) {
+                if roles.sent_set.insert(path.clone()) {
+                    roles.sent_paths.push(path);
+                }
+            } else if Self::is_excluded_role_key(key) || Self::is_excluded_role_key(&path_key) {
+                roles.excluded_paths.insert(path);
+            }
+        }
+        Ok(roles)
+    }
+
+    fn is_sent_path(&self, path: &str) -> bool {
+        if self.sent_set.contains(path) {
+            return true;
+        }
+        if self.explicit_paths.contains(path) {
+            return false;
+        }
+        let key = normalize_well_known_key(Self::folder_last_segment(path));
+        Self::is_sent_role_key(&key)
+    }
+
+    fn is_excluded_path(&self, path: &str) -> bool {
+        let trimmed = path.trim();
+        if trimmed == "__search__" || trimmed.starts_with("__morrow_") {
+            return true;
+        }
+        if self.excluded_paths.contains(path) {
+            return true;
+        }
+        if self.explicit_paths.contains(path) {
+            return false;
+        }
+        let key = normalize_well_known_key(Self::folder_last_segment(trimmed));
+        Self::is_excluded_role_key(&key)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct GmailLabelFlags {
+    is_sent: bool,
+    is_excluded: bool,
+}
+
+fn lookup_gmail_label_flags(
+    tx: &Connection,
+    has_gmail_messages: bool,
+    account_id: &str,
+    gmail_id: Option<&str>,
+) -> Result<GmailLabelFlags, Value> {
+    if !has_gmail_messages {
+        return Ok(GmailLabelFlags::default());
+    }
+    let Some(gid) = gmail_id.filter(|s| !s.is_empty()) else {
+        return Ok(GmailLabelFlags::default());
+    };
+    let mut stmt = tx
+        .prepare_cached(
+            "SELECT labels_json FROM main.gmail_messages WHERE account_id COLLATE BINARY = ?1 AND provider_id COLLATE BINARY = ?2 LIMIT 1",
+        )
+        .map_err(|err| map_db_err(err, "mail_db", "Sender history label lookup failed."))?;
+    let raw: Option<String> = stmt
+        .query_row(params![account_id, gid], |row| row.get(0))
+        .optional()
+        .map_err(|err| map_db_err(err, "mail_db", "Sender history label lookup failed."))?
+        .flatten();
+    let Some(labels_json) = raw else {
+        return Ok(GmailLabelFlags::default());
+    };
+    let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&labels_json) else {
+        return Ok(GmailLabelFlags::default());
+    };
+    let mut flags = GmailLabelFlags::default();
+    for item in items {
+        if let Some(label) = item.as_str() {
+            match label {
+                "SENT" => flags.is_sent = true,
+                "DRAFT" | "TRASH" | "SPAM" => flags.is_excluded = true,
+                _ => {}
+            }
+        }
+    }
+    Ok(flags)
+}
+
+struct MailboxLatestCandidate {
+    id: String,
+    sort_ts: i64,
+    rfc: Option<String>,
+}
+
+fn update_newer_candidate(best: &mut Option<MailboxLatestCandidate>, cand: MailboxLatestCandidate) {
+    let replace = match best {
+        None => true,
+        Some(cur) => (cand.sort_ts, cand.id.as_str()) > (cur.sort_ts, cur.id.as_str()),
+    };
+    if replace {
+        *best = Some(cand);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn find_latest_incoming_for_account(
+    tx: &Connection,
+    cols: SummaryColumns,
+    has_gmail_messages: bool,
+    account_id: &str,
+    target_bare: &str,
+    roles: &AccountFolderRoles,
+    use_fts: bool,
+    fts_zero_hits: bool,
+    probed: &[(u64, String)],
+) -> Result<Option<MailboxLatestCandidate>, Value> {
+    if target_bare.is_empty() {
+        return Ok(None);
+    }
+    let is_draft_guard = if cols.has_is_draft {
+        " AND COALESCE(m.is_draft, 0) = 0"
+    } else {
+        ""
+    };
+    let draft_pending_guard = if cols.has_draft_pending {
+        " AND COALESCE(m.draft_pending, 0) = 0"
+    } else {
+        ""
+    };
+    let rfc_col = if cols.has_rfc_message_id {
+        "m.rfc_message_id"
+    } else {
+        "NULL"
+    };
+    let gmail_col = if has_gmail_messages {
+        "m.gmail_id"
+    } else {
+        "NULL"
+    };
+
+    if use_fts {
+        if fts_zero_hits || probed.is_empty() {
+            return Ok(None);
+        }
+        let mut bindings: Vec<morrow_sqlite_fts::Value> = Vec::with_capacity(probed.len() + 1);
+        let mut sql =
+            "WITH s0 AS MATERIALIZED (SELECT message_id FROM main.message_fts WHERE term = ?1 AND field = 'sender')"
+                .to_string();
+        bindings.push(probed[0].1.clone().into());
+        for (idx, (_, tok)) in probed.iter().enumerate().skip(1) {
+            let p = idx + 1;
+            let prev = idx - 1;
+            let _ = write!(
+                sql,
+                ", s{idx} AS MATERIALIZED (SELECT f.message_id FROM s{prev} p CROSS JOIN main.message_fts f ON f.message_id = p.message_id AND f.term = ?{p} AND f.field = 'sender')"
+            );
+            bindings.push(tok.clone().into());
+        }
+        let last_cte = probed.len() - 1;
+        let p_acct = bindings.len() + 1;
+        bindings.push(account_id.to_owned().into());
+        let _ = write!(
+            sql,
+            " SELECT m.id, m.folder_path, m.from_addr, m.list_sort_ts, {rfc_col}, {gmail_col}
+              FROM s{last_cte} t
+              CROSS JOIN main.messages m ON m.id COLLATE BINARY = t.message_id
+              WHERE m.account_id COLLATE BINARY = ?{p_acct}{is_draft_guard}{draft_pending_guard}
+              ORDER BY m.list_sort_ts DESC, m.id COLLATE BINARY DESC"
+        );
+        let mut stmt = tx
+            .prepare_cached(&sql)
+            .map_err(|err| map_db_err(err, "mail_db", "Sender history incoming lookup failed."))?;
+        let mut rows = stmt
+            .query(params_from_iter(&bindings))
+            .map_err(|err| map_db_err(err, "mail_db", "Sender history incoming lookup failed."))?;
+        while let Some(r) = rows
+            .next()
+            .map_err(|err| map_db_err(err, "mail_db", "Sender history incoming lookup failed."))?
+        {
+            let id: String = r.get(0).unwrap_or_default();
+            let folder_path: String = r
+                .get::<_, Option<String>>(1)
+                .unwrap_or(None)
+                .unwrap_or_default();
+            if roles.is_sent_path(&folder_path) || roles.is_excluded_path(&folder_path) {
+                continue;
+            }
+            let from_addr: String = r
+                .get::<_, Option<String>>(2)
+                .unwrap_or(None)
+                .unwrap_or_default();
+            let parsed = bare_address(&from_addr);
+            let addr_ok = if !parsed.is_empty() {
+                parsed == target_bare
+            } else if cols.has_from_address {
+                tx.prepare_cached(
+                    "SELECT from_address FROM main.messages WHERE id COLLATE BINARY = ?1",
+                )
+                .ok()
+                .and_then(|mut s| {
+                    s.query_row([&id], |row| row.get::<_, Option<String>>(0))
+                        .ok()
+                        .flatten()
+                })
+                .is_some_and(|fa| bare_address(&fa) == target_bare)
+            } else {
+                false
+            };
+            if !addr_ok {
+                continue;
+            }
+            let gmail_id: Option<String> = r.get(5).unwrap_or(None);
+            let flags =
+                lookup_gmail_label_flags(tx, has_gmail_messages, account_id, gmail_id.as_deref())?;
+            if flags.is_sent || flags.is_excluded {
+                continue;
+            }
+            let sort_ts: i64 = r.get(3).unwrap_or(0);
+            let rfc: Option<String> = r.get(4).unwrap_or(None);
+            return Ok(Some(MailboxLatestCandidate { id, sort_ts, rfc }));
+        }
+        return Ok(None);
+    }
+
+    let sender_match_clause = if cols.has_from_address {
+        "CASE WHEN instr(COALESCE(m.from_addr, ''), '@') > 0 THEN morrow_has_sender(m.from_addr, NULL, ?2) ELSE morrow_has_sender('', m.from_address, ?2) END = 1"
+    } else {
+        "morrow_has_sender(m.from_addr, NULL, ?2) = 1"
+    };
+    let sql = format!(
+        "SELECT m.id, m.folder_path, m.list_sort_ts, {rfc_col}, {gmail_col}
+         FROM main.messages m
+         WHERE m.account_id COLLATE BINARY = ?1{is_draft_guard}{draft_pending_guard}
+           AND {sender_match_clause}
+         ORDER BY m.list_sort_ts DESC, m.id COLLATE BINARY DESC"
+    );
+    let mut stmt = tx
+        .prepare_cached(&sql)
+        .map_err(|err| map_db_err(err, "mail_db", "Sender history incoming lookup failed."))?;
+    let mut rows = stmt
+        .query(params![account_id, target_bare])
+        .map_err(|err| map_db_err(err, "mail_db", "Sender history incoming lookup failed."))?;
+    while let Some(r) = rows
+        .next()
+        .map_err(|err| map_db_err(err, "mail_db", "Sender history incoming lookup failed."))?
+    {
+        let folder_path: String = r
+            .get::<_, Option<String>>(1)
+            .unwrap_or(None)
+            .unwrap_or_default();
+        if roles.is_sent_path(&folder_path) || roles.is_excluded_path(&folder_path) {
+            continue;
+        }
+        let gmail_id: Option<String> = r.get(4).unwrap_or(None);
+        let flags =
+            lookup_gmail_label_flags(tx, has_gmail_messages, account_id, gmail_id.as_deref())?;
+        if flags.is_sent || flags.is_excluded {
+            continue;
+        }
+        let id: String = r.get(0).unwrap_or_default();
+        let sort_ts: i64 = r.get(2).unwrap_or(0);
+        let rfc: Option<String> = r.get(3).unwrap_or(None);
+        return Ok(Some(MailboxLatestCandidate { id, sort_ts, rfc }));
+    }
+    Ok(None)
+}
+
+fn build_recipient_match_clause(
+    cols: SummaryColumns,
+    alias: &str,
+    target_param: &str,
+) -> Option<String> {
+    let mut preds = Vec::with_capacity(3);
+    if cols.has_to_json {
+        preds.push(format!(
+            "morrow_has_recipient({alias}to_json, {target_param}) = 1"
+        ));
+    }
+    if cols.has_cc_json {
+        preds.push(format!(
+            "morrow_has_recipient({alias}cc_json, {target_param}) = 1"
+        ));
+    }
+    if cols.has_bcc_json {
+        preds.push(format!(
+            "morrow_has_recipient({alias}bcc_json, {target_param}) = 1"
+        ));
+    }
+    if preds.is_empty() {
+        None
+    } else {
+        Some(format!("({})", preds.join(" OR ")))
+    }
+}
+
+fn find_latest_sent_for_account(
+    tx: &Connection,
+    cols: SummaryColumns,
+    has_gmail_messages: bool,
+    account_id: &str,
+    target_bare: &str,
+    roles: &AccountFolderRoles,
+) -> Result<Option<MailboxLatestCandidate>, Value> {
+    if target_bare.is_empty() {
+        return Ok(None);
+    }
+    let Some(recip_p3) = build_recipient_match_clause(cols, "m.", "?3") else {
+        return Ok(None);
+    };
+    let Some(recip_p2) = build_recipient_match_clause(cols, "m.", "?2") else {
+        return Ok(None);
+    };
+    let is_draft_guard = if cols.has_is_draft {
+        " AND COALESCE(m.is_draft, 0) = 0"
+    } else {
+        ""
+    };
+    let draft_pending_guard = if cols.has_draft_pending {
+        " AND COALESCE(m.draft_pending, 0) = 0"
+    } else {
+        ""
+    };
+    let rfc_col = if cols.has_rfc_message_id {
+        "m.rfc_message_id"
+    } else {
+        "NULL"
+    };
+    let gmail_col = if has_gmail_messages {
+        "m.gmail_id"
+    } else {
+        "NULL"
+    };
+
+    let mut best: Option<MailboxLatestCandidate> = None;
+
+    if !roles.sent_paths.is_empty() {
+        let sql = format!(
+            "SELECT m.id, m.list_sort_ts, {rfc_col}, {gmail_col}
+             FROM main.messages m
+             WHERE m.account_id COLLATE BINARY = ?1
+               AND m.folder_path COLLATE BINARY = ?2{is_draft_guard}{draft_pending_guard}
+               AND {recip_p3}
+             ORDER BY m.list_sort_ts DESC, m.id COLLATE BINARY DESC"
+        );
+        let mut stmt = tx
+            .prepare_cached(&sql)
+            .map_err(|err| map_db_err(err, "mail_db", "Sender history sent lookup failed."))?;
+        for sent_path in &roles.sent_paths {
+            let mut rows = stmt
+                .query(params![account_id, sent_path, target_bare])
+                .map_err(|err| map_db_err(err, "mail_db", "Sender history sent lookup failed."))?;
+            while let Some(r) = rows
+                .next()
+                .map_err(|err| map_db_err(err, "mail_db", "Sender history sent lookup failed."))?
+            {
+                let gmail_id: Option<String> = r.get(3).unwrap_or(None);
+                let flags = lookup_gmail_label_flags(
+                    tx,
+                    has_gmail_messages,
+                    account_id,
+                    gmail_id.as_deref(),
+                )?;
+                if flags.is_excluded {
+                    continue;
+                }
+                let id: String = r.get(0).unwrap_or_default();
+                let sort_ts: i64 = r.get(1).unwrap_or(0);
+                let rfc: Option<String> = r.get(2).unwrap_or(None);
+                update_newer_candidate(&mut best, MailboxLatestCandidate { id, sort_ts, rfc });
+                break;
+            }
+        }
+    } else {
+        let sql = format!(
+            "SELECT m.id, m.folder_path, m.list_sort_ts, {rfc_col}, {gmail_col}
+             FROM main.messages m
+             WHERE m.account_id COLLATE BINARY = ?1
+               AND lower(m.folder_path) IN ('sent', 'sent items', 'sent mail', 'sent messages'){is_draft_guard}{draft_pending_guard}
+               AND {recip_p2}
+             ORDER BY m.list_sort_ts DESC, m.id COLLATE BINARY DESC"
+        );
+        let mut stmt = tx
+            .prepare_cached(&sql)
+            .map_err(|err| map_db_err(err, "mail_db", "Sender history sent lookup failed."))?;
+        let mut rows = stmt
+            .query(params![account_id, target_bare])
+            .map_err(|err| map_db_err(err, "mail_db", "Sender history sent lookup failed."))?;
+        while let Some(r) = rows
+            .next()
+            .map_err(|err| map_db_err(err, "mail_db", "Sender history sent lookup failed."))?
+        {
+            let folder_path: String = r
+                .get::<_, Option<String>>(1)
+                .unwrap_or(None)
+                .unwrap_or_default();
+            if !roles.is_sent_path(&folder_path) || roles.is_excluded_path(&folder_path) {
+                continue;
+            }
+            let gmail_id: Option<String> = r.get(4).unwrap_or(None);
+            let flags =
+                lookup_gmail_label_flags(tx, has_gmail_messages, account_id, gmail_id.as_deref())?;
+            if flags.is_excluded {
+                continue;
+            }
+            let id: String = r.get(0).unwrap_or_default();
+            let sort_ts: i64 = r.get(2).unwrap_or(0);
+            let rfc: Option<String> = r.get(3).unwrap_or(None);
+            update_newer_candidate(&mut best, MailboxLatestCandidate { id, sort_ts, rfc });
+            break;
+        }
+    }
+
+    if has_gmail_messages {
+        let has_acct_gmail: bool = tx
+            .prepare_cached(
+                "SELECT EXISTS (SELECT 1 FROM main.gmail_messages WHERE account_id COLLATE BINARY = ?1)",
+            )
+            .and_then(|mut s| s.query_row([account_id], |row| row.get(0)))
+            .unwrap_or(false);
+        if has_acct_gmail {
+            let sql = format!(
+                "SELECT m.id, m.folder_path, m.list_sort_ts, {rfc_col}
+                 FROM main.gmail_messages gm
+                 JOIN main.messages m
+                   ON m.account_id COLLATE BINARY = gm.account_id
+                  AND m.gmail_id COLLATE BINARY = gm.provider_id
+                 WHERE gm.account_id COLLATE BINARY = ?1
+                   AND instr(gm.labels_json, 'SENT') > 0
+                   AND json_valid(gm.labels_json)
+                   AND json_type(gm.labels_json) = 'array'
+                   AND EXISTS (SELECT 1 FROM json_each(gm.labels_json) jl WHERE jl.value = 'SENT')
+                   AND NOT EXISTS (SELECT 1 FROM json_each(gm.labels_json) jl WHERE jl.value IN ('DRAFT', 'TRASH', 'SPAM'))
+                   AND m.folder_path COLLATE BINARY != '__search__'
+                   AND m.folder_path NOT LIKE '__morrow_%'{is_draft_guard}{draft_pending_guard}
+                   AND {recip_p2}
+                 ORDER BY m.list_sort_ts DESC, m.id COLLATE BINARY DESC"
+            );
+            let mut stmt = tx
+                .prepare_cached(&sql)
+                .map_err(|err| map_db_err(err, "mail_db", "Sender history sent lookup failed."))?;
+            let mut rows = stmt
+                .query(params![account_id, target_bare])
+                .map_err(|err| map_db_err(err, "mail_db", "Sender history sent lookup failed."))?;
+            while let Some(r) = rows
+                .next()
+                .map_err(|err| map_db_err(err, "mail_db", "Sender history sent lookup failed."))?
+            {
+                let folder_path: String = r
+                    .get::<_, Option<String>>(1)
+                    .unwrap_or(None)
+                    .unwrap_or_default();
+                if roles.is_excluded_path(&folder_path) {
+                    continue;
+                }
+                let id: String = r.get(0).unwrap_or_default();
+                let sort_ts: i64 = r.get(2).unwrap_or(0);
+                let rfc: Option<String> = r.get(3).unwrap_or(None);
+                update_newer_candidate(&mut best, MailboxLatestCandidate { id, sort_ts, rfc });
+                break;
+            }
+        }
+    }
+
+    Ok(best)
+}
+
+fn project_mailbox_latest_row(
+    tx: &Connection,
+    row_sql: &str,
+    cand: Option<MailboxLatestCandidate>,
+    current_id: &str,
+    current_rfc: &str,
+) -> Result<Option<Value>, Value> {
+    let Some(cand) = cand else {
+        return Ok(None);
+    };
+    let mut row_stmt = tx
+        .prepare_cached(row_sql)
+        .map_err(|err| map_db_err(err, "mail_db", "Sender history projection failed."))?;
+    match row_stmt.query_row([&cand.id], map_summary_row) {
+        Ok(mut item) => {
+            let msg_id = cand.rfc.unwrap_or_default();
+            let is_current = (!current_id.is_empty() && cand.id == current_id)
+                || (!current_rfc.is_empty() && normalize_rfc_id(&msg_id) == current_rfc);
+            item["messageId"] = json!(msg_id);
+            item["current"] = json!(is_current);
+            let mut batch = vec![item];
+            attach_action_generations(tx, &mut batch)?;
+            Ok(batch.into_iter().next())
+        }
+        Err(err) if recipient_index::is_interrupted(&err) => Err(map_db_err(
+            err,
+            "mail_db",
+            "Sender history projection failed.",
+        )),
+        Err(_) => Ok(None),
+    }
+}
+
 fn handle_search_sender_inner(
     db: &Connection,
     cols: SummaryColumns,
@@ -9550,6 +10710,18 @@ fn handle_search_sender_inner(
     });
     let current_id = payload["currentId"].as_str().unwrap_or_default();
     let current_rfc = normalize_rfc_id(payload["currentMessageId"].as_str().unwrap_or_default());
+    let selected_account_id = payload
+        .get("selectedAccountId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            payload
+                .get("preferAccountId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
 
     let tx = db
         .unchecked_transaction()
@@ -9566,27 +10738,28 @@ fn handle_search_sender_inner(
 
     let mut matched: Vec<Candidate> = Vec::new();
     let fetch_limit = (limit + 1) as i64;
+    let mut probed: Vec<(u64, String)> = Vec::new();
+    let mut fts_zero_hits = false;
 
     if use_fts {
-        let mut probed: Vec<(u64, String)> = Vec::with_capacity(fts_tokens.len());
+        probed.reserve(fts_tokens.len());
         let mut probe_stmt = tx
             .prepare_cached(
                 "SELECT COUNT(*) FROM (SELECT 1 FROM main.message_fts WHERE term = ?1 AND field = 'sender' LIMIT 2049)",
             )
             .map_err(|err| map_db_err(err, "mail_db", "Sender history query failed."))?;
-        let mut zero_hits = false;
         for tok in fts_tokens.into_iter().take(16) {
             let cnt: u64 = probe_stmt
                 .query_row([&tok], |row| row.get::<_, i64>(0).map(|n| n as u64))
                 .map_err(|err| map_db_err(err, "mail_db", "Sender history query failed."))?;
             if cnt == 0 {
-                zero_hits = true;
+                fts_zero_hits = true;
                 break;
             }
             probed.push((cnt, tok));
         }
 
-        if !zero_hits && !probed.is_empty() {
+        if !fts_zero_hits && !probed.is_empty() {
             probed.sort_by_key(|(cnt, _)| *cnt);
             let mut bindings: Vec<morrow_sqlite_fts::Value> = Vec::new();
             let mut sql =
@@ -9797,12 +10970,62 @@ fn handle_search_sender_inner(
         })
         .unwrap_or_default();
 
+    let mailbox_latest = if let Some(acct_id) = selected_account_id.filter(|id| {
+        accounts
+            .iter()
+            .any(|acct| acct["accountId"].as_str() == Some(*id))
+    }) {
+        if target_bare.is_empty() {
+            Some(json!({
+                "accountId": acct_id,
+                "scope": "downloaded",
+                "incoming": Value::Null,
+                "sent": Value::Null,
+            }))
+        } else {
+            let has_gmail_messages = cols.has_gmail_id && has_table(&tx, "gmail_messages");
+            let roles = AccountFolderRoles::load(&tx, acct_id)?;
+            let incoming_cand = find_latest_incoming_for_account(
+                &tx,
+                cols,
+                has_gmail_messages,
+                acct_id,
+                &target_bare,
+                &roles,
+                use_fts,
+                fts_zero_hits,
+                &probed,
+            )?;
+            let sent_cand = find_latest_sent_for_account(
+                &tx,
+                cols,
+                has_gmail_messages,
+                acct_id,
+                &target_bare,
+                &roles,
+            )?;
+            let incoming_row =
+                project_mailbox_latest_row(&tx, &row_sql, incoming_cand, current_id, &current_rfc)?;
+            let sent_row =
+                project_mailbox_latest_row(&tx, &row_sql, sent_cand, current_id, &current_rfc)?;
+            Some(json!({
+                "accountId": acct_id,
+                "scope": "downloaded",
+                "incoming": incoming_row.unwrap_or(Value::Null),
+                "sent": sent_row.unwrap_or(Value::Null),
+            }))
+        }
+    } else {
+        None
+    };
+
     drop(tx);
     Ok(json!({
         "rows": rows,
         "accounts": accounts,
         "resume": next_resume.unwrap_or(Value::Null),
         "exhausted": !has_more,
+        "mailboxLatest": mailbox_latest.unwrap_or(Value::Null),
     }))
 }
 
@@ -11971,5 +13194,794 @@ mod sidecar_transient_tests {
         .unwrap_err();
         assert_eq!(live_err["error"]["code"], "mail_sidecar");
         assert!(!live_transient, ".live sidecar must never be transient");
+    }
+}
+
+#[cfg(test)]
+mod w8_rust_3_tests {
+    use super::*;
+
+    fn seed_basic_mail_db() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        register_sqlite_functions(&conn).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT NOT NULL, username TEXT NOT NULL, profile TEXT NOT NULL,
+                imap_host TEXT NOT NULL, imap_port INTEGER NOT NULL, imap_tls INTEGER NOT NULL,
+                smtp_host TEXT NOT NULL, smtp_port INTEGER NOT NULL, smtp_tls INTEGER NOT NULL,
+                delimiter TEXT NOT NULL DEFAULT '/', auth_error TEXT, created_at INTEGER NOT NULL,
+                display_name TEXT, label TEXT, send_as_json TEXT, mail_transport TEXT NOT NULL DEFAULT 'imap',
+                auth_kind TEXT NOT NULL DEFAULT 'password', gmail_generation INTEGER);
+             CREATE TABLE folders (account_id TEXT NOT NULL, path TEXT NOT NULL, name TEXT NOT NULL, well_known TEXT,
+                uid_validity INTEGER, unread INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0,
+                synced_at INTEGER, provider_id TEXT, PRIMARY KEY (account_id, path));
+             CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+                uid INTEGER NOT NULL, uid_validity INTEGER NOT NULL, thread_id TEXT NOT NULL,
+                rfc_message_id TEXT, in_reply_to TEXT, subject TEXT NOT NULL DEFAULT '',
+                snippet TEXT NOT NULL DEFAULT '', from_addr TEXT NOT NULL DEFAULT '',
+                from_address TEXT, from_display_name TEXT, to_json TEXT NOT NULL DEFAULT '[]',
+                cc_json TEXT NOT NULL DEFAULT '[]', bcc_json TEXT NOT NULL DEFAULT '[]',
+                date_iso TEXT NOT NULL, date_source TEXT, list_sort_ts INTEGER NOT NULL,
+                unread INTEGER NOT NULL DEFAULT 0, starred INTEGER NOT NULL DEFAULT 0,
+                is_draft INTEGER NOT NULL DEFAULT 0, draft_pending INTEGER NOT NULL DEFAULT 0,
+                has_attachments INTEGER NOT NULL DEFAULT 0, html_body TEXT, text_body TEXT,
+                attachments_json TEXT NOT NULL DEFAULT '[]', body_complete INTEGER NOT NULL DEFAULT 1,
+                body_warning TEXT, recipient_headers_json TEXT, dsn_redraft_json TEXT,
+                disposition_json TEXT, gmail_id TEXT);
+             INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, created_at)
+             VALUES ('a1', 'me@example.invalid', 'me@example.invalid', 'custom', 'imap', 993, 1, 'smtp', 587, 1, 1);
+             INSERT INTO folders (account_id, path, name, well_known, total)
+             VALUES ('a1', 'INBOX', 'Inbox', 'inbox', 0);",
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn warm_attachment_meta_cache_stale_generation_does_not_wipe_newer_entries() {
+        struct HookReset;
+        impl Drop for HookReset {
+            fn drop(&mut self) {
+                TEST_WARM_ATTACHMENT_AFTER_FETCH_HOOK.with(|slot| {
+                    *slot.borrow_mut() = None;
+                });
+            }
+        }
+        let _reset = HookReset;
+
+        let conn = seed_basic_mail_db();
+        conn.execute(
+            "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, date_iso, list_sort_ts, has_attachments, attachments_json)
+             VALUES ('m1', 'a1', 'INBOX', 1, 1, 't1', 'Doc 1', 'body', 'a@b.invalid', '2026-12-01T10:00:00Z', 1000, 1, '[{\"filename\":\"alpha.pdf\"}]')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, date_iso, list_sort_ts, has_attachments, attachments_json)
+             VALUES ('m3', 'a1', 'INBOX', 3, 1, 't3', 'Doc 3', 'body', 'a@b.invalid', '2026-12-01T10:02:00Z', 1002, 1, '[{\"filename\":\"gamma.pdf\"}]')",
+            [],
+        )
+        .unwrap();
+
+        let cols = SummaryColumns::detect(&conn);
+        let cache_arc = Arc::new(Mutex::new(AttachmentMetaCache::default()));
+        let hook_cache = Arc::clone(&cache_arc);
+
+        TEST_WARM_ATTACHMENT_AFTER_FETCH_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                let mut guard = hook_cache.lock().unwrap();
+                guard.gen = guard.gen.wrapping_add(1).max(1);
+                let newer_gen = guard.gen;
+                let acct_idx = guard.intern_account("a1").unwrap();
+                let folder_idx = guard.intern_folder("INBOX").unwrap();
+                let (mut newer_entry, _) =
+                    parse_attachment_meta(Some("[{\"filename\":\"beta.pdf\"}]"), false);
+                newer_entry.account_idx = acct_idx;
+                newer_entry.folder_idx = folder_idx;
+                newer_entry.list_sort_ts = 2000;
+                newer_entry.gen = newer_gen;
+                guard.entries.insert("m2".into(), newer_entry);
+                // Simulate m1 deleted and m3 moved to uncacheable_ids in the newer generation.
+                guard.uncacheable_ids.push("m3".into());
+                guard.warm_data_version = Some(2);
+            }));
+        });
+
+        let tx = conn.unchecked_transaction().unwrap();
+        let warm_ok = warm_attachment_meta_cache(&tx, cols, &cache_arc, 1).unwrap();
+        tx.commit().unwrap();
+
+        let guard = cache_arc.lock().unwrap();
+        assert!(
+            guard.entries.contains_key("m2"),
+            "stale warm generation must not wipe newer generation entries"
+        );
+        assert_eq!(
+            guard.warm_data_version,
+            Some(2),
+            "stale warm generation must not overwrite newer warm_data_version"
+        );
+        assert!(
+            !guard.entries.contains_key("m1"),
+            "stale warm generation must not write back deleted entry into newer generation cache"
+        );
+        assert!(
+            !guard.entries.contains_key("m3"),
+            "stale warm generation must not resurrect uncacheable entry into guard.entries"
+        );
+        assert!(
+            guard.uncacheable_ids.iter().any(|id| id.as_ref() == "m3"),
+            "newer generation uncacheable_ids must remain intact"
+        );
+        assert!(
+            !warm_ok,
+            "stale warm for older data_version should report false when cache is at a different warm_data_version"
+        );
+    }
+
+    #[test]
+    fn warm_attachment_meta_cache_phase1_clears_warm_data_version_for_old_dv() {
+        struct HookReset;
+        impl Drop for HookReset {
+            fn drop(&mut self) {
+                TEST_WARM_ATTACHMENT_AFTER_FETCH_HOOK.with(|slot| {
+                    *slot.borrow_mut() = None;
+                });
+            }
+        }
+        let _reset = HookReset;
+
+        let conn = seed_basic_mail_db();
+        conn.execute(
+            "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, date_iso, list_sort_ts, has_attachments, attachments_json)
+             VALUES ('m1', 'a1', 'INBOX', 1, 1, 't1', 'Doc 1', 'body', 'a@b.invalid', '2026-12-01T10:00:00Z', 1000, 1, '[{\"filename\":\"alpha.pdf\"}]')",
+            [],
+        )
+        .unwrap();
+
+        let cols = SummaryColumns::detect(&conn);
+        let cache_arc = Arc::new(Mutex::new(AttachmentMetaCache::default()));
+
+        // First warm succeeds for data_version = 1.
+        {
+            let tx = conn.unchecked_transaction().unwrap();
+            assert!(warm_attachment_meta_cache(&tx, cols, &cache_arc, 1).unwrap());
+            tx.commit().unwrap();
+        }
+        assert_eq!(cache_arc.lock().unwrap().warm_data_version, Some(1));
+
+        // Add a new attachment row so the next warm (data_version = 2) enters Phase 2.
+        conn.execute(
+            "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, date_iso, list_sort_ts, has_attachments, attachments_json)
+             VALUES ('m2', 'a1', 'INBOX', 2, 1, 't2', 'Doc 2', 'body', 'a@b.invalid', '2026-12-01T10:01:00Z', 1001, 1, '[{\"filename\":\"beta.pdf\"}]')",
+            [],
+        )
+        .unwrap();
+
+        let hook_cache = Arc::clone(&cache_arc);
+        let saw_none_dv = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_none_dv_hook = Arc::clone(&saw_none_dv);
+        let old_dv_returned_ok_true = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let old_dv_hook = Arc::clone(&old_dv_returned_ok_true);
+
+        TEST_WARM_ATTACHMENT_AFTER_FETCH_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                let in_progress_dv = hook_cache.lock().unwrap().warm_data_version;
+                if in_progress_dv.is_none() {
+                    saw_none_dv_hook.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+
+                // Concurrent caller with old data_version = 1 must not hit the fast path and
+                // falsely return Ok(true) while data_version = 2 is warming.
+                let thread_cache = Arc::clone(&hook_cache);
+                let res = std::thread::spawn(move || {
+                    let probe_conn = Connection::open_in_memory().unwrap();
+                    let probe_tx = probe_conn.unchecked_transaction().unwrap();
+                    warm_attachment_meta_cache(&probe_tx, cols, &thread_cache, 1)
+                })
+                .join()
+                .unwrap();
+                old_dv_hook.store(
+                    matches!(res, Ok(true)),
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+            }));
+        });
+
+        let tx = conn.unchecked_transaction().unwrap();
+        let _ = warm_attachment_meta_cache(&tx, cols, &cache_arc, 2).unwrap();
+        tx.commit().unwrap();
+
+        assert!(
+            saw_none_dv.load(std::sync::atomic::Ordering::SeqCst),
+            "Phase 1 must clear warm_data_version to None while a new generation is in progress"
+        );
+        assert!(
+            !old_dv_returned_ok_true.load(std::sync::atomic::Ordering::SeqCst),
+            "concurrent call with old data_version must not falsely return Ok(true) during in-progress warm"
+        );
+    }
+
+    #[test]
+    fn timeline_cjk_like_fallback_returns_more_than_100_rows() {
+        let conn = seed_basic_mail_db();
+        conn.execute_batch(
+            "CREATE TABLE message_fts (term TEXT NOT NULL, message_id TEXT NOT NULL, field TEXT NOT NULL, PRIMARY KEY (term, message_id, field));
+             CREATE TABLE message_fts_doc (message_id TEXT PRIMARY KEY, subject_folded TEXT NOT NULL DEFAULT '', sender_folded TEXT NOT NULL DEFAULT '', body_folded TEXT NOT NULL DEFAULT '');",
+        )
+        .unwrap();
+
+        let mut ins_msg = conn
+            .prepare(
+                "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, date_iso, list_sort_ts)
+                 VALUES (?1, 'a1', 'INBOX', ?2, 1, ?1, ?3, '', 'sender@example.invalid', '2026-12-01T10:00:00Z', ?4)",
+            )
+            .unwrap();
+        let mut ins_doc = conn
+            .prepare("INSERT INTO message_fts_doc (message_id, subject_folded) VALUES (?1, ?2)")
+            .unwrap();
+
+        for i in 1..=120_i64 {
+            let id = format!("m{i:03}");
+            let subject = format!("重要發票通知 #{i}");
+            ins_msg.execute(params![&id, i, &subject, 1000 + i]).unwrap();
+            ins_doc.execute(params![&id, &subject]).unwrap();
+        }
+        drop(ins_msg);
+        drop(ins_doc);
+        // Legacy FTS row without CJK suffix terms triggers the CJK LIKE fallback path.
+        conn.execute(
+            "INSERT INTO message_fts (term, message_id, field) VALUES ('重要發票通知', 'm001', 'subject')",
+            [],
+        )
+        .unwrap();
+
+        let res = handle_search_with_db(
+            &conn,
+            &json!({
+                "query": "發票",
+                "timeline": true
+            }),
+        )
+        .unwrap();
+        let rows = res.as_array().unwrap();
+        assert_eq!(
+            rows.len(),
+            120,
+            "timeline CJK LIKE fallback must not truncate at 100 rows"
+        );
+    }
+
+    #[test]
+    fn p2_w4a_find_next_unread_after_offset_1rtt_25k_and_50k_rows() {
+        let conn = seed_basic_mail_db();
+        ensure_live_mail_indexes(&conn);
+        let _ = ensure_deferred_mail_indexes(&conn);
+
+        // Seed 25,000 messages in INBOX: newest at index 0 (ts = 25000), oldest at index 24999 (ts = 1).
+        // Mark row index 100 (ts = 24900) unread (before offset 200) and row index 19,450 (ts = 5550) unread.
+        let tx = conn.unchecked_transaction().unwrap();
+        {
+            let mut ins = tx
+                .prepare(
+                    "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, date_iso, list_sort_ts, unread)
+                     VALUES (?1, 'a1', 'INBOX', ?2, 1, ?1, ?3, '', 'sender@example.invalid', '2026-12-01T10:00:00Z', ?4, ?5)",
+                )
+                .unwrap();
+            for idx in 0..25_000i64 {
+                let ts = 25_000 - idx;
+                let id = format!("m-{idx:05}");
+                let unread = if idx == 100 || idx == 19_450 { 1 } else { 0 };
+                ins.execute(params![id, idx + 1, format!("Msg #{idx}"), ts, unread])
+                    .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+
+        let summary_cols = SummaryColumns::detect(&conn);
+        let mut cache = CachedDb {
+            conn,
+            fingerprint: FileFingerprint::empty(),
+            data_version: 0,
+            schema_version: 0,
+            opened_epoch: 0,
+            count_cache: Vec::new(),
+            virtual_folder_totals_cache: Arc::new(Mutex::new(VirtualFolderTotalsCache::default())),
+            attachment_meta_cache: None,
+            summary_cols,
+            mailbox_filter_caps: None,
+            open_schema_caps: None,
+            db_identity: None,
+            has_fts: false,
+            has_fts_doc: false,
+            has_fts_meta: false,
+            fts_doc_complete: None,
+            fts_cjk_substrings_ready: None,
+        };
+
+        // 1. Find next unread after offset 200 -> locates row 19,450 on page offset 19,400 in 1 call.
+        let started = std::time::Instant::now();
+        let res = handle_list_from_cache_with_db(
+            &mut cache,
+            &json!({
+                "accountId": "a1",
+                "folderId": "INBOX",
+                "limit": 200,
+                "offset": 0,
+                "findNextUnreadAfterOffset": 200
+            }),
+        )
+        .unwrap();
+        let elapsed = started.elapsed();
+        eprintln!(
+            "[p2-w4a] 25k-row 1-RTT findNextUnreadAfterOffset(200) -> id={} offset={} elapsed_us={}",
+            res["nextUnreadId"],
+            res["offset"],
+            elapsed.as_micros()
+        );
+
+        assert_eq!(res["nextUnreadFound"], true, "{res}");
+        assert_eq!(res["nextUnreadId"], "m-19450");
+        assert_eq!(res["offset"], 19_400);
+        assert_eq!(res["total"], 25_000);
+        let emails = res["emails"].as_array().unwrap();
+        assert_eq!(emails.len(), 200);
+        assert_eq!(emails[50]["id"], "m-19450");
+        assert!(
+            elapsed < std::time::Duration::from_millis(250),
+            "25k-row 1-RTT unread lookup too slow: {elapsed:?}"
+        );
+
+        // 2. Find next unread after offset 19,451 -> none found.
+        let none_res = handle_list_from_cache_with_db(
+            &mut cache,
+            &json!({
+                "accountId": "a1",
+                "folderId": "INBOX",
+                "limit": 200,
+                "offset": 19_400,
+                "findNextUnreadAfterOffset": 19_451
+            }),
+        )
+        .unwrap();
+        assert_eq!(none_res["nextUnreadFound"], false);
+        assert!(none_res["nextUnreadId"].is_null());
+        assert_eq!(none_res["emails"].as_array().unwrap().len(), 0);
+        assert_eq!(none_res["total"], 25_000);
+
+        // 3. Find next unread from offset 0 -> locates row 100 on page offset 0.
+        let first_res = handle_list_from_cache_with_db(
+            &mut cache,
+            &json!({
+                "accountId": "a1",
+                "folderId": "INBOX",
+                "limit": 200,
+                "offset": 0,
+                "findNextUnreadAfterOffset": 0
+            }),
+        )
+        .unwrap();
+        assert_eq!(first_res["nextUnreadFound"], true);
+        assert_eq!(first_res["nextUnreadId"], "m-00100");
+        assert_eq!(first_res["offset"], 0);
+
+        // 4. Streaming fallback (sortBy: "subject") also locates unread accurately.
+        let subj_res = handle_list_from_cache_with_db(
+            &mut cache,
+            &json!({
+                "accountId": "a1",
+                "folderId": "INBOX",
+                "limit": 200,
+                "offset": 0,
+                "sortBy": "subject",
+                "sortDirection": "asc",
+                "findNextUnreadAfterOffset": 0
+            }),
+        )
+        .unwrap();
+        assert_eq!(subj_res["nextUnreadFound"], true);
+        assert!(
+            subj_res["nextUnreadId"] == "m-00100" || subj_res["nextUnreadId"] == "m-19450"
+        );
+    }
+}
+
+#[cfg(test)]
+mod p3_w2a_2_pooled_prefetch_tests {
+    use super::*;
+    use morrow_storage_core::{JournalPolicy, MailDbConfig, MailDbEngine, WritePriority};
+
+    fn open_seeded_engine() -> (tempfile::TempDir, MailDbEngine) {
+        let dir = tempfile::tempdir().unwrap();
+        let config =
+            MailDbConfig::new(dir.path(), "mail.db").with_policy(JournalPolicy::LiveDeleteFallback);
+        let engine = MailDbEngine::open(config).unwrap();
+        engine
+            .write_raw(WritePriority::Foreground, |conn| {
+                conn.execute_batch(
+                    "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT NOT NULL, username TEXT NOT NULL, profile TEXT NOT NULL,
+                        imap_host TEXT NOT NULL, imap_port INTEGER NOT NULL, imap_tls INTEGER NOT NULL,
+                        smtp_host TEXT NOT NULL, smtp_port INTEGER NOT NULL, smtp_tls INTEGER NOT NULL,
+                        delimiter TEXT NOT NULL DEFAULT '/', auth_error TEXT, created_at INTEGER NOT NULL,
+                        display_name TEXT, label TEXT, send_as_json TEXT, mail_transport TEXT NOT NULL DEFAULT 'imap',
+                        auth_kind TEXT NOT NULL DEFAULT 'password', gmail_generation INTEGER);
+                     CREATE TABLE folders (account_id TEXT NOT NULL, path TEXT NOT NULL, name TEXT NOT NULL, well_known TEXT,
+                        uid_validity INTEGER, unread INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0,
+                        synced_at INTEGER, provider_id TEXT, PRIMARY KEY (account_id, path));
+                     CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+                        uid INTEGER NOT NULL, uid_validity INTEGER NOT NULL, thread_id TEXT NOT NULL,
+                        rfc_message_id TEXT, in_reply_to TEXT, subject TEXT NOT NULL DEFAULT '',
+                        snippet TEXT NOT NULL DEFAULT '', from_addr TEXT NOT NULL DEFAULT '',
+                        from_address TEXT, from_display_name TEXT, to_json TEXT NOT NULL DEFAULT '[]',
+                        cc_json TEXT NOT NULL DEFAULT '[]', bcc_json TEXT NOT NULL DEFAULT '[]',
+                        date_iso TEXT NOT NULL, date_source TEXT, list_sort_ts INTEGER NOT NULL,
+                        unread INTEGER NOT NULL DEFAULT 0, starred INTEGER NOT NULL DEFAULT 0,
+                        is_draft INTEGER NOT NULL DEFAULT 0, draft_pending INTEGER NOT NULL DEFAULT 0,
+                        has_attachments INTEGER NOT NULL DEFAULT 0, has_body INTEGER NOT NULL DEFAULT 1,
+                        html_body TEXT, text_body TEXT,
+                        attachments_json TEXT NOT NULL DEFAULT '[]', body_complete INTEGER NOT NULL DEFAULT 1,
+                        body_warning TEXT, recipient_headers_json TEXT, dsn_redraft_json TEXT,
+                        disposition_json TEXT, gmail_id TEXT);
+                     INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, created_at)
+                     VALUES ('acct-1', 'me@example.invalid', 'me@example.invalid', 'custom', 'imap', 993, 1, 'smtp', 587, 1, 1);
+                     INSERT INTO folders (account_id, path, name, well_known, total)
+                     VALUES ('acct-1', 'INBOX', 'Inbox', 'inbox', 6);",
+                )?;
+                for i in 1..=6_i64 {
+                    let id = format!("m-{i}");
+                    let text = format!("hello neighbor body {i}");
+                    conn.execute(
+                        "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, date_iso, list_sort_ts, text_body, html_body)
+                         VALUES (?1, 'acct-1', 'INBOX', ?2, 1, ?1, ?3, '', 'a@example.invalid', '2026-12-25T05:00:00Z', ?4, ?5, NULL)",
+                        params![id, i, format!("Subject {i}"), 1000 + i, text],
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        (dir, engine)
+    }
+
+    #[test]
+    fn p3_w2a_2_batch_read_cached_body_uses_pooled_lane_not_fast_and_caps_at_4() {
+        let (_dir, engine) = open_seeded_engine();
+        let before = engine.stats().readers;
+        assert!(!before.fast_open);
+
+        let res = handle_read_cached_body_with_engine(
+            &engine,
+            None,
+            &json!({
+                "accountId": "acct-1",
+                "emailIds": ["m-1", "", "m-2", "m-2", "m-3", "m-4", "m-5", "m-6"]
+            }),
+        )
+        .unwrap();
+
+        let after = engine.stats().readers;
+        assert!(
+            !after.fast_open && !after.fast_in_use,
+            "batch readCachedBody must never touch ReadLane::Fast: {after:?}"
+        );
+        assert!(
+            after.pooled_idle >= 1 && after.pooled_in_use == 0,
+            "batch readCachedBody must run on ReadLane::Pooled and release cleanly: {after:?}"
+        );
+
+        assert_eq!(res["accountId"], "acct-1");
+        assert_eq!(res["batchLimit"], READ_CACHED_BODY_BATCH_MAX_ITEMS);
+        assert_eq!(res["maxBytesPerItem"], READ_CACHED_BODY_MAX_BYTES_PER_ITEM);
+        assert_eq!(res["truncated"], true);
+
+        let bodies = res["bodies"].as_array().unwrap();
+        assert_eq!(bodies.len(), 4);
+        let ids: Vec<&str> = bodies.iter().map(|b| b["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, vec!["m-1", "m-2", "m-3", "m-4"]);
+        assert_eq!(bodies[0]["textBody"], "hello neighbor body 1");
+        assert_eq!(bodies[0]["oversizeSkipped"], false);
+        assert_eq!(bodies[0]["byteLength"], "hello neighbor body 1".len());
+    }
+
+    #[test]
+    fn p3_w2a_2_batch_read_cached_body_oversize_warms_page_cache_without_large_string() {
+        let (_dir, engine) = open_seeded_engine();
+        let exact_512k = "a".repeat(READ_CACHED_BODY_MAX_BYTES_PER_ITEM);
+        let over_512k = "b".repeat(READ_CACHED_BODY_MAX_BYTES_PER_ITEM + 1);
+        engine
+            .write_raw(WritePriority::Foreground, move |conn| {
+                conn.execute(
+                    "UPDATE messages SET text_body = ?1, html_body = NULL WHERE id = 'm-1'",
+                    params![exact_512k],
+                )?;
+                conn.execute(
+                    "UPDATE messages SET text_body = NULL, html_body = ?1 WHERE id = 'm-2'",
+                    params![over_512k],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let res = handle_read_cached_body_with_engine(
+            &engine,
+            None,
+            &json!({
+                "accountId": "acct-1",
+                "emailIds": ["m-1", "m-2", "m-missing"]
+            }),
+        )
+        .unwrap();
+
+        let bodies = res["bodies"].as_array().unwrap();
+        assert_eq!(bodies.len(), 2);
+
+        // Exact 512 KiB boundary is returned in full.
+        assert_eq!(bodies[0]["id"], "m-1");
+        assert_eq!(bodies[0]["oversizeSkipped"], false);
+        assert_eq!(bodies[0]["byteLength"], READ_CACHED_BODY_MAX_BYTES_PER_ITEM);
+        assert_eq!(
+            bodies[0]["textBody"].as_str().unwrap().len(),
+            READ_CACHED_BODY_MAX_BYTES_PER_ITEM
+        );
+
+        // > 512 KiB warms page cache and returns oversizeSkipped without large htmlBody/textBody.
+        assert_eq!(bodies[1]["id"], "m-2");
+        assert_eq!(bodies[1]["oversizeSkipped"], true);
+        assert_eq!(bodies[1]["pageCacheWarmed"], true);
+        assert_eq!(
+            bodies[1]["byteLength"],
+            READ_CACHED_BODY_MAX_BYTES_PER_ITEM + 1
+        );
+        assert!(bodies[1].get("htmlBody").is_none());
+        assert!(bodies[1].get("textBody").is_none());
+    }
+
+    #[test]
+    fn p3_w2a_2_batch_read_cached_body_respects_cancel_token_and_releases_pooled_reader() {
+        let (_dir, engine) = open_seeded_engine();
+        let token = CancelToken::new_root();
+        token.cancel();
+
+        let err = handle_read_cached_body_with_engine(
+            &engine,
+            Some(&token),
+            &json!({
+                "accountId": "acct-1",
+                "emailIds": ["m-1", "m-2"]
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(err["error"]["code"], QUERY_INTERRUPTED_CODE);
+        assert_eq!(engine.stats().readers.pooled_in_use, 0);
+
+        // Subsequent uncancelled batch succeeds on Pooled lane.
+        let ok = handle_read_cached_body_with_engine(
+            &engine,
+            None,
+            &json!({
+                "accountId": "acct-1",
+                "emailIds": ["m-1"]
+            }),
+        )
+        .unwrap();
+        assert_eq!(ok["bodies"].as_array().unwrap().len(), 1);
+        assert_eq!(engine.stats().readers.pooled_in_use, 0);
+        assert!(!engine.stats().readers.fast_open);
+    }
+
+    #[test]
+    fn p3_w2a_2_read_cached_body_backward_compat_and_reader_isolation() {
+        let (_dir, engine) = open_seeded_engine();
+
+        // 1. Standard single-email payload returns legacy { email } envelope.
+        let single = handle_read_cached_body_with_engine(
+            &engine,
+            None,
+            &json!({
+                "accountId": "acct-1",
+                "emailId": "m-1",
+                "bodyEpoch": 0
+            }),
+        )
+        .unwrap();
+        assert_eq!(single["email"]["id"], "m-1");
+        assert!(single.get("bodies").is_none());
+
+        // 2. If both emailId and emailIds are supplied (e.g. Reader window seed bypass attempt),
+        // single-email mode wins and emailIds is strictly ignored.
+        let mixed = handle_read_cached_body_with_engine(
+            &engine,
+            None,
+            &json!({
+                "accountId": "acct-1",
+                "emailId": "m-1",
+                "emailIds": ["m-2", "m-3"],
+                "bodyEpoch": 0
+            }),
+        )
+        .unwrap();
+        assert_eq!(mixed["email"]["id"], "m-1");
+        assert!(mixed.get("bodies").is_none());
+
+        // 3. Stale or malformed non-null bodyEpoch and contextOwners remain rejected.
+        for bad_epoch in [json!(1), json!("1"), json!("0"), json!(true), json!(0.5)] {
+            let stale = handle_read_cached_body_with_engine(
+                &engine,
+                None,
+                &json!({
+                    "accountId": "acct-1",
+                    "emailIds": ["m-1"],
+                    "bodyEpoch": bad_epoch
+                }),
+            )
+            .unwrap_err();
+            assert_eq!(stale["error"]["code"], "message_changed");
+        }
+        for ok_epoch in [json!(0), Value::Null] {
+            let ok = handle_read_cached_body_with_engine(
+                &engine,
+                None,
+                &json!({
+                    "accountId": "acct-1",
+                    "emailIds": ["m-1"],
+                    "bodyEpoch": ok_epoch
+                }),
+            )
+            .unwrap();
+            assert_eq!(ok["bodies"].as_array().unwrap().len(), 1);
+        }
+
+        let bad_ctx = handle_read_cached_body_with_engine(
+            &engine,
+            None,
+            &json!({
+                "accountId": "acct-1",
+                "emailIds": ["m-1"],
+                "contextOwners": ["x"]
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(bad_ctx["error"]["code"], "invalid_context");
+    }
+
+    #[test]
+    fn p3_w2a_2_active_request_cancel_scope_cancels_search_and_read_cached_body() {
+        let (_dir, engine) = open_seeded_engine();
+        engine
+            .write_raw(WritePriority::Foreground, |conn| {
+                conn.execute_batch(
+                    "CREATE TABLE message_fts (
+                         term TEXT NOT NULL,
+                         message_id TEXT NOT NULL,
+                         field TEXT NOT NULL,
+                         PRIMARY KEY (term, message_id, field)
+                     );
+                     INSERT INTO message_fts (term, message_id, field)
+                     VALUES ('neighbor', 'm-1', 'body');",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let cancelled = CancelToken::new_root();
+        cancelled.cancel();
+
+        engine
+            .read(ReadLane::Fast, None, |conn| {
+                let _scope = super::super::RequestCancelScope::enter(Some(cancelled.clone()));
+
+                let search_err = handle_search_with_db(
+                    conn,
+                    &json!({
+                        "accountId": "acct-1",
+                        "query": "neighbor"
+                    }),
+                )
+                .unwrap_err();
+                assert_eq!(search_err["error"]["code"], QUERY_INTERRUPTED_CODE);
+
+                let batch_err = handle_read_cached_body_with_db(
+                    conn,
+                    &json!({
+                        "accountId": "acct-1",
+                        "emailIds": ["m-1"]
+                    }),
+                )
+                .unwrap_err();
+                assert_eq!(batch_err["error"]["code"], QUERY_INTERRUPTED_CODE);
+
+                let single_err = handle_read_cached_body_with_db(
+                    conn,
+                    &json!({
+                        "accountId": "acct-1",
+                        "emailId": "m-1",
+                        "bodyEpoch": 0
+                    }),
+                )
+                .unwrap_err();
+                assert_eq!(single_err["error"]["code"], QUERY_INTERRUPTED_CODE);
+
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn p3_w2a_2_mid_flight_cancel_preserves_query_interrupted_and_drains_pooled_connection() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+
+        let (_dir, engine) = open_seeded_engine();
+        let token = CancelToken::new_root();
+        let fired = Arc::new(AtomicBool::new(false));
+        let arm_cancel = Arc::new(AtomicBool::new(false));
+
+        // 1. Prime the single Pooled connection with a one-shot progress handler that cancels
+        //    the token mid-query (firing sqlite3_interrupt on this exact pooled connection).
+        {
+            let token_clone = token.clone();
+            let fired_clone = Arc::clone(&fired);
+            let arm_clone = Arc::clone(&arm_cancel);
+            engine
+                .read(ReadLane::Pooled, None, |conn| {
+                    conn.progress_handler(
+                        1,
+                        Some(move || {
+                            if arm_clone.load(Ordering::Acquire)
+                                && !fired_clone.swap(true, Ordering::AcqRel)
+                            {
+                                token_clone.cancel();
+                                return true;
+                            }
+                            false
+                        }),
+                    )
+                    .unwrap();
+                    Ok(())
+                })
+                .unwrap();
+        }
+
+        arm_cancel.store(true, Ordering::Release);
+        let err = handle_read_cached_body_with_engine(
+            &engine,
+            Some(&token),
+            &json!({
+                "accountId": "acct-1",
+                "emailIds": ["m-1", "m-2", "m-3"]
+            }),
+        )
+        .unwrap_err();
+        assert!(fired.load(Ordering::Acquire), "mid-flight cancel hook must have fired");
+        assert_eq!(
+            err["error"]["code"], QUERY_INTERRUPTED_CODE,
+            "mid-flight SQLITE_INTERRUPT must not be swallowed as mail_db: {err}"
+        );
+        assert_eq!(engine.stats().readers.pooled_in_use, 0);
+
+        // 2. Immediately reuse the recycled Pooled connection for a fresh query; must succeed cleanly.
+        let ok = handle_read_cached_body_with_engine(
+            &engine,
+            None,
+            &json!({
+                "accountId": "acct-1",
+                "emailIds": ["m-1", "m-2"]
+            }),
+        )
+        .unwrap();
+        assert_eq!(ok["bodies"].as_array().unwrap().len(), 2);
+        assert_eq!(engine.stats().readers.pooled_in_use, 0);
+        assert!(!engine.stats().readers.fast_open);
+
+        // 3. Direct read_full_email SQLITE_INTERRUPT preservation check.
+        engine
+            .read(ReadLane::Pooled, None, |conn| {
+                conn.progress_handler(1, Some(|| true)).unwrap();
+                let direct_err = read_full_email(conn, Some("acct-1"), "m-1").unwrap_err();
+                conn.progress_handler(0, None::<fn() -> bool>).unwrap();
+                assert_eq!(direct_err["error"]["code"], QUERY_INTERRUPTED_CODE);
+                Ok(())
+            })
+            .unwrap();
     }
 }

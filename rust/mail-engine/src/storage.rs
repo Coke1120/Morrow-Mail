@@ -1,8 +1,15 @@
 #![forbid(unsafe_code)]
 
 use crate::credential_commit::{AccountIdentity, LoginType};
+use morrow_fs_guard::sqlite::{
+    open_sqlite_guarded, SqliteOpenOptions, SqliteSidecarMode, DEFAULT_DELETE_PENDING_RETRY_BUDGET,
+};
+use morrow_fs_guard::{read_regular_file_bounded, stat_regular_nofollow};
 use morrow_ipc_dispatcher::recipients::validate_bare_email;
+use morrow_ipc_dispatcher::runtime_seam::HttpProfile;
+use morrow_ipc_dispatcher::spoke::SpokeHost;
 use morrow_mail_client::redacted_diag::RedactedError;
+use morrow_storage_core::{MailDbEngine, ReadLane, StorageError, WritePriority};
 use rusqlite::{
     params, Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior,
 };
@@ -13,6 +20,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::Path;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const MAIL_DB_PREPARED_STATEMENT_CACHE_CAPACITY: usize = 64;
@@ -199,12 +207,19 @@ fn apply_nofollow_flags(opts: &mut OpenOptions) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
+        // O_NOFOLLOW | O_NONBLOCK prevents symlink traversal and FIFO open hangs.
         #[cfg(target_os = "macos")]
-        opts.custom_flags(0x0100);
+        opts.custom_flags(0x0100 | 0x0004);
         #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
-        opts.custom_flags(0o400000);
+        opts.custom_flags(0o400000 | 0o4000);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        opts.custom_flags(0o100000);
+        opts.custom_flags(0o100000 | 0o4000);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT
+        opts.custom_flags(0x0020_0000);
     }
     let _ = opts;
 }
@@ -222,6 +237,9 @@ pub fn check_regular_file_metadata(
             if max_bytes.is_some_and(|cap| meta.len() > cap) {
                 return Err("File exceeds size limit.");
             }
+            if stat_regular_nofollow(path).is_err() {
+                return Err("Refusing symlink, non-regular, or multi-link file.");
+            }
             Ok(Some(meta))
         }
         Err(err) if allow_missing && err.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -230,32 +248,13 @@ pub fn check_regular_file_metadata(
 }
 
 pub fn read_bounded_regular_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, &'static str> {
-    let lmeta = check_regular_file_metadata(path, false, Some(max_bytes as u64))?
-        .ok_or("Missing regular file.")?;
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    apply_nofollow_flags(&mut opts);
-    let file = opts.open(path).map_err(|_| "Could not open file.")?;
-    let fmeta = file.metadata().map_err(|_| "Could not stat open file.")?;
-    if !fmeta.is_file() || !check_single_link(&fmeta) {
-        return Err("Refusing non-regular or multi-link open file.");
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() {
-            return Err("File changed during open.");
+    read_regular_file_bounded(path, max_bytes).map_err(|err| {
+        if err.code == "file_too_large" {
+            "File exceeds size limit."
+        } else {
+            "Could not read file."
         }
-    }
-    let _ = lmeta;
-    let mut buf = Vec::new();
-    file.take((max_bytes as u64).saturating_add(1))
-        .read_to_end(&mut buf)
-        .map_err(|_| "Could not read file.")?;
-    if buf.len() > max_bytes {
-        return Err("File exceeds size limit.");
-    }
-    Ok(buf)
+    })
 }
 
 fn open_append_regular_file(path: &Path) -> Result<File, &'static str> {
@@ -275,6 +274,9 @@ fn open_append_regular_file(path: &Path) -> Result<File, &'static str> {
         .metadata()
         .map_err(|_| "Could not stat journal file.")?;
     if !fmeta.is_file() || !check_single_link(&fmeta) {
+        return Err("Refusing unsafe journal file.");
+    }
+    if morrow_fs_guard::file_identity_from_open_file(&file, &fmeta).is_err() {
         return Err("Refusing unsafe journal file.");
     }
     Ok(file)
@@ -305,38 +307,21 @@ fn open_mail_db_with_flags(
             "Local mail is still opening. Try again when the mailbox is ready.",
         ));
     }
-    for suffix in ["-wal", "-shm", "-journal"] {
-        let sidecar = dir.join(format!("mail.sqlite{suffix}"));
-        check_regular_file_metadata(&sidecar, true, None)
-            .map_err(|_| fail("mail_db", "Mailbox database sidecar path is unsafe."))?;
-    }
-    let canon_dir = fs::canonicalize(dir)
-        .map_err(|_| fail("mail_db", "Local mail directory could not be resolved."))?;
-    let canon_db_path = canon_dir.join("mail.sqlite");
     let mode_flag = if readonly {
         OpenFlags::SQLITE_OPEN_READ_ONLY
     } else {
         OpenFlags::SQLITE_OPEN_READ_WRITE
     };
-    let conn = Connection::open_with_flags(
-        &canon_db_path,
-        mode_flag | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )
-    .map_err(|_| fail("mail_db", "Mailbox database could not be opened."))?;
+    let opts = SqliteOpenOptions {
+        mode: SqliteSidecarMode::LiveSqlite,
+        flags: mode_flag | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        busy_timeout_ms: 5_000,
+        cache_size_kib: None,
+        delete_pending_retry_budget: DEFAULT_DELETE_PENDING_RETRY_BUDGET,
+    };
+    let conn = open_sqlite_guarded(dir, "mail.sqlite", &opts)
+        .map_err(|_| fail("mail_db", "Mailbox database could not be opened."))?;
     conn.set_prepared_statement_cache_capacity(MAIL_DB_PREPARED_STATEMENT_CACHE_CAPACITY);
-    conn.busy_timeout(Duration::from_millis(5_000))
-        .map_err(|_| fail("mail_db", "Mailbox database busy policy failed."))?;
-    conn.pragma_update(None, "trusted_schema", false)
-        .map_err(|_| fail("mail_db", "Mailbox database security policy failed."))?;
-    if !readonly {
-        let mode: String = conn
-            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
-            .unwrap_or_default();
-        if !mode.eq_ignore_ascii_case("delete") || dir.join("mail.sqlite-wal").exists() {
-            conn.pragma_update(None, "journal_mode", "DELETE")
-                .map_err(|_| fail("mail_db", "Mailbox database journal policy failed."))?;
-        }
-    }
     Ok(conn)
 }
 
@@ -346,6 +331,179 @@ pub fn open_mail_db(profile_dir: Option<&Path>) -> Result<Connection, Value> {
 
 pub fn open_mail_db_readonly(profile_dir: Option<&Path>) -> Result<Connection, Value> {
     open_mail_db_with_flags(profile_dir, true)
+}
+
+/// Extracts the shared [`MailDbEngine`] from a `SpokeHost`, if wired by `desktop-runtime`.
+pub fn host_mail_db_engine(host: &dyn SpokeHost) -> Option<Arc<MailDbEngine>> {
+    host.storage_handle()
+        .and_then(|handle| MailDbEngine::from_storage_handle(&handle))
+}
+
+/// Derives the SQLite [`WritePriority`] from the host's [`QoSLane`], falling back to
+/// `default_foreground` when the host does not specify a lane.
+pub fn host_write_priority(host: &dyn SpokeHost, default_foreground: bool) -> WritePriority {
+    match host.qos_lane() {
+        Some(lane) if lane.is_foreground() => WritePriority::Foreground,
+        Some(_) => WritePriority::Background,
+        None if default_foreground => WritePriority::Foreground,
+        None => WritePriority::Background,
+    }
+}
+
+pub fn map_storage_error_value(err: StorageError) -> Value {
+    match err.code {
+        "mail_cancelled" => fail("cancelled", "Request was cancelled."),
+        "mail_not_ready" | "mail_shutdown" | "mail_closed" => fail(
+            "mail_not_ready",
+            "Local mail is still opening. Try again when the mailbox is ready.",
+        ),
+        _ => fail("mail_db", "Mailbox database is unavailable."),
+    }
+}
+
+/// Executes a read-only closure against `mail.sqlite`, preferring the host's shared
+/// [`MailDbEngine`] read pool and falling back to a guarded direct read-only open.
+pub fn with_host_mail_db_read<T, F>(
+    host: &dyn SpokeHost,
+    lane: ReadLane,
+    f: F,
+) -> Result<T, Value>
+where
+    F: FnOnce(&Connection) -> Result<T, Value>,
+{
+    if let Some(engine) = host_mail_db_engine(host) {
+        let cancel = host.request_cancel_token();
+        return engine
+            .read(lane, cancel.as_ref(), |conn| Ok(f(conn)))
+            .map_err(map_storage_error_value)?;
+    }
+    let conn = open_mail_db_readonly(host.profile_dir())?;
+    f(&conn)
+}
+
+/// Executes a write closure against `mail.sqlite`, preferring the host's shared
+/// [`MailDbEngine`] Single-Writer Actor with explicit [`WritePriority`] and falling back
+/// to a guarded direct read-write open.
+pub fn with_host_mail_db_write<T, F>(
+    host: &dyn SpokeHost,
+    priority: WritePriority,
+    f: F,
+) -> Result<T, Value>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut Connection) -> Result<T, Value> + Send + 'static,
+{
+    if let Some(engine) = host_mail_db_engine(host) {
+        return engine
+            .write_raw(priority, move |conn| Ok(f(conn)))
+            .map_err(map_storage_error_value)?;
+    }
+    let mut conn = open_mail_db(host.profile_dir())?;
+    f(&mut conn)
+}
+
+/// Returns `true` when `url` uses an explicit `https://` scheme (case-insensitive).
+pub fn is_https_url(url: &str) -> bool {
+    url.trim_start()
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"https://"))
+}
+
+/// Process-local fallback Tokio runtime handle used only when `SpokeHost` does not
+/// supply a shared `AppRuntime` handle (e.g., standalone unit/parity tests).
+pub fn shared_fallback_runtime_handle() -> Result<&'static tokio::runtime::Handle, String> {
+    static FALLBACK_RT: OnceLock<Result<tokio::runtime::Handle, String>> = OnceLock::new();
+    FALLBACK_RT
+        .get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<Result<tokio::runtime::Handle, String>>(1);
+            std::thread::Builder::new()
+                .name("morrow-mail-engine-rt".to_owned())
+                .spawn(move || {
+                    let rt = match tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    {
+                        Ok(rt) => rt,
+                        Err(_) => {
+                            let _ = tx.send(Err("Could not start network runtime.".to_owned()));
+                            return;
+                        }
+                    };
+                    let handle = rt.handle().clone();
+                    let _ = tx.send(Ok(handle));
+                    rt.block_on(std::future::pending::<()>());
+                })
+                .map_err(|_| "Could not start network runtime.".to_owned())?;
+            rx.recv()
+                .map_err(|_| "Could not start network runtime.".to_owned())?
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+/// Resolves the shared `AppRuntime` [`tokio::runtime::Handle`] from `host`, falling back
+/// to [`shared_fallback_runtime_handle`] when no host runtime is wired.
+pub fn resolve_runtime_handle(
+    host: Option<&dyn SpokeHost>,
+) -> Result<tokio::runtime::Handle, String> {
+    if let Some(shared) = host
+        .and_then(SpokeHost::runtime_handle)
+        .and_then(|rh| rh.downcast_ref::<tokio::runtime::Handle>().cloned())
+    {
+        return Ok(shared);
+    }
+    shared_fallback_runtime_handle().cloned()
+}
+
+/// Drives `fut` to completion on `handle`.
+pub fn block_on_runtime<F: std::future::Future>(
+    handle: &tokio::runtime::Handle,
+    fut: F,
+) -> F::Output {
+    handle.block_on(fut)
+}
+
+/// Process-local fallback HTTP client (`Policy::none()`, permits loopback `http://` for
+/// local/test endpoints when `StandardNoRedirect` `.https_only(true)` cannot be used).
+pub fn shared_fallback_http_client() -> Result<&'static reqwest::Client, String> {
+    static FALLBACK_HTTP: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    FALLBACK_HTTP
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(20))
+                .timeout(Duration::from_secs(30))
+                .redirect(reqwest::redirect::Policy::none())
+                .pool_idle_timeout(Duration::from_secs(15))
+                .pool_max_idle_per_host(4)
+                .build()
+                .map_err(|_| "HTTP client setup failed.".to_owned())
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+/// Resolves a pooled `reqwest::Client` for `url`:
+/// - For `https://` URLs, prefers the host's shared `HttpProfile::StandardNoRedirect`
+///   (`https_only(true)` + `Policy::none()`) pool when wired.
+/// - For `http://` local/test endpoints or when no host pool is wired, falls back to the
+///   process-local `Policy::none()` client.
+pub fn resolve_http_client_for_url(
+    host: Option<&dyn SpokeHost>,
+    url: &str,
+) -> Result<reqwest::Client, String> {
+    if is_https_url(url) {
+        if let Some(shared) = host
+            .and_then(|h| h.http_client_handle(HttpProfile::StandardNoRedirect))
+            .and_then(|h| {
+                h.downcast_ref::<reqwest::Client>(HttpProfile::StandardNoRedirect)
+                    .cloned()
+            })
+        {
+            return Ok(shared);
+        }
+    }
+    shared_fallback_http_client().cloned()
 }
 
 pub fn table_exists(db: &Connection, name: &str) -> bool {
@@ -747,7 +905,7 @@ pub fn upsert_account_and_folders(
 ) -> Result<usize, Value> {
     let cols = table_columns(db, "accounts");
     let tx = db
-        .transaction()
+        .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| fail("storage", "Could not start account transaction."))?;
     if input.auth_kind == "password"
         && input.mail_transport == "imap"
@@ -996,6 +1154,15 @@ pub fn reconcile_imap_folder_list(
     let acols = table_columns(db, "accounts");
     let fcols = table_columns(db, "folders");
     let has_provider_id = fcols.contains("provider_id");
+    let has_messages = table_exists(db, "messages");
+    let mcols = if has_messages {
+        table_columns(db, "messages")
+    } else {
+        HashSet::new()
+    };
+    let can_prune_messages =
+        has_messages && mcols.contains("account_id") && mcols.contains("folder_path");
+    let has_draft_pending = mcols.contains("draft_pending");
     let existing_paths: Vec<String> = {
         let mut stmt = db
             .prepare_cached("SELECT path FROM folders WHERE account_id = ?1")
@@ -1033,12 +1200,29 @@ pub fn reconcile_imap_folder_list(
     }
 
     for (idx, path) in stale_paths.iter().enumerate() {
-        if let Ok(mut stmt) =
-            tx.prepare_cached("DELETE FROM folders WHERE account_id = ?1 AND path = ?2")
-        {
-            let _ = stmt.execute(params![account_id, *path]);
+        if can_prune_messages {
+            let delete_msg_sql = if has_draft_pending {
+                "DELETE FROM messages WHERE account_id = ?1 AND folder_path = ?2 AND COALESCE(draft_pending, 0) = 0"
+            } else {
+                "DELETE FROM messages WHERE account_id = ?1 AND folder_path = ?2"
+            };
+            {
+                let mut stmt = tx
+                    .prepare_cached(delete_msg_sql)
+                    .map_err(|_| fail("storage", "Could not prune stale folder messages."))?;
+                stmt.execute(params![account_id, *path])
+                    .map_err(|_| fail("storage", "Could not prune stale folder messages."))?;
+            }
             ops_in_tx += 1;
         }
+        {
+            let mut stmt = tx
+                .prepare_cached("DELETE FROM folders WHERE account_id = ?1 AND path = ?2")
+                .map_err(|_| fail("storage", "Could not prune stale folder."))?;
+            stmt.execute(params![account_id, *path])
+                .map_err(|_| fail("storage", "Could not prune stale folder."))?;
+        }
+        ops_in_tx += 1;
         let has_more = idx + 1 < stale_paths.len() || !deduped.is_empty();
         if has_more
             && should_flush_sync_micro_batch(
@@ -1319,7 +1503,7 @@ pub fn gmail_migration_blockers(db: &Connection, account_id: &str) -> i64 {
             blockers += db
                 .query_row(
                     "SELECT COUNT(*) FROM mail_actions
-                     WHERE account_id = ?1 AND phase IN ('accepted', 'publishing')",
+                     WHERE account_id = ?1 AND phase IN ('accepted', 'publishing') AND phase <> 'closed'",
                     [account_id],
                     |r| r.get::<_, i64>(0),
                 )
@@ -1340,7 +1524,7 @@ pub fn gmail_migration_blockers(db: &Connection, account_id: &str) -> i64 {
 
 pub fn remove_account(db: &mut Connection, account_id: &str) -> Result<(), Value> {
     let tx = db
-        .transaction()
+        .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| fail("mail_db", "Could not start account removal transaction."))?;
     for table in [
         "folders",
@@ -1407,9 +1591,9 @@ pub fn list_from_cache(
     }
     let mcols = table_columns(db, "messages");
     let has_body_expr = if mcols.contains("has_body") {
-        "has_body"
+        "messages.has_body"
     } else {
-        "COALESCE(body_complete, 1)"
+        "COALESCE(messages.body_complete, 1)"
     };
     let has_gmail_id = mcols.contains("gmail_id");
     let has_gmail_messages = has_gmail_id && table_exists(db, "gmail_messages");
@@ -1431,7 +1615,7 @@ pub fn list_from_cache(
     if has_gmail_messages {
         if is_all_mail {
             extra_where.push_str(
-                " AND (gmail_id IS NULL OR gmail_id = '' OR NOT EXISTS (
+                " AND (messages.gmail_id IS NULL OR messages.gmail_id = '' OR NOT EXISTS (
                     SELECT 1 FROM gmail_messages gm
                     WHERE gm.account_id = messages.account_id
                       AND gm.provider_id = messages.gmail_id
@@ -1446,7 +1630,7 @@ pub fn list_from_cache(
         } else if let Some(pid) = label_filter_pid {
             if pid == "TRASH" || pid == "SPAM" {
                 extra_where.push_str(
-                    " AND (gmail_id IS NULL OR gmail_id = '' OR NOT EXISTS (
+                    " AND (messages.gmail_id IS NULL OR messages.gmail_id = '' OR NOT EXISTS (
                         SELECT 1 FROM gmail_messages gm
                         WHERE gm.account_id = messages.account_id
                           AND gm.provider_id = messages.gmail_id
@@ -1460,7 +1644,7 @@ pub fn list_from_cache(
                 );
             } else {
                 extra_where.push_str(
-                    " AND (gmail_id IS NULL OR gmail_id = '' OR NOT EXISTS (
+                    " AND (messages.gmail_id IS NULL OR messages.gmail_id = '' OR NOT EXISTS (
                         SELECT 1 FROM gmail_messages gm
                         WHERE gm.account_id = messages.account_id
                           AND gm.provider_id = messages.gmail_id
@@ -1484,7 +1668,7 @@ pub fn list_from_cache(
     }
 
     let count_sql = format!(
-        "SELECT COUNT(*) FROM messages WHERE account_id = ?1 AND folder_path = ?2{extra_where}"
+        "SELECT COUNT(*) FROM messages WHERE messages.account_id = ?1 AND messages.folder_path = ?2{extra_where}"
     );
     let total: i64 = if let Some(ref pid) = filter_label_param {
         db.query_row(&count_sql, params![account_id, folder_id, pid], |r| {
@@ -1496,19 +1680,27 @@ pub fn list_from_cache(
             .unwrap_or(0)
     };
     let gmail_id_expr = if has_gmail_id {
-        "gmail_id"
+        "messages.gmail_id"
     } else {
         "NULL AS gmail_id"
     };
     let has_att_expr = if mcols.contains("has_attachments") {
-        "COALESCE(has_attachments, 0)"
+        "COALESCE(messages.has_attachments, 0)"
     } else {
         "0"
     };
     let att_json_expr = if mcols.contains("attachments_json") {
-        "COALESCE(attachments_json, '[]')"
+        "COALESCE(messages.attachments_json, '[]')"
     } else {
         "'[]'"
+    };
+    let (labels_select_expr, labels_join_clause) = if has_gmail_messages {
+        (
+            "gm_lbl.labels_json",
+            "\n         LEFT JOIN gmail_messages gm_lbl\n           ON gm_lbl.account_id = messages.account_id\n          AND gm_lbl.provider_id = messages.gmail_id\n          AND messages.gmail_id IS NOT NULL\n          AND messages.gmail_id != ''",
+        )
+    } else {
+        ("NULL AS labels_json", "")
     };
     let (limit_ph, offset_ph) = if filter_label_param.is_some() {
         ("?4", "?5")
@@ -1516,23 +1708,19 @@ pub fn list_from_cache(
         ("?3", "?4")
     };
     let sql = format!(
-        "SELECT id, account_id, folder_path, subject, from_addr, from_address, from_display_name,
-                date_iso, unread, {has_body_expr}, thread_id, snippet, list_sort_ts, {gmail_id_expr},
-                {has_att_expr}, {att_json_expr}
-         FROM messages
-         WHERE account_id = ?1 AND folder_path = ?2{extra_where}
-         ORDER BY list_sort_ts DESC, id DESC
+        "SELECT messages.id, messages.account_id, messages.folder_path, messages.subject,
+                messages.from_addr, messages.from_address, messages.from_display_name,
+                messages.date_iso, messages.unread, {has_body_expr}, messages.thread_id,
+                messages.snippet, messages.list_sort_ts, {gmail_id_expr},
+                {has_att_expr}, {att_json_expr}, {labels_select_expr}
+         FROM messages{labels_join_clause}
+         WHERE messages.account_id = ?1 AND messages.folder_path = ?2{extra_where}
+         ORDER BY messages.list_sort_ts DESC, messages.id DESC
          LIMIT {limit_ph} OFFSET {offset_ph}"
     );
     let mut emails = Vec::new();
-    let mut label_stmt = if has_gmail_messages {
-        db.prepare("SELECT labels_json FROM gmail_messages WHERE account_id = ?1 AND provider_id = ?2 LIMIT 1")
-            .ok()
-    } else {
-        None
-    };
     if let Ok(mut stmt) = db.prepare(&sql) {
-        let map_row = |row: &Row<'_>| -> rusqlite::Result<(Value, Option<String>)> {
+        let map_row = |row: &Row<'_>| -> rusqlite::Result<Value> {
             let from_raw: String = row.get::<_, Option<String>>(4)?.unwrap_or_default();
             let from_addr: Option<String> = row.get(5)?;
             let from_name: Option<String> = row.get(6)?;
@@ -1547,54 +1735,47 @@ pub fn list_from_cache(
                 .get::<_, Option<String>>(15)?
                 .unwrap_or_else(|| "[]".to_owned());
             let att_val: Value = serde_json::from_str(&att_raw).unwrap_or_else(|_| json!([]));
-            Ok((
-                json!({
-                    "id": row.get::<_, String>(0)?,
-                    "accountId": row.get::<_, String>(1)?,
-                    "folderId": row.get::<_, String>(2)?,
-                    "subject": row.get::<_, Option<String>>(3)?.unwrap_or_default(),
-                    "from": from,
-                    "date": row.get::<_, Option<String>>(7)?.unwrap_or_default(),
-                    "unread": row.get::<_, Option<i64>>(8)?.unwrap_or(0) != 0,
-                    "hasBody": row.get::<_, Option<i64>>(9)?.unwrap_or(0) != 0,
-                    "hasAttachments": has_att,
-                    "attachments": att_val,
-                    "threadId": row.get::<_, Option<String>>(10)?,
-                    "snippet": row.get::<_, Option<String>>(11)?.unwrap_or_default(),
-                    "listSortTs": row.get::<_, Option<i64>>(12)?.unwrap_or(0),
-                }),
-                gid,
-            ))
-        };
-        let mapped_rows: Vec<(Value, Option<String>)> = if let Some(ref pid) = filter_label_param {
-            stmt.query_map(params![account_id, folder_id, pid, limit, offset], map_row)
-                .ok()
-                .into_iter()
-                .flatten()
-                .filter_map(Result::ok)
-                .collect()
-        } else {
-            stmt.query_map(params![account_id, folder_id, limit, offset], map_row)
-                .ok()
-                .into_iter()
-                .flatten()
-                .filter_map(Result::ok)
-                .collect()
-        };
-        for (mut item, gid_opt) in mapped_rows {
-            if let (Some(ref mut lstmt), Some(gid)) =
-                (&mut label_stmt, gid_opt.filter(|s| !s.is_empty()))
-            {
-                if let Ok(Some(Some(raw_str))) = lstmt
-                    .query_row(params![account_id, gid], |r| r.get::<_, Option<String>>(0))
-                    .optional()
-                {
+            let labels_raw: Option<String> = row.get(16)?;
+            let mut item = json!({
+                "id": row.get::<_, String>(0)?,
+                "accountId": row.get::<_, String>(1)?,
+                "folderId": row.get::<_, String>(2)?,
+                "subject": row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                "from": from,
+                "date": row.get::<_, Option<String>>(7)?.unwrap_or_default(),
+                "unread": row.get::<_, Option<i64>>(8)?.unwrap_or(0) != 0,
+                "hasBody": row.get::<_, Option<i64>>(9)?.unwrap_or(0) != 0,
+                "hasAttachments": has_att,
+                "attachments": att_val,
+                "threadId": row.get::<_, Option<String>>(10)?,
+                "snippet": row.get::<_, Option<String>>(11)?.unwrap_or_default(),
+                "listSortTs": row.get::<_, Option<i64>>(12)?.unwrap_or(0),
+            });
+            if gid.as_deref().is_some_and(|s| !s.is_empty()) {
+                if let Some(raw_str) = labels_raw {
                     if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&raw_str) {
                         item["labelIds"] = Value::Array(arr);
                     }
                 }
             }
-            emails.push(item);
+            Ok(item)
+        };
+        if let Some(ref pid) = filter_label_param {
+            emails = stmt
+                .query_map(params![account_id, folder_id, pid, limit, offset], map_row)
+                .ok()
+                .into_iter()
+                .flatten()
+                .filter_map(Result::ok)
+                .collect();
+        } else {
+            emails = stmt
+                .query_map(params![account_id, folder_id, limit, offset], map_row)
+                .ok()
+                .into_iter()
+                .flatten()
+                .filter_map(Result::ok)
+                .collect();
         }
     }
     let has_more = offset + (emails.len() as i64) < total;
@@ -1798,19 +1979,33 @@ pub fn save_gmail_folder_sync_state(
     folder_path: &str,
     state: &GmailFolderSyncState,
     now: i64,
-) {
-    ensure_gmail_sync_table(db);
+) -> Result<(), Value> {
+    if !table_exists(db, "gmail_sync") {
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS gmail_sync (
+                account_id TEXT NOT NULL,
+                folder_path TEXT NOT NULL,
+                state_json TEXT NOT NULL,
+                updated_at INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (account_id, folder_path)
+            )",
+        )
+        .map_err(|_| fail("storage", "Could not initialize Gmail sync state table."))?;
+    }
     let cols = table_columns(db, "gmail_sync");
     if cols.contains("folder_path") && cols.contains("state_json") {
-        let encoded = serde_json::to_string(state).unwrap_or_else(|_| "{}".into());
-        let _ = db.execute(
+        let encoded = serde_json::to_string(state)
+            .map_err(|_| fail("storage", "Could not serialize Gmail sync state."))?;
+        db.execute(
             "INSERT INTO gmail_sync (account_id, folder_path, state_json, updated_at)
              VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(account_id, folder_path) DO UPDATE SET
                 state_json = excluded.state_json,
                 updated_at = excluded.updated_at",
             params![account_id, folder_path, encoded, now],
-        );
+        )
+        .map_err(|_| fail("storage", "Could not save Gmail folder sync state."))?;
+        Ok(())
     } else if cols.contains("state_json") {
         let existing: Option<String> = db
             .query_row(
@@ -1819,18 +2014,25 @@ pub fn save_gmail_folder_sync_state(
                 |r| r.get(0),
             )
             .optional()
-            .ok()
-            .flatten();
+            .map_err(|_| fail("storage", "Could not read Gmail folder sync state."))?;
         let mut map: BTreeMap<String, GmailFolderSyncState> = existing
             .as_deref()
             .and_then(|txt| serde_json::from_str(txt).ok())
             .unwrap_or_default();
         map.insert(folder_path.to_owned(), state.clone());
-        let encoded = serde_json::to_string(&map).unwrap_or_else(|_| "{}".into());
-        let _ = db.execute(
+        let encoded = serde_json::to_string(&map)
+            .map_err(|_| fail("storage", "Could not serialize Gmail sync state."))?;
+        db.execute(
             "INSERT OR REPLACE INTO gmail_sync (account_id, state_json) VALUES (?1, ?2)",
             params![account_id, encoded],
-        );
+        )
+        .map_err(|_| fail("storage", "Could not save Gmail folder sync state."))?;
+        Ok(())
+    } else {
+        Err(fail(
+            "storage",
+            "Gmail sync state table is missing required columns.",
+        ))
     }
 }
 
@@ -2290,11 +2492,11 @@ pub fn load_pending_action_guards(
         "SELECT ma.message_id, ma.intent_json, ma.source_json, COALESCE(m.gmail_id, '')
          FROM mail_actions ma
          LEFT JOIN messages m ON m.id = ma.message_id
-         WHERE ma.account_id = ?1 AND ma.phase IN ('accepted', 'publishing')"
+         WHERE ma.account_id = ?1 AND ma.phase IN ('accepted', 'publishing') AND ma.phase <> 'closed'"
     } else {
         "SELECT ma.message_id, ma.intent_json, ma.source_json, ''
          FROM mail_actions ma
-         WHERE ma.account_id = ?1 AND ma.phase IN ('accepted', 'publishing')"
+         WHERE ma.account_id = ?1 AND ma.phase IN ('accepted', 'publishing') AND ma.phase <> 'closed'"
     };
     let Ok(mut stmt) = db.prepare_cached(sql) else {
         return guards;
@@ -6110,5 +6312,532 @@ mod tests {
             )
             .unwrap();
         assert_eq!(protected_unread, 0);
+    }
+
+    #[test]
+    fn w8_reconcile_imap_folder_list_prunes_stale_folder_messages_and_keeps_pending_drafts() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, delimiter TEXT);
+             CREATE TABLE folders (
+                account_id TEXT NOT NULL,
+                path TEXT NOT NULL,
+                name TEXT NOT NULL,
+                well_known TEXT,
+                provider_id TEXT,
+                PRIMARY KEY (account_id, path)
+             );
+             CREATE TABLE messages (
+                id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL,
+                folder_path TEXT NOT NULL,
+                draft_pending INTEGER NOT NULL DEFAULT 0
+             );
+             INSERT INTO accounts (id, delimiter) VALUES ('acc-1', '/'), ('acc-2', '/');
+             INSERT INTO folders (account_id, path, name, well_known, provider_id) VALUES
+                ('acc-1', 'INBOX', 'INBOX', 'inbox', NULL),
+                ('acc-1', 'Archive/Old', 'Old', NULL, NULL),
+                ('acc-2', 'Archive/Old', 'Old', NULL, NULL);
+             INSERT INTO messages (id, account_id, folder_path, draft_pending) VALUES
+                ('m-inbox', 'acc-1', 'INBOX', 0),
+                ('m-stale-orphan', 'acc-1', 'Archive/Old', 0),
+                ('m-stale-draft', 'acc-1', 'Archive/Old', 1),
+                ('m-other-acct', 'acc-2', 'Archive/Old', 0);",
+        )
+        .unwrap();
+
+        reconcile_imap_folder_list(
+            &mut db,
+            "acc-1",
+            "/",
+            &[("INBOX".into(), "INBOX".into(), Some("inbox".into()), None)],
+        )
+        .unwrap();
+
+        let remaining: Vec<String> = {
+            let mut stmt = db
+                .prepare("SELECT id FROM messages ORDER BY id")
+                .unwrap();
+            stmt.query_map([], |r| r.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        assert_eq!(
+            remaining,
+            vec![
+                "m-inbox".to_owned(),
+                "m-other-acct".to_owned(),
+                "m-stale-draft".to_owned(),
+            ],
+            "stale folder messages with draft_pending=0 must be pruned while keeping draft_pending=1 and other folders/accounts"
+        );
+    }
+
+    #[test]
+    fn w8_list_from_cache_joins_gmail_labels_without_n1() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE folders (
+                account_id TEXT NOT NULL,
+                path TEXT NOT NULL,
+                name TEXT NOT NULL,
+                well_known TEXT,
+                provider_id TEXT,
+                PRIMARY KEY (account_id, path)
+             );
+             CREATE TABLE messages (
+                id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL,
+                folder_path TEXT NOT NULL,
+                subject TEXT,
+                from_addr TEXT,
+                from_address TEXT,
+                from_display_name TEXT,
+                date_iso TEXT,
+                unread INTEGER NOT NULL DEFAULT 0,
+                has_body INTEGER NOT NULL DEFAULT 1,
+                thread_id TEXT,
+                snippet TEXT,
+                list_sort_ts INTEGER NOT NULL DEFAULT 0,
+                gmail_id TEXT,
+                has_attachments INTEGER NOT NULL DEFAULT 0,
+                attachments_json TEXT NOT NULL DEFAULT '[]'
+             );
+             CREATE TABLE gmail_messages (
+                account_id TEXT NOT NULL,
+                provider_id TEXT NOT NULL,
+                labels_json TEXT NOT NULL,
+                PRIMARY KEY (account_id, provider_id)
+             );
+             INSERT INTO folders (account_id, path, name, well_known, provider_id)
+             VALUES ('g1', 'INBOX', 'INBOX', 'inbox', 'INBOX');
+             INSERT INTO gmail_messages (account_id, provider_id, labels_json) VALUES
+                ('g1', 'gm-1', '[\"INBOX\",\"STARRED\"]'),
+                ('g1', 'gm-trash', '[\"TRASH\"]');
+             INSERT INTO messages (id, account_id, folder_path, subject, list_sort_ts, gmail_id) VALUES
+                ('m1', 'g1', 'INBOX', 'With labels', 300, 'gm-1'),
+                ('m2', 'g1', 'INBOX', 'No gmail row', 200, 'gm-missing'),
+                ('m3', 'g1', 'INBOX', 'Empty gmail id', 100, ''),
+                ('m4', 'g1', 'INBOX', 'Trashed filtered out', 50, 'gm-trash');",
+        )
+        .unwrap();
+
+        let out = list_from_cache(&db, "g1", "INBOX", 20, 0);
+        assert_eq!(out["total"], 3);
+        let emails = out["emails"].as_array().unwrap();
+        assert_eq!(emails.len(), 3);
+        assert_eq!(emails[0]["id"], "m1");
+        assert_eq!(emails[0]["labelIds"], json!(["INBOX", "STARRED"]));
+        assert_eq!(emails[1]["id"], "m2");
+        assert!(emails[1].get("labelIds").is_none());
+        assert_eq!(emails[2]["id"], "m3");
+        assert!(emails[2].get("labelIds").is_none());
+    }
+
+    #[test]
+    fn w8_save_gmail_folder_sync_state_returns_err_on_readonly_db() {
+        let dir = std::env::temp_dir().join(format!(
+            "morrow-w8-sync-ro-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("mail.sqlite");
+        {
+            let rw = Connection::open(&db_path).unwrap();
+            ensure_gmail_sync_table(&rw);
+        }
+        let ro = Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+        let state = GmailFolderSyncState {
+            history_id: "999".to_owned(),
+            page_token: String::new(),
+            initial_sync_done: true,
+            horizon_days: Some(30),
+            has_stored_horizon: true,
+        };
+        let err = save_gmail_folder_sync_state(&ro, "g1", "INBOX", &state, 1_700_000_000)
+            .expect_err("read-only SQLite DB must surface an error instead of swallowing it");
+        assert_eq!(err["value"]["success"], false);
+        assert_eq!(err["value"]["error"]["code"], "storage");
+        drop(ro);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p1_w4_a_http_client_gates_standard_no_redirect_to_https_with_loopback_http_fallback() {
+        use morrow_ipc_dispatcher::runtime_seam::HttpClientHandle;
+        use morrow_ipc_dispatcher::Window;
+        use std::io::Write as _;
+        use std::net::TcpListener;
+
+        struct HttpsOnlyHost {
+            client: Arc<reqwest::Client>,
+        }
+
+        impl SpokeHost for HttpsOnlyHost {
+            fn profile_dir(&self) -> Option<&Path> {
+                None
+            }
+            fn window(&self) -> Window {
+                Window::Main
+            }
+            fn reader_seed(&self) -> Option<&Value> {
+                None
+            }
+            fn emit_event(&mut self, _channel: &str, _payload: Value) {}
+            fn read_secret(&self, _account: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn write_secret(&mut self, _account: &str, _secret_json: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn delete_secret(&mut self, _account: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
+            fn http_client_handle(&self, profile: HttpProfile) -> Option<HttpClientHandle> {
+                if profile == HttpProfile::StandardNoRedirect {
+                    Some(HttpClientHandle::new(profile, Arc::clone(&self.client)))
+                } else {
+                    None
+                }
+            }
+        }
+
+        let https_only = Arc::new(
+            reqwest::Client::builder()
+                .https_only(true)
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap(),
+        );
+        let host = HttpsOnlyHost {
+            client: Arc::clone(&https_only),
+        };
+
+        let rt = resolve_runtime_handle(Some(&host)).unwrap();
+
+        // 1. HTTPS URL selects the host's https_only(true) StandardNoRedirect client.
+        let https_client = resolve_http_client_for_url(Some(&host), "HTTPS://example.com/api").unwrap();
+        let rejected = block_on_runtime(&rt, https_client.get("http://127.0.0.1:1/fail").send());
+        assert!(
+            rejected.is_err(),
+            "StandardNoRedirect https_only client must reject plain http:// URLs"
+        );
+
+        // 2. Local http://127.0.0.1 URL selects the safe Policy::none() fallback and succeeds.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req_buf = [0u8; 512];
+                let _ = std::io::Read::read(&mut stream, &mut req_buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                );
+            }
+        });
+        let http_url = format!("http://127.0.0.1:{}/ping", addr.port());
+        let fallback_client = resolve_http_client_for_url(Some(&host), &http_url).unwrap();
+        let status = block_on_runtime(&rt, async {
+            let resp = fallback_client.get(&http_url).send().await.unwrap();
+            let code = resp.status().as_u16();
+            let text = resp.text().await.unwrap();
+            (code, text)
+        });
+        server.join().unwrap();
+        assert_eq!(status, (200, "ok".to_owned()));
+    }
+
+    #[test]
+    fn p1_w4_a_host_mail_db_routes_dual_priority_and_preserves_wal() {
+        use morrow_ipc_dispatcher::runtime_seam::StorageHandle;
+        use morrow_ipc_dispatcher::Window;
+        use morrow_storage_core::{EffectiveJournalMode, JournalPolicy, MailDbConfig};
+
+        struct StorageHost {
+            dir: std::path::PathBuf,
+            engine: Arc<MailDbEngine>,
+        }
+
+        impl SpokeHost for StorageHost {
+            fn profile_dir(&self) -> Option<&Path> {
+                Some(&self.dir)
+            }
+            fn window(&self) -> Window {
+                Window::Main
+            }
+            fn reader_seed(&self) -> Option<&Value> {
+                None
+            }
+            fn emit_event(&mut self, _channel: &str, _payload: Value) {}
+            fn read_secret(&self, _account: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn write_secret(&mut self, _account: &str, _secret_json: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn delete_secret(&mut self, _account: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
+            fn storage_handle(&self) -> Option<StorageHandle> {
+                Some(Arc::clone(&self.engine).into_storage_handle())
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "morrow-p1-w4-a-engine-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = Arc::new(
+            MailDbEngine::open(
+                MailDbConfig::new(&dir, "mail.sqlite").with_policy(JournalPolicy::LiveWal),
+            )
+            .unwrap(),
+        );
+        let host = StorageHost {
+            dir: dir.clone(),
+            engine: Arc::clone(&engine),
+        };
+
+        with_host_mail_db_write(&host, WritePriority::Foreground, |conn| {
+            conn.execute_batch("CREATE TABLE kv(k TEXT PRIMARY KEY, v TEXT NOT NULL);")
+                .map_err(|_| fail("mail_db", "ddl failed"))?;
+            conn.execute("INSERT INTO kv(k, v) VALUES ('fg', '1')", [])
+                .map_err(|_| fail("mail_db", "fg insert failed"))?;
+            Ok(())
+        })
+        .unwrap();
+
+        with_host_mail_db_write(&host, WritePriority::Background, |conn| {
+            conn.execute("INSERT INTO kv(k, v) VALUES ('bg', '2')", [])
+                .map_err(|_| fail("mail_db", "bg insert failed"))?;
+            Ok(())
+        })
+        .unwrap();
+
+        let count: i64 = with_host_mail_db_read(&host, ReadLane::Fast, |conn| {
+            conn.query_row("SELECT COUNT(*) FROM kv", [], |r| r.get(0))
+                .map_err(|_| fail("mail_db", "count failed"))
+        })
+        .unwrap();
+        assert_eq!(count, 2);
+
+        let pre_stats = engine.stats();
+        assert!(pre_stats.readers.fast_open);
+
+        // Direct fallback open_mail_db must NOT force journal_mode back to DELETE.
+        if pre_stats.effective_mode == EffectiveJournalMode::LiveWal {
+            let direct = open_mail_db(Some(&dir)).unwrap();
+            let mode: String = direct
+                .pragma_query_value(None, "journal_mode", |r| r.get(0))
+                .unwrap_or_default();
+            assert!(
+                mode.eq_ignore_ascii_case("wal"),
+                "open_mail_db must not force journal_mode=DELETE on WAL db; got {mode}"
+            );
+            drop(direct);
+        }
+
+        // Join writer thread before asserting writer stats to avoid fetch_add timing race.
+        let _ = engine.shutdown();
+        let stats = engine.stats();
+        assert_eq!(stats.writer.foreground_completed, 1);
+        assert_eq!(stats.writer.background_completed, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p2_account_upsert_and_remove_use_immediate_transactions_under_wal() {
+        let dir = std::env::temp_dir().join(format!(
+            "morrow-p2-immediate-storage-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("mail.sqlite");
+
+        let mut conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE accounts (
+                 id TEXT PRIMARY KEY,
+                 email TEXT NOT NULL,
+                 username TEXT NOT NULL,
+                 profile TEXT NOT NULL,
+                 imap_host TEXT NOT NULL,
+                 imap_port INTEGER NOT NULL,
+                 imap_tls INTEGER NOT NULL,
+                 smtp_host TEXT NOT NULL,
+                 smtp_port INTEGER NOT NULL,
+                 smtp_tls INTEGER NOT NULL,
+                 delimiter TEXT NOT NULL,
+                 auth_kind TEXT,
+                 mail_transport TEXT,
+                 auth_error TEXT,
+                 display_name TEXT,
+                 created_at INTEGER NOT NULL
+             );
+             CREATE TABLE folders (
+                 account_id TEXT NOT NULL,
+                 path TEXT NOT NULL,
+                 name TEXT NOT NULL,
+                 well_known TEXT,
+                 provider_id TEXT,
+                 PRIMARY KEY (account_id, path)
+             );
+             INSERT INTO accounts VALUES (
+                 'acc-oauth', 'user@example.com', 'user@example.com', 'gmail',
+                 'imap.gmail.com', 993, 1, 'smtp.gmail.com', 465, 1, '/',
+                 'oauth2', 'gmail_api', NULL, 'OAuth User', 1700000000
+             );",
+        )
+        .unwrap();
+
+        let input_conflict = UpsertAccountInput {
+            id: "acc-imap",
+            email: "user@example.com",
+            username: "user@example.com",
+            profile: "custom",
+            imap_host: "imap.example.com",
+            imap_port: 993,
+            imap_tls: true,
+            smtp_host: "smtp.example.com",
+            smtp_port: 465,
+            smtp_tls: true,
+            delimiter: "/",
+            auth_kind: "password",
+            mail_transport: "imap",
+            display_name: Some("IMAP User"),
+            created_at: 1700000001,
+        };
+
+        // Hold an IMMEDIATE write lock on a second connection in WAL mode.
+        // With DEFERRED transactions, upsert_account_and_folders would enter the
+        // transaction, run its conflict SELECT on the WAL snapshot, and return
+        // "conflict" instead of failing at BEGIN IMMEDIATE.
+        let blocker = Connection::open(&db_path).unwrap();
+        blocker.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+        conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let upsert_err =
+            upsert_account_and_folders(&mut conn, false, &input_conflict, None, false)
+                .expect_err("BEGIN IMMEDIATE must fail immediately while another writer holds lock");
+        assert_eq!(upsert_err["value"]["error"]["code"], "storage");
+        assert_eq!(
+            upsert_err["value"]["error"]["message"],
+            "Could not start account transaction."
+        );
+
+        let remove_err = remove_account(&mut conn, "acc-oauth")
+            .expect_err("remove_account BEGIN IMMEDIATE must fail immediately while locked");
+        assert_eq!(remove_err["value"]["error"]["code"], "mail_db");
+        assert_eq!(
+            remove_err["value"]["error"]["message"],
+            "Could not start account removal transaction."
+        );
+
+        blocker.execute_batch("ROLLBACK;").unwrap();
+        drop(blocker);
+
+        // Concurrent WAL writer: under DEFERRED, reading a snapshot then upgrading
+        // after another writer commits raises immediate SQLITE_BUSY ignoring
+        // busy_timeout. With IMMEDIATE, busy_timeout waits cleanly and succeeds.
+        let (tx_locked, rx_locked) = std::sync::mpsc::channel();
+        let db_path_bg = db_path.clone();
+        let writer_thread = std::thread::spawn(move || {
+            let bg = Connection::open(&db_path_bg).unwrap();
+            bg.execute_batch("BEGIN IMMEDIATE;").unwrap();
+            tx_locked.send(()).unwrap();
+            bg.execute(
+                "INSERT INTO folders (account_id, path, name, well_known, provider_id)
+                 VALUES ('acc-oauth', 'INBOX', 'Inbox', 'inbox', NULL)",
+                [],
+            )
+            .unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            bg.execute_batch("COMMIT;").unwrap();
+        });
+        rx_locked.recv().unwrap();
+
+        let input_ok = UpsertAccountInput {
+            id: "acc-new",
+            email: "other@example.com",
+            username: "other@example.com",
+            profile: "custom",
+            imap_host: "imap.example.com",
+            imap_port: 993,
+            imap_tls: true,
+            smtp_host: "smtp.example.com",
+            smtp_port: 465,
+            smtp_tls: true,
+            delimiter: "/",
+            auth_kind: "password",
+            mail_transport: "imap",
+            display_name: Some("Other User"),
+            created_at: 1700000002,
+        };
+        let folders = vec![(
+            "INBOX".to_owned(),
+            "Inbox".to_owned(),
+            Some("inbox".to_owned()),
+            None,
+        )];
+        conn.busy_timeout(std::time::Duration::from_secs(2)).unwrap();
+        let detached = upsert_account_and_folders(&mut conn, false, &input_ok, Some(&folders), false)
+            .expect("IMMEDIATE upsert should wait for concurrent WAL writer and succeed");
+        assert_eq!(detached, 0);
+        writer_thread.join().unwrap();
+
+        let inserted_folders: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM folders WHERE account_id = 'acc-new'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(inserted_folders, 1);
+
+        // Concurrent WAL writer during remove_account.
+        let (tx_locked2, rx_locked2) = std::sync::mpsc::channel();
+        let db_path_bg2 = db_path.clone();
+        let writer_thread2 = std::thread::spawn(move || {
+            let bg = Connection::open(&db_path_bg2).unwrap();
+            bg.execute_batch("BEGIN IMMEDIATE;").unwrap();
+            tx_locked2.send(()).unwrap();
+            bg.execute(
+                "UPDATE accounts SET display_name = 'Updated' WHERE id = 'acc-oauth'",
+                [],
+            )
+            .unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            bg.execute_batch("COMMIT;").unwrap();
+        });
+        rx_locked2.recv().unwrap();
+
+        remove_account(&mut conn, "acc-new")
+            .expect("IMMEDIATE remove_account should wait for concurrent WAL writer and succeed");
+        writer_thread2.join().unwrap();
+
+        let remaining: i64 = conn
+            .query_row("SELECT COUNT(*) FROM accounts WHERE id = 'acc-new'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(remaining, 0);
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

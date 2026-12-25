@@ -3,7 +3,7 @@
 (() => {
   const focusable = "button:not(:disabled), select:not(:disabled), input:not(:disabled), summary, [tabindex='0']";
   const available = element => element && !element.closest("[hidden]") && element.getClientRects().length > 0;
-  let inbox, readerObserver, outsidePointerBound = false;
+  let inbox, readerObserver, readerLayoutFrame = 0, outsidePointerBound = false, resizeFrame = 0;
   let readerPanels = [];
   const managedPanels = new Set();
 
@@ -41,6 +41,29 @@
         if (!inPopup && !inTrigger) entry.close(false);
       }
     }, true);
+    const syncOpenPanelsOnResize = () => {
+      for (const entry of managedPanels) {
+        if (!entry.trigger.isConnected) {
+          entry.close(false);
+          managedPanels.delete(entry);
+          continue;
+        }
+        if (!entry.opened()) continue;
+        if (!available(entry.trigger)) entry.close(false);
+        else entry.position();
+      }
+    };
+    window.addEventListener("resize", () => {
+      if (typeof requestAnimationFrame !== "function") {
+        syncOpenPanelsOnResize();
+        return;
+      }
+      if (resizeFrame) return;
+      resizeFrame = requestAnimationFrame(() => {
+        resizeFrame = 0;
+        syncOpenPanelsOnResize();
+      });
+    });
   }
 
   function iconSvg(shapes, size = 14, meta = null) {
@@ -151,6 +174,14 @@
     popup.addEventListener("toggle", event => {
       if (event.target !== popup && opened()) position();
     }, true);
+    const onFocusOut = event => {
+      if (!opened()) return;
+      const next = event.relatedTarget;
+      if (!next) return;
+      if (!popup.contains(next) && !trigger.contains(next)) close(false);
+    };
+    popup.addEventListener("focusout", onFocusOut);
+    trigger.addEventListener("focusout", onFocusOut);
     trigger.addEventListener("keydown", event => {
       if (event.key !== "ArrowDown") return;
       event.preventDefault();
@@ -158,7 +189,7 @@
       else focusFirst();
     });
     popup.addEventListener("keydown", event => {
-      if (event.key === "Escape" && !event.isComposing && !event.defaultPrevented) {
+      if (event.key === "Escape" && !event.isComposing && event.keyCode !== 229 && !event.defaultPrevented) {
         event.preventDefault();
         event.stopPropagation();
         close(true);
@@ -291,9 +322,15 @@
 
   function mountReader(pane) {
     if (!HTMLElement.prototype.showPopover) return;
+    const bar = pane?.querySelector(":scope > .reader-actions");
+    if (bar?.classList.contains("compact-reader")) return;
+    if (readerLayoutFrame && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(readerLayoutFrame);
+      readerLayoutFrame = 0;
+    }
     readerObserver?.disconnect();
-    const bar = pane.querySelector(":scope > .reader-actions");
-    if (!bar || bar.classList.contains("compact-reader")) return;
+    readerObserver = null;
+    if (!bar) return;
     for (const previous of readerPanels) {
       previous.close(false);
       managedPanels.delete(previous);
@@ -344,10 +381,21 @@
     bar.classList.add("compact-reader");
     bar.setAttribute("role", "group");
     bar.setAttribute("aria-label", "Message actions");
-    function layout() {
-      if (!bar.isConnected) { observer.disconnect(); return; }
-      bar.classList.remove("compact-reader-wrap");
+    let lastLayoutWidth = -1;
+    function layout(force = false) {
+      if (!bar.isConnected) {
+        if (readerLayoutFrame && typeof cancelAnimationFrame === "function") {
+          cancelAnimationFrame(readerLayoutFrame);
+          readerLayoutFrame = 0;
+        }
+        observer.disconnect();
+        if (readerObserver === observer) readerObserver = null;
+        return;
+      }
       const width = bar.clientWidth;
+      if (!force && width === lastLayoutWidth) return;
+      lastLayoutWidth = width;
+      bar.classList.remove("compact-reader-wrap");
       const place = (action, target) => {
         if (!action || action.parentNode === target) return;
         if (document.activeElement === action && target === overflow && !more.opened()) more.trigger.focus();
@@ -362,9 +410,25 @@
       }
       bar.classList.toggle("compact-reader-wrap", bar.scrollWidth > width);
     }
-    const observer = new ResizeObserver(layout);
+    function scheduleLayout() {
+      if (!bar.isConnected) {
+        layout(true);
+        return;
+      }
+      if (bar.clientWidth === lastLayoutWidth) return;
+      if (typeof requestAnimationFrame !== "function") {
+        layout();
+        return;
+      }
+      if (readerLayoutFrame) return;
+      readerLayoutFrame = requestAnimationFrame(() => {
+        readerLayoutFrame = 0;
+        layout();
+      });
+    }
+    const observer = new ResizeObserver(scheduleLayout);
     readerObserver = observer;
-    layout();
+    layout(true);
     observer.observe(bar);
   }
 

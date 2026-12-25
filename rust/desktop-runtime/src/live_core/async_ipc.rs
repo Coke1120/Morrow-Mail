@@ -7,7 +7,7 @@ use std::{
     thread::{self, JoinHandle},
 };
 
-use morrow_ipc_dispatcher::{domain, Window};
+use morrow_ipc_dispatcher::{cancel::CancelToken, domain, Window};
 use serde_json::Value;
 
 use super::handlers::window_boot_read;
@@ -68,7 +68,6 @@ pub fn is_slow_spoke_channel(window: Window, body: &Value) -> bool {
                     | "reader:arrangePair"
                     | "reader:privateChecklist"
                     | "mail:readCachedBody"
-                    | "mail:previewAttachmentData"
                     | "mail:prepareSummary"
                     | "mail:cancelSummary"
                     | "mail:translateStart"
@@ -114,7 +113,6 @@ pub fn is_slow_spoke_channel(window: Window, body: &Value) -> bool {
                     | "mail:listAccounts"
                     | "mail:listTemplates"
                     | "mail:readCachedBody"
-                    | "mail:previewAttachmentData"
                     | "mail:listThreadMessages"
                     | "mail-list:copyAsTable"
                     | "reader:privateChecklist"
@@ -326,6 +324,23 @@ impl SpokePool {
         }
     }
 
+    pub fn spawn_on_lane_with_cancel(
+        &self,
+        ai_lane: bool,
+        cancel_token: Option<CancelToken>,
+        job: impl FnOnce() + Send + 'static,
+    ) -> Result<(), &'static str> {
+        if cancel_token.as_ref().is_some_and(CancelToken::is_cancelled) {
+            return Ok(());
+        }
+        self.spawn_on_lane(ai_lane, move || {
+            if cancel_token.as_ref().is_some_and(CancelToken::is_cancelled) {
+                return;
+            }
+            job();
+        })
+    }
+
     pub fn shutdown(&mut self) {
         if self.workers.is_empty() {
             return;
@@ -450,5 +465,53 @@ mod tests {
                 "expected Translate {channel} off AI lane"
             );
         }
+    }
+
+    #[test]
+    fn preview_attachment_data_routes_to_spoke_pool_while_cancel_stays_fast() {
+        let preview = json!({
+            "channel": "mail:previewAttachmentData",
+            "payload": {
+                "accountId": "acct-1",
+                "emailId": "m-1",
+                "attachmentId": "att-1",
+                "requestId": "req-preview-1"
+            }
+        });
+        for window in [Window::Main, Window::Reader, Window::Compose] {
+            assert!(
+                is_slow_spoke_channel(window, &preview),
+                "mail:previewAttachmentData must run on SpokePool in {window:?}"
+            );
+            assert!(
+                !is_ai_lane_spoke_channel(window, &preview),
+                "mail:previewAttachmentData must stay on mail spoke lane in {window:?}"
+            );
+            assert!(
+                !is_slow_spoke_channel(
+                    window,
+                    &json!({
+                        "channel": "mail:cancelAttachmentRequest",
+                        "payload": { "requestId": "req-preview-1" }
+                    })
+                ),
+                "mail:cancelAttachmentRequest must remain on fast lane in {window:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn p2_w4a_spawn_on_lane_with_cancel_skips_cancelled_token() {
+        let pool = SpokePool::new(1);
+        let tok = CancelToken::new_root();
+        tok.cancel();
+        let ran = Arc::new(AtomicUsize::new(0));
+        let ran_clone = Arc::clone(&ran);
+        pool.spawn_on_lane_with_cancel(false, Some(tok), move || {
+            ran_clone.fetch_add(1, Ordering::SeqCst);
+        })
+        .unwrap();
+        drop(pool);
+        assert_eq!(ran.load(Ordering::SeqCst), 0);
     }
 }

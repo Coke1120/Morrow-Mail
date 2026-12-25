@@ -1,24 +1,88 @@
 use std::{
+    cell::RefCell,
     collections::{HashMap, HashSet},
-    fs::{self, OpenOptions},
-    io::{BufRead, BufReader, Read as _, Write as _},
+    fs,
+    io::{BufRead, BufReader, Write as _},
     net::{Ipv4Addr, TcpListener},
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+#[cfg(test)]
+use std::io::Read as _;
 
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use url::Url;
 
-pub fn block_on<F: std::future::Future>(fut: F) -> Result<F::Output, ApiError> {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
+fn shared_runtime_handle() -> Result<&'static tokio::runtime::Handle, ApiError> {
+    static HANDLE: OnceLock<Result<tokio::runtime::Handle, ()>> = OnceLock::new();
+    HANDLE
+        .get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<Result<tokio::runtime::Handle, ()>>(1);
+            let spawn_res = std::thread::Builder::new()
+                .name("morrow-calendar-http-reactor".to_owned())
+                .spawn(move || {
+                    match tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    {
+                        Ok(rt) => {
+                            let handle = rt.handle().clone();
+                            let _ = tx.send(Ok(handle));
+                            rt.block_on(std::future::pending::<()>());
+                        }
+                        Err(_) => {
+                            let _ = tx.send(Err(()));
+                        }
+                    }
+                });
+            if spawn_res.is_err() {
+                return Err(());
+            }
+            rx.recv().unwrap_or(Err(()))
+        })
+        .as_ref()
         .map_err(|_| ApiError::new("provider", "Could not initialize async HTTP runtime."))
-        .map(|rt| rt.block_on(fut))
+}
+
+thread_local! {
+    static HOST_RUNTIME_HANDLE: RefCell<Option<tokio::runtime::Handle>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn with_runtime_handle<R>(
+    handle: Option<tokio::runtime::Handle>,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Guard(Option<tokio::runtime::Handle>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            HOST_RUNTIME_HANDLE.with(|cell| {
+                *cell.borrow_mut() = self.0.take();
+            });
+        }
+    }
+    let prev = HOST_RUNTIME_HANDLE.with(|cell| cell.replace(handle));
+    let _guard = Guard(prev);
+    f()
+}
+
+pub fn block_on<F>(fut: F) -> Result<F::Output, ApiError>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    let handle = match HOST_RUNTIME_HANDLE.with(|cell| cell.borrow().clone()) {
+        Some(h) => h,
+        None => shared_runtime_handle()?.clone(),
+    };
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    handle.spawn(async move {
+        let _ = tx.send(fut.await);
+    });
+    rx.recv()
+        .map_err(|_| ApiError::new("provider", "Async HTTP task terminated unexpectedly."))
 }
 
 pub const MICROSOFT_CLIENT_ID: &str =
@@ -372,121 +436,14 @@ pub(crate) async fn read_bounded_response(
 }
 
 fn is_regular_non_link_file(path: &Path) -> bool {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return false;
-    };
-    if meta.file_type().is_symlink()
-        || !meta.is_file()
-        || meta.len() > MAX_GOOGLE_OAUTH_FILE_BYTES as u64
-    {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        if meta.nlink() != 1 {
-            return false;
-        }
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt as _;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return false;
-        }
-    }
-    true
+    morrow_fs_guard::stat_regular_nofollow(path)
+        .is_ok_and(|id| id.size <= MAX_GOOGLE_OAUTH_FILE_BYTES as u64)
 }
 
 /// Reads a small regular config file without following symlinks, junctions, or hardlinks (`nlink == 1`).
 fn read_bounded_regular_file(path: &Path, max_bytes: usize) -> std::io::Result<String> {
-    let lmeta = fs::symlink_metadata(path)?;
-    if lmeta.file_type().is_symlink() || !lmeta.is_file() || lmeta.len() > max_bytes as u64 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "OAuth config must be a bounded regular file.",
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        if lmeta.nlink() != 1 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "OAuth config must not have multiple hardlinks.",
-            ));
-        }
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt as _;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (lmeta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "OAuth config must not be a reparse point.",
-            ));
-        }
-    }
-
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        #[cfg(target_os = "macos")]
-        opts.custom_flags(0x0100); // O_NOFOLLOW
-        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
-        opts.custom_flags(0o400000); // O_NOFOLLOW
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        opts.custom_flags(0o100000); // O_NOFOLLOW
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt as _;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-
-    let file = opts.open(path)?;
-    let fmeta = file.metadata()?;
-    if !fmeta.is_file() || fmeta.len() > max_bytes as u64 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "OAuth config must be a bounded regular file.",
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        if fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() || fmeta.nlink() != 1 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "OAuth config changed or has multiple hardlinks.",
-            ));
-        }
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt as _;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (fmeta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "OAuth config must not be a reparse point.",
-            ));
-        }
-    }
-
-    let mut buf = Vec::with_capacity((fmeta.len() as usize).min(max_bytes));
-    file.take(max_bytes as u64 + 1).read_to_end(&mut buf)?;
-    if buf.len() > max_bytes {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "OAuth config exceeded size limit.",
-        ));
-    }
+    let buf = morrow_fs_guard::read_regular_file_bounded(path, max_bytes)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err.message))?;
     String::from_utf8(buf).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
@@ -497,17 +454,7 @@ struct BundledOauthCandidate {
 }
 
 fn is_real_non_symlink_dir(path: &Path) -> bool {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return false;
-    };
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt as _;
-        if (meta.file_attributes() & 0x0400) != 0 {
-            return false;
-        }
-    }
-    meta.is_dir() && !meta.file_type().is_symlink()
+    morrow_fs_guard::ensure_clean_dir_chain(path).is_ok()
 }
 
 fn is_safe_bundled_candidate(candidate: &BundledOauthCandidate) -> bool {
@@ -1489,16 +1436,14 @@ pub fn exchange_refresh_token(
         }
     };
 
-    let (status, body_res) = block_on(async {
-        let resp = http
-            .post(token_url)
-            .header("accept", "application/json")
-            .form(&form)
-            .send()
-            .await
-            .map_err(|_| {
-                ApiError::new("provider", "Could not refresh OAuth access token.").retryable(true)
-            })?;
+    let req = http
+        .post(token_url)
+        .header("accept", "application/json")
+        .form(&form);
+    let (status, body_res) = block_on(async move {
+        let resp = req.send().await.map_err(|_| {
+            ApiError::new("provider", "Could not refresh OAuth access token.").retryable(true)
+        })?;
         let status = resp.status().as_u16();
         let body_res = read_bounded_response(resp, MAX_OAUTH_HTTP_BODY_BYTES).await;
         Ok::<_, ApiError>((status, body_res))
@@ -1924,11 +1869,12 @@ pub fn connect_calendar_pkce(
         form.push(("scope", scope.to_owned()));
     }
 
-    let (token_status, token_body_res) = block_on(async {
-        let resp = http
-            .post(token_url)
-            .header("accept", "application/json")
-            .form(&form)
+    let req = http
+        .post(token_url)
+        .header("accept", "application/json")
+        .form(&form);
+    let (token_status, token_body_res) = block_on(async move {
+        let resp = req
             .send()
             .await
             .map_err(|_| ApiError::new("oauth", "Could not exchange OAuth authorization code."))?;
@@ -1978,11 +1924,12 @@ pub fn connect_calendar_pkce(
         Provider::Microsoft => endpoints.microsoft_profile.as_str(),
         Provider::Imap => unreachable!(),
     };
-    let (prof_status, prof_body_res) = block_on(async {
-        let resp = http
-            .get(profile_url)
-            .header("accept", "application/json")
-            .bearer_auth(&access_token)
+    let req = http
+        .get(profile_url)
+        .header("accept", "application/json")
+        .bearer_auth(&access_token);
+    let (prof_status, prof_body_res) = block_on(async move {
+        let resp = req
             .send()
             .await
             .map_err(|_| ApiError::new("oauth", "Could not verify the signed-in account email."))?;
@@ -3268,5 +3215,52 @@ mod tests {
             h.join().unwrap();
         }
         server_handle.join().unwrap();
+    }
+
+    #[test]
+    fn block_on_reuses_shared_tokio_runtime() {
+        let id1 = block_on(async { tokio::runtime::Handle::current().id() }).unwrap();
+        let id2 = block_on(async { tokio::runtime::Handle::current().id() }).unwrap();
+        assert_eq!(id1, id2);
+    }
+
+    #[test]
+    fn block_on_works_inside_outer_tokio_runtime_and_concurrently() {
+        let outer = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let outer_id = outer.handle().id();
+        let inner_id = outer.block_on(async {
+            block_on(async { tokio::runtime::Handle::current().id() }).unwrap()
+        });
+        assert_ne!(outer_id, inner_id);
+
+        // Concurrent caller threads must make progress simultaneously on the reactor
+        // instead of deadlocking behind a single-thread runtime mutex.
+        let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+        let gate_waiter = gate.clone();
+        let ready = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let ready_waiter = ready.clone();
+
+        let t1 = std::thread::spawn(move || {
+            block_on(async move {
+                let notified = gate_waiter.notified();
+                ready_waiter.wait();
+                tokio::time::timeout(Duration::from_secs(2), notified)
+                    .await
+                    .is_ok()
+            })
+            .unwrap()
+        });
+        ready.wait();
+        block_on(async move {
+            gate.notify_one();
+        })
+        .unwrap();
+        assert!(
+            t1.join().unwrap(),
+            "concurrent block_on waiter must complete"
+        );
     }
 }

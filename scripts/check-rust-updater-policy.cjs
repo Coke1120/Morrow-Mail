@@ -591,11 +591,15 @@ function executionE2E(cargoManifest) {
 function verifyWindowsFeedUrlsAndNsisContract(cargoManifest) {
   const latestYmlUrl = 'https://github.com/Coke1120/Morrow-Mail/releases/latest/download/latest.yml';
   const setupExeUrl = 'https://github.com/Coke1120/Morrow-Mail/releases/download/v2.2.0/Morrow-Mail-Setup.exe';
+  const winManifestUrl = 'https://github.com/Coke1120/Morrow-Mail/releases/download/v2.2.0/update-manifest-windows-x64.json';
+  const winSigUrl = 'https://github.com/Coke1120/Morrow-Mail/releases/download/v2.2.0/update-manifest-windows-x64.json.sig';
   const urlResults = runCargoExample(cargoManifest, 'parity', [
     { kind: 'url', input: latestYmlUrl, redirect: false },
     { kind: 'url', input: setupExeUrl, redirect: false },
+    { kind: 'url', input: winManifestUrl, redirect: false },
+    { kind: 'url', input: winSigUrl, redirect: false },
   ]);
-  assert.deepEqual(urlResults, [latestYmlUrl, setupExeUrl]);
+  assert.deepEqual(urlResults, [latestYmlUrl, setupExeUrl, winManifestUrl, winSigUrl]);
 
   const nsis = generateProductionNsis({
     stageDir: 'C:\\stage',

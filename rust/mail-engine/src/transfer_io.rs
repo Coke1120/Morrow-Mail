@@ -1,7 +1,10 @@
 use crate::oauth_google::{load_google_client, select_secret_key, StoredGrantBlob};
 use crate::storage::{
-    account_by_id, folders_for, open_mail_db, table_columns, table_exists, AccountRecord,
+    account_by_id, block_on_runtime, folders_for, host_write_priority, resolve_http_client_for_url,
+    resolve_runtime_handle, table_columns, table_exists, with_host_mail_db_read,
+    with_host_mail_db_write, AccountRecord,
 };
+use morrow_storage_core::ReadLane;
 use crate::transport::{
     encode_imap_wire_mailbox, is_imap_fetch_untagged_start, is_imap_untagged_ok, is_online,
     match_imap_tagged_status, maybe_enable_imap_utf8, parse_fetch_rfc822_size, parse_fetch_uid,
@@ -58,12 +61,11 @@ pub enum TransferRemoveOutcome {
     },
 }
 use morrow_mail_client::oauth_flow::{ImapLoginRetry, Provider};
-use reqwest::redirect::Policy;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
@@ -71,6 +73,8 @@ use tokio::net::TcpStream;
 
 const MAX_HTTP_JSON_BYTES: usize = 2 * 1024 * 1024;
 const IMAP_TIMEOUT: Duration = Duration::from_secs(15);
+const DNS_TIMEOUT: Duration = Duration::from_secs(10);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 static TLS_CLIENT_CONFIG: LazyLock<Result<Arc<rustls::ClientConfig>, String>> =
     LazyLock::new(build_tls_client_config);
@@ -139,11 +143,94 @@ fn build_tls_connector() -> Result<tokio_rustls::TlsConnector, String> {
     Ok(tokio_rustls::TlsConnector::from(TLS_CLIENT_CONFIG.clone()?))
 }
 
-fn tokio_rt() -> Result<tokio::runtime::Runtime, String> {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|_| "Could not start network runtime.".to_owned())
+#[cfg(test)]
+fn tokio_rt() -> Result<&'static tokio::runtime::Handle, String> {
+    crate::storage::shared_fallback_runtime_handle()
+}
+
+#[cfg(test)]
+fn shared_http_client() -> Result<&'static reqwest::Client, String> {
+    crate::storage::shared_fallback_http_client()
+}
+
+async fn resolve_mail_host_addrs(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> Result<Vec<SocketAddr>, String> {
+    let addrs: Vec<SocketAddr> =
+        tokio::time::timeout(timeout, tokio::net::lookup_host((host, port)))
+            .await
+            .map_err(|_| format!("Timed out resolving mail server {host}."))?
+            .map_err(|_| format!("Could not resolve mail server {host}."))?
+            .collect();
+    if addrs.is_empty() {
+        return Err(format!("Could not resolve mail server {host}."));
+    }
+    Ok(addrs)
+}
+
+async fn connect_tcp_addrs_async(
+    addrs: &[SocketAddr],
+    timeout: Duration,
+) -> Result<TcpStream, String> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut timed_out = false;
+    for (idx, &addr) in addrs.iter().enumerate() {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            timed_out = true;
+            break;
+        }
+        let left = (addrs.len() - idx) as u32;
+        let attempt_timeout = (remaining / left).max(Duration::from_secs(2)).min(remaining);
+        match tokio::time::timeout(attempt_timeout, TcpStream::connect(addr)).await {
+            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Err(_)) => continue,
+            Err(_) => {
+                timed_out = true;
+            }
+        }
+    }
+    if timed_out {
+        Err("Timed out connecting to mail server.".to_owned())
+    } else {
+        Err("Could not connect to mail server.".to_owned())
+    }
+}
+
+fn connect_tcp_addrs_sync(
+    addrs: &[SocketAddr],
+    timeout: Duration,
+) -> Result<std::net::TcpStream, String> {
+    let deadline = std::time::Instant::now() + timeout;
+    let mut timed_out = false;
+    for (idx, &addr) in addrs.iter().enumerate() {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            timed_out = true;
+            break;
+        }
+        let left = (addrs.len() - idx) as u32;
+        let attempt_timeout = (remaining / left).max(Duration::from_secs(2)).min(remaining);
+        match std::net::TcpStream::connect_timeout(&addr, attempt_timeout) {
+            Ok(stream) => return Ok(stream),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                timed_out = true;
+            }
+            Err(_) => continue,
+        }
+    }
+    if timed_out {
+        Err("Timed out connecting to mail server.".to_owned())
+    } else {
+        Err("Could not connect to mail server.".to_owned())
+    }
 }
 
 async fn connect_mail_stream(
@@ -152,19 +239,12 @@ async fn connect_mail_stream(
     use_tls: bool,
     has_test_port_override: bool,
 ) -> Result<Box<dyn AsyncMailStream>, String> {
-    let addr = if has_test_port_override {
-        SocketAddr::from((Ipv4Addr::LOCALHOST, port))
+    let addrs = if has_test_port_override {
+        vec![SocketAddr::from((Ipv4Addr::LOCALHOST, port))]
     } else {
-        (host, port)
-            .to_socket_addrs()
-            .ok()
-            .and_then(|mut it| it.next())
-            .ok_or_else(|| format!("Could not resolve mail server {host}."))?
+        resolve_mail_host_addrs(host, port, DNS_TIMEOUT).await?
     };
-    let tcp = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(addr))
-        .await
-        .map_err(|_| "Timed out connecting to mail server.".to_owned())?
-        .map_err(|_| "Could not connect to mail server.".to_owned())?;
+    let tcp = connect_tcp_addrs_async(&addrs, CONNECT_TIMEOUT).await?;
     let tls_override = test_tls_override().filter(|(p, _)| *p == port);
     if !use_tls || (has_test_port_override && tls_override.is_none()) {
         return Ok(Box::new(tcp));
@@ -398,17 +478,14 @@ fn fetch_gmail_raw(
     let url = format!("{base}/messages/{}?format=raw", url_encode_segment(gid));
     let max_json_bytes = (max_bytes / 3).saturating_mul(4).saturating_add(256 * 1024);
 
-    let rt = tokio_rt().map_err(|msg| TransferFetchError::Failed {
+    let rt = resolve_runtime_handle(Some(host)).map_err(|msg| TransferFetchError::Failed {
         code: "local_copy",
         message: msg,
     })?;
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .redirect(Policy::none())
-        .build()
-        .map_err(|_| TransferFetchError::Failed {
+    let client =
+        resolve_http_client_for_url(Some(host), &url).map_err(|msg| TransferFetchError::Failed {
             code: "local_copy",
-            message: "HTTP client setup failed.".to_owned(),
+            message: msg,
         })?;
     let mut retry = ImapLoginRetry::default();
     let mut failed_oauth_token: Option<String> = None;
@@ -424,9 +501,10 @@ fn fetch_gmail_raw(
             message: msg,
         })?;
         let can_renew = !blob.refresh_token.trim().is_empty();
-        let outcome = rt.block_on(async {
+        let outcome = block_on_runtime(&rt, async {
             let resp = client
                 .get(&url)
+                .timeout(Duration::from_secs(30))
                 .bearer_auth(&blob.access_token)
                 .send()
                 .await
@@ -874,11 +952,11 @@ fn fetch_imap_raw(
         })?;
         let can_renew = used_oauth_token.is_some();
 
-        let rt = tokio_rt().map_err(|msg| TransferFetchError::Failed {
+        let rt = resolve_runtime_handle(Some(host)).map_err(|msg| TransferFetchError::Failed {
             code: "local_copy",
             message: msg,
         })?;
-        let res: Result<Vec<u8>, (&'static str, String)> = rt.block_on(async {
+        let res: Result<Vec<u8>, (&'static str, String)> = block_on_runtime(&rt, async {
             let stream = connect_mail_stream(
                 &snap.account.imap_host,
                 port,
@@ -997,37 +1075,40 @@ pub fn fetch_source_raw(
         return Err(TransferFetchError::Offline);
     }
     let overrides = active_loopback_overrides();
-    let snap = {
-        let db = open_mail_db(host.profile_dir()).map_err(|_| TransferFetchError::Failed {
-            code: "local_copy",
-            message: "Local mail is still opening.".to_owned(),
-        })?;
+    let snap = with_host_mail_db_read(host, ReadLane::Pooled, |db| {
         let s = read_source_snapshot(
-            &db,
+            db,
             &req.account_id,
             &req.folder_path,
             req.uid,
             req.uid_validity,
             req.gmail_id.as_deref(),
         )
-        .map_err(|msg| TransferFetchError::Failed {
-            code: "email-gone",
-            message: msg,
-        })?;
+        .map_err(|msg| json!(msg))?;
         verify_source_still_present(
-            &db,
+            db,
             &req.account_id,
             &req.folder_path,
             req.uid,
             req.uid_validity,
             &s.account,
         )
-        .map_err(|msg| TransferFetchError::Failed {
-            code: "email-gone",
-            message: msg,
-        })?;
-        s
-    };
+        .map_err(|msg| json!(msg))?;
+        Ok(s)
+    })
+    .map_err(|err| {
+        if let Some(msg) = err.as_str() {
+            TransferFetchError::Failed {
+                code: "email-gone",
+                message: msg.to_owned(),
+            }
+        } else {
+            TransferFetchError::Failed {
+                code: "local_copy",
+                message: "Local mail is still opening.".to_owned(),
+            }
+        }
+    })?;
 
     let raw = if snap.account.mail_transport == "gmail_api" {
         fetch_gmail_raw(host, &snap, req.max_bytes, &overrides)?
@@ -1035,24 +1116,30 @@ pub fn fetch_source_raw(
         fetch_imap_raw(host, &snap, req.max_bytes, &overrides)?
     };
 
-    {
-        let db = open_mail_db(host.profile_dir()).map_err(|_| TransferFetchError::Failed {
-            code: "local_copy",
-            message: "Local mail is still opening.".to_owned(),
-        })?;
+    with_host_mail_db_read(host, ReadLane::Pooled, |db| {
         verify_source_still_present(
-            &db,
+            db,
             &req.account_id,
             &req.folder_path,
             req.uid,
             req.uid_validity,
             &snap.account,
         )
-        .map_err(|msg| TransferFetchError::Failed {
-            code: "email-gone",
-            message: msg,
-        })?;
-    }
+        .map_err(|msg| json!(msg))
+    })
+    .map_err(|err| {
+        if let Some(msg) = err.as_str() {
+            TransferFetchError::Failed {
+                code: "email-gone",
+                message: msg.to_owned(),
+            }
+        } else {
+            TransferFetchError::Failed {
+                code: "local_copy",
+                message: "Local mail is still opening.".to_owned(),
+            }
+        }
+    })?;
 
     Ok(raw)
 }
@@ -1112,7 +1199,7 @@ enum GmailLabelError {
 
 fn resolve_gmail_source_label_id(
     client: &reqwest::Client,
-    rt: &tokio::runtime::Runtime,
+    rt: &tokio::runtime::Handle,
     base: &str,
     access_token: &str,
     folder_path: &str,
@@ -1129,9 +1216,10 @@ fn resolve_gmail_source_label_id(
         return Ok(pid.to_owned());
     }
     let labels_url = format!("{base}/labels");
-    let labels_txt = rt.block_on(async {
+    let labels_txt = block_on_runtime(rt, async {
         let resp = client
             .get(&labels_url)
+            .timeout(Duration::from_secs(20))
             .bearer_auth(access_token)
             .send()
             .await
@@ -1241,55 +1329,61 @@ fn update_local_cache_after_gmail_unlabel(
     gmail_id: &str,
     removed_label: &str,
 ) -> bool {
-    let Ok(mut db) = open_mail_db(host.profile_dir()) else {
-        return false;
-    };
-    let Ok(tx) = db.transaction() else {
-        return false;
-    };
-    if tx
-        .execute(
-            "DELETE FROM messages WHERE id = ?1 AND account_id = ?2 AND folder_path = ?3",
-            params![email_id, account_id, folder_path],
-        )
-        .is_err()
-    {
-        return false;
-    }
-    if table_exists(&tx, "gmail_messages") {
-        let existing_labels: Option<String> = tx
-            .query_row(
-                "SELECT labels_json FROM gmail_messages WHERE account_id = ?1 AND provider_id = ?2 LIMIT 1",
-                params![account_id, gmail_id],
-                |r| r.get(0),
+    let account_id = account_id.to_owned();
+    let email_id = email_id.to_owned();
+    let folder_path = folder_path.to_owned();
+    let gmail_id = gmail_id.to_owned();
+    let removed_label = removed_label.to_owned();
+    let priority = host_write_priority(host, true);
+    with_host_mail_db_write(host, priority, move |db| {
+        let Ok(tx) = db.transaction_with_behavior(TransactionBehavior::Immediate) else {
+            return Ok(false);
+        };
+        if tx
+            .execute(
+                "DELETE FROM messages WHERE id = ?1 AND account_id = ?2 AND folder_path = ?3",
+                params![email_id, account_id, folder_path],
             )
-            .optional()
-            .ok()
-            .flatten();
-        if let Some(raw_labels) = existing_labels {
-            if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&raw_labels) {
-                let filtered: Vec<Value> = arr
-                    .into_iter()
-                    .filter(|v| v.as_str() != Some(removed_label))
-                    .collect();
-                if let Ok(updated_json) = serde_json::to_string(&filtered) {
-                    if tx
-                        .execute(
-                            "UPDATE gmail_messages SET labels_json = ?1 WHERE account_id = ?2 AND provider_id = ?3",
-                            params![updated_json, account_id, gmail_id],
-                        )
-                        .is_err()
-                    {
-                        return false;
+            .is_err()
+        {
+            return Ok(false);
+        }
+        if table_exists(&tx, "gmail_messages") {
+            let existing_labels: Option<String> = tx
+                .query_row(
+                    "SELECT labels_json FROM gmail_messages WHERE account_id = ?1 AND provider_id = ?2 LIMIT 1",
+                    params![account_id, gmail_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .ok()
+                .flatten();
+            if let Some(raw_labels) = existing_labels {
+                if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&raw_labels) {
+                    let filtered: Vec<Value> = arr
+                        .into_iter()
+                        .filter(|v| v.as_str() != Some(removed_label.as_str()))
+                        .collect();
+                    if let Ok(updated_json) = serde_json::to_string(&filtered) {
+                        if tx
+                            .execute(
+                                "UPDATE gmail_messages SET labels_json = ?1 WHERE account_id = ?2 AND provider_id = ?3",
+                                params![updated_json, account_id, gmail_id],
+                            )
+                            .is_err()
+                        {
+                            return Ok(false);
+                        }
                     }
                 }
             }
         }
-    }
-    if !recompute_folder_counts(&tx, account_id, &[folder_path]) {
-        return false;
-    }
-    tx.commit().is_ok()
+        if !recompute_folder_counts(&tx, &account_id, &[folder_path.as_str()]) {
+            return Ok(false);
+        }
+        Ok(tx.commit().is_ok())
+    })
+    .unwrap_or(false)
 }
 
 fn remove_gmail_source_label(
@@ -1315,7 +1409,7 @@ fn remove_gmail_source_label(
         }
     };
     let base = gmail_api_base(overrides);
-    let rt = match tokio_rt() {
+    let rt = match resolve_runtime_handle(Some(host)) {
         Ok(rt) => rt,
         Err(msg) => {
             return TransferRemoveOutcome::NotRemoved {
@@ -1323,15 +1417,11 @@ fn remove_gmail_source_label(
             };
         }
     };
-    let client = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .redirect(Policy::none())
-        .build()
-    {
+    let client = match resolve_http_client_for_url(Some(host), &base) {
         Ok(c) => c,
-        Err(_) => {
+        Err(msg) => {
             return TransferRemoveOutcome::NotRemoved {
-                detail: "Local copy saved. HTTP client setup failed.".to_owned(),
+                detail: format!("Local copy saved. {msg}"),
             };
         }
     };
@@ -1390,28 +1480,34 @@ fn remove_gmail_source_label(
     loop {
         // Final re-validation right before sending the source mutation.
         {
-            let Ok(db) = open_mail_db(host.profile_dir()) else {
-                return TransferRemoveOutcome::NotRemoved {
-                    detail: "Local copy saved. Local mail database became unavailable before source label removal.".to_owned(),
-                };
-            };
-            if let Err(msg) = verify_source_still_present(
-                &db,
-                &req.account_id,
-                &req.folder_path,
-                req.uid,
-                req.uid_validity,
-                &snap.account,
-            ) {
-                return TransferRemoveOutcome::NotRemoved {
-                    detail: format!("Local copy saved. {msg}"),
-                };
+            match with_host_mail_db_read(host, ReadLane::Pooled, |db| {
+                verify_source_still_present(
+                    db,
+                    &req.account_id,
+                    &req.folder_path,
+                    req.uid,
+                    req.uid_validity,
+                    &snap.account,
+                )
+                .map_err(|msg| json!(msg))
+            }) {
+                Ok(()) => {}
+                Err(err) => {
+                    let detail = err
+                        .as_str()
+                        .map(|msg| format!("Local copy saved. {msg}"))
+                        .unwrap_or_else(|| {
+                            "Local copy saved. Local mail database became unavailable before source label removal.".to_owned()
+                        });
+                    return TransferRemoveOutcome::NotRemoved { detail };
+                }
             }
         }
 
-        let mod_outcome = rt.block_on(async {
+        let mod_outcome = block_on_runtime(&rt, async {
             let resp = match client
                 .post(&modify_url)
+                .timeout(Duration::from_secs(20))
                 .bearer_auth(&blob.access_token)
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
                 .body(modify_body.to_string())
@@ -1492,9 +1588,10 @@ fn remove_gmail_source_label(
     // Readback confirmation: verify source label was removed and message was NOT moved to Trash.
     let verify_url = format!("{base}/messages/{encoded_gid}?format=metadata");
     let verified = loop {
-        let res = rt.block_on(async {
+        let res = block_on_runtime(&rt, async {
             let resp = client
                 .get(&verify_url)
+                .timeout(Duration::from_secs(20))
                 .bearer_auth(&blob.access_token)
                 .send()
                 .await
@@ -1579,67 +1676,73 @@ fn update_local_cache_after_imap_move(
     trash_path: &str,
     copyuid: Option<(i64, i64)>,
 ) -> bool {
-    let Ok(mut db) = open_mail_db(host.profile_dir()) else {
-        return false;
-    };
-    let Ok(tx) = db.transaction() else {
-        return false;
-    };
-    let res = match copyuid {
-        Some((new_uid_validity, new_uid)) if new_uid_validity > 0 && new_uid > 0 => tx.execute(
-            "UPDATE messages SET folder_path = ?1, uid = ?2, uid_validity = ?3
-             WHERE id = ?4 AND account_id = ?5 AND folder_path = ?6",
-            params![
-                trash_path,
-                new_uid,
-                new_uid_validity,
-                email_id,
-                account_id,
-                folder_path
-            ],
-        ),
-        _ => {
-            // Server omitted COPYUID: drop the moved source row instead of retaining
-            // stale source uid/uid_validity in Trash, and mark Trash for resync.
-            let del_res = tx.execute(
-                "DELETE FROM messages WHERE id = ?1 AND account_id = ?2 AND folder_path = ?3",
-                params![email_id, account_id, folder_path],
-            );
-            if del_res.is_ok() && table_exists(&tx, "folders") {
-                let fcols = table_columns(&tx, "folders");
-                let mut fsets = Vec::new();
-                if fcols.contains("uid_cursor") {
-                    fsets.push("uid_cursor = 0");
-                }
-                if fcols.contains("synced_at") {
-                    fsets.push("synced_at = NULL");
-                }
-                if fcols.contains("initial_sync_done") {
-                    fsets.push("initial_sync_done = 0");
-                }
-                if !fsets.is_empty() {
-                    let resync_sql = format!(
-                        "UPDATE folders SET {} WHERE account_id = ?1 AND path = ?2",
-                        fsets.join(", ")
-                    );
-                    if tx
-                        .execute(&resync_sql, params![account_id, trash_path])
-                        .is_err()
-                    {
-                        return false;
+    let account_id = account_id.to_owned();
+    let email_id = email_id.to_owned();
+    let folder_path = folder_path.to_owned();
+    let trash_path = trash_path.to_owned();
+    let priority = host_write_priority(host, true);
+    with_host_mail_db_write(host, priority, move |db| {
+        let Ok(tx) = db.transaction_with_behavior(TransactionBehavior::Immediate) else {
+            return Ok(false);
+        };
+        let res = match copyuid {
+            Some((new_uid_validity, new_uid)) if new_uid_validity > 0 && new_uid > 0 => tx.execute(
+                "UPDATE messages SET folder_path = ?1, uid = ?2, uid_validity = ?3
+                 WHERE id = ?4 AND account_id = ?5 AND folder_path = ?6",
+                params![
+                    trash_path,
+                    new_uid,
+                    new_uid_validity,
+                    email_id,
+                    account_id,
+                    folder_path
+                ],
+            ),
+            _ => {
+                // Server omitted COPYUID: drop the moved source row instead of retaining
+                // stale source uid/uid_validity in Trash, and mark Trash for resync.
+                let del_res = tx.execute(
+                    "DELETE FROM messages WHERE id = ?1 AND account_id = ?2 AND folder_path = ?3",
+                    params![email_id, account_id, folder_path],
+                );
+                if del_res.is_ok() && table_exists(&tx, "folders") {
+                    let fcols = table_columns(&tx, "folders");
+                    let mut fsets = Vec::new();
+                    if fcols.contains("uid_cursor") {
+                        fsets.push("uid_cursor = 0");
+                    }
+                    if fcols.contains("synced_at") {
+                        fsets.push("synced_at = NULL");
+                    }
+                    if fcols.contains("initial_sync_done") {
+                        fsets.push("initial_sync_done = 0");
+                    }
+                    if !fsets.is_empty() {
+                        let resync_sql = format!(
+                            "UPDATE folders SET {} WHERE account_id = ?1 AND path = ?2",
+                            fsets.join(", ")
+                        );
+                        if tx
+                            .execute(&resync_sql, params![account_id, trash_path])
+                            .is_err()
+                        {
+                            return Ok(false);
+                        }
                     }
                 }
+                del_res
             }
-            del_res
+        };
+        if res.is_err() {
+            return Ok(false);
         }
-    };
-    if res.is_err() {
-        return false;
-    }
-    if !recompute_folder_counts(&tx, account_id, &[folder_path, trash_path]) {
-        return false;
-    }
-    tx.commit().is_ok()
+        if !recompute_folder_counts(&tx, &account_id, &[folder_path.as_str(), trash_path.as_str()])
+        {
+            return Ok(false);
+        }
+        Ok(tx.commit().is_ok())
+    })
+    .unwrap_or(false)
 }
 
 fn remove_imap_source(
@@ -1689,7 +1792,7 @@ fn remove_imap_source(
             }
         };
         let can_renew = used_oauth_token.is_some();
-        let rt = match tokio_rt() {
+        let rt = match resolve_runtime_handle(Some(host)) {
             Ok(rt) => rt,
             Err(msg) => {
                 return TransferRemoveOutcome::NotRemoved {
@@ -1698,7 +1801,7 @@ fn remove_imap_source(
             }
         };
 
-        let outcome = rt.block_on(async {
+        let outcome = block_on_runtime(&rt, async {
             let stream = match connect_mail_stream(
                 &snap.account.imap_host,
                 port,
@@ -2002,14 +2105,16 @@ pub fn connect_cross_mailbox_imap(
     }
 
     let (credential, can_retry_oauth) = if req.auth_kind == "oauth2" {
-        let account = {
-            let db = open_mail_db(host.profile_dir()).map_err(|_| {
-                CrossMailboxImapError::new("mail_db", "Local mail is still opening.")
-            })?;
-            account_by_id(&db, &req.account_id).ok_or_else(|| {
+        let account = with_host_mail_db_read(host, ReadLane::Pooled, |db| {
+            account_by_id(db, &req.account_id).ok_or_else(|| json!("not_found"))
+        })
+        .map_err(|err| {
+            if err.as_str() == Some("not_found") {
                 CrossMailboxImapError::new("auth", "That mailbox is no longer connected.")
-            })?
-        };
+            } else {
+                CrossMailboxImapError::new("mail_db", "Local mail is still opening.")
+            }
+        })?;
         let failed_tok = if req.force_oauth_refresh {
             let prior =
                 LAST_CROSS_MAILBOX_TOKENS.with(|cell| cell.borrow_mut().remove(&account.id));
@@ -2065,25 +2170,25 @@ pub fn connect_cross_mailbox_imap(
         (pw, false)
     };
 
-    let addr = if has_test_port_override || tls_for_port.is_some() {
-        SocketAddr::from((Ipv4Addr::LOCALHOST, port))
+    let addrs = if has_test_port_override || tls_for_port.is_some() {
+        vec![SocketAddr::from((Ipv4Addr::LOCALHOST, port))]
     } else {
-        (connect_host.as_str(), port)
-            .to_socket_addrs()
-            .ok()
-            .and_then(|mut it| it.next())
-            .ok_or_else(|| {
-                CrossMailboxImapError::new(
-                    "PROVIDER_ERROR",
-                    format!("Could not resolve mail server {}.", req.imap_host),
-                )
-            })?
+        let rt = resolve_runtime_handle(Some(host))
+            .map_err(|msg| CrossMailboxImapError::new("PROVIDER_ERROR", msg))?;
+        block_on_runtime(
+            &rt,
+            resolve_mail_host_addrs(connect_host.as_str(), port, DNS_TIMEOUT),
+        )
+        .map_err(|_| {
+            CrossMailboxImapError::new(
+                "PROVIDER_ERROR",
+                format!("Could not resolve mail server {}.", req.imap_host),
+            )
+        })?
     };
 
-    let mut tcp =
-        std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(10)).map_err(|_| {
-            CrossMailboxImapError::new("PROVIDER_ERROR", "Could not connect to mail server.")
-        })?;
+    let mut tcp = connect_tcp_addrs_sync(&addrs, CONNECT_TIMEOUT)
+        .map_err(|msg| CrossMailboxImapError::new("PROVIDER_ERROR", msg))?;
     let _ = tcp.set_read_timeout(Some(IMAP_TIMEOUT));
     let _ = tcp.set_write_timeout(Some(IMAP_TIMEOUT));
 
@@ -2147,44 +2252,46 @@ pub fn remove_transfer_source(
     }
     let overrides = active_loopback_overrides();
     let (snap, well_known, provider_id, trash_path) = {
-        let Ok(db) = open_mail_db(host.profile_dir()) else {
-            return TransferRemoveOutcome::NotRemoved {
-                detail: "Local copy saved. Local mail database is unavailable.".to_owned(),
-            };
-        };
-        let Ok(s) = read_source_snapshot(
-            &db,
-            &req.account_id,
-            &req.folder_path,
-            req.uid,
-            req.uid_validity,
-            req.gmail_id.as_deref(),
-        ) else {
-            return TransferRemoveOutcome::NotRemoved {
-                detail: "Local copy saved. That mailbox is no longer connected.".to_owned(),
-            };
-        };
-        if let Err(msg) = verify_source_still_present(
-            &db,
-            &req.account_id,
-            &req.folder_path,
-            req.uid,
-            req.uid_validity,
-            &s.account,
-        ) {
-            return TransferRemoveOutcome::NotRemoved {
-                detail: format!("Local copy saved. {msg}"),
-            };
+        let read_res = with_host_mail_db_read(host, ReadLane::Pooled, |db| {
+            let s = read_source_snapshot(
+                db,
+                &req.account_id,
+                &req.folder_path,
+                req.uid,
+                req.uid_validity,
+                req.gmail_id.as_deref(),
+            )
+            .map_err(|_| {
+                json!("Local copy saved. That mailbox is no longer connected.")
+            })?;
+            verify_source_still_present(
+                db,
+                &req.account_id,
+                &req.folder_path,
+                req.uid,
+                req.uid_validity,
+                &s.account,
+            )
+            .map_err(|msg| json!(format!("Local copy saved. {msg}")))?;
+            let folders = folders_for(db, &req.account_id);
+            let src_folder = folders.iter().find(|f| f.path == req.folder_path);
+            let wk = src_folder.and_then(|f| f.well_known.clone());
+            let pid = src_folder.and_then(|f| f.provider_id.clone());
+            let trash = folders
+                .iter()
+                .find(|f| matches!(f.well_known.as_deref(), Some("deleteditems" | "trash")))
+                .map(|f| f.path.clone());
+            Ok((s, wk, pid, trash))
+        });
+        match read_res {
+            Ok(tuple) => tuple,
+            Err(err) => {
+                let detail = err.as_str().map(str::to_owned).unwrap_or_else(|| {
+                    "Local copy saved. Local mail database is unavailable.".to_owned()
+                });
+                return TransferRemoveOutcome::NotRemoved { detail };
+            }
         }
-        let folders = folders_for(&db, &req.account_id);
-        let src_folder = folders.iter().find(|f| f.path == req.folder_path);
-        let wk = src_folder.and_then(|f| f.well_known.clone());
-        let pid = src_folder.and_then(|f| f.provider_id.clone());
-        let trash = folders
-            .iter()
-            .find(|f| matches!(f.well_known.as_deref(), Some("deleteditems" | "trash")))
-            .map(|f| f.path.clone());
-        (s, wk, pid, trash)
     };
 
     if snap.account.mail_transport == "gmail_api" {
@@ -4879,5 +4986,179 @@ mod tests {
         stop.store(true, Ordering::SeqCst);
         api_srv.join().unwrap();
         tok_srv.join().unwrap();
+    }
+
+    #[test]
+    fn w8_transfer_io_caches_runtime_and_client_and_falls_back_across_resolved_addrs() {
+        let rt1 = tokio_rt().expect("shared tokio runtime should initialize");
+        let rt2 = tokio_rt().expect("shared tokio runtime should be cached");
+        assert!(std::ptr::eq(rt1, rt2));
+
+        let c1 = shared_http_client().expect("shared reqwest client should initialize");
+        let c2 = shared_http_client().expect("shared reqwest client should be cached");
+        assert!(std::ptr::eq(c1, c2));
+
+        let resolved = rt1
+            .block_on(resolve_mail_host_addrs("127.0.0.1", 993, DNS_TIMEOUT))
+            .expect("numeric loopback host should resolve");
+        assert_eq!(resolved, vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 993))]);
+
+        let dns_err = rt1
+            .block_on(resolve_mail_host_addrs(
+                "nonexistent.invalid",
+                993,
+                Duration::from_nanos(1),
+            ))
+            .expect_err("tiny timeout or invalid host must fail closed");
+        assert!(
+            dns_err.contains("resolve") || dns_err.contains("Timed out"),
+            "unexpected dns error: {dns_err}"
+        );
+
+        // Bind a dead port (dropped immediately) + a live loopback listener to verify multi-addr fallback.
+        let dead_addr = {
+            let dead = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            dead.local_addr().unwrap()
+        };
+        let live_listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let live_addr = live_listener.local_addr().unwrap();
+        let accept_thread = std::thread::spawn(move || {
+            let _ = live_listener.accept();
+            let _ = live_listener.accept();
+        });
+
+        let addrs = [dead_addr, live_addr];
+        let async_stream = rt1
+            .block_on(connect_tcp_addrs_async(&addrs, Duration::from_secs(3)))
+            .expect("async connect should fall back from dead addr to live addr");
+        assert_eq!(async_stream.peer_addr().unwrap(), live_addr);
+        drop(async_stream);
+
+        let sync_stream = connect_tcp_addrs_sync(&addrs, Duration::from_secs(3))
+            .expect("sync connect should fall back from dead addr to live addr");
+        assert_eq!(sync_stream.peer_addr().unwrap(), live_addr);
+        drop(sync_stream);
+
+        accept_thread.join().unwrap();
+    }
+
+    #[test]
+    fn p2_transfer_cache_updates_use_immediate_transactions_under_wal() {
+        let host = TestHost::new("p2-immediate-wal-cache");
+        let db_path = host.dir.join("mail.sqlite");
+        let db = Connection::open(&db_path).unwrap();
+        db.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE folders (
+                 account_id TEXT NOT NULL,
+                 path TEXT NOT NULL,
+                 name TEXT NOT NULL,
+                 well_known TEXT,
+                 provider_id TEXT,
+                 uid_cursor INTEGER,
+                 synced_at INTEGER,
+                 initial_sync_done INTEGER,
+                 PRIMARY KEY (account_id, path)
+             );
+             CREATE TABLE gmail_messages (
+                 account_id TEXT NOT NULL,
+                 provider_id TEXT NOT NULL,
+                 local_uid INTEGER,
+                 labels_json TEXT,
+                 PRIMARY KEY (account_id, provider_id)
+             );
+             CREATE TABLE messages (
+                 id TEXT PRIMARY KEY,
+                 account_id TEXT NOT NULL,
+                 folder_path TEXT NOT NULL,
+                 uid INTEGER,
+                 uid_validity INTEGER,
+                 unread INTEGER DEFAULT 0,
+                 is_draft INTEGER DEFAULT 0
+             );
+             INSERT INTO folders VALUES ('acc1', 'Work', 'Work', NULL, 'Label_Work', 10, 1700000000, 1);
+             INSERT INTO folders VALUES ('acc1', 'INBOX', 'Inbox', 'inbox', NULL, 20, 1700000000, 1);
+             INSERT INTO folders VALUES ('acc1', 'Trash', 'Trash', 'trash', NULL, 30, 1700000000, 1);
+             INSERT INTO gmail_messages VALUES ('acc1', 'gm-1', 10, '[\"Label_Work\",\"INBOX\"]');
+             INSERT INTO messages VALUES ('m-gmail', 'acc1', 'Work', 10, 1, 0, 0);
+             INSERT INTO messages VALUES ('m-imap', 'acc1', 'INBOX', 20, 1, 0, 0);",
+        )
+        .unwrap();
+        drop(db);
+
+        // Concurrent WAL writer during update_local_cache_after_gmail_unlabel.
+        let (tx1, rx1) = std::sync::mpsc::channel();
+        let db_path1 = db_path.clone();
+        let w1 = std::thread::spawn(move || {
+            let bg = Connection::open(&db_path1).unwrap();
+            bg.execute_batch("BEGIN IMMEDIATE;").unwrap();
+            tx1.send(()).unwrap();
+            bg.execute(
+                "UPDATE folders SET name = 'Work Updated' WHERE account_id = 'acc1' AND path = 'Work'",
+                [],
+            )
+            .unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            bg.execute_batch("COMMIT;").unwrap();
+        });
+        rx1.recv().unwrap();
+
+        assert!(
+            update_local_cache_after_gmail_unlabel(
+                &host,
+                "acc1",
+                "m-gmail",
+                "Work",
+                "gm-1",
+                "Label_Work",
+            ),
+            "IMMEDIATE gmail unlabel cache update should wait for concurrent WAL writer and succeed"
+        );
+        w1.join().unwrap();
+
+        // Concurrent WAL writer during update_local_cache_after_imap_move (COPYUID omitted path).
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        let db_path2 = db_path.clone();
+        let w2 = std::thread::spawn(move || {
+            let bg = Connection::open(&db_path2).unwrap();
+            bg.execute_batch("BEGIN IMMEDIATE;").unwrap();
+            tx2.send(()).unwrap();
+            bg.execute(
+                "UPDATE folders SET name = 'Inbox Updated' WHERE account_id = 'acc1' AND path = 'INBOX'",
+                [],
+            )
+            .unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            bg.execute_batch("COMMIT;").unwrap();
+        });
+        rx2.recv().unwrap();
+
+        assert!(
+            update_local_cache_after_imap_move(&host, "acc1", "m-imap", "INBOX", "Trash", None),
+            "IMMEDIATE imap move cache update should wait for concurrent WAL writer and succeed"
+        );
+        w2.join().unwrap();
+
+        let verify = Connection::open(&db_path).unwrap();
+        let remaining_msgs: i64 = verify
+            .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(remaining_msgs, 0);
+        let labels_json: String = verify
+            .query_row(
+                "SELECT labels_json FROM gmail_messages WHERE account_id = 'acc1' AND provider_id = 'gm-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(labels_json, "[\"INBOX\"]");
+        let trash_resync: (i64, Option<i64>, i64) = verify
+            .query_row(
+                "SELECT uid_cursor, synced_at, initial_sync_done FROM folders WHERE account_id = 'acc1' AND path = 'Trash'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(trash_resync, (0, None, 0));
     }
 }

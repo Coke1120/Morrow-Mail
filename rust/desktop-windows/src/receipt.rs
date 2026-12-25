@@ -15,16 +15,37 @@ enum Preview {
 pub struct ReceiptWindows {
     generation: u64,
     active: Option<Preview>,
+    custom_pdf: Option<Vec<u8>>,
 }
 
 impl ReceiptWindows {
     pub fn start(&mut self) -> Option<u64> {
+        self.start_inner(None)
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn start_with_bytes(&mut self, pdf: Vec<u8>) -> Option<u64> {
+        if pdf.is_empty() || pdf.len() > 8 * 1024 * 1024 {
+            return None;
+        }
+        self.start_inner(Some(pdf))
+    }
+
+    fn start_inner(&mut self, pdf: Option<Vec<u8>>) -> Option<u64> {
         if self.active.is_some() {
             return None;
         }
         self.generation = self.generation.checked_add(1)?;
         self.active = Some(Preview::Pending);
+        self.custom_pdf = pdf;
         Some(self.generation)
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn pdf_bytes(&self, id: u64) -> Option<&[u8]> {
+        self.active
+            .filter(|state| id == self.generation && *state == Preview::Ready)
+            .and_then(|_| self.custom_pdf.as_deref())
     }
 
     pub fn status(&self, id: u64) -> Option<bool> {
@@ -36,6 +57,7 @@ impl ReceiptWindows {
     pub fn cancel(&mut self, id: u64) {
         if self.status(id).is_some() {
             self.active = None;
+            self.custom_pdf = None;
         }
     }
 
@@ -45,7 +67,11 @@ impl ReceiptWindows {
         Some(match command {
             ReceiptPdfBytes if state == Preview::Pending => {
                 self.active = Some(Preview::Delivered);
-                json!(sample_pdf())
+                if let Some(bytes) = self.custom_pdf.as_deref() {
+                    json!(encode_base64(bytes))
+                } else {
+                    json!(sample_pdf())
+                }
             }
             ReceiptPdfBytes => Value::Null,
             ReceiptPdfReady if state != Preview::Pending => {
@@ -66,6 +92,30 @@ impl ReceiptWindows {
 
 pub fn sample_pdf_len() -> usize {
     sample_pdf().len()
+}
+
+fn encode_base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let a = chunk[0] as u32;
+        let b = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let c = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (a << 16) | (b << 8) | c;
+        out.push(ALPHABET[((n >> 18) & 63) as usize] as char);
+        out.push(ALPHABET[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
 }
 
 fn sample_pdf() -> Vec<u8> {

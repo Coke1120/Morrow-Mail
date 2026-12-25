@@ -12,6 +12,8 @@ pub const MANIFEST_LIMIT: usize = 16_384;
 pub const ARCHIVE_LIMIT: u64 = 750 * 1024 * 1024;
 pub const RELEASE_ROOT: &str = "https://github.com/Coke1120/Morrow-Mail/releases/";
 pub const WINDOWS_SETUP_NAME: &str = "Morrow-Mail-Setup.exe";
+pub const WINDOWS_MANIFEST_NAME: &str = "update-manifest-windows-x64.json";
+pub const WINDOWS_SIGNATURE_NAME: &str = "update-manifest-windows-x64.json.sig";
 
 const INVALID_VERSION: Error = Error::new("A stable update version is required.");
 const INVALID_SIGNATURE: Error = Error::new("Invalid update signature.");
@@ -300,6 +302,120 @@ impl WindowsFeed {
 pub fn windows_setup_url(version: &str) -> Result<String> {
     version_parts(version)?;
     Ok(format!("{RELEASE_ROOT}download/v{version}/{WINDOWS_SETUP_NAME}"))
+}
+
+pub fn windows_manifest_url(version: &str) -> Result<String> {
+    version_parts(version)?;
+    Ok(format!(
+        "{RELEASE_ROOT}download/v{version}/{WINDOWS_MANIFEST_NAME}"
+    ))
+}
+
+/// Verify a signed Windows x64 update manifest using the pinned production Ed25519 public key.
+pub fn verify_windows_manifest(
+    bytes: &[u8],
+    signature: &str,
+    options: Options<'_>,
+) -> Result<Manifest> {
+    verify_windows_manifest_with_key(bytes, signature, options, &PRODUCTION_KEY)
+}
+
+/// Verify a signed Windows x64 update manifest with an explicitly selected Ed25519 public key,
+/// enforcing Ed25519 signature authenticity, target (`win32`/`x64`) and URL binding, SHA-256/size
+/// bounds, anti-downgrade (`current_version`), and anti-replay (`highest_accepted_version`).
+pub fn verify_windows_manifest_with_key(
+    bytes: &[u8],
+    signature: &str,
+    options: Options<'_>,
+    key: &TrustedKey,
+) -> Result<Manifest> {
+    if bytes.is_empty() || bytes.len() > MANIFEST_LIMIT {
+        return Err(Error::new("Invalid update manifest size."));
+    }
+    let signature = decode_signature(signature)?;
+    UnparsedPublicKey::new(&ED25519, &key.0[ED25519_SPKI_PREFIX.len()..])
+        .verify(bytes, &signature)
+        .map_err(|_| Error::new("Update signature verification failed."))?;
+
+    let text = std::str::from_utf8(bytes).map_err(|_| {
+        Error::coded(
+            "The encoded data was not valid for encoding utf-8",
+            "ERR_ENCODING_INVALID_ENCODED_DATA",
+        )
+    })?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let raw: &RawValue =
+        serde_json::from_str(text).map_err(|_| Error::new("Invalid update manifest JSON."))?;
+    let fields: BTreeMap<String, &RawValue> =
+        serde_json::from_str(raw.get()).map_err(|_| INVALID_SCHEMA)?;
+    if !fields.keys().map(String::as_str).eq([
+        "arch",
+        "platform",
+        "schemaVersion",
+        "sha256",
+        "size",
+        "url",
+        "version",
+    ]) {
+        return Err(INVALID_SCHEMA);
+    }
+    let number = |name: &str| fields[name].get().parse::<f64>().ok();
+    let string = |name: &str| serde_json::from_str::<String>(fields[name].get()).ok();
+    let arch = string("arch")
+        .filter(|arch| arch.as_str() == "x64")
+        .ok_or(PLATFORM_MISMATCH)?;
+    if number("schemaVersion") != Some(1.0)
+        || string("platform").as_deref() != Some("win32")
+        || options.platform != "win32"
+        || options.arch != arch
+    {
+        return Err(PLATFORM_MISMATCH);
+    }
+    let version = string("version");
+    if let Some(expected) = options.expected_version.filter(|v| !v.is_empty()) {
+        if version.as_deref() != Some(expected) {
+            return Err(Error::new("Update version mismatch."));
+        }
+    }
+    let version = version.ok_or(INVALID_VERSION)?;
+    let url = windows_setup_url(&version)?;
+    if string("url").as_deref() != Some(&url) {
+        return Err(INVALID_ARTIFACT);
+    }
+    let size = number("size")
+        .filter(|size| (1.0..=ARCHIVE_LIMIT as f64).contains(size) && size.fract() == 0.0)
+        .ok_or(INVALID_ARTIFACT)? as u64;
+    let sha256 = string("sha256")
+        .filter(|digest| lower_hex(digest, 64))
+        .ok_or(INVALID_ARTIFACT)?;
+
+    match compare_versions(&version, options.current_version)? {
+        Ordering::Less => {
+            return Err(Error::coded(
+                "Update downgrade rejected.",
+                "UPDATE_DOWNGRADE",
+            ))
+        }
+        Ordering::Equal => {
+            return Err(Error::coded(
+                "This signed release is already installed.",
+                "UPDATE_NOT_NEWER",
+            ))
+        }
+        Ordering::Greater => {}
+    }
+    if let Some(highest) = options.highest_accepted_version.filter(|v| !v.is_empty()) {
+        if compare_versions(&version, highest)? != Ordering::Greater {
+            return Err(Error::coded("Update replay rejected.", "UPDATE_REPLAY"));
+        }
+    }
+    Ok(Manifest {
+        version,
+        arch,
+        url,
+        size,
+        sha256,
+    })
 }
 
 fn decode_sha512_b64(encoded: &str) -> Result<[u8; 64]> {
@@ -723,5 +839,217 @@ mod tests {
         fs::write(&setup_path, &bad_bytes).unwrap();
         assert!(verify_sha512_file(&setup_path, payload.len() as u64, &sha512).is_err());
         let _ = fs::remove_dir_all(&canonical_root);
+    }
+
+    #[test]
+    fn verifies_signed_windows_manifest_and_rejects_tamper_downgrade_replay_and_cross_platform() {
+        use ring::{
+            rand::SystemRandom,
+            signature::{Ed25519KeyPair, KeyPair},
+        };
+
+        let rng = SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let key_pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let mut spki = ED25519_SPKI_PREFIX.to_vec();
+        spki.extend_from_slice(key_pair.public_key().as_ref());
+        let trusted_key = TrustedKey::from_ed25519_spki(&spki).unwrap();
+
+        let other_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let other_key_pair = Ed25519KeyPair::from_pkcs8(other_pkcs8.as_ref()).unwrap();
+        let mut other_spki = ED25519_SPKI_PREFIX.to_vec();
+        other_spki.extend_from_slice(other_key_pair.public_key().as_ref());
+        let wrong_key = TrustedKey::from_ed25519_spki(&other_spki).unwrap();
+
+        let sha256 = "a".repeat(64);
+        let manifest_bytes = format!(
+            "{}\n",
+            serde_json::json!({
+                "schemaVersion": 1,
+                "version": "2.3.0",
+                "platform": "win32",
+                "arch": "x64",
+                "url": "https://github.com/Coke1120/Morrow-Mail/releases/download/v2.3.0/Morrow-Mail-Setup.exe",
+                "size": 4096,
+                "sha256": sha256,
+            })
+        )
+        .into_bytes();
+        let sig_b64 = general_purpose::STANDARD.encode(key_pair.sign(&manifest_bytes).as_ref());
+
+        let ok = verify_windows_manifest_with_key(
+            &manifest_bytes,
+            &sig_b64,
+            Options {
+                platform: "win32",
+                arch: "x64",
+                current_version: "2.2.0",
+                expected_version: Some("2.3.0"),
+                highest_accepted_version: Some("2.2.5"),
+            },
+            &trusted_key,
+        )
+        .unwrap();
+        assert_eq!(ok.version(), "2.3.0");
+        assert_eq!(ok.arch(), "x64");
+        assert_eq!(ok.size(), 4096);
+        assert_eq!(
+            ok.url(),
+            "https://github.com/Coke1120/Morrow-Mail/releases/download/v2.3.0/Morrow-Mail-Setup.exe"
+        );
+
+        // Missing / empty signature fails closed.
+        assert!(verify_windows_manifest_with_key(
+            &manifest_bytes,
+            "",
+            Options {
+                platform: "win32",
+                arch: "x64",
+                current_version: "2.2.0",
+                expected_version: None,
+                highest_accepted_version: None,
+            },
+            &trusted_key,
+        )
+        .is_err());
+
+        // Wrong key and production key fail closed.
+        assert!(verify_windows_manifest_with_key(
+            &manifest_bytes,
+            &sig_b64,
+            Options {
+                platform: "win32",
+                arch: "x64",
+                current_version: "2.2.0",
+                expected_version: None,
+                highest_accepted_version: None,
+            },
+            &wrong_key,
+        )
+        .is_err());
+        assert!(verify_windows_manifest(
+            &manifest_bytes,
+            &sig_b64,
+            Options {
+                platform: "win32",
+                arch: "x64",
+                current_version: "2.2.0",
+                expected_version: None,
+                highest_accepted_version: None,
+            },
+        )
+        .is_err());
+
+        // Tampered manifest bytes fail signature verification.
+        let mut tampered = manifest_bytes.clone();
+        tampered.push(b' ');
+        assert!(verify_windows_manifest_with_key(
+            &tampered,
+            &sig_b64,
+            Options {
+                platform: "win32",
+                arch: "x64",
+                current_version: "2.2.0",
+                expected_version: None,
+                highest_accepted_version: None,
+            },
+            &trusted_key,
+        )
+        .is_err());
+
+        // Downgrade, same-version, replay, and expected_version mismatch fail closed.
+        assert_eq!(
+            verify_windows_manifest_with_key(
+                &manifest_bytes,
+                &sig_b64,
+                Options {
+                    platform: "win32",
+                    arch: "x64",
+                    current_version: "2.4.0",
+                    expected_version: None,
+                    highest_accepted_version: None,
+                },
+                &trusted_key,
+            )
+            .unwrap_err()
+            .code,
+            Some("UPDATE_DOWNGRADE")
+        );
+        assert_eq!(
+            verify_windows_manifest_with_key(
+                &manifest_bytes,
+                &sig_b64,
+                Options {
+                    platform: "win32",
+                    arch: "x64",
+                    current_version: "2.3.0",
+                    expected_version: None,
+                    highest_accepted_version: None,
+                },
+                &trusted_key,
+            )
+            .unwrap_err()
+            .code,
+            Some("UPDATE_NOT_NEWER")
+        );
+        assert_eq!(
+            verify_windows_manifest_with_key(
+                &manifest_bytes,
+                &sig_b64,
+                Options {
+                    platform: "win32",
+                    arch: "x64",
+                    current_version: "2.2.0",
+                    expected_version: None,
+                    highest_accepted_version: Some("2.3.0"),
+                },
+                &trusted_key,
+            )
+            .unwrap_err()
+            .code,
+            Some("UPDATE_REPLAY")
+        );
+        assert!(verify_windows_manifest_with_key(
+            &manifest_bytes,
+            &sig_b64,
+            Options {
+                platform: "win32",
+                arch: "x64",
+                current_version: "2.2.0",
+                expected_version: Some("2.4.0"),
+                highest_accepted_version: None,
+            },
+            &trusted_key,
+        )
+        .is_err());
+
+        // Cross-platform macOS manifest signed by the same key must be rejected on Windows.
+        let mac_manifest = format!(
+            "{}\n",
+            serde_json::json!({
+                "schemaVersion": 1,
+                "version": "2.3.0",
+                "platform": "darwin",
+                "arch": "arm64",
+                "url": "https://github.com/Coke1120/Morrow-Mail/releases/download/v2.3.0/Morrow-Mail-arm64-mac.zip",
+                "size": 4096,
+                "sha256": sha256,
+            })
+        )
+        .into_bytes();
+        let mac_sig = general_purpose::STANDARD.encode(key_pair.sign(&mac_manifest).as_ref());
+        assert!(verify_windows_manifest_with_key(
+            &mac_manifest,
+            &mac_sig,
+            Options {
+                platform: "win32",
+                arch: "x64",
+                current_version: "2.2.0",
+                expected_version: None,
+                highest_accepted_version: None,
+            },
+            &trusted_key,
+        )
+        .is_err());
     }
 }

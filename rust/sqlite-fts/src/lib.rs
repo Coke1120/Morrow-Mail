@@ -11,7 +11,11 @@ pub use morrow_mail_storage::{
 use icu_casemap::CaseMapper;
 use icu_locid::langid;
 use icu_properties::{maps, GeneralCategoryGroup};
-use std::{collections::HashSet, fmt::Write};
+use std::{
+    cmp::{Ordering, Reverse},
+    collections::{BinaryHeap, HashMap, HashSet},
+    fmt::{self, Write},
+};
 use unicode_normalization::UnicodeNormalization;
 
 const INDEX_CAP: usize = 4000;
@@ -20,6 +24,291 @@ const TERM_LENGTH: usize = 80;
 const SCOPE_PROBE: u64 = 2048;
 const ACCOUNT_PROBE: u64 = 8192;
 const ACCOUNT_TERM_PROBE: u64 = 65536;
+
+/// Interval (in scanned postings) between cooperative cancellation checks.
+pub const CANCEL_CHECK_STRIDE: usize = 256;
+
+/// Error returned by cancellable query planning or postings Top-K scanning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchExecutionError<E> {
+    Cancelled,
+    Backend(E),
+}
+
+impl<E: fmt::Display> fmt::Display for SearchExecutionError<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Cancelled => f.write_str("search cancelled"),
+            Self::Backend(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl<E: std::error::Error + 'static> std::error::Error for SearchExecutionError<E> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Cancelled => None,
+            Self::Backend(err) => Some(err),
+        }
+    }
+}
+
+/// Relevance weight for a `message_fts.field` value (matches `build_query` SQL weights).
+pub fn field_relevance_weight(field: &str) -> u32 {
+    match field {
+        "subject" => 6,
+        "sender" => 4,
+        _ => 1,
+    }
+}
+
+/// One candidate produced while scanning `message_fts` postings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PostingEntry {
+    pub message_id: String,
+    pub relevance: u32,
+    pub sort_ts: i64,
+    /// Optional tight upper bound on the relevance of all remaining unscanned postings.
+    pub max_remaining_relevance: Option<u32>,
+    /// Optional tight bound on `sort_ts` of all remaining unscanned postings within the same
+    /// relevance tier (maximum when `ascending == false`, minimum when `ascending == true`).
+    pub max_remaining_sort_ts: Option<i64>,
+}
+
+/// Bounded Top-K postings scan configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TopKOptions {
+    pub limit: usize,
+    pub ascending: bool,
+    pub check_stride: usize,
+}
+
+impl TopKOptions {
+    pub const fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            ascending: false,
+            check_stride: CANCEL_CHECK_STRIDE,
+        }
+    }
+}
+
+/// Result of a bounded Top-K postings scan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TopKOutcome {
+    pub message_ids: Vec<String>,
+    pub scanned: usize,
+    pub early_terminated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RankedCandidate {
+    relevance: u32,
+    sort_ts: i64,
+    message_id: String,
+    ascending: bool,
+}
+
+impl RankedCandidate {
+    fn cmp_quality(&self, other: &Self) -> Ordering {
+        self.relevance
+            .cmp(&other.relevance)
+            .then_with(|| {
+                if self.ascending {
+                    other.sort_ts.cmp(&self.sort_ts)
+                } else {
+                    self.sort_ts.cmp(&other.sort_ts)
+                }
+            })
+            .then_with(|| {
+                if self.ascending {
+                    other.message_id.cmp(&self.message_id)
+                } else {
+                    self.message_id.cmp(&other.message_id)
+                }
+            })
+    }
+}
+
+impl Ord for RankedCandidate {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.cmp_quality(other)
+    }
+}
+
+impl PartialOrd for RankedCandidate {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Scan postings with cooperative cancellation every `check_stride` (default `256`) entries
+/// and exact Top-K early termination once remaining postings cannot displace the K-th result.
+pub fn scan_postings_top_k<E, F>(
+    options: TopKOptions,
+    is_cancelled: impl Fn() -> bool,
+    mut next_posting: F,
+) -> Result<TopKOutcome, SearchExecutionError<E>>
+where
+    F: FnMut() -> Result<Option<PostingEntry>, E>,
+{
+    if is_cancelled() {
+        return Err(SearchExecutionError::Cancelled);
+    }
+    if options.limit == 0 {
+        return Ok(TopKOutcome {
+            message_ids: Vec::new(),
+            scanned: 0,
+            early_terminated: false,
+        });
+    }
+
+    let stride = if options.check_stride == 0 {
+        CANCEL_CHECK_STRIDE
+    } else {
+        options.check_stride
+    };
+    let k = options.limit;
+    let ascending = options.ascending;
+
+    // Track best score per unique message_id and a min-heap of size <= k for O(1) K-th threshold.
+    let mut best_by_id: HashMap<String, (u32, i64)> = HashMap::with_capacity(k.min(1024));
+    let mut heap: BinaryHeap<Reverse<RankedCandidate>> = BinaryHeap::with_capacity(k + 1);
+    let mut scanned: usize = 0;
+    let mut early_terminated = false;
+
+    let prune_stale_top = |heap: &mut BinaryHeap<Reverse<RankedCandidate>>,
+                           best: &HashMap<String, (u32, i64)>| {
+        while let Some(Reverse(top)) = heap.peek() {
+            match best.get(&top.message_id) {
+                Some(&(rel, ts)) if rel == top.relevance && ts == top.sort_ts => break,
+                _ => {
+                    heap.pop();
+                }
+            }
+        }
+    };
+
+    loop {
+        if scanned > 0 && scanned.is_multiple_of(stride) && is_cancelled() {
+            return Err(SearchExecutionError::Cancelled);
+        }
+
+        let Some(entry) = next_posting().map_err(SearchExecutionError::Backend)? else {
+            break;
+        };
+        scanned += 1;
+
+        let candidate = RankedCandidate {
+            relevance: entry.relevance,
+            sort_ts: entry.sort_ts,
+            message_id: entry.message_id,
+            ascending,
+        };
+
+        let should_update = match best_by_id.get(&candidate.message_id) {
+            Some(&(prev_rel, prev_ts)) => {
+                let prev = RankedCandidate {
+                    relevance: prev_rel,
+                    sort_ts: prev_ts,
+                    message_id: candidate.message_id.clone(),
+                    ascending,
+                };
+                candidate.cmp_quality(&prev) == Ordering::Greater
+            }
+            None => true,
+        };
+
+        if should_update {
+            if best_by_id.len() < k || best_by_id.contains_key(&candidate.message_id) {
+                best_by_id.insert(
+                    candidate.message_id.clone(),
+                    (candidate.relevance, candidate.sort_ts),
+                );
+                heap.push(Reverse(candidate));
+                prune_stale_top(&mut heap, &best_by_id);
+            } else {
+                prune_stale_top(&mut heap, &best_by_id);
+                let beats_worst = heap
+                    .peek()
+                    .is_none_or(|Reverse(worst)| candidate.cmp_quality(worst) == Ordering::Greater);
+                if beats_worst {
+                    if let Some(Reverse(evicted)) = heap.pop() {
+                        best_by_id.remove(&evicted.message_id);
+                    }
+                    best_by_id.insert(
+                        candidate.message_id.clone(),
+                        (candidate.relevance, candidate.sort_ts),
+                    );
+                    heap.push(Reverse(candidate));
+                    prune_stale_top(&mut heap, &best_by_id);
+                }
+            }
+        }
+
+        if best_by_id.len() >= k {
+            prune_stale_top(&mut heap, &best_by_id);
+            if let Some(Reverse(worst)) = heap.peek() {
+                let can_early_stop = match entry.max_remaining_relevance {
+                    Some(rem_rel) if rem_rel < worst.relevance => true,
+                    Some(rem_rel) if rem_rel == worst.relevance => {
+                        entry.max_remaining_sort_ts.is_some_and(|rem_ts| {
+                            if ascending {
+                                rem_ts > worst.sort_ts
+                            } else {
+                                rem_ts < worst.sort_ts
+                            }
+                        })
+                    }
+                    _ => false,
+                };
+                if can_early_stop {
+                    early_terminated = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut ranked: Vec<RankedCandidate> = best_by_id
+        .into_iter()
+        .map(|(message_id, (relevance, sort_ts))| RankedCandidate {
+            relevance,
+            sort_ts,
+            message_id,
+            ascending,
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.cmp_quality(a));
+    ranked.truncate(k);
+
+    Ok(TopKOutcome {
+        message_ids: ranked.into_iter().map(|c| c.message_id).collect(),
+        scanned,
+        early_terminated,
+    })
+}
+
+/// Cancellable variant of [`build_query`] that aborts before or between SQLite cardinality probes.
+pub fn build_query_cancellable<E>(
+    options: &Search<'_>,
+    is_cancelled: impl Fn() -> bool,
+    mut count: impl FnMut(&str, &[Value]) -> Result<u64, E>,
+) -> Result<Option<Query>, SearchExecutionError<E>> {
+    if is_cancelled() {
+        return Err(SearchExecutionError::Cancelled);
+    }
+    build_query(options, |sql, bindings| {
+        if is_cancelled() {
+            return Err(SearchExecutionError::Cancelled);
+        }
+        let n = count(sql, bindings).map_err(SearchExecutionError::Backend)?;
+        if is_cancelled() {
+            return Err(SearchExecutionError::Cancelled);
+        }
+        Ok(n)
+    })
+}
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct InspectedTerms {
@@ -41,11 +330,45 @@ fn is_cjk_char(ch: char) -> bool {
     matches!(
         ch,
         '\u{3040}'..='\u{30FF}'
+            | '\u{3100}'..='\u{312F}'
+            | '\u{31A0}'..='\u{31BF}'
+            | '\u{31F0}'..='\u{31FF}'
             | '\u{3400}'..='\u{4DBF}'
             | '\u{4E00}'..='\u{9FFF}'
             | '\u{F900}'..='\u{FAFF}'
+            // Covers CJK Unified Ideographs Ext B–F, Ext I (U+2EBF0..=U+2EE5F) & Compat Supp.
             | '\u{20000}'..='\u{2FA1F}'
+            // Covers CJK Unified Ideographs Ext G–H.
+            | '\u{30000}'..='\u{323AF}'
     )
+}
+
+fn is_hangul_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{1100}'..='\u{11FF}'
+            | '\u{3130}'..='\u{318F}'
+            | '\u{A960}'..='\u{A97F}'
+            | '\u{AC00}'..='\u{D7FB}'
+    )
+}
+
+fn is_hangul_syllable_start(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{1100}'..='\u{115F}'
+            | '\u{3130}'..='\u{318F}'
+            | '\u{A960}'..='\u{A97F}'
+            | '\u{AC00}'..='\u{D7A3}'
+    )
+}
+
+fn is_hangul_continuation_jamo(ch: char) -> bool {
+    matches!(ch, '\u{1160}'..='\u{11FF}' | '\u{D7B0}'..='\u{D7FB}')
+}
+
+fn is_cjk_or_hangul(ch: char) -> bool {
+    is_cjk_char(ch) || is_hangul_char(ch)
 }
 
 fn fold_text(text: &str) -> String {
@@ -78,13 +401,41 @@ fn clip_utf16(s: &str, max_units: usize) -> &str {
     s
 }
 
+fn clip_utf16_syllable_safe(s: &str, max_units: usize) -> &str {
+    let clipped = clip_utf16(s, max_units);
+    let end = clipped.len();
+    if end < s.len()
+        && s[end..]
+            .chars()
+            .next()
+            .is_some_and(is_hangul_continuation_jamo)
+    {
+        if let Some((start_idx, _)) = clipped
+            .char_indices()
+            .rev()
+            .find(|&(idx, ch)| idx > 0 && is_hangul_syllable_start(ch))
+        {
+            return &s[..start_idx];
+        }
+    }
+    clipped
+}
+
 fn is_cjk_suffix_start(prev: char, ch: char) -> bool {
-    is_cjk_char(ch) || is_cjk_char(prev) || prev.is_numeric() != ch.is_numeric()
+    if is_hangul_continuation_jamo(ch) {
+        return false;
+    }
+    is_cjk_char(ch)
+        || is_cjk_char(prev)
+        || is_hangul_syllable_start(ch)
+        || (is_hangul_char(prev) && !is_hangul_char(ch))
+        || prev.is_numeric() != ch.is_numeric()
 }
 
 /// Terms to insert into `message_fts` when indexing live mail, preserving all
-/// primary `index_terms` tokens (splitting overlong CJK runs into bounded chunks)
-/// and adding CJK / mixed-token suffix tokens within `INDEX_CAP` and `TERM_LENGTH`.
+/// primary `index_terms` tokens (splitting overlong CJK/Hangul runs into bounded
+/// syllable-safe chunks) and adding CJK/Hangul/mixed-token suffix tokens within
+/// `INDEX_CAP` and `TERM_LENGTH`.
 pub fn index_terms_with_cjk_substrings(text: &str) -> Vec<String> {
     let folded = fold_text(text);
     let mut tokens = Vec::new();
@@ -95,7 +446,7 @@ pub fn index_terms_with_cjk_substrings(text: &str) -> Vec<String> {
         if tokens.len() >= INDEX_CAP {
             break;
         }
-        let has_cjk = word.chars().any(is_cjk_char);
+        let has_cjk = word.chars().any(is_cjk_or_hangul);
         if word.encode_utf16().count() <= TERM_LENGTH {
             if seen.insert(word) {
                 tokens.push(word.to_owned());
@@ -106,7 +457,7 @@ pub fn index_terms_with_cjk_substrings(text: &str) -> Vec<String> {
         } else if has_cjk {
             let mut rest = word;
             while !rest.is_empty() && tokens.len() < INDEX_CAP {
-                let chunk = clip_utf16(rest, TERM_LENGTH);
+                let chunk = clip_utf16_syllable_safe(rest, TERM_LENGTH);
                 if chunk.is_empty() {
                     break;
                 }
@@ -134,12 +485,41 @@ pub fn index_terms_with_cjk_substrings(text: &str) -> Vec<String> {
             if !is_start {
                 continue;
             }
-            let suffix = clip_utf16(&word[byte_idx..], TERM_LENGTH);
+            let suffix = clip_utf16_syllable_safe(&word[byte_idx..], TERM_LENGTH);
             if !suffix.is_empty() && seen.insert(suffix) {
                 tokens.push(suffix.to_owned());
                 if tokens.len() >= INDEX_CAP {
                     break 'outer;
                 }
+            }
+        }
+    }
+    tokens
+}
+
+fn extract_query_terms(query: &str, cap: usize) -> Vec<String> {
+    let folded = fold_text(query);
+    let mut tokens = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    for word in word_runs(&folded) {
+        if tokens.len() >= cap {
+            break;
+        }
+        if word.encode_utf16().count() <= TERM_LENGTH {
+            if seen.insert(word) {
+                tokens.push(word.to_owned());
+            }
+        } else if word.chars().any(is_cjk_or_hangul) {
+            let mut rest = word;
+            while !rest.is_empty() && tokens.len() < cap {
+                let chunk = clip_utf16_syllable_safe(rest, TERM_LENGTH);
+                if chunk.is_empty() {
+                    break;
+                }
+                if seen.insert(chunk) {
+                    tokens.push(chunk.to_owned());
+                }
+                rest = &rest[chunk.len()..];
             }
         }
     }
@@ -214,27 +594,83 @@ pub struct Search<'a> {
     pub limit: Option<f64>,
 }
 
-/// Parse an ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SS(.sss)?Z`) into Unix epoch milliseconds.
+fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn parse_ascii_uint(part: &str) -> Option<i64> {
+    (!part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| part.parse::<i64>().ok())
+        .flatten()
+}
+
+/// Parse an ISO-8601 / RFC 3339 timestamp (`YYYY-MM-DDTHH:MM:SS(.sss)?(Z|±HH:MM|±HHMM)`)
+/// into Unix epoch milliseconds.
 fn parse_iso_utc_ms(iso: &str) -> Option<i64> {
     let s = iso.trim();
-    let s = s.strip_suffix('Z').or_else(|| s.strip_suffix('z'))?;
-    let (date_part, time_part) = s.split_once('T').or_else(|| s.split_once('t'))?;
+    let (date_part, time_and_tz) = s.split_once('T').or_else(|| s.split_once('t'))?;
     let mut d = date_part.split('-');
-    let year: i64 = d.next()?.parse().ok()?;
-    let month: i64 = d.next()?.parse().ok()?;
-    let day: i64 = d.next()?.parse().ok()?;
-    if d.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    let year = parse_ascii_uint(d.next()?)?;
+    let month = parse_ascii_uint(d.next()?)?;
+    let day = parse_ascii_uint(d.next()?)?;
+    if d.next().is_some()
+        || !(1..=12).contains(&month)
+        || !(1..=days_in_month(year, month)).contains(&day)
+    {
         return None;
     }
+    let (time_part, signed_offset_secs) = if let Some(stripped) = time_and_tz
+        .strip_suffix('Z')
+        .or_else(|| time_and_tz.strip_suffix('z'))
+    {
+        (stripped, 0_i64)
+    } else {
+        let tz_idx = time_and_tz.rfind(['+', '-'])?;
+        let (tp, tz) = time_and_tz.split_at(tz_idx);
+        let sign = if tz.starts_with('+') { 1_i64 } else { -1_i64 };
+        let tz_digits = &tz[1..];
+        if !tz_digits.is_ascii() {
+            return None;
+        }
+        let (off_h_str, off_m_str) = if tz_digits.len() == 5 && tz_digits.as_bytes()[2] == b':' {
+            (&tz_digits[0..2], &tz_digits[3..5])
+        } else if tz_digits.len() == 4 {
+            (&tz_digits[0..2], &tz_digits[2..4])
+        } else {
+            return None;
+        };
+        let off_hour = parse_ascii_uint(off_h_str)?;
+        let off_min = parse_ascii_uint(off_m_str)?;
+        if off_hour > 23 || off_min > 59 || (sign < 0 && off_hour == 0 && off_min == 0) {
+            return None;
+        }
+        (tp, sign * (off_hour * 3_600 + off_min * 60))
+    };
     let (hms, frac) = match time_part.split_once('.') {
         Some((h, f)) => (h, Some(f)),
         None => (time_part, None),
     };
     let mut t = hms.split(':');
-    let hour: i64 = t.next()?.parse().ok()?;
-    let minute: i64 = t.next()?.parse().ok()?;
-    let second: i64 = t.next()?.parse().ok()?;
-    if t.next().is_some() || hour > 23 || minute > 59 || second > 59 {
+    let hour = parse_ascii_uint(t.next()?)?;
+    let minute = parse_ascii_uint(t.next()?)?;
+    let second = parse_ascii_uint(t.next()?)?;
+    if t.next().is_some()
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=59).contains(&second)
+    {
         return None;
     }
     let ms: i64 = match frac {
@@ -257,10 +693,11 @@ fn parse_iso_utc_ms(iso: &str) -> Option<i64> {
     let doy = (153 * m + 2) / 5 + day - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + doe - 719_468;
-    let secs = days
+    let local_secs = days
         .checked_mul(86_400)?
         .checked_add(hour * 3_600 + minute * 60 + second)?;
-    secs.checked_mul(1_000)?.checked_add(ms)
+    let utc_secs = local_secs.checked_sub(signed_offset_secs)?;
+    utc_secs.checked_mul(1_000)?.checked_add(ms)
 }
 
 pub struct Query {
@@ -300,7 +737,7 @@ pub fn build_query<E>(
     let tokens = match options.tokens {
         Some(tokens) => tokens,
         None => {
-            extracted = inspect(options.query, QUERY_CAP).tokens;
+            extracted = extract_query_terms(options.query, QUERY_CAP);
             &extracted
         }
     };
@@ -1112,5 +1549,584 @@ mod tests {
             "unexpected temp B-tree order by in account+folder date plan: {folder_date_plan:?}"
         );
         assert_eq!(folder_date_hits, date_hits);
+    }
+
+    #[test]
+    fn parse_iso_utc_ms_rejects_invalid_calendar_days_and_negative_time_fields() {
+        // Valid leap day and boundary dates
+        assert!(parse_iso_utc_ms("2024-02-29T23:59:59.999Z").is_some());
+        assert!(parse_iso_utc_ms("2000-02-29T00:00:00Z").is_some());
+        assert!(parse_iso_utc_ms("2026-04-30T00:00:00Z").is_some());
+
+        // Invalid calendar days (must match SQLite julianday -> NULL)
+        assert_eq!(parse_iso_utc_ms("2026-02-30T00:00:00Z"), None);
+        assert_eq!(parse_iso_utc_ms("2026-02-29T00:00:00Z"), None);
+        assert_eq!(parse_iso_utc_ms("2100-02-29T00:00:00Z"), None);
+        assert_eq!(parse_iso_utc_ms("2026-04-31T00:00:00Z"), None);
+        assert_eq!(parse_iso_utc_ms("2026-06-31T00:00:00Z"), None);
+        assert_eq!(parse_iso_utc_ms("2026-09-31T00:00:00Z"), None);
+        assert_eq!(parse_iso_utc_ms("2026-11-31T00:00:00Z"), None);
+
+        // Negative or signed time/date fields
+        assert_eq!(parse_iso_utc_ms("2026-05-01T-1:00:00Z"), None);
+        assert_eq!(parse_iso_utc_ms("2026-05-01T00:-1:00Z"), None);
+        assert_eq!(parse_iso_utc_ms("2026-05-01T00:00:-1Z"), None);
+        assert_eq!(parse_iso_utc_ms("2026-05-01T+1:00:00Z"), None);
+        assert_eq!(parse_iso_utc_ms("2026-+5-01T00:00:00Z"), None);
+
+        // Invalid timestamps must cause build_query to fall back to julianday() instead of list_sort_ts pushdown.
+        for invalid in ["2026-02-30T00:00:00Z", "2026-05-01T-1:00:00Z"] {
+            let query = build_query(
+                &Search {
+                    query: "invoice",
+                    date_from: Some(invalid),
+                    ..Search::default()
+                },
+                |_, _| Ok::<u64, ()>(1),
+            )
+            .unwrap()
+            .unwrap();
+            assert!(
+                query.sql.contains("julianday("),
+                "expected julianday fallback for invalid date_from={invalid}: {}",
+                query.sql
+            );
+            assert!(
+                !query.sql.contains("list_sort_ts >="),
+                "unexpected list_sort_ts pushdown for invalid date_from={invalid}: {}",
+                query.sql
+            );
+        }
+    }
+
+    #[test]
+    fn w18_overlong_cjk_and_hangul_queries_chunk_and_match_indexed_mail() {
+        use rusqlite::{params_from_iter, Connection};
+
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY);
+             CREATE TABLE messages (
+                 id TEXT PRIMARY KEY,
+                 account_id TEXT NOT NULL,
+                 list_sort_ts INTEGER NOT NULL,
+                 date_iso TEXT NOT NULL,
+                 date_source TEXT NOT NULL,
+                 from_addr TEXT NOT NULL,
+                 from_display_name TEXT NOT NULL,
+                 subject TEXT NOT NULL
+             );
+             CREATE TABLE message_fts (
+                 term TEXT NOT NULL,
+                 message_id TEXT NOT NULL,
+                 field TEXT NOT NULL,
+                 PRIMARY KEY (term, message_id, field)
+             );
+             CREATE INDEX message_fts_message ON message_fts(message_id, term, field);
+             INSERT INTO accounts (id) VALUES ('acc-1');",
+        )
+        .unwrap();
+
+        let overlong_cjk = format!("{}季度財務報告摘要", "甲".repeat(80));
+        let overlong_hangul = format!("{}삼성전자분기보고서", "가".repeat(30));
+
+        for (id, subject, ts) in [
+            ("m-cjk", overlong_cjk.as_str(), 200_i64),
+            ("m-hangul", overlong_hangul.as_str(), 100_i64),
+        ] {
+            db.execute(
+                "INSERT INTO messages (id, account_id, list_sort_ts, date_iso, date_source, from_addr, from_display_name, subject)
+                 VALUES (?, 'acc-1', ?, '2026-07-01T00:00:00Z', 'header', '', '', ?)",
+                (id, ts, subject),
+            )
+            .unwrap();
+            for term in index_terms_with_cjk_substrings(subject) {
+                db.execute(
+                    "INSERT OR IGNORE INTO message_fts (term, message_id, field) VALUES (?, ?, 'subject')",
+                    (term, id),
+                )
+                .unwrap();
+            }
+        }
+
+        let run_query = |q: &str| -> Vec<String> {
+            let query = build_query(
+                &Search {
+                    query: q,
+                    ..Search::default()
+                },
+                |sql, bindings| {
+                    db.query_row(sql, params_from_iter(bindings), |row| {
+                        row.get::<_, i64>(0).map(|n| n as u64)
+                    })
+                },
+            )
+            .unwrap()
+            .expect("overlong CJK/Hangul query must not return None");
+            db.prepare(&query.sql)
+                .unwrap()
+                .query_map(params_from_iter(&query.bindings), |row| row.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+
+        assert_eq!(run_query(&overlong_cjk), vec!["m-cjk"]);
+        assert_eq!(run_query(&overlong_hangul), vec!["m-hangul"]);
+
+        // Overlong pure-ASCII queries still return None (parity with inspect_terms).
+        let overlong_ascii = "x".repeat(81);
+        assert!(build_query(
+            &Search {
+                query: &overlong_ascii,
+                ..Search::default()
+            },
+            |_, _| Ok::<u64, ()>(1),
+        )
+        .unwrap()
+        .is_none());
+    }
+
+    #[test]
+    fn w18_hangul_choseong_and_hkscs_ext_substrings_stay_syllable_safe() {
+        let hangul_terms = index_terms_with_cjk_substrings("삼성전자분기보고서");
+        let expected_quarter = fold_text("분기보고서");
+        let expected_elec = fold_text("전자");
+        assert!(
+            hangul_terms.iter().any(|t| t == &expected_quarter),
+            "expected Hangul syllable-boundary suffix {expected_quarter:?} in {hangul_terms:?}"
+        );
+        assert!(
+            hangul_terms.iter().any(|t| t.starts_with(&expected_elec)),
+            "expected Hangul suffix starting with {expected_elec:?} in {hangul_terms:?}"
+        );
+        // No token may start on a Jungseong/Jongseong continuation jamo.
+        assert!(
+            hangul_terms.iter().all(|t| {
+                t.chars()
+                    .next()
+                    .is_some_and(|ch| !matches!(ch, '\u{1160}'..='\u{11FF}' | '\u{D7B0}'..='\u{D7FB}'))
+            }),
+            "found token starting with Hangul continuation jamo: {hangul_terms:?}"
+        );
+
+        // Overlong Hangul word (>80 UTF-16 Jamo units) chunks cleanly at syllable boundaries.
+        let overlong_hangul = "한글".repeat(25);
+        let chunks = index_terms_with_cjk_substrings(&overlong_hangul);
+        assert!(!chunks.is_empty());
+        assert!(chunks.iter().all(|t| t.encode_utf16().count() <= TERM_LENGTH));
+        assert!(chunks.iter().all(|t| {
+            t.chars()
+                .next()
+                .is_some_and(|ch| !matches!(ch, '\u{1160}'..='\u{11FF}' | '\u{D7B0}'..='\u{D7FB}'))
+        }));
+
+        // Cantonese HKSCS / CJK Ext G (U+30000), Bopomofo (U+3105), Katakana Phonetic Ext (U+31F0).
+        let ext_terms = index_terms_with_cjk_substrings("測試\u{30000}報告 ㄅㄆㄇ ㇰㇱ");
+        assert!(ext_terms.iter().any(|t| t == "\u{30000}報告"));
+        assert!(ext_terms.iter().any(|t| t == "ㄆㄇ"));
+        assert!(ext_terms.iter().any(|t| t == "ㇱ"));
+    }
+
+    #[test]
+    fn w18_parse_iso_utc_ms_supports_rfc3339_offsets_and_pushes_down_list_sort_ts() {
+        let base_utc = 1_780_001_000_000_i64; // 2026-05-28T20:43:20.000Z
+        assert_eq!(parse_iso_utc_ms("2026-05-29T04:43:20+08:00"), Some(base_utc));
+        assert_eq!(parse_iso_utc_ms("2026-05-29T04:43:20+0800"), Some(base_utc));
+        assert_eq!(parse_iso_utc_ms("2026-05-28T15:43:20.250-05:00"), Some(base_utc + 250));
+        assert_eq!(parse_iso_utc_ms("2026-05-28T15:43:20-0500"), Some(base_utc));
+        assert_eq!(parse_iso_utc_ms("2026-05-28T20:43:20+00:00"), Some(base_utc));
+        assert_eq!(parse_iso_utc_ms("2026-05-28T20:43:20+0000"), Some(base_utc));
+
+        // Reject unknown local (-00:00 / -0000), out-of-range offsets, and signed time fields.
+        for invalid in [
+            "2026-05-28T20:43:20-00:00",
+            "2026-05-28T20:43:20-0000",
+            "2026-05-28T20:43:20+24:00",
+            "2026-05-28T20:43:20+08:60",
+            "2026-05-28T20:43:20+8:00",
+            "2026-05-28T-1:00:00+08:00",
+            "2026-05-28T+1:00:00+08:00",
+            "2026-05-28T20:43:20",
+            "2026-05-28T20:43:20+漢a",
+            "2026-05-28T20:43:20+漢:a",
+        ] {
+            assert_eq!(parse_iso_utc_ms(invalid), None, "expected None for {invalid}");
+        }
+
+        // build_query pushes RFC 3339 offset bounds onto list_sort_ts instead of julianday().
+        let query = build_query(
+            &Search {
+                query: "invoice",
+                date_from: Some("2026-05-29T04:43:20+08:00"),
+                date_before: Some("2026-05-29T04:43:30+08:00"),
+                ..Search::default()
+            },
+            |sql, _| {
+                if sql.contains("SELECT EXISTS") {
+                    Ok::<u64, ()>(0)
+                } else {
+                    Ok::<u64, ()>(1)
+                }
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert!(
+            query.sql.contains("list_sort_ts >= ?") && query.sql.contains("list_sort_ts < ?"),
+            "expected list_sort_ts pushdown for RFC 3339 offset: {}",
+            query.sql
+        );
+        assert!(
+            !query.sql.contains("julianday("),
+            "unexpected julianday fallback for RFC 3339 offset: {}",
+            query.sql
+        );
+    }
+
+    #[test]
+    fn p3_w2a_2_scan_postings_top_k_cancels_at_256_stride_and_pre_cancelled() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        // 1. Pre-cancelled token aborts before scanning a single posting.
+        let pre_called = AtomicUsize::new(0);
+        let pre_res = scan_postings_top_k(
+            TopKOptions::new(10),
+            || true,
+            || -> Result<Option<PostingEntry>, ()> {
+                pre_called.fetch_add(1, Ordering::Relaxed);
+                Ok(Some(PostingEntry {
+                    message_id: "m-0".into(),
+                    relevance: 6,
+                    sort_ts: 1000,
+                    max_remaining_relevance: None,
+                    max_remaining_sort_ts: None,
+                }))
+            },
+        );
+        assert_eq!(pre_res, Err(SearchExecutionError::Cancelled));
+        assert_eq!(pre_called.load(Ordering::Relaxed), 0);
+
+        // 2. Cancelling after posting #300 stops at the next 256-entry boundary (512),
+        // never scanning the remaining 10,000 postings.
+        let cancelled = AtomicBool::new(false);
+        let produced = AtomicUsize::new(0);
+        let mid_res = scan_postings_top_k(
+            TopKOptions::new(20),
+            || cancelled.load(Ordering::Acquire),
+            || -> Result<Option<PostingEntry>, ()> {
+                let idx = produced.fetch_add(1, Ordering::Relaxed);
+                if idx >= 10_000 {
+                    return Ok(None);
+                }
+                if idx == 300 {
+                    cancelled.store(true, Ordering::Release);
+                }
+                Ok(Some(PostingEntry {
+                    message_id: format!("m-{idx:05}"),
+                    relevance: 1,
+                    sort_ts: 10_000 - idx as i64,
+                    max_remaining_relevance: None,
+                    max_remaining_sort_ts: None,
+                }))
+            },
+        );
+        assert_eq!(mid_res, Err(SearchExecutionError::Cancelled));
+        assert_eq!(
+            produced.load(Ordering::Relaxed),
+            CANCEL_CHECK_STRIDE * 2,
+            "must check cancel flag every 256 postings and stop at 512"
+        );
+    }
+
+    #[test]
+    fn p3_w2a_2_scan_postings_top_k_early_terminates_preserving_exact_relevance_and_order() {
+        use rusqlite::Connection;
+
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE messages (
+                 id TEXT PRIMARY KEY,
+                 list_sort_ts INTEGER NOT NULL
+             );
+             CREATE TABLE message_fts (
+                 term TEXT NOT NULL,
+                 message_id TEXT NOT NULL,
+                 field TEXT NOT NULL,
+                 PRIMARY KEY (term, message_id, field)
+             );",
+        )
+        .unwrap();
+
+        // Seed 3,000 postings across subject (6), sender (4), and body (1), including duplicates.
+        let tx = db.unchecked_transaction().unwrap();
+        {
+            let mut ins_m = tx
+                .prepare("INSERT INTO messages (id, list_sort_ts) VALUES (?1, ?2)")
+                .unwrap();
+            let mut ins_f = tx
+                .prepare("INSERT INTO message_fts (term, message_id, field) VALUES ('invoice', ?1, ?2)")
+                .unwrap();
+            for i in 0..3_000_i64 {
+                let id = format!("m-{i:04}");
+                let ts = 1_700_000_000_000_i64 + i * 1_000;
+                ins_m.execute((&id, ts)).unwrap();
+                ins_f.execute((&id, "body")).unwrap();
+                if i % 400 == 0 {
+                    // 8 subject hits: m-0000, m-0400, ..., m-2800
+                    ins_f.execute((&id, "subject")).unwrap();
+                }
+                if i % 300 == 50 {
+                    // 10 sender hits: m-0050, m-0350, ..., m-2750
+                    ins_f.execute((&id, "sender")).unwrap();
+                }
+            }
+        }
+        tx.commit().unwrap();
+
+        // Ground truth via full SQL relevance + sort_ts DESC ordering.
+        let expected_top_12: Vec<String> = db
+            .prepare(
+                "SELECT f.message_id
+                 FROM message_fts f
+                 JOIN messages m ON m.id = f.message_id
+                 WHERE f.term = 'invoice'
+                 GROUP BY f.message_id
+                 ORDER BY MAX(CASE f.field WHEN 'subject' THEN 6 WHEN 'sender' THEN 4 ELSE 1 END) DESC,
+                          m.list_sort_ts DESC,
+                          f.message_id DESC
+                 LIMIT 12",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+
+        // Stream postings tier-by-tier: subject (6) -> sender (4) -> body (1).
+        struct TierRows {
+            rel: u32,
+            rem_after: u32,
+            rows: Vec<(String, i64)>,
+        }
+        let mut tiers: Vec<TierRows> = Vec::new();
+        for (field, rem_after) in [("subject", 4_u32), ("sender", 1_u32), ("body", 0_u32)] {
+            let rel = field_relevance_weight(field);
+            let rows: Vec<(String, i64)> = db
+                .prepare(
+                    "SELECT f.message_id, m.list_sort_ts
+                     FROM message_fts f
+                     JOIN messages m ON m.id = f.message_id
+                     WHERE f.term = 'invoice' AND f.field = ?1
+                     ORDER BY m.list_sort_ts DESC, f.message_id DESC",
+                )
+                .unwrap()
+                .query_map([field], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            tiers.push(TierRows {
+                rel,
+                rem_after,
+                rows,
+            });
+        }
+
+        let mut flat: Vec<PostingEntry> = Vec::new();
+        for TierRows {
+            rel,
+            rem_after,
+            rows,
+        } in tiers
+        {
+            let len = rows.len();
+            for (idx, (id, ts)) in rows.into_iter().enumerate() {
+                let is_last_in_tier = idx + 1 == len;
+                flat.push(PostingEntry {
+                    message_id: id,
+                    relevance: rel,
+                    sort_ts: ts,
+                    max_remaining_relevance: Some(if is_last_in_tier { rem_after } else { rel }),
+                    max_remaining_sort_ts: if is_last_in_tier { None } else { Some(ts) },
+                });
+            }
+        }
+        let total_postings = flat.len();
+        let mut iter = flat.into_iter();
+
+        let outcome = scan_postings_top_k(TopKOptions::new(12), || false, || -> Result<_, ()> {
+            Ok(iter.next())
+        })
+        .unwrap();
+
+        assert_eq!(outcome.message_ids, expected_top_12);
+        assert!(outcome.early_terminated, "must early terminate before scanning 3,000 body postings");
+        assert!(
+            outcome.scanned < 30,
+            "expected <30 scanned postings out of {total_postings}, got {}",
+            outcome.scanned
+        );
+    }
+
+    #[test]
+    fn p3_w2a_2_build_query_cancellable_aborts_before_exhausting_probes() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let cancelled = AtomicBool::new(false);
+        let probes = AtomicUsize::new(0);
+        let res = build_query_cancellable(
+            &Search {
+                query: "alpha beta gamma delta",
+                account: Some("acct-1"),
+                ..Search::default()
+            },
+            || cancelled.load(Ordering::Acquire),
+            |_sql, _bindings| -> Result<u64, ()> {
+                let n = probes.fetch_add(1, Ordering::Relaxed) + 1;
+                if n == 2 {
+                    cancelled.store(true, Ordering::Release);
+                }
+                Ok(10)
+            },
+        );
+        assert_eq!(res.err(), Some(SearchExecutionError::Cancelled));
+        assert_eq!(probes.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn p3_w2a_2_scan_postings_top_k_does_not_early_stop_when_max_remaining_relevance_is_none() {
+        // Postings arrive with decreasing sort_ts and max_remaining_relevance: None.
+        // A later posting has higher relevance (subject = 6) and must not be missed.
+        let postings = vec![
+            PostingEntry {
+                message_id: "body-new".to_owned(),
+                relevance: 1,
+                sort_ts: 300,
+                max_remaining_relevance: None,
+                max_remaining_sort_ts: Some(200),
+            },
+            PostingEntry {
+                message_id: "body-mid".to_owned(),
+                relevance: 1,
+                sort_ts: 200,
+                max_remaining_relevance: None,
+                max_remaining_sort_ts: Some(100),
+            },
+            PostingEntry {
+                message_id: "subject-old".to_owned(),
+                relevance: 6,
+                sort_ts: 100,
+                max_remaining_relevance: None,
+                max_remaining_sort_ts: Some(50),
+            },
+        ];
+        let total = postings.len();
+        let mut iter = postings.into_iter();
+        let outcome = scan_postings_top_k(TopKOptions::new(2), || false, || -> Result<_, ()> {
+            Ok(iter.next())
+        })
+        .unwrap();
+
+        assert!(!outcome.early_terminated);
+        assert_eq!(outcome.scanned, total);
+        assert_eq!(
+            outcome.message_ids,
+            vec!["subject-old".to_owned(), "body-new".to_owned()]
+        );
+    }
+
+    #[test]
+    fn p3_w2a_2_scan_postings_top_k_ascending_early_terminates_and_preserves_order() {
+        // Ascending sort_ts: smaller timestamps rank higher within the same relevance tier.
+        let postings = vec![
+            PostingEntry {
+                message_id: "s-100".to_owned(),
+                relevance: 6,
+                sort_ts: 100,
+                max_remaining_relevance: Some(6),
+                max_remaining_sort_ts: Some(200),
+            },
+            PostingEntry {
+                message_id: "s-200".to_owned(),
+                relevance: 6,
+                sort_ts: 200,
+                max_remaining_relevance: Some(6),
+                max_remaining_sort_ts: Some(300),
+            },
+            // Should never be scanned because rem_rel == 6 and rem_ts (300) > worst.sort_ts (200).
+            PostingEntry {
+                message_id: "s-300".to_owned(),
+                relevance: 6,
+                sort_ts: 300,
+                max_remaining_relevance: Some(1),
+                max_remaining_sort_ts: Some(400),
+            },
+            PostingEntry {
+                message_id: "b-050".to_owned(),
+                relevance: 1,
+                sort_ts: 50,
+                max_remaining_relevance: Some(0),
+                max_remaining_sort_ts: None,
+            },
+        ];
+        let mut iter = postings.into_iter();
+        let outcome = scan_postings_top_k(
+            TopKOptions {
+                ascending: true,
+                ..TopKOptions::new(2)
+            },
+            || false,
+            || -> Result<_, ()> { Ok(iter.next()) },
+        )
+        .unwrap();
+
+        assert!(outcome.early_terminated);
+        assert_eq!(outcome.scanned, 2);
+        assert_eq!(
+            outcome.message_ids,
+            vec!["s-100".to_owned(), "s-200".to_owned()]
+        );
+
+        // With ascending: true and max_remaining_relevance: None, must NOT early stop before a later higher-relevance hit.
+        let postings_none = vec![
+            PostingEntry {
+                message_id: "b-100".to_owned(),
+                relevance: 1,
+                sort_ts: 100,
+                max_remaining_relevance: None,
+                max_remaining_sort_ts: Some(200),
+            },
+            PostingEntry {
+                message_id: "b-200".to_owned(),
+                relevance: 1,
+                sort_ts: 200,
+                max_remaining_relevance: None,
+                max_remaining_sort_ts: Some(300),
+            },
+            PostingEntry {
+                message_id: "s-500".to_owned(),
+                relevance: 6,
+                sort_ts: 500,
+                max_remaining_relevance: None,
+                max_remaining_sort_ts: Some(600),
+            },
+        ];
+        let mut iter_none = postings_none.into_iter();
+        let outcome_none = scan_postings_top_k(
+            TopKOptions {
+                ascending: true,
+                ..TopKOptions::new(2)
+            },
+            || false,
+            || -> Result<_, ()> { Ok(iter_none.next()) },
+        )
+        .unwrap();
+
+        assert!(!outcome_none.early_terminated);
+        assert_eq!(outcome_none.scanned, 3);
+        assert_eq!(
+            outcome_none.message_ids,
+            vec!["s-500".to_owned(), "b-100".to_owned()]
+        );
     }
 }

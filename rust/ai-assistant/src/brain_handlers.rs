@@ -97,8 +97,8 @@ fn row_obj(section_id: &str, index: usize, item: &Value, default_source: &str) -
     )
 }
 
-fn recent_mail_rows(profile_dir: Option<&Path>) -> Vec<Value> {
-    let Some(dir) = profile_dir.filter(|d| mailbox::has_accounts(d)) else {
+fn recent_mail_rows(host: &dyn SpokeHost, profile_dir: Option<&Path>) -> Vec<Value> {
+    let Some(dir) = profile_dir.filter(|d| mailbox::has_accounts_with_host(Some(host), d)) else {
         return vec![json!({
             "id": "recent-mail:0",
             "label": "No mailbox",
@@ -106,7 +106,7 @@ fn recent_mail_rows(profile_dir: Option<&Path>) -> Vec<Value> {
             "source": "auto",
         })];
     };
-    let msgs = mailbox::profile_sample(dir, 8);
+    let msgs = mailbox::profile_sample_with_host(Some(host), dir, 8);
     if msgs.is_empty() {
         return vec![json!({
             "id": "recent-mail:0",
@@ -233,7 +233,7 @@ pub fn persona_from(
             "id": "recent-mail",
             "title": "Recent mail",
             "kind": "rows",
-            "rows": recent_mail_rows(profile_dir),
+            "rows": recent_mail_rows(host, profile_dir),
         }));
     }
 
@@ -378,6 +378,15 @@ pub fn refresh_or_rebuild(
                 "error": err,
             }));
         }
+    } else if let Err(err) = verify_manual_skill_consent(host, ai_dir, cfg) {
+        emit_job_failure(host, is_refresh, &err);
+        return ok(json!({
+            "accepted": false,
+            "mode": mode,
+            "reason": "consent_required",
+            "errorCode": CONSENT_REQUIRED_CODE,
+            "error": err,
+        }));
     }
 
     if is_refresh {
@@ -392,7 +401,7 @@ pub fn refresh_or_rebuild(
         );
     }
 
-    if !mailbox::has_accounts(profile_dir) {
+    if !mailbox::has_accounts_with_host(Some(host), profile_dir) {
         let msg = if is_refresh {
             "Connect a mailbox before refreshing. Sample mail is not used."
         } else {
@@ -402,7 +411,7 @@ pub fn refresh_or_rebuild(
         return ok(json!({ "accepted": false, "mode": mode, "error": msg }));
     }
 
-    let sample = mailbox::profile_sample(profile_dir, 16);
+    let sample = mailbox::profile_sample_with_host(Some(host), profile_dir, 16);
     if sample.is_empty() {
         let msg = "The mailbox cache is empty. Refresh the inbox, then rebuild.";
         emit_job_failure(host, is_refresh, msg);
@@ -461,6 +470,20 @@ pub fn refresh_or_rebuild(
         }
     };
 
+    if !automatic {
+        let latest_cfg = load_ai_config(host, ai_dir);
+        if let Err(err) = verify_manual_skill_consent(host, ai_dir, &latest_cfg) {
+            emit_job_failure(host, is_refresh, &err);
+            return ok(json!({
+                "accepted": false,
+                "mode": mode,
+                "reason": "consent_required",
+                "errorCode": CONSENT_REQUIRED_CODE,
+                "error": err,
+            }));
+        }
+    }
+
     if !is_refresh {
         host.emit_event(
             "emailBrain:rebuildState",
@@ -476,7 +499,7 @@ pub fn refresh_or_rebuild(
         .as_array()
         .cloned()
         .unwrap_or_default();
-    let emails: Vec<Value> = mailbox::account_emails(profile_dir)
+    let emails: Vec<Value> = mailbox::account_emails_with_host(Some(host), profile_dir)
         .into_iter()
         .enumerate()
         .map(|(i, (id, email))| json!({ "id": format!("identity:email:{i}"), "accountId": id, "value": email }))
@@ -736,7 +759,15 @@ pub fn save_categories(ai_dir: &Path, incoming: &Value) -> Value {
     ok(json!(store.categories))
 }
 
-pub fn add_category_via_prompt(host: &dyn SpokeHost, cfg: &AiConfig, params: &Value) -> Value {
+pub fn add_category_via_prompt(
+    host: &dyn SpokeHost,
+    ai_dir: &Path,
+    cfg: &AiConfig,
+    params: &Value,
+) -> Value {
+    if let Err(err) = verify_manual_skill_consent(host, ai_dir, cfg) {
+        return fail(CONSENT_REQUIRED_CODE, &err);
+    }
     let prompt = vec![
         json!({
             "role": "system",
@@ -747,7 +778,12 @@ pub fn add_category_via_prompt(host: &dyn SpokeHost, cfg: &AiConfig, params: &Va
             "content": params["prompt"].as_str().unwrap_or("")
         }),
     ];
-    match chat_completions(host, cfg, prompt, 0.2).and_then(|t| extract_json(&t)) {
+    let res = chat_completions(host, cfg, prompt, 0.2).and_then(|t| extract_json(&t));
+    let latest_cfg = load_ai_config(host, ai_dir);
+    if let Err(err) = verify_manual_skill_consent(host, ai_dir, &latest_cfg) {
+        return fail(CONSENT_REQUIRED_CODE, &err);
+    }
+    match res {
         Ok(parsed) => ok(json!({
             "command": {
                 "kind": "add_category",
@@ -760,7 +796,15 @@ pub fn add_category_via_prompt(host: &dyn SpokeHost, cfg: &AiConfig, params: &Va
     }
 }
 
-pub fn fix_category(host: &dyn SpokeHost, cfg: &AiConfig, params: &Value) -> Value {
+pub fn fix_category(
+    host: &dyn SpokeHost,
+    ai_dir: &Path,
+    cfg: &AiConfig,
+    params: &Value,
+) -> Value {
+    if let Err(err) = verify_manual_skill_consent(host, ai_dir, cfg) {
+        return fail(CONSENT_REQUIRED_CODE, &err);
+    }
     let item_id = params.get("itemId").cloned().unwrap_or(Value::Null);
     let prompt = vec![
         json!({
@@ -775,7 +819,12 @@ pub fn fix_category(host: &dyn SpokeHost, cfg: &AiConfig, params: &Value) -> Val
             })).unwrap_or_default()
         }),
     ];
-    match chat_completions(host, cfg, prompt, 0.2).and_then(|t| extract_json(&t)) {
+    let res = chat_completions(host, cfg, prompt, 0.2).and_then(|t| extract_json(&t));
+    let latest_cfg = load_ai_config(host, ai_dir);
+    if let Err(err) = verify_manual_skill_consent(host, ai_dir, &latest_cfg) {
+        return fail(CONSENT_REQUIRED_CODE, &err);
+    }
+    match res {
         Ok(parsed) => ok(json!({
             "category": {
                 "id": item_id,
@@ -795,6 +844,9 @@ pub fn fix_item(
     cfg: &AiConfig,
     params: &Value,
 ) -> Value {
+    if let Err(err) = verify_manual_skill_consent(host, ai_dir, cfg) {
+        return fail(CONSENT_REQUIRED_CODE, &err);
+    }
     let item_id = params["itemId"].as_str().unwrap_or("");
     if item_id.starts_with("identity:email") || item_id == "emails" {
         return fail(
@@ -840,6 +892,10 @@ pub fn fix_item(
         Ok(t) => t.trim().to_owned(),
         Err(e) => return fail("ai-error", &e),
     };
+    let latest_cfg = load_ai_config(host, ai_dir);
+    if let Err(err) = verify_manual_skill_consent(host, ai_dir, &latest_cfg) {
+        return fail(CONSENT_REQUIRED_CODE, &err);
+    }
     if text.is_empty() {
         return fail("ai-error", "The model returned an empty rewrite.");
     }
@@ -1808,7 +1864,7 @@ pub fn execute_skill(
             None,
         );
     }
-    if !mailbox::has_accounts(profile_dir) {
+    if !mailbox::has_accounts_with_host(Some(host), profile_dir) {
         return blocked(
             "needs_mailbox",
             "Connect a mailbox. Sample mail is not used.",
@@ -1835,7 +1891,7 @@ pub fn execute_skill(
         .get("messageId")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .and_then(|id| mailbox::message_by_id(profile_dir, id));
+        .and_then(|id| mailbox::message_by_id_with_host(Some(host), profile_dir, id));
     let mut person = address_in(
         params
             .get("contactEmail")
@@ -1866,9 +1922,9 @@ pub fn execute_skill(
                 None,
             );
         }
-        mailbox::person_messages(profile_dir, &person, max_messages)
+        mailbox::person_messages_with_host(Some(host), profile_dir, &person, max_messages)
     } else {
-        mailbox::inbox_messages(profile_dir, max_messages)
+        mailbox::inbox_messages_with_host(Some(host), profile_dir, max_messages)
     };
     if let Some(sel) = selected {
         if !scoped.iter().any(|m| m.id == sel.id) {
@@ -1885,10 +1941,10 @@ pub fn execute_skill(
         return blocked("empty_cache", msg, None);
     }
 
-    let note = if skill.calendar {
-        "No calendar grant. This plan uses mail only."
+    let (note, calendar_events) = if skill.calendar {
+        crate::calendar_context::fetch_skill_calendar_context(host, profile_dir)
     } else {
-        ""
+        (String::new(), Vec::new())
     };
     let brain = BrainStore::load(ai_dir);
     let skipped_shape = if dry_run {
@@ -1931,7 +1987,7 @@ pub fn execute_skill(
         "notes": read_memory(ai_dir)["notes"],
         "person": person,
         "calendarNote": note,
-        "events": [],
+        "events": calendar_events,
         "messages": msg_json,
     });
     let input_hash = scheduled.then(|| {
@@ -2477,7 +2533,11 @@ pub fn pump_due_schedules(
     outcome
 }
 
-pub fn reconcile_filing_store(ai_dir: &Path, profile_dir: &Path) {
+pub fn reconcile_filing_store(
+    host: Option<&dyn SpokeHost>,
+    ai_dir: &Path,
+    profile_dir: &Path,
+) {
     let _guard = AgentStore::lock();
     let mut store = AgentStore::load(ai_dir);
     let has_pending = store
@@ -2500,7 +2560,9 @@ pub fn reconcile_filing_store(ai_dir: &Path, profile_dir: &Path) {
             .get("filing")
             .and_then(|f| f["actionId"].as_str())
             .unwrap_or("");
-        let Some((receipt, error_msg)) = mailbox::lookup_mail_action(profile_dir, action_id) else {
+        let Some((receipt, error_msg)) =
+            mailbox::lookup_mail_action_with_host(host, profile_dir, action_id)
+        else {
             continue;
         };
         let now = now_iso();
@@ -2544,13 +2606,32 @@ pub fn reconcile_filing_store(ai_dir: &Path, profile_dir: &Path) {
     }
 }
 
+const PROPOSAL_PREPARE_LEASE_MS: u64 = 60_000;
+
+fn is_active_prepare_claim(proposal: &Value, now: u64) -> bool {
+    let Some(expires_at) = proposal
+        .get("prepareClaim")
+        .and_then(|c| c.get("expiresAtMs"))
+        .and_then(Value::as_u64)
+    else {
+        return false;
+    };
+    now < expires_at && expires_at.saturating_sub(now) <= PROPOSAL_PREPARE_LEASE_MS
+}
+
+fn clear_prepare_claim(proposal: &mut Value) {
+    if let Some(map) = proposal.as_object_mut() {
+        map.remove("prepareClaim");
+    }
+}
+
 pub fn confirm_proposal(
     host: &mut dyn SpokeHost,
     ai_dir: &Path,
     profile_dir: &Path,
     params: &Value,
 ) -> Value {
-    reconcile_filing_store(ai_dir, profile_dir);
+    reconcile_filing_store(Some(host), ai_dir, profile_dir);
     let proposal_id = params["proposalId"]
         .as_str()
         .unwrap_or("")
@@ -2590,7 +2671,8 @@ pub fn confirm_proposal(
         .as_str()
         .unwrap_or("")
         .to_owned();
-    let Some(message) = mailbox::message_by_id(profile_dir, &message_id) else {
+    let Some(message) = mailbox::message_by_id_with_host(Some(host), profile_dir, &message_id)
+    else {
         return ok(json!({
             "accepted": false,
             "proposalId": proposal_id,
@@ -2610,8 +2692,27 @@ pub fn confirm_proposal(
     }
 
     let phase = params["phase"].as_str().unwrap_or("");
-    let target_folder = mailbox::find_folder(profile_dir, &message.account_id, &label_name);
+    let target_folder =
+        mailbox::find_folder_with_host(Some(host), profile_dir, &message.account_id, &label_name);
     if phase == "prepare" {
+        let now = now_ms();
+        if is_active_prepare_claim(&store.proposals[pos], now) {
+            return ok(json!({
+                "accepted": false,
+                "pending": true,
+                "proposalId": proposal_id,
+                "error": "This filing is already in progress. Wait for it to finish before retrying.",
+                "proposals": pending(&store),
+            }));
+        }
+        store.proposals[pos]["prepareClaim"] = json!({
+            "at": now_iso(),
+            "claimedAtMs": now,
+            "expiresAtMs": now.saturating_add(PROPOSAL_PREPARE_LEASE_MS),
+        });
+        if let Err(e) = store.save(ai_dir) {
+            return fail("ai-error", &e);
+        }
         return ok(json!({
             "accepted": true,
             "ready": true,
@@ -2651,6 +2752,7 @@ pub fn confirm_proposal(
             120,
         );
         let now = now_iso();
+        clear_prepare_claim(&mut store.proposals[pos]);
         return match status {
             "completed" => {
                 let detail = clip_str(
@@ -2769,7 +2871,9 @@ pub fn confirm_proposal(
     };
 
     let now = now_iso();
-    if let Err(err_msg) = mailbox::move_message_local(
+    clear_prepare_claim(&mut store.proposals[pos]);
+    if let Err(err_msg) = mailbox::move_message_local_with_host(
+        Some(host),
         profile_dir,
         &message.id,
         &message.account_id,
@@ -2818,17 +2922,30 @@ pub fn dismiss_proposal(ai_dir: &Path, params: &Value) -> Value {
     let proposal_id = params["proposalId"].as_str().unwrap_or("").trim();
     let _guard = AgentStore::lock();
     let mut store = AgentStore::load(ai_dir);
-    let mut found = false;
-    for prop in &mut store.proposals {
-        if prop["id"].as_str() == Some(proposal_id) && prop["status"].as_str() == Some("pending") {
-            prop["status"] = json!("dismissed");
-            found = true;
-            break;
-        }
-    }
-    if !found {
+    let Some(pos) = store.proposals.iter().position(|p| {
+        p["id"].as_str() == Some(proposal_id) && p["status"].as_str() == Some("pending")
+    }) else {
         return fail("ai-error", "That proposal is not waiting for confirmation.");
+    };
+    if matches!(
+        store.proposals[pos]
+            .get("filing")
+            .and_then(|f| f["status"].as_str()),
+        Some("pending" | "unknown")
+    ) {
+        return fail(
+            "ai-error",
+            "This filing is waiting for mailbox confirmation or is uncertain. Check the mailbox before dismissing.",
+        );
     }
+    if is_active_prepare_claim(&store.proposals[pos], now_ms()) {
+        return fail(
+            "ai-error",
+            "This filing is currently in progress. Wait for it to finish before dismissing.",
+        );
+    }
+    clear_prepare_claim(&mut store.proposals[pos]);
+    store.proposals[pos]["status"] = json!("dismissed");
     if let Err(e) = store.save(ai_dir) {
         return fail("ai-error", &e);
     }
@@ -3359,7 +3476,7 @@ mod tests {
             )
         });
         let cfg = test_ai_cfg(server.port);
-        let mut host = RecordingHost::new(dir.path());
+        let mut host = RecordingHost::with_ai_cfg(dir.path(), &cfg);
 
         let fix_str = fix_item(
             &mut host,
@@ -3489,7 +3606,7 @@ mod tests {
         });
         let cfg = test_ai_cfg(server.port);
         write_test_background_consent(dir.path(), &cfg);
-        let mut host = RecordingHost::new(dir.path());
+        let mut host = RecordingHost::with_ai_cfg(dir.path(), &cfg);
 
         let res = refresh_or_rebuild(
             &mut host,
@@ -3979,5 +4096,717 @@ mod tests {
         assert_eq!(skipped.len(), 1);
         assert_eq!(skipped[0]["messageId"], json!("m-2"));
         assert_eq!(matched.len() + skipped.len(), scoped.len());
+    }
+
+    #[test]
+    fn confirm_proposal_prepare_leases_in_flight_and_dismiss_blocks_pending_unknown_or_active_claim() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("mail.sqlite");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT);
+             INSERT INTO accounts VALUES ('acc-1', 'owner@example.invalid');
+             CREATE TABLE folders (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, name TEXT NOT NULL, path TEXT NOT NULL);
+             INSERT INTO folders VALUES ('f-1', 'acc-1', 'Planning', 'Planning');
+             CREATE TABLE messages (
+                 id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+                 uid INTEGER NOT NULL, uid_validity INTEGER NOT NULL, thread_id TEXT NOT NULL,
+                 rfc_message_id TEXT, in_reply_to TEXT, subject TEXT NOT NULL DEFAULT '',
+                 snippet TEXT NOT NULL DEFAULT '', from_addr TEXT NOT NULL DEFAULT '',
+                 to_json TEXT NOT NULL DEFAULT '[]', cc_json TEXT NOT NULL DEFAULT '[]',
+                 bcc_json TEXT NOT NULL DEFAULT '[]', date_iso TEXT NOT NULL,
+                 list_sort_ts INTEGER NOT NULL, unread INTEGER NOT NULL DEFAULT 0,
+                 starred INTEGER NOT NULL DEFAULT 0, is_draft INTEGER NOT NULL DEFAULT 0,
+                 has_attachments INTEGER NOT NULL DEFAULT 0,
+                 html_body TEXT, text_body TEXT, attachments_json TEXT NOT NULL DEFAULT '[]',
+                 from_display_name TEXT, from_address TEXT
+             );
+             INSERT INTO messages VALUES (
+                 'm-1', 'acc-1', 'INBOX', 1, 1, 't-1', NULL, NULL, 'Plan', 'Body',
+                 'alice@example.invalid', '[]', '[]', '[]', '2026-12-20T00:00:00Z',
+                 1, 1, 0, 0, 0, NULL, 'Body', '[]', 'Alice', 'alice@example.invalid'
+             );",
+        )
+        .unwrap();
+        drop(conn);
+
+        let mut store = AgentStore::default();
+        store.proposals = vec![
+            json!({
+                "id": "p-race",
+                "kind": "move",
+                "messageId": "m-1",
+                "accountId": "acc-1",
+                "labelName": "Planning",
+                "status": "pending",
+            }),
+            json!({
+                "id": "p-pending",
+                "kind": "move",
+                "messageId": "m-1",
+                "accountId": "acc-1",
+                "labelName": "Planning",
+                "status": "pending",
+                "filing": { "status": "pending", "actionId": "act-1" },
+            }),
+            json!({
+                "id": "p-unknown",
+                "kind": "move",
+                "messageId": "m-1",
+                "accountId": "acc-1",
+                "labelName": "Planning",
+                "status": "pending",
+                "filing": { "status": "unknown", "actionId": "act-2" },
+            }),
+        ];
+        store.save(dir.path()).unwrap();
+
+        let mut host = StubHost(dir.path().to_path_buf());
+
+        // 1. First prepare acquires short-lived in-flight claim; second prepare is rejected.
+        let first_prep = confirm_proposal(
+            &mut host,
+            dir.path(),
+            dir.path(),
+            &json!({ "proposalId": "p-race", "phase": "prepare" }),
+        );
+        assert_eq!(first_prep["value"]["data"]["accepted"], json!(true));
+        assert_eq!(first_prep["value"]["data"]["ready"], json!(true));
+
+        let second_prep = confirm_proposal(
+            &mut host,
+            dir.path(),
+            dir.path(),
+            &json!({ "proposalId": "p-race", "phase": "prepare" }),
+        );
+        assert_eq!(second_prep["value"]["data"]["accepted"], json!(false));
+        assert_eq!(second_prep["value"]["data"]["pending"], json!(true));
+
+        // 2. Dismiss is blocked while prepareClaim is active, or when filing.status is pending/unknown.
+        let dismiss_active = dismiss_proposal(dir.path(), &json!({ "proposalId": "p-race" }));
+        assert_eq!(dismiss_active["value"]["success"], json!(false));
+        let dismiss_pending = dismiss_proposal(dir.path(), &json!({ "proposalId": "p-pending" }));
+        assert_eq!(dismiss_pending["value"]["success"], json!(false));
+        let dismiss_unknown = dismiss_proposal(dir.path(), &json!({ "proposalId": "p-unknown" }));
+        assert_eq!(dismiss_unknown["value"]["success"], json!(false));
+
+        let after_blocked_dismiss = AgentStore::load(dir.path());
+        for pid in ["p-race", "p-pending", "p-unknown"] {
+            let prop = after_blocked_dismiss
+                .proposals
+                .iter()
+                .find(|p| p["id"] == pid)
+                .unwrap();
+            assert_eq!(prop["status"], json!("pending"), "{pid} must stay pending");
+        }
+
+        // 3. Phase 2 commit succeeds even with active prepareClaim and clears the claim.
+        let committed = confirm_proposal(
+            &mut host,
+            dir.path(),
+            dir.path(),
+            &json!({
+                "proposalId": "p-race",
+                "messageId": "m-1",
+                "accountId": "acc-1",
+                "labelName": "Planning",
+                "filing": { "status": "completed", "actionId": "act-done" },
+            }),
+        );
+        assert_eq!(committed["value"]["data"]["accepted"], json!(true));
+        let after_commit = AgentStore::load(dir.path());
+        let p_race = after_commit
+            .proposals
+            .iter()
+            .find(|p| p["id"] == "p-race")
+            .unwrap();
+        assert_eq!(p_race["status"], json!("confirmed"));
+        assert!(p_race.get("prepareClaim").is_none());
+
+        // 4. Expired prepareClaim allows retry and dismiss.
+        let mut store = AgentStore::load(dir.path());
+        store.proposals.push(json!({
+            "id": "p-expired",
+            "kind": "move",
+            "messageId": "m-1",
+            "accountId": "acc-1",
+            "labelName": "Planning",
+            "status": "pending",
+            "prepareClaim": {
+                "at": "2026-12-01T00:00:00Z",
+                "claimedAtMs": 1_000,
+                "expiresAtMs": 2_000,
+            },
+        }));
+        store.save(dir.path()).unwrap();
+
+        let retry_expired = confirm_proposal(
+            &mut host,
+            dir.path(),
+            dir.path(),
+            &json!({ "proposalId": "p-expired", "phase": "prepare" }),
+        );
+        assert_eq!(retry_expired["value"]["data"]["accepted"], json!(true));
+        assert_eq!(retry_expired["value"]["data"]["ready"], json!(true));
+
+        // Expire it again and verify dismiss succeeds.
+        let mut store = AgentStore::load(dir.path());
+        let expired = store
+            .proposals
+            .iter_mut()
+            .find(|p| p["id"] == "p-expired")
+            .unwrap();
+        expired["prepareClaim"]["expiresAtMs"] = json!(1);
+        store.save(dir.path()).unwrap();
+
+        let dismiss_expired = dismiss_proposal(dir.path(), &json!({ "proposalId": "p-expired" }));
+        assert_eq!(dismiss_expired["value"]["success"], json!(true));
+        assert_eq!(dismiss_expired["value"]["data"]["accepted"], json!(true));
+    }
+
+    struct CalendarRecordingHost {
+        dir: std::path::PathBuf,
+        api_key: String,
+        accounts: Value,
+        secrets: std::collections::HashMap<String, String>,
+    }
+
+    impl SpokeHost for CalendarRecordingHost {
+        fn profile_dir(&self) -> Option<&Path> {
+            Some(&self.dir)
+        }
+        fn window(&self) -> Window {
+            Window::Main
+        }
+        fn reader_seed(&self) -> Option<&Value> {
+            None
+        }
+        fn emit_event(&mut self, _channel: &str, _payload: Value) {}
+        fn read_secret(&self, account: &str) -> Result<Option<String>, String> {
+            if account == "ai:api_key" {
+                return Ok(Some(self.api_key.clone()));
+            }
+            Ok(self.secrets.get(account).cloned())
+        }
+        fn write_secret(&mut self, _account: &str, _secret_json: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn delete_secret(&mut self, _account: &str) -> Result<bool, String> {
+            Ok(false)
+        }
+        fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
+        fn list_accounts(&self) -> Result<Value, String> {
+            Ok(self.accounts.clone())
+        }
+    }
+
+    #[test]
+    fn calendar_skills_pass_real_bounded_events_for_builtin_and_custom_skills() {
+        let dir = tempfile::tempdir().unwrap();
+        seed_test_mailbox(dir.path());
+
+        let captured_prompts = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let captured_clone = Arc::clone(&captured_prompts);
+        let ai_server = StubAiServer::start(move |req_body| {
+            let user_content = req_body["messages"][1]["content"].as_str().unwrap_or("{}");
+            let user_json: Value = serde_json::from_str(user_content).unwrap_or(Value::Null);
+            captured_clone.lock().unwrap().push(user_json);
+            (
+                200,
+                json!({
+                    "choices": [{
+                        "message": {
+                            "content": json!({
+                                "title": "Plan",
+                                "summary": "Uses real calendar events"
+                            }).to_string()
+                        }
+                    }]
+                })
+                .to_string(),
+            )
+        });
+
+        let long_title = format!("Q4\x07 Strategy {}", "X".repeat(220));
+        let long_title_clone = long_title.clone();
+        let cal_server = StubAiServer::start(move |_req| {
+            (
+                200,
+                json!({
+                    "items": [
+                        {
+                            "id": "evt-g-1",
+                            "summary": long_title_clone,
+                            "location": "Room 4A\nFloor 2",
+                            "start": { "dateTime": "2026-12-26T09:00:00Z" },
+                            "end": { "dateTime": "2026-12-26T10:00:00Z" }
+                        },
+                        {
+                            "id": "evt-g-cancelled",
+                            "status": "cancelled",
+                            "summary": "Should be skipped",
+                            "start": { "dateTime": "2026-12-26T11:00:00Z" }
+                        }
+                    ]
+                })
+                .to_string(),
+            )
+        });
+
+        let cfg = test_ai_cfg(ai_server.port);
+        std::fs::write(
+            dir.path().join("ai.json"),
+            json!({
+                "authMode": cfg.auth_mode,
+                "baseUrl": cfg.base_url,
+                "model": cfg.model,
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        std::fs::write(
+            dir.path().join("google-oauth.json"),
+            r#"{"installed":{"client_id":"test-cal.apps.googleusercontent.com","client_secret":"test-cal-secret"}}"#,
+        )
+        .unwrap();
+        let mut secrets = std::collections::HashMap::new();
+        secrets.insert(
+            "acc-1:calendar".to_owned(),
+            json!({
+                "accessToken": "ya29.valid-test-token",
+                "refreshToken": "1//refresh-test",
+                "expiresAt": i64::MAX / 2,
+                "grantedScopes": "https://www.googleapis.com/auth/calendar.events",
+                "googleClientId": "test-cal.apps.googleusercontent.com"
+            })
+            .to_string(),
+        );
+        let mut host = CalendarRecordingHost {
+            dir: dir.path().to_path_buf(),
+            api_key: cfg.api_key.clone(),
+            accounts: json!([{
+                "id": "acc-1",
+                "email": "alice@gmail.com",
+                "profile": "gmail",
+                "auth_kind": "oauth2"
+            }]),
+            secrets,
+        };
+
+        // Add a custom calendar-enabled skill.
+        let saved = save_custom_skill(
+            dir.path(),
+            &json!({
+                "name": "Custom Cal Brief",
+                "description": "Custom calendar skill",
+                "instruction": "Summarize upcoming meetings.",
+                "calendar": true,
+                "moves": false,
+                "person": false
+            }),
+        );
+        let custom_skill_id = saved["value"]["data"]["skill"]["id"]
+            .as_str()
+            .expect("custom skill id")
+            .to_owned();
+        let mut store = AgentStore::load(dir.path());
+        let installed = store.installed_skill_ids.get_or_insert_with(Vec::new);
+        if !installed.iter().any(|id| id == "plan-my-week") {
+            installed.push("plan-my-week".to_owned());
+        }
+        if !installed.iter().any(|id| id == &custom_skill_id) {
+            installed.push(custom_skill_id.clone());
+        }
+        store.save(dir.path()).unwrap();
+
+        let google_url = format!("http://127.0.0.1:{}/google/events", cal_server.port);
+        let ms_url = format!("http://127.0.0.1:{}/ms/view", cal_server.port);
+        let tok_url = format!("http://127.0.0.1:{}/token", cal_server.port);
+
+        crate::calendar_context::with_test_calendar_endpoints(
+            &google_url,
+            &tok_url,
+            &ms_url,
+            &tok_url,
+            || {
+                // 1. Built-in `plan-my-week` skill gets real calendar events.
+                let res_builtin = run_skill(
+                    &mut host,
+                    dir.path(),
+                    dir.path(),
+                    &cfg,
+                    &json!({ "skillId": "plan-my-week" }),
+                );
+                assert_eq!(res_builtin["value"]["data"]["accepted"], json!(true), "res_builtin={res_builtin}");
+
+                // 2. Custom `calendar: true` skill also gets real calendar events.
+                let res_custom = run_skill(
+                    &mut host,
+                    dir.path(),
+                    dir.path(),
+                    &cfg,
+                    &json!({ "skillId": custom_skill_id }),
+                );
+                assert_eq!(res_custom["value"]["data"]["accepted"], json!(true), "res_custom={res_custom}");
+            },
+        );
+
+        let prompts = captured_prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 2);
+        for prompt in prompts.iter() {
+            assert_eq!(prompt["calendarNote"], json!(""));
+            let evs = prompt["events"].as_array().expect("events array");
+            assert_eq!(evs.len(), 1, "cancelled event must be excluded");
+            assert_eq!(evs[0]["id"], json!("evt-g-1"));
+            let title = evs[0]["title"].as_str().unwrap();
+            assert!(title.chars().count() <= 160, "title must be clipped <= 160");
+            assert!(!title.contains('\x07'), "control chars must be stripped");
+            assert_eq!(evs[0]["location"], json!("Room 4A Floor 2"));
+        }
+        drop(prompts);
+
+        // 3. Without calendar grants, falls back cleanly to empty events + mail-only note.
+        host.secrets.clear();
+        let res_no_grant = run_skill(
+            &mut host,
+            dir.path(),
+            dir.path(),
+            &cfg,
+            &json!({ "skillId": "plan-my-week" }),
+        );
+        assert_eq!(res_no_grant["value"]["data"]["accepted"], json!(true));
+        let prompts = captured_prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 3);
+        assert_eq!(
+            prompts[2]["calendarNote"],
+            json!("No calendar grant. This plan uses mail only.")
+        );
+        assert_eq!(prompts[2]["events"], json!([]));
+    }
+
+    #[test]
+    fn manual_agent_triage_chat_and_draft_fail_closed_when_manual_consent_revoked() {
+        let dir = tempfile::tempdir().unwrap();
+        seed_test_mailbox(dir.path());
+        let http_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&http_hits);
+        let ai_dir_for_hook = dir.path().to_owned();
+        let revoke_mid_flight = Arc::new(AtomicBool::new(false));
+        let revoke_clone = Arc::clone(&revoke_mid_flight);
+        let server = StubAiServer::start(move |_req| {
+            hits_clone.fetch_add(1, Ordering::Relaxed);
+            if revoke_clone.load(Ordering::Relaxed) {
+                std::fs::write(
+                    ai_dir_for_hook.join("ai-consent.json"),
+                    r#"{"revoked":true,"manual":false}"#,
+                )
+                .unwrap();
+            }
+            (
+                200,
+                json!({
+                    "choices": [{
+                        "message": {
+                            "content": json!({
+                                "items": [{ "messageId": "m-1", "categoryId": "needs-you", "summary": "Hi" }],
+                                "messageId": "m-1",
+                                "to": "alice@example.invalid",
+                                "subject": "Re: Hello",
+                                "body": "Draft body",
+                                "summary": "Draft ready"
+                            }).to_string()
+                        }
+                    }]
+                })
+                .to_string(),
+            )
+        });
+        let cfg = test_ai_cfg(server.port);
+        let mut host = RecordingHost::with_ai_cfg(dir.path(), &cfg);
+
+        // Pre-HTTP revocation blocks all three manual entry points with 0 HTTP hits.
+        std::fs::write(
+            dir.path().join("ai-consent.json"),
+            r#"{"revoked":true,"manual":false}"#,
+        )
+        .unwrap();
+
+        let triage_res =
+            crate::agent_handlers::triage(&mut host, dir.path(), dir.path(), &cfg, &json!({}));
+        assert_eq!(triage_res["value"]["data"]["accepted"], json!(false));
+        assert_eq!(triage_res["value"]["data"]["reason"], json!("consent_required"));
+        assert_eq!(
+            triage_res["value"]["data"]["errorCode"],
+            json!(CONSENT_REQUIRED_CODE)
+        );
+
+        let chat_res = crate::agent_handlers::chat(
+            &mut host,
+            dir.path(),
+            dir.path(),
+            &cfg,
+            &json!({ "text": "Summarize my inbox" }),
+        );
+        assert_eq!(chat_res["value"]["data"]["intent"], json!("chat"));
+        assert_eq!(chat_res["value"]["data"]["reason"], json!("consent_required"));
+        assert_eq!(
+            chat_res["value"]["data"]["errorCode"],
+            json!(CONSENT_REQUIRED_CODE)
+        );
+        assert_eq!(chat_res["value"]["data"]["turn"]["error"], json!(true));
+
+        let draft_res = crate::agent_handlers::chat(
+            &mut host,
+            dir.path(),
+            dir.path(),
+            &cfg,
+            &json!({ "text": "draft a reply to alice@example.invalid" }),
+        );
+        assert_eq!(draft_res["value"]["data"]["intent"], json!("draft"));
+        assert_eq!(draft_res["value"]["data"]["result"]["accepted"], json!(false));
+        assert_eq!(
+            draft_res["value"]["data"]["result"]["reason"],
+            json!("consent_required")
+        );
+        assert_eq!(
+            draft_res["value"]["data"]["result"]["errorCode"],
+            json!(CONSENT_REQUIRED_CODE)
+        );
+        assert_eq!(
+            http_hits.load(Ordering::Relaxed),
+            0,
+            "revoked manual consent must make zero outbound AI HTTP requests"
+        );
+
+        // Mid-flight revocation during manual triage fails closed without persisting triage snapshot.
+        std::fs::remove_file(dir.path().join("ai-consent.json")).unwrap();
+        revoke_mid_flight.store(true, Ordering::Relaxed);
+        let mid_triage =
+            crate::agent_handlers::triage(&mut host, dir.path(), dir.path(), &cfg, &json!({}));
+        assert_eq!(mid_triage["value"]["data"]["accepted"], json!(false));
+        assert_eq!(mid_triage["value"]["data"]["reason"], json!("consent_required"));
+        assert_eq!(http_hits.load(Ordering::Relaxed), 1);
+        assert!(
+            AgentStore::load(dir.path()).triage.is_none(),
+            "mid-flight revoked triage must not persist triage results"
+        );
+    }
+
+    #[test]
+    fn manual_brain_handlers_fail_closed_pre_and_post_http_when_consent_revoked() {
+        let dir = tempfile::tempdir().unwrap();
+        seed_test_mailbox(dir.path());
+        let initial_store = BrainStore {
+            user_rules: vec![json!({ "id": "how-you-write:user:1", "value": "Original rule" })],
+            ..Default::default()
+        };
+        initial_store.save(dir.path()).unwrap();
+
+        let http_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&http_hits);
+        let ai_dir_for_hook = dir.path().to_owned();
+        let revoke_mid_flight = Arc::new(AtomicBool::new(false));
+        let revoke_clone = Arc::clone(&revoke_mid_flight);
+        let server = StubAiServer::start(move |_req| {
+            hits_clone.fetch_add(1, Ordering::Relaxed);
+            if revoke_clone.load(Ordering::Relaxed) {
+                std::fs::write(
+                    ai_dir_for_hook.join("ai-consent.json"),
+                    r#"{"revoked":true,"manual":false}"#,
+                )
+                .unwrap();
+            }
+            (
+                200,
+                json!({
+                    "choices": [{
+                        "message": {
+                            "content": json!({
+                                "ownerName": "Owner",
+                                "writing": ["Concise"],
+                                "sections": [],
+                                "voiceQuotes": [],
+                                "name": "VIP",
+                                "description": "Important mail",
+                                "collapseView": false
+                            })
+                            .to_string()
+                        }
+                    }]
+                })
+                .to_string(),
+            )
+        });
+        let cfg = test_ai_cfg(server.port);
+        let mut host = RecordingHost::with_ai_cfg(dir.path(), &cfg);
+
+        // Pre-HTTP revocation blocks all 4 manual brain entry points with 0 outbound HTTP calls.
+        std::fs::write(
+            dir.path().join("ai-consent.json"),
+            r#"{"revoked":true,"manual":false}"#,
+        )
+        .unwrap();
+
+        let manual_refresh = refresh_or_rebuild(
+            &mut host,
+            dir.path(),
+            dir.path(),
+            &cfg,
+            &json!({ "source": "manual" }),
+            "refresh",
+        );
+        assert_eq!(manual_refresh["value"]["data"]["accepted"], json!(false));
+        assert_eq!(
+            manual_refresh["value"]["data"]["reason"],
+            json!("consent_required")
+        );
+        assert_eq!(
+            manual_refresh["value"]["data"]["errorCode"],
+            json!(CONSENT_REQUIRED_CODE)
+        );
+
+        let rebuild = refresh_or_rebuild(
+            &mut host,
+            dir.path(),
+            dir.path(),
+            &cfg,
+            &json!({}),
+            "rebuild",
+        );
+        assert_eq!(rebuild["value"]["data"]["accepted"], json!(false));
+        assert_eq!(rebuild["value"]["data"]["reason"], json!("consent_required"));
+        assert_eq!(
+            rebuild["value"]["data"]["errorCode"],
+            json!(CONSENT_REQUIRED_CODE)
+        );
+
+        let add_cat = add_category_via_prompt(
+            &host,
+            dir.path(),
+            &cfg,
+            &json!({ "prompt": "Group receipts" }),
+        );
+        assert_eq!(add_cat["value"]["success"], json!(false));
+        assert_eq!(
+            add_cat["value"]["error"]["code"],
+            json!(CONSENT_REQUIRED_CODE)
+        );
+
+        let fix_cat = fix_category(
+            &host,
+            dir.path(),
+            &cfg,
+            &json!({ "itemId": "cat-1", "prompt": "Rename to Invoices" }),
+        );
+        assert_eq!(fix_cat["value"]["success"], json!(false));
+        assert_eq!(
+            fix_cat["value"]["error"]["code"],
+            json!(CONSENT_REQUIRED_CODE)
+        );
+
+        let fix_row = fix_item(
+            &mut host,
+            dir.path(),
+            dir.path(),
+            &cfg,
+            &json!({ "itemId": "how-you-write:user:1", "value": "Original rule", "prompt": "Tighten" }),
+        );
+        assert_eq!(fix_row["value"]["success"], json!(false));
+        assert_eq!(
+            fix_row["value"]["error"]["code"],
+            json!(CONSENT_REQUIRED_CODE)
+        );
+
+        assert_eq!(
+            http_hits.load(Ordering::Relaxed),
+            0,
+            "pre-HTTP revoked manual consent must make zero outbound AI HTTP requests"
+        );
+
+        // Post-HTTP (mid-flight) revocation blocks all 4 manual entries without persisting mutations.
+        revoke_mid_flight.store(true, Ordering::Relaxed);
+
+        std::fs::remove_file(dir.path().join("ai-consent.json")).unwrap();
+        let mid_refresh = refresh_or_rebuild(
+            &mut host,
+            dir.path(),
+            dir.path(),
+            &cfg,
+            &json!({ "source": "manual" }),
+            "refresh",
+        );
+        assert_eq!(mid_refresh["value"]["data"]["accepted"], json!(false));
+        assert_eq!(
+            mid_refresh["value"]["data"]["reason"],
+            json!("consent_required")
+        );
+        assert_eq!(
+            mid_refresh["value"]["data"]["errorCode"],
+            json!(CONSENT_REQUIRED_CODE)
+        );
+        assert!(BrainStore::load(dir.path()).generated.is_none());
+
+        std::fs::remove_file(dir.path().join("ai-consent.json")).unwrap();
+        let mid_rebuild = refresh_or_rebuild(
+            &mut host,
+            dir.path(),
+            dir.path(),
+            &cfg,
+            &json!({}),
+            "rebuild",
+        );
+        assert_eq!(mid_rebuild["value"]["data"]["accepted"], json!(false));
+        assert_eq!(
+            mid_rebuild["value"]["data"]["reason"],
+            json!("consent_required")
+        );
+        assert!(BrainStore::load(dir.path()).generated.is_none());
+
+        std::fs::remove_file(dir.path().join("ai-consent.json")).unwrap();
+        let mid_add_cat = add_category_via_prompt(
+            &host,
+            dir.path(),
+            &cfg,
+            &json!({ "prompt": "Group receipts" }),
+        );
+        assert_eq!(mid_add_cat["value"]["success"], json!(false));
+        assert_eq!(
+            mid_add_cat["value"]["error"]["code"],
+            json!(CONSENT_REQUIRED_CODE)
+        );
+
+        std::fs::remove_file(dir.path().join("ai-consent.json")).unwrap();
+        let mid_fix_cat = fix_category(
+            &host,
+            dir.path(),
+            &cfg,
+            &json!({ "itemId": "cat-1", "prompt": "Rename" }),
+        );
+        assert_eq!(mid_fix_cat["value"]["success"], json!(false));
+        assert_eq!(
+            mid_fix_cat["value"]["error"]["code"],
+            json!(CONSENT_REQUIRED_CODE)
+        );
+
+        std::fs::remove_file(dir.path().join("ai-consent.json")).unwrap();
+        let mid_fix_row = fix_item(
+            &mut host,
+            dir.path(),
+            dir.path(),
+            &cfg,
+            &json!({ "itemId": "how-you-write:user:1", "value": "Original rule", "prompt": "Tighten" }),
+        );
+        assert_eq!(mid_fix_row["value"]["success"], json!(false));
+        assert_eq!(
+            mid_fix_row["value"]["error"]["code"],
+            json!(CONSENT_REQUIRED_CODE)
+        );
+        assert_eq!(
+            BrainStore::load(dir.path()).user_rules[0]["value"],
+            json!("Original rule"),
+            "mid-flight revoked fix_item must not persist store mutation"
+        );
+        assert_eq!(http_hits.load(Ordering::Relaxed), 5);
     }
 }

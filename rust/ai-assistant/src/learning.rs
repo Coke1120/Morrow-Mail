@@ -5,6 +5,7 @@ use crate::{
         address_in, clean_collapsed, clip_str, now_iso, now_ms, parse_iso_opt, write_json_atomic,
     },
 };
+use morrow_ipc_dispatcher::spoke::SpokeHost;
 use serde_json::{json, Value};
 use std::{
     cmp::Ordering,
@@ -465,7 +466,11 @@ fn bump_pattern(
     Some(store.patterns.len() - 1)
 }
 
-fn sender_of(item: &Value, profile_dir: Option<&Path>) -> String {
+fn sender_of(
+    host: Option<&dyn SpokeHost>,
+    item: &Value,
+    profile_dir: Option<&Path>,
+) -> String {
     for key in ["from", "sender", "email"] {
         let addr = address_in(item[key].as_str().unwrap_or(""));
         if !addr.is_empty() {
@@ -477,14 +482,18 @@ fn sender_of(item: &Value, profile_dir: Option<&Path>) -> String {
         return String::new();
     }
     if let Some(dir) = profile_dir {
-        if let Some(msg) = mailbox::message_by_id(dir, &msg_id) {
+        if let Some(msg) = mailbox::message_by_id_with_host(host, dir, &msg_id) {
             return address_in(&msg.from);
         }
     }
     String::new()
 }
 
-fn thread_of(item: &Value, profile_dir: Option<&Path>) -> String {
+fn thread_of(
+    host: Option<&dyn SpokeHost>,
+    item: &Value,
+    profile_dir: Option<&Path>,
+) -> String {
     let direct = clip_str(item["threadId"].as_str().unwrap_or(""), 120);
     if !direct.is_empty() {
         return direct;
@@ -494,14 +503,24 @@ fn thread_of(item: &Value, profile_dir: Option<&Path>) -> String {
         return String::new();
     }
     if let Some(dir) = profile_dir {
-        if let Some(msg) = mailbox::message_by_id(dir, &msg_id) {
+        if let Some(msg) = mailbox::message_by_id_with_host(host, dir, &msg_id) {
             return clip_str(&msg.thread_id, 120);
         }
     }
     String::new()
 }
 
+#[cfg(test)]
 pub fn observe(ai_dir: &Path, profile_dir: Option<&Path>, input: &Value) -> Option<Value> {
+    observe_with_host(None, ai_dir, profile_dir, input)
+}
+
+pub fn observe_with_host(
+    host: Option<&dyn SpokeHost>,
+    ai_dir: &Path,
+    profile_dir: Option<&Path>,
+    input: &Value,
+) -> Option<Value> {
     let _guard = lock_store();
     let mut store = load_store(ai_dir)?;
     let Some(obj) = input.as_object() else {
@@ -546,7 +565,7 @@ pub fn observe(ai_dir: &Path, profile_dir: Option<&Path>, input: &Value) -> Opti
                     let id = format!("category:{from_id}:{to_id}");
                     let mut senders = Vec::new();
                     for item in &items {
-                        let addr = sender_of(item, profile_dir);
+                        let addr = sender_of(host, item, profile_dir);
                         if !addr.is_empty() && !senders.contains(&addr) {
                             senders.push(addr);
                         }
@@ -600,7 +619,7 @@ pub fn observe(ai_dir: &Path, profile_dir: Option<&Path>, input: &Value) -> Opti
             let action = obj.get("action").and_then(Value::as_str).unwrap_or("");
             if action_label(action).is_some() {
                 for item in &items {
-                    let email = sender_of(item, profile_dir);
+                    let email = sender_of(host, item, profile_dir);
                     if !email.is_empty() {
                         let id = make_pattern_id(&format!("action:{action}:sender:"), &email);
                         bump_pattern(&mut store, &id, begun_at, &mut seen, || {
@@ -612,7 +631,7 @@ pub fn observe(ai_dir: &Path, profile_dir: Option<&Path>, input: &Value) -> Opti
                             })
                         });
                     }
-                    let thread = thread_of(item, profile_dir);
+                    let thread = thread_of(host, item, profile_dir);
                     if !thread.is_empty() {
                         let id = make_pattern_id(&format!("action:{action}:thread:"), &thread);
                         bump_pattern(&mut store, &id, begun_at, &mut seen, || {

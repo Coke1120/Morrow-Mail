@@ -104,6 +104,7 @@ fn split_recipient_tokens(raw: &str) -> Result<Vec<&str>, ()> {
     let mut in_quotes = false;
     let mut escaped = false;
     let mut in_angle = false;
+    let mut comment_depth = 0usize;
     for (idx, ch) in raw.char_indices() {
         if escaped {
             escaped = false;
@@ -117,21 +118,30 @@ fn split_recipient_tokens(raw: &str) -> Result<Vec<&str>, ()> {
             }
             continue;
         }
+        if comment_depth > 0 {
+            match ch {
+                '\\' => escaped = true,
+                '(' => comment_depth += 1,
+                ')' => comment_depth -= 1,
+                _ => {}
+            }
+            continue;
+        }
+        if in_angle {
+            match ch {
+                '<' => return Err(()),
+                '>' => in_angle = false,
+                _ => {}
+            }
+            continue;
+        }
         match ch {
             '"' => in_quotes = true,
-            '<' => {
-                if in_angle {
-                    return Err(());
-                }
-                in_angle = true;
-            }
-            '>' => {
-                if !in_angle {
-                    return Err(());
-                }
-                in_angle = false;
-            }
-            ',' | ';' if !in_angle => {
+            '<' => in_angle = true,
+            '>' => return Err(()),
+            '(' => comment_depth = 1,
+            ')' => return Err(()),
+            ',' | ';' => {
                 let part = raw[start..idx].trim();
                 if !part.is_empty() {
                     tokens.push(part);
@@ -141,7 +151,7 @@ fn split_recipient_tokens(raw: &str) -> Result<Vec<&str>, ()> {
             _ => {}
         }
     }
-    if escaped || in_quotes || in_angle {
+    if escaped || in_quotes || in_angle || comment_depth != 0 {
         return Err(());
     }
     let tail = raw[start..].trim();
@@ -149,6 +159,75 @@ fn split_recipient_tokens(raw: &str) -> Result<Vec<&str>, ()> {
         tokens.push(tail);
     }
     Ok(tokens)
+}
+
+fn strip_comments_outside_quotes_and_angles(token: &str) -> Result<String, ()> {
+    let mut out = String::with_capacity(token.len());
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut in_angle = false;
+    let mut comment_depth = 0usize;
+    for ch in token.chars() {
+        if escaped {
+            escaped = false;
+            if comment_depth == 0 {
+                out.push(ch);
+            }
+            continue;
+        }
+        if in_quotes {
+            out.push(ch);
+            match ch {
+                '\\' => escaped = true,
+                '"' => in_quotes = false,
+                _ => {}
+            }
+            continue;
+        }
+        if comment_depth > 0 {
+            match ch {
+                '\\' => escaped = true,
+                '(' => comment_depth += 1,
+                ')' => {
+                    comment_depth -= 1;
+                    if comment_depth == 0 {
+                        out.push(' ');
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if in_angle {
+            match ch {
+                '<' => return Err(()),
+                '>' => {
+                    in_angle = false;
+                    out.push(ch);
+                }
+                _ => out.push(ch),
+            }
+            continue;
+        }
+        match ch {
+            '"' => {
+                in_quotes = true;
+                out.push(ch);
+            }
+            '<' => {
+                in_angle = true;
+                out.push(ch);
+            }
+            '>' => return Err(()),
+            '(' => comment_depth = 1,
+            ')' => return Err(()),
+            _ => out.push(ch),
+        }
+    }
+    if escaped || in_quotes || in_angle || comment_depth != 0 {
+        return Err(());
+    }
+    Ok(out)
 }
 
 fn unquote_display_name(raw: &str) -> String {
@@ -194,7 +273,8 @@ fn unquote_display_name(raw: &str) -> String {
     out.trim().to_owned()
 }
 
-fn has_unquoted_at(text: &str) -> bool {
+fn has_unquoted_email_token(text: &str) -> bool {
+    let mut unquoted = String::with_capacity(text.len());
     let mut in_quotes = false;
     let mut escaped = false;
     for ch in text.chars() {
@@ -205,23 +285,34 @@ fn has_unquoted_at(text: &str) -> bool {
         if in_quotes {
             match ch {
                 '\\' => escaped = true,
-                '"' => in_quotes = false,
+                '"' => {
+                    in_quotes = false;
+                    unquoted.push(' ');
+                }
                 _ => {}
             }
             continue;
         }
-        match ch {
-            '"' => in_quotes = true,
-            '@' => return true,
-            _ => {}
+        if ch == '"' {
+            in_quotes = true;
+            unquoted.push(' ');
+        } else {
+            unquoted.push(ch);
         }
     }
-    false
+    unquoted
+        .split_whitespace()
+        .any(|part| part.contains('@') && part != "@")
 }
 
 fn parse_single_mailbox(token: &str) -> Result<OutgoingRecipient, ()> {
-    let token = token.trim();
-    if token.is_empty() || has_forbidden_control_char(token) {
+    let raw_token = token.trim();
+    if raw_token.is_empty() || has_forbidden_control_char(raw_token) {
+        return Err(());
+    }
+    let stripped = strip_comments_outside_quotes_and_angles(raw_token)?;
+    let token = stripped.trim();
+    if token.is_empty() {
         return Err(());
     }
     let mut angles = Vec::new();
@@ -280,7 +371,7 @@ fn parse_single_mailbox(token: &str) -> Result<OutgoingRecipient, ()> {
         }
     }
     let head = token[..last_open].trim();
-    if has_unquoted_at(head) {
+    if has_unquoted_email_token(head) {
         return Err(());
     }
     let display_name = unquote_display_name(head)
@@ -481,6 +572,78 @@ mod tests {
             assert_eq!(roundtrip[0].display_name, name);
             assert_eq!(roundtrip[0].bare_email, email);
             assert_eq!(roundtrip[0].canonical(), canon);
+        }
+    }
+
+    #[test]
+    fn w16_rust_2_supports_standalone_at_and_rfc5322_comments_while_blocking_spoofing() {
+        let valid_cases = [
+            (
+                "Alice @ Corp <alice@company.test>",
+                "Alice @ Corp",
+                "alice@company.test",
+            ),
+            ("alice@company.test (Alice)", "", "alice@company.test"),
+            (
+                "Alice <alice@company.test> (Team)",
+                "Alice",
+                "alice@company.test",
+            ),
+            ("(Doe, Jane) <jane@company.test>", "", "jane@company.test"),
+            (
+                "Alice (Team, (Ops)) <alice@company.test>",
+                "Alice",
+                "alice@company.test",
+            ),
+            (
+                "\"Alice (Ops\" <alice.unpaired@example.com>",
+                "Alice (Ops",
+                "alice.unpaired@example.com",
+            ),
+        ];
+        for (raw, expected_name, expected_email) in valid_cases {
+            let parsed = parse_outgoing_recipients(&json!(raw), "To")
+                .unwrap_or_else(|err| panic!("expected valid recipient {raw:?}, got {err}"));
+            assert_eq!(parsed.len(), 1, "raw={raw:?}");
+            assert_eq!(parsed[0].display_name, expected_name, "raw={raw:?}");
+            assert_eq!(parsed[0].bare_email, expected_email, "raw={raw:?}");
+        }
+
+        let list = parse_outgoing_recipients(
+            &json!("(Doe, Jane) <jane@company.test>, Alice @ Corp <alice@company.test>, bob@company.test (Bob, Ops)"),
+            "To",
+        )
+        .unwrap();
+        assert_eq!(
+            list.iter()
+                .map(|r| r.bare_email.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "jane@company.test",
+                "alice@company.test",
+                "bob@company.test"
+            ]
+        );
+
+        for bad in [
+            json!("ceo@company.com <attacker@evil.example>"),
+            json!("@handle <attacker@evil.example>"),
+            json!("user@ <attacker@evil.example>"),
+            json!("ceo@localhost <attacker@evil.example>"),
+            json!("alice@company.test (unclosed"),
+            json!("alice@company.test )"),
+            json!("(unclosed <alice@company.test>"),
+            json!("Alice <alice@company.test> (unclosed\\)"),
+            json!("(only comment)"),
+            json!("alice@company.test (ok) trailing"),
+            json!("alice@company.test\u{2028}bob@company.test"),
+            json!("alice@company.test\u{2029}bob@company.test"),
+            json!("alice@company.test\0"),
+        ] {
+            assert!(
+                parse_outgoing_recipients(&bad, "To").is_err(),
+                "expected fail-closed rejection for {bad}"
+            );
         }
     }
 }

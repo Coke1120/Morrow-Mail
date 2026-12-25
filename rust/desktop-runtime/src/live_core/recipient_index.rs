@@ -3,6 +3,7 @@ use std::{
     hash::{Hash, Hasher},
 };
 
+use morrow_ipc_dispatcher::runtime_seam::DomainMutation;
 use rusqlite::{params, Connection, ErrorCode};
 use serde_json::{json, Value};
 
@@ -115,6 +116,7 @@ impl MessageHeaderColumns {
 #[derive(Default)]
 pub struct RecipientIndex {
     warmed: bool,
+    dirty: bool,
     db_identity: Option<DbIdentity>,
     has_revision_tables: bool,
     indexed_revision: i64,
@@ -127,6 +129,27 @@ pub struct RecipientIndex {
 impl RecipientIndex {
     pub(crate) fn reset(&mut self) {
         *self = Self::default();
+    }
+
+    /// Post-commit notification wired from `MailDbEngine` / `SpokeHost` `DomainMutationSink`.
+    /// Executes strictly outside SQLite write locks with zero I/O.
+    pub(crate) fn on_domain_mutation(&mut self, mutation: &DomainMutation) {
+        match mutation {
+            DomainMutation::MessagesUpserted { .. }
+            | DomainMutation::MessagesDeleted { .. }
+            | DomainMutation::FoldersChanged { .. } => {
+                self.dirty = true;
+                if !self.has_revision_tables {
+                    self.indexed_data_version = -1;
+                }
+            }
+            DomainMutation::FlagsChanged { .. } | DomainMutation::DraftChanged { .. } => {}
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_dirty(&self) -> bool {
+        self.dirty
     }
 
     /// Ensures the in-memory recipient index is warmed and synchronized with `db`,
@@ -144,22 +167,14 @@ impl RecipientIndex {
         }
 
         if self.has_revision_tables {
-            let current_rev = read_recipient_revision(db)?;
-            let Some(current_rev) = current_rev else {
-                return self.rebuild(db, db_identity, data_version);
-            };
-            let rebuild_rev = read_recipient_rebuild_revision(db)?;
-            if rebuild_rev > self.indexed_revision || current_rev < self.indexed_revision {
-                return self.rebuild(db, db_identity, data_version);
+            let res = self.apply_incremental(db, db_identity, data_version);
+            if res.is_ok() {
+                self.dirty = false;
             }
-            if current_rev == self.indexed_revision {
-                self.indexed_data_version = data_version;
-                return Ok(());
-            }
-            return self.apply_incremental(db, current_rev, db_identity, data_version);
+            return res;
         }
 
-        if data_version != self.indexed_data_version {
+        if self.dirty || data_version != self.indexed_data_version {
             return self.rebuild(db, db_identity, data_version);
         }
         Ok(())
@@ -258,6 +273,7 @@ impl RecipientIndex {
         self.seen_messages = next_seen;
         self.stats = next_stats;
         self.rebuild_ranked();
+        self.dirty = false;
         self.warmed = true;
         Ok(())
     }
@@ -265,20 +281,37 @@ impl RecipientIndex {
     fn apply_incremental(
         &mut self,
         db: &Connection,
-        current_rev: i64,
         db_identity: Option<DbIdentity>,
         data_version: i64,
     ) -> rusqlite::Result<()> {
         let tx = db.unchecked_transaction()?;
+        let Some(tx_current_rev) = read_recipient_revision(&tx)? else {
+            drop(tx);
+            return self.rebuild(db, db_identity, data_version);
+        };
+        let tx_rebuild_rev = read_recipient_rebuild_revision(&tx)?;
+        if tx_rebuild_rev > self.indexed_revision || tx_current_rev < self.indexed_revision {
+            drop(tx);
+            return self.rebuild(db, db_identity, data_version);
+        }
+        if tx_current_rev == self.indexed_revision {
+            self.indexed_data_version = data_version;
+            return Ok(());
+        }
+
         let mut change_stmt = tx.prepare_cached(
-            "SELECT DISTINCT id FROM main.recipient_changes
-             WHERE revision > ?1
+            "SELECT id FROM main.recipient_changes
+             WHERE revision > ?1 AND revision <= ?2
              ORDER BY revision ASC
-             LIMIT ?2",
+             LIMIT ?3",
         )?;
         let changed_ids = change_stmt
             .query_map(
-                params![self.indexed_revision, (MAX_INCREMENTAL_CHANGES + 1) as i64],
+                params![
+                    self.indexed_revision,
+                    tx_current_rev,
+                    (MAX_INCREMENTAL_CHANGES + 1) as i64
+                ],
                 |row| row.get::<_, String>(0),
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -304,7 +337,7 @@ impl RecipientIndex {
                 )?;
             }
         }
-        self.indexed_revision = current_rev;
+        self.indexed_revision = tx_current_rev;
         self.indexed_data_version = data_version;
         self.rebuild_ranked();
         Ok(())
@@ -449,9 +482,11 @@ fn ingest_message_row(
     };
 
     if let Some(raw_from) = from_addr.as_deref() {
-        if let Some(email) = recipient_address(raw_from) {
-            let name = header_name(raw_from, &email).to_owned();
-            record_person(email, name);
+        for part in split_header_addresses(raw_from) {
+            if let Some(email) = recipient_address(part) {
+                let name = header_name(part, &email);
+                record_person(email, name);
+            }
         }
     }
 
@@ -473,13 +508,12 @@ fn ingest_message_row(
                 continue;
             };
             let name = if let Some(header) = item.as_str() {
-                header_name(header, &email).to_owned()
+                header_name(header, &email)
             } else {
                 recipient_name(
                     item.get("name").and_then(Value::as_str).unwrap_or_default(),
                     &email,
                 )
-                .to_owned()
             };
             record_person(email, name);
         }
@@ -527,8 +561,231 @@ fn last_angled(text: &str) -> Option<&str> {
     last
 }
 
+fn precompute_comment_ends(text: &str) -> HashMap<usize, usize> {
+    let mut ends = HashMap::new();
+    if !text.contains('(') || !text.contains(')') {
+        return ends;
+    }
+    let mut stack: Vec<(isize, usize)> = Vec::new();
+    let mut balance: isize = 0;
+    let mut backslash_odd = false;
+
+    for (i, ch) in text.char_indices() {
+        if ch == '\\' {
+            backslash_odd = !backslash_odd;
+            continue;
+        }
+        let escaped = backslash_odd;
+        backslash_odd = false;
+
+        match ch {
+            '(' => {
+                if escaped {
+                    stack.push((balance - 1, i));
+                } else {
+                    stack.push((balance, i));
+                    balance += 1;
+                }
+            }
+            ')' if !escaped => {
+                balance -= 1;
+                let end_idx = i + ch.len_utf8();
+                while stack.last().is_some_and(|&(target, _)| target == balance) {
+                    if let Some((_, open_idx)) = stack.pop() {
+                        ends.insert(open_idx, end_idx);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    ends
+}
+
+fn split_header_addresses(raw: &str) -> Vec<&str> {
+    let comment_ends = precompute_comment_ends(raw);
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut angle_depth = 0usize;
+    let mut unclosed_quote = false;
+    let mut cursor = 0usize;
+
+    while let Some(ch) = raw[cursor..].chars().next() {
+        let i = cursor;
+        cursor += ch.len_utf8();
+
+        if ch == '"' && angle_depth == 0 && !unclosed_quote {
+            let mut end = None;
+            let mut qchars = raw[cursor..].char_indices();
+            while let Some((rel, qch)) = qchars.next() {
+                if qch == '\\' {
+                    qchars.next();
+                    continue;
+                }
+                if qch == '"' {
+                    end = Some(cursor + rel + qch.len_utf8());
+                    break;
+                }
+            }
+            if let Some(end_idx) = end {
+                cursor = end_idx;
+                continue;
+            }
+            unclosed_quote = true;
+        }
+        if ch == '(' && angle_depth == 0 {
+            if let Some(&end_idx) = comment_ends.get(&i) {
+                cursor = end_idx;
+                continue;
+            }
+        }
+        match ch {
+            '<' => angle_depth += 1,
+            '>' => angle_depth = angle_depth.saturating_sub(1),
+            ',' | ';' if angle_depth == 0 => {
+                parts.push(&raw[start..i]);
+                start = i + ch.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    parts.push(&raw[start..]);
+    parts
+}
+
+fn strip_balanced_comments(text: &str) -> String {
+    let comment_ends = precompute_comment_ends(text);
+    let mut out = String::with_capacity(text.len());
+    let mut unclosed_quote = false;
+    let mut cursor = 0usize;
+
+    while let Some(ch) = text[cursor..].chars().next() {
+        let i = cursor;
+        cursor += ch.len_utf8();
+
+        if ch == '"' && !unclosed_quote {
+            let mut end = None;
+            let mut qchars = text[cursor..].char_indices();
+            while let Some((rel, qch)) = qchars.next() {
+                if qch == '\\' {
+                    qchars.next();
+                    continue;
+                }
+                if qch == '"' {
+                    end = Some(cursor + rel + qch.len_utf8());
+                    break;
+                }
+            }
+            if let Some(end_idx) = end {
+                out.push_str(&text[i..end_idx]);
+                cursor = end_idx;
+                continue;
+            }
+            unclosed_quote = true;
+            out.push('"');
+            continue;
+        }
+        if ch == '(' {
+            if let Some(&end_idx) = comment_ends.get(&i) {
+                out.push(' ');
+                cursor = end_idx;
+                continue;
+            }
+            out.push('(');
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn is_single_quoted_string(text: &str) -> bool {
+    let mut chars = text.chars();
+    if chars.next() != Some('"') {
+        return false;
+    }
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if chars.next().is_none() {
+                return false;
+            }
+            continue;
+        }
+        if ch == '"' {
+            return chars.next().is_none();
+        }
+    }
+    false
+}
+
+fn unescape_quoted_string(text: &str) -> String {
+    let inner = &text[1..text.len() - 1];
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if let Some(next) = chars.next() {
+                out.push(next);
+            } else {
+                out.push('\\');
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn has_unquoted_email_token(text: &str) -> bool {
+    let mut unquoted = String::with_capacity(text.len());
+    let mut chars = text.char_indices();
+    while let Some((_, ch)) = chars.next() {
+        if ch == '"' {
+            let mut snapshot = chars.clone();
+            let mut closed = false;
+            while let Some((_, qch)) = snapshot.next() {
+                if qch == '\\' {
+                    snapshot.next();
+                    continue;
+                }
+                if qch == '"' {
+                    closed = true;
+                    break;
+                }
+            }
+            if closed {
+                unquoted.push(' ');
+                chars = snapshot;
+                continue;
+            }
+        }
+        unquoted.push(ch);
+    }
+
+    for raw_token in unquoted.split_whitespace() {
+        let token = raw_token.trim_matches(|ch: char| {
+            matches!(
+                ch,
+                '<' | '>' | '(' | ')' | '[' | ']' | ',' | ';' | ':' | '"' | '\''
+            )
+        });
+        if let Some((local, domain)) = token.split_once('@') {
+            if !local.is_empty()
+                && !domain.contains('@')
+                && domain
+                    .char_indices()
+                    .any(|(index, ch)| ch == '.' && index > 0 && index + 1 < domain.len())
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn recipient_address(text: &str) -> Option<String> {
-    let text = trim_js(text);
+    let stripped = strip_balanced_comments(text);
+    let text = trim_js(&stripped);
     if text.contains(['\r', '\n', '\0']) {
         return None;
     }
@@ -550,50 +807,52 @@ fn recipient_address(text: &str) -> Option<String> {
     Some(bare.to_lowercase())
 }
 
-fn clean_name(text: &str) -> &str {
+fn clean_name(text: &str) -> String {
     let text = trim_js(text);
-    let text = if !text.contains(['\r', '\n', '\u{2028}', '\u{2029}']) {
-        trim_js(
-            text.strip_prefix('"')
-                .and_then(|s| s.strip_suffix('"'))
-                .unwrap_or(text),
-        )
-    } else {
-        text
-    };
-    if text.encode_utf16().count() > 200
-        || text.contains(|ch| matches!(ch, '\0'..='\u{1f}' | '\u{7f}'))
+    let unquoted =
+        if !text.contains(['\r', '\n', '\u{2028}', '\u{2029}']) && is_single_quoted_string(text) {
+            let unescaped = unescape_quoted_string(text);
+            trim_js(&unescaped).to_owned()
+        } else {
+            text.to_owned()
+        };
+    if unquoted.encode_utf16().count() > 200
+        || unquoted.contains(|ch| matches!(ch, '\0'..='\u{1f}' | '\u{7f}'))
     {
-        ""
+        String::new()
     } else {
-        text
+        unquoted
     }
 }
 
-fn recipient_name<'a>(text: &'a str, email: &str) -> &'a str {
+fn recipient_name(text: &str, email: &str) -> String {
     if text.contains(['\r', '\n', '\u{2028}', '\u{2029}']) {
-        return "";
+        return String::new();
     }
     let name = clean_name(text);
     if name.to_lowercase() == email {
-        ""
+        String::new()
     } else {
         name
     }
 }
 
-fn header_name<'a>(text: &'a str, email: &str) -> &'a str {
-    let Some((name, address)) = trim_js(text)
+fn header_name(text: &str, email: &str) -> String {
+    let stripped = strip_balanced_comments(text);
+    let Some((name, address)) = trim_js(&stripped)
         .strip_suffix('>')
         .and_then(|header| header.rsplit_once('<'))
     else {
-        return "";
+        return String::new();
     };
     if address.is_empty() || address.contains('>') {
-        ""
-    } else {
-        recipient_name(name, email)
+        return String::new();
     }
+    let raw_prefix = trim_js(name);
+    if !is_single_quoted_string(raw_prefix) && has_unquoted_email_token(raw_prefix) {
+        return String::new();
+    }
+    recipient_name(raw_prefix, email)
 }
 
 fn suggestion_query(raw: &str) -> String {
@@ -609,4 +868,277 @@ fn suggestion_query(raw: &str) -> String {
         .take(200)
         .collect();
     cleaned
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_db_identity() -> Option<DbIdentity> {
+        Some(DbIdentity {
+            #[cfg(unix)]
+            dev: 1,
+            #[cfg(unix)]
+            ino: 1,
+            generation: Some("gen-1".to_owned()),
+        })
+    }
+
+    fn setup_test_db() -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE messages (
+                id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL,
+                from_addr TEXT,
+                to_json TEXT,
+                cc_json TEXT,
+                bcc_json TEXT,
+                list_sort_ts INTEGER,
+                is_draft INTEGER DEFAULT 0
+            );
+            CREATE TABLE recipient_revision (
+                id INTEGER PRIMARY KEY,
+                value INTEGER NOT NULL
+            );
+            CREATE TABLE recipient_changes (
+                id TEXT PRIMARY KEY,
+                revision INTEGER NOT NULL
+            );
+            CREATE INDEX idx_recipient_changes_rev ON recipient_changes (revision);
+            INSERT INTO recipient_revision (id, value) VALUES (1, 1), (2, 0);",
+        )
+        .unwrap();
+        db
+    }
+
+    #[test]
+    fn w15_rust2_blocks_spoofed_display_name_and_parses_multi_author_comments_and_escapes() {
+        let db = setup_test_db();
+        let rows = [
+            ("m1", "ceo@company.com <attacker@evil.example>", "[]"),
+            ("m2", "Alice @ Work <alice.work@example.com>", "[]"),
+            ("m3", "\"Carol @ HQ\" <carol@example.com>", "[]"),
+            (
+                "m4",
+                "\"Alice\" <alice@example.com>, \"Bob\" <bob@example.com>",
+                "[]",
+            ),
+            (
+                "m5",
+                "dave@example.com (Doe, Dave); \"Eve, Jr.\" <eve@example.com>",
+                "[]",
+            ),
+            ("m6", "comment.bare@example.com (Bare Comment)", "[]"),
+            (
+                "m7",
+                "Grace Hopper <grace@example.com> (Engineering > Core)",
+                "[]",
+            ),
+            ("m8", "\"Bob \\\"BJ\\\" Jones\" <bj@example.com>", "[]"),
+            ("m9", "\"Ops \\\\ Core\" <opscore@example.com>", "[]"),
+            (
+                "m10",
+                "Team <Ops> <ops@example.invalid>",
+                "[\"\\\"Lead <wrong@example.invalid>\\\" <lead@example.invalid>\"]",
+            ),
+            (
+                "m11",
+                "\"陳大文\" <chan@example.com>, 張三 (部門, 測試) <zhang@example.com>",
+                "[]",
+            ),
+        ];
+        for (i, (id, from_addr, to_json)) in rows.iter().enumerate() {
+            db.execute(
+                "INSERT INTO messages (id, account_id, from_addr, to_json, cc_json, bcc_json, list_sort_ts, is_draft)
+                 VALUES (?1, 'acc-1', ?2, ?3, '[]', '[]', ?4, 0)",
+                params![id, from_addr, to_json, 1_800_000_000_000i64 + i as i64],
+            )
+            .unwrap();
+        }
+
+        let mut index = RecipientIndex::default();
+        index.sync(&db, test_db_identity(), 1).unwrap();
+
+        assert!(
+            index.query("ceo").is_empty(),
+            "spoofed unquoted email display name must not be indexed under 'ceo'"
+        );
+        let attacker = index.query("attacker@evil.example");
+        assert_eq!(attacker.len(), 1);
+        assert_eq!(attacker[0]["name"], "");
+
+        let alice_work = index.query("alice.work@example.com");
+        assert_eq!(alice_work.len(), 1);
+        assert_eq!(alice_work[0]["name"], "Alice @ Work");
+
+        let carol = index.query("carol@example.com");
+        assert_eq!(carol.len(), 1);
+        assert_eq!(carol[0]["name"], "Carol @ HQ");
+
+        let alice = index.query("alice@example.com");
+        assert_eq!(alice.len(), 1);
+        assert_eq!(alice[0]["name"], "Alice");
+
+        let bob = index.query("bob@example.com");
+        assert_eq!(bob.len(), 1);
+        assert_eq!(bob[0]["name"], "Bob");
+
+        let dave = index.query("dave@example.com");
+        assert_eq!(dave.len(), 1);
+
+        let eve = index.query("eve@example.com");
+        assert_eq!(eve.len(), 1);
+        assert_eq!(eve[0]["name"], "Eve, Jr.");
+
+        let comment_bare = index.query("comment.bare@example.com");
+        assert_eq!(comment_bare.len(), 1);
+
+        let grace = index.query("grace@example.com");
+        assert_eq!(grace.len(), 1);
+        assert_eq!(grace[0]["name"], "Grace Hopper");
+
+        let bj = index.query("bj@example.com");
+        assert_eq!(bj.len(), 1);
+        assert_eq!(bj[0]["name"], "Bob \"BJ\" Jones");
+
+        let opscore = index.query("opscore@example.com");
+        assert_eq!(opscore.len(), 1);
+        assert_eq!(opscore[0]["name"], "Ops \\ Core");
+
+        let ops = index.query("ops@example.invalid");
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0]["email"], "ops@example.invalid");
+
+        let lead = index.query("lead@example.invalid");
+        assert_eq!(lead.len(), 1);
+        assert_eq!(lead[0]["email"], "lead@example.invalid");
+
+        let chan = index.query("chan@example.com");
+        assert_eq!(chan.len(), 1);
+        assert_eq!(chan[0]["name"], "陳大文");
+
+        let zhang = index.query("zhang@example.com");
+        assert_eq!(zhang.len(), 1);
+        assert_eq!(zhang[0]["name"], "張三");
+    }
+
+    #[test]
+    fn w15_rust2_apply_incremental_rebuilds_on_tx_compaction_race_and_bounds_revision() {
+        let db = setup_test_db();
+        db.execute(
+            "INSERT INTO messages (id, account_id, from_addr, to_json, cc_json, bcc_json, list_sort_ts, is_draft)
+             VALUES ('m1', 'acc-1', 'Initial <initial@example.com>', '[]', '[]', '[]', 1000, 0)",
+            [],
+        )
+        .unwrap();
+
+        let id = test_db_identity();
+        let mut index = RecipientIndex::default();
+        index.sync(&db, id.clone(), 1).unwrap();
+        assert_eq!(index.query("initial@example.com").len(), 1);
+        assert_eq!(index.indexed_revision, 1);
+
+        // Simulate concurrent compaction between sync() pre-check and apply_incremental() tx:
+        // messages replaced, recipient_changes cleared, current_rev=2, rebuild_rev=2.
+        db.execute_batch(
+            "DELETE FROM messages WHERE id = 'm1';
+             INSERT INTO messages (id, account_id, from_addr, to_json, cc_json, bcc_json, list_sort_ts, is_draft)
+             VALUES ('m2', 'acc-1', 'Compacted <after.compact@example.com>', '[]', '[]', '[]', 2000, 0);
+             DELETE FROM recipient_changes;
+             UPDATE recipient_revision SET value = 2 WHERE id = 1;
+             UPDATE recipient_revision SET value = 2 WHERE id = 2;",
+        )
+        .unwrap();
+
+        // Directly calling apply_incremental simulates entering with a compaction race inside tx.
+        index.apply_incremental(&db, id.clone(), 2).unwrap();
+        assert!(
+            index.query("initial@example.com").is_empty(),
+            "compaction rebuild inside tx must purge deleted recipient"
+        );
+        assert_eq!(index.query("after.compact@example.com").len(), 1);
+        assert_eq!(index.indexed_revision, 2);
+
+        // Incremental upper-bound check: rev 3 is committed, rev 99 is beyond tx_current_rev=3.
+        db.execute_batch(
+            "INSERT INTO messages (id, account_id, from_addr, to_json, cc_json, bcc_json, list_sort_ts, is_draft)
+             VALUES
+               ('m3', 'acc-1', 'Inc <inc@example.com>', '[]', '[]', '[]', 3000, 0),
+               ('m99', 'acc-1', 'Future <future@example.com>', '[]', '[]', '[]', 4000, 0);
+             INSERT INTO recipient_changes (id, revision) VALUES ('m3', 3), ('m99', 99);
+             UPDATE recipient_revision SET value = 3 WHERE id = 1;",
+        )
+        .unwrap();
+
+        index.sync(&db, id, 3).unwrap();
+        assert_eq!(index.query("inc@example.com").len(), 1);
+        assert!(
+            index.query("future@example.com").is_empty(),
+            "incremental sync must bound recipient_changes by revision <= tx_current_rev"
+        );
+        assert_eq!(index.indexed_revision, 3);
+
+        let plan: Vec<String> = db
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT id FROM main.recipient_changes
+                 WHERE revision > ?1 AND revision <= ?2
+                 ORDER BY revision ASC
+                 LIMIT ?3",
+            )
+            .unwrap()
+            .query_map(params![2i64, 3i64, 2001i64], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(
+            plan.iter().all(|line| !line.contains("DISTINCT")),
+            "query plan must not create a temp B-tree for DISTINCT: {plan:?}"
+        );
+    }
+
+    #[test]
+    fn w15_rust2_unclosed_comments_parse_in_linear_time() {
+        let db = setup_test_db();
+        let unclosed_all = format!("{} <a@b.c>", "(".repeat(20_000));
+        let unclosed_with_trailing_close = format!("{}) <b@c.d>", "(".repeat(20_000));
+        let escaped_after_quote = "\"a ( b\"\\(comment) <c@d.e>";
+        db.execute(
+            "INSERT INTO messages (id, account_id, from_addr, to_json, cc_json, bcc_json, list_sort_ts, is_draft)
+             VALUES
+               ('m1', 'acc-1', ?1, '[]', '[]', '[]', 1000, 0),
+               ('m2', 'acc-1', ?2, '[]', '[]', '[]', 2000, 0),
+               ('m3', 'acc-1', ?3, '[]', '[]', '[]', 3000, 0)",
+            params![
+                unclosed_all,
+                unclosed_with_trailing_close,
+                escaped_after_quote
+            ],
+        )
+        .unwrap();
+
+        let started = std::time::Instant::now();
+        let mut index = RecipientIndex::default();
+        index.sync(&db, test_db_identity(), 1).unwrap();
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "sync with 20k unclosed comments took too long: {elapsed:?}"
+        );
+
+        let a = index.query("a@b.c");
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0]["email"], "a@b.c");
+
+        let b = index.query("b@c.d");
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0]["email"], "b@c.d");
+
+        let c = index.query("c@d.e");
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0]["email"], "c@d.e");
+        assert_eq!(c[0]["name"], "\"a ( b\"\\");
+    }
 }

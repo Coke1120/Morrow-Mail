@@ -1,54 +1,126 @@
 #![forbid(unsafe_code)]
 
 use crate::net::{api_json, AccountRow, ApiError, TestLoopbackEndpoints};
+use morrow_fs_guard::sqlite::{
+    open_sqlite_guarded, SqliteOpenOptions, SqliteSidecarMode, DEFAULT_DELETE_PENDING_RETRY_BUDGET,
+};
 use morrow_ipc_dispatcher::spoke::SpokeHost;
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use morrow_storage_core::{MailDbEngine, ReadLane, StorageError, WritePriority};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
 use serde_json::{json, Value};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_LOCAL_RULES: i64 = 100;
 const MAX_REMOTE_RULES: usize = 200;
 const MAX_GMAIL_RULE_LABELS: usize = 1;
+const MAX_CACHED_TABLE_SCHEMAS: usize = 64;
+pub const MAX_BATCH_APPLY_LIMIT: usize = 200;
+const MAX_PREVIEW_SCAN_ROWS: usize = 10_000;
 static RULE_NONCE: AtomicU64 = AtomicU64::new(1);
 
-fn is_unsafe_path_meta(meta: &fs::Metadata) -> bool {
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct DbFileIdentity {
+    path: PathBuf,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
     #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if (meta.file_attributes() & 0x0400) != 0 {
-            return true;
-        }
-    }
-    meta.file_type().is_symlink()
+    creation_time: u64,
 }
 
-fn check_regular_db_file(path: &Path, allow_missing: bool) -> Result<bool, ApiError> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if is_unsafe_path_meta(&meta) || !meta.is_file() {
-                return Err(ApiError::new("mail_db", "Mailbox database path is unsafe."));
+impl DbFileIdentity {
+    fn from_path_and_meta(path: PathBuf, meta: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            Self {
+                path,
+                dev: meta.dev(),
+                ino: meta.ino(),
             }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                if meta.nlink() != 1 {
-                    return Err(ApiError::new(
-                        "mail_db",
-                        "Mailbox database path has extra links.",
-                    ));
-                }
-            }
-            Ok(true)
         }
-        Err(err) if allow_missing && err.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(_) => Err(ApiError::new(
-            "mail_db",
-            "Mailbox database path could not be checked.",
-        )),
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt as _;
+            Self {
+                path,
+                creation_time: meta.creation_time(),
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = meta;
+            Self { path }
+        }
+    }
+}
+
+type TableColumnCache = HashMap<(DbFileIdentity, i64, &'static str), Arc<HashSet<String>>>;
+
+thread_local! {
+    static TABLE_COLUMN_CACHE: RefCell<TableColumnCache> = RefCell::new(HashMap::new());
+}
+
+#[cfg(test)]
+thread_local! {
+    static TABLE_INFO_PRAGMA_EXECUTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn table_column_cache_key(
+    db: &Connection,
+    table: &'static str,
+) -> Option<(DbFileIdentity, i64, &'static str)> {
+    let path = db.path().filter(|p| !p.is_empty())?;
+    let meta = fs::metadata(path).ok()?;
+    let schema_version: i64 = db
+        .pragma_query_value(None, "schema_version", |row| row.get(0))
+        .ok()?;
+    Some((
+        DbFileIdentity::from_path_and_meta(PathBuf::from(path), &meta),
+        schema_version,
+        table,
+    ))
+}
+
+fn table_columns(db: &Connection, table: &'static str) -> Arc<HashSet<String>> {
+    if !matches!(table, "accounts" | "folders" | "messages" | "gmail_messages") {
+        return Arc::new(HashSet::new());
+    }
+    let cache_key = table_column_cache_key(db, table);
+    if let Some(ref key) = cache_key {
+        if let Some(cols) = TABLE_COLUMN_CACHE.with(|cache| cache.borrow().get(key).cloned()) {
+            return cols;
+        }
+    }
+    #[cfg(test)]
+    TABLE_INFO_PRAGMA_EXECUTIONS.with(|count| count.set(count.get() + 1));
+    let cols_res: rusqlite::Result<HashSet<String>> = (|| {
+        let mut stmt = db.prepare(&format!("PRAGMA table_info({table})"))?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        rows.collect()
+    })();
+    match cols_res {
+        Ok(cols) => {
+            let cols = Arc::new(cols);
+            if let Some(key) = cache_key {
+                TABLE_COLUMN_CACHE.with(|cache| {
+                    let mut map = cache.borrow_mut();
+                    if map.len() >= MAX_CACHED_TABLE_SCHEMAS {
+                        map.clear();
+                    }
+                    map.insert(key, Arc::clone(&cols));
+                });
+            }
+            cols
+        }
+        Err(_) => Arc::new(HashSet::new()),
     }
 }
 
@@ -59,53 +131,108 @@ pub fn open_mail_db(profile_dir: Option<&Path>) -> Result<Connection, ApiError> 
             "Local mail is still opening. Try again when the mailbox is ready.",
         )
     })?;
-    let dir_meta = fs::symlink_metadata(dir)
-        .map_err(|_| ApiError::new("mail_not_ready", "Local mail directory is unavailable."))?;
-    if is_unsafe_path_meta(&dir_meta) || !dir_meta.is_dir() {
+    if matches!(
+        fs::symlink_metadata(dir),
+        Err(ref e) if e.kind() == std::io::ErrorKind::NotFound
+    ) {
         return Err(ApiError::new(
-            "mail_db",
-            "Local mail directory path is unsafe.",
+            "mail_not_ready",
+            "Local mail directory is unavailable.",
         ));
     }
     let db_path = dir.join("mail.sqlite");
-    if !check_regular_db_file(&db_path, true)? {
+    if matches!(
+        fs::symlink_metadata(&db_path),
+        Err(ref e) if e.kind() == std::io::ErrorKind::NotFound
+    ) {
         return Err(ApiError::new(
             "mail_not_ready",
             "Local mail is still opening. Try again when the mailbox is ready.",
         ));
     }
-    for suffix in ["-wal", "-shm", "-journal"] {
-        check_regular_db_file(&dir.join(format!("mail.sqlite{suffix}")), true)?;
-    }
-    let canon_dir = fs::canonicalize(dir)
-        .map_err(|_| ApiError::new("mail_db", "Local mail directory could not be resolved."))?;
-    let canon_db_path = canon_dir.join("mail.sqlite");
-    let conn = Connection::open_with_flags(
-        &canon_db_path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE
+    let opts = SqliteOpenOptions {
+        mode: SqliteSidecarMode::LiveSqlite,
+        flags: OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_NO_MUTEX
             | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        busy_timeout_ms: 5_000,
+        cache_size_kib: None,
+        delete_pending_retry_budget: DEFAULT_DELETE_PENDING_RETRY_BUDGET,
+    };
+    open_sqlite_guarded(dir, "mail.sqlite", &opts).map_err(|e| {
+        let code = match e.code {
+            "mail_sidecar" | "mail_journal" | "mail_db" => e.code,
+            _ => "mail_db",
+        };
+        ApiError::new(code, "Mailbox database could not be opened.")
+    })
+}
+
+fn table_exists(db: &Connection, table: &str) -> bool {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = ?1)",
+        [table],
+        |row| row.get::<_, i64>(0),
     )
-    .map_err(|_| ApiError::new("mail_db", "Mailbox database could not be opened."))?;
-    conn.busy_timeout(std::time::Duration::from_millis(5_000))
-        .map_err(|_| ApiError::new("mail_db", "Mailbox database security policy failed."))?;
-    conn.pragma_update(None, "trusted_schema", false)
-        .map_err(|_| ApiError::new("mail_db", "Mailbox database security policy failed."))?;
-    conn.pragma_update(None, "journal_mode", "DELETE")
-        .map_err(|_| ApiError::new("mail_db", "Mailbox database security policy failed."))?;
-    Ok(conn)
+    .is_ok_and(|v| v != 0)
+}
+
+pub fn with_mail_db_read<T, F>(host: &dyn SpokeHost, f: F) -> Result<T, ApiError>
+where
+    F: FnOnce(&Connection) -> Result<T, ApiError>,
+{
+    if let Some(engine) = host
+        .storage_handle()
+        .and_then(|h| MailDbEngine::from_storage_handle(&h))
+    {
+        let cancel = host.request_cancel_token();
+        let mut out: Option<Result<T, ApiError>> = None;
+        engine
+            .read(ReadLane::Pooled, cancel.as_ref(), |conn| {
+                out = Some(f(conn));
+                Ok(())
+            })
+            .map_err(|_| ApiError::new("mail_db", "Mailbox database could not be opened."))?;
+        return out.unwrap_or_else(|| {
+            Err(ApiError::new(
+                "mail_db",
+                "Mailbox database could not be opened.",
+            ))
+        });
+    }
+    let conn = open_mail_db(host.profile_dir())?;
+    f(&conn)
+}
+
+pub fn with_mail_db_write<T, F>(
+    host: &dyn SpokeHost,
+    priority: WritePriority,
+    f: F,
+) -> Result<T, ApiError>
+where
+    T: Send + 'static,
+    F: FnOnce(&Connection) -> Result<T, ApiError> + Send + 'static,
+{
+    if let Some(engine) = host
+        .storage_handle()
+        .and_then(|h| MailDbEngine::from_storage_handle(&h))
+    {
+        return engine
+            .write_raw(priority, move |conn| match f(conn) {
+                Ok(v) => Ok(Ok(v)),
+                Err(api_err) => Ok(Err(api_err)),
+            })
+            .map_err(|e: StorageError| ApiError::new("mail_db", &e.message))?;
+    }
+    let conn = open_mail_db(host.profile_dir())?;
+    f(&conn)
 }
 
 pub fn account_by_id(db: &Connection, id: &str) -> Option<AccountRow> {
     if id.is_empty() {
         return None;
     }
-    let mut stmt = db.prepare("PRAGMA table_info(accounts)").ok()?;
-    let cols: HashSet<String> = stmt
-        .query_map([], |row| row.get::<_, String>(1))
-        .ok()?
-        .filter_map(Result::ok)
-        .collect();
+    let cols = table_columns(db, "accounts");
     if cols.is_empty() {
         return None;
     }
@@ -193,28 +320,27 @@ pub struct FolderRow {
     pub path: String,
     pub name: String,
     pub well_known: String,
+    pub provider_id: String,
     pub uid_cursor: i64,
 }
 
 pub fn folders_for(db: &Connection, account_id: &str) -> Vec<FolderRow> {
-    let mut stmt = match db.prepare("PRAGMA table_info(folders)") {
-        Ok(s) => s,
-        Err(_) => return Vec::new(),
+    let cols = table_columns(db, "folders");
+    if cols.is_empty() {
+        return Vec::new();
+    }
+    let provider_id_expr = if cols.contains("provider_id") {
+        "COALESCE(provider_id, '')"
+    } else {
+        "''"
     };
-    let cols: HashSet<String> = stmt
-        .query_map([], |row| row.get::<_, String>(1))
-        .ok()
-        .into_iter()
-        .flatten()
-        .filter_map(Result::ok)
-        .collect();
     let uid_cursor_expr = if cols.contains("uid_cursor") {
         "COALESCE(uid_cursor, 0)"
     } else {
         "0"
     };
     let sql = format!(
-        "SELECT path, COALESCE(name, path), COALESCE(well_known, ''), {uid_cursor_expr} FROM folders WHERE account_id = ?1 ORDER BY path ASC"
+        "SELECT path, COALESCE(name, path), COALESCE(well_known, ''), {provider_id_expr}, {uid_cursor_expr} FROM folders WHERE account_id = ?1 ORDER BY path ASC"
     );
     let Ok(mut stmt) = db.prepare(&sql) else {
         return Vec::new();
@@ -224,7 +350,8 @@ pub fn folders_for(db: &Connection, account_id: &str) -> Vec<FolderRow> {
             path: row.get(0)?,
             name: row.get(1)?,
             well_known: row.get(2)?,
-            uid_cursor: row.get(3)?,
+            provider_id: row.get(3)?,
+            uid_cursor: row.get(4)?,
         })
     })
     .ok()
@@ -603,6 +730,60 @@ fn strip_quoted_display_segments(prefix: &str) -> Option<String> {
     Some(out)
 }
 
+fn strip_trailing_rfc5322_comments(input: &str) -> Option<&str> {
+    let mut s = input.trim_end();
+    if !s.ends_with(')') {
+        return Some(s);
+    }
+    let mut chars = s.char_indices();
+    let mut in_quotes = false;
+    let mut comment_depth: usize = 0;
+    let mut comment_start: usize = 0;
+    let mut top_level_comments: Vec<(usize, usize)> = Vec::new();
+
+    while let Some((idx, ch)) = chars.next() {
+        if comment_depth > 0 {
+            if ch == '\\' {
+                chars.next()?;
+            } else if ch == '(' {
+                comment_depth += 1;
+            } else if ch == ')' {
+                comment_depth -= 1;
+                if comment_depth == 0 {
+                    top_level_comments.push((comment_start, idx + ch.len_utf8()));
+                }
+            }
+        } else if in_quotes {
+            if ch == '\\' {
+                chars.next()?;
+            } else if ch == '"' {
+                in_quotes = false;
+            }
+        } else {
+            match ch {
+                '"' => in_quotes = true,
+                '(' => {
+                    comment_depth = 1;
+                    comment_start = idx;
+                }
+                ')' => return None,
+                _ => {}
+            }
+        }
+    }
+    if in_quotes || comment_depth != 0 {
+        return None;
+    }
+    for &(start, end) in top_level_comments.iter().rev() {
+        if end == s.len() {
+            s = s[..start].trim_end();
+        } else {
+            break;
+        }
+    }
+    Some(s)
+}
+
 /// Strictly normalizes a single bare email address (`local@domain.tld`) for `block_sender` rules.
 pub fn normalize_block_sender_email(raw: &str) -> Result<String, ApiError> {
     let invalid = || ApiError::new("invalid", "Enter a single valid email address to block.");
@@ -616,6 +797,10 @@ pub fn normalize_block_sender_email(raw: &str) -> Result<String, ApiError> {
             .chars()
             .any(|c| matches!(c, '\0'..='\u{1f}' | '\u{7f}'))
     {
+        return Err(invalid());
+    }
+    let trimmed = strip_trailing_rfc5322_comments(trimmed).ok_or_else(invalid)?;
+    if trimmed.is_empty() {
         return Err(invalid());
     }
     let candidate = if trimmed.contains('<') || trimmed.contains('>') {
@@ -729,16 +914,7 @@ fn collect_alias_emails(value: &Value, out: &mut HashSet<String>) {
 
 pub fn own_account_emails(db: &Connection) -> HashSet<String> {
     let mut own = HashSet::new();
-    let Ok(mut col_stmt) = db.prepare("PRAGMA table_info(accounts)") else {
-        return own;
-    };
-    let cols: HashSet<String> = col_stmt
-        .query_map([], |row| row.get::<_, String>(1))
-        .ok()
-        .into_iter()
-        .flatten()
-        .filter_map(Result::ok)
-        .collect();
+    let cols = table_columns(db, "accounts");
     if cols.is_empty() || !cols.contains("email") {
         return own;
     }
@@ -800,7 +976,9 @@ pub fn list_blocked_sender_rules_map(
     db: &Connection,
     account_id: &str,
 ) -> Result<HashMap<String, String>, ApiError> {
-    ensure_blocked_sender_rules_table(db)?;
+    if !table_exists(db, "blocked_sender_rules") {
+        return Ok(HashMap::new());
+    }
     let mut stmt = db
         .prepare("SELECT rule_id, sender_email FROM blocked_sender_rules WHERE account_id = ?1")
         .map_err(|_| ApiError::new("mail_db", "Blocked sender rules query failed."))?;
@@ -1030,7 +1208,9 @@ fn decode_local_rule(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
 }
 
 pub fn list_local_rules(db: &Connection, account_id: &str) -> Result<Vec<Value>, ApiError> {
-    ensure_inbox_rules_table(db)?;
+    if !table_exists(db, "inbox_rules") {
+        return Ok(Vec::new());
+    }
     let blocked_map = list_blocked_sender_rules_map(db, account_id)?;
     let mut stmt = db
         .prepare(
@@ -1047,7 +1227,7 @@ pub fn list_local_rules(db: &Connection, account_id: &str) -> Result<Vec<Value>,
     Ok(rows)
 }
 
-fn local_rule_by_id(db: &Connection, account_id: &str, id: &str) -> Option<Value> {
+pub fn local_rule_by_id(db: &Connection, account_id: &str, id: &str) -> Option<Value> {
     let mut rule = db
         .query_row(
             "SELECT id, name, enabled, match_json, actions_json, since_uid, position, updated_at
@@ -1108,7 +1288,7 @@ pub fn save_local_rule(
                 [account_id],
                 |r| r.get(0),
             )
-            .unwrap_or(0);
+            .map_err(|_| ApiError::new("mail_db", "Inbox rules count query failed."))?;
         if count >= MAX_LOCAL_RULES {
             return Err(ApiError::new(
                 "too_many",
@@ -1888,6 +2068,666 @@ pub fn delete_graph_rule(
     }
 }
 
+fn is_truthy_flag(val: Option<&Value>) -> bool {
+    match val {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|v| v != 0.0),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            trimmed.eq_ignore_ascii_case("true") || trimmed == "1"
+        }
+        _ => false,
+    }
+}
+
+/// Rejects any attempt to request permanent deletion in rule actions or batch-apply payloads.
+pub fn reject_permanent_delete(value: &Value) -> Result<(), ApiError> {
+    const FORBIDDEN_KEYS: [&str; 5] = [
+        "permanentDelete",
+        "permanent_delete",
+        "deletePermanently",
+        "hardDelete",
+        "expunge",
+    ];
+    let has_forbidden = |obj: &Value| {
+        FORBIDDEN_KEYS
+            .iter()
+            .any(|key| is_truthy_flag(obj.get(*key)))
+    };
+    if has_forbidden(value)
+        || value.get("actions").is_some_and(has_forbidden)
+        || value
+            .get("rule")
+            .and_then(|r| r.get("actions"))
+            .is_some_and(has_forbidden)
+    {
+        return Err(ApiError::new(
+            "invalid",
+            "Permanent delete is not supported for inbox rule batch apply.",
+        ));
+    }
+    Ok(())
+}
+
+/// Returns the folder path(s) strictly corresponding to `INBOX` for `account_id`.
+/// Never includes `Sent`, `Archive`, `Trash`, `Junk`, or custom folders.
+pub fn inbox_folder_paths(db: &Connection, account_id: &str) -> Vec<String> {
+    let mut paths: Vec<String> = folders_for(db, account_id)
+        .into_iter()
+        .filter(|f| {
+            !f.path.is_empty()
+                && (f.well_known.eq_ignore_ascii_case("inbox")
+                    || (f.well_known.is_empty() && f.path.eq_ignore_ascii_case("inbox")))
+        })
+        .map(|f| f.path)
+        .collect();
+    if paths.is_empty() {
+        paths.push("INBOX".to_owned());
+    }
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
+#[derive(Debug, Clone)]
+pub struct DownloadedInboxMessage {
+    pub id: String,
+    pub uid: i64,
+    pub folder_path: String,
+    pub from_addr: String,
+    pub from_address: String,
+    pub from_display_name: String,
+    pub to_json: String,
+    pub cc_json: String,
+    pub subject: String,
+    pub snippet: String,
+    pub text_body: String,
+    pub date_iso: String,
+    pub unread: bool,
+    pub starred: bool,
+    pub has_attachments: bool,
+    pub gmail_id: String,
+}
+
+impl DownloadedInboxMessage {
+    pub fn to_matcher_value(&self) -> Value {
+        json!({
+            "id": self.id,
+            "uid": self.uid,
+            "from": self.from_addr,
+            "from_addr": self.from_addr,
+            "fromAddress": self.from_address,
+            "from_address": self.from_address,
+            "to_json": self.to_json,
+            "cc_json": self.cc_json,
+            "subject": self.subject,
+            "snippet": self.snippet,
+            "text_body": self.text_body,
+            "hasAttachments": self.has_attachments,
+            "has_attachments": i64::from(self.has_attachments),
+        })
+    }
+
+    pub fn to_preview_json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "uid": self.uid,
+            "folderPath": self.folder_path,
+            "from": self.from_addr,
+            "fromAddress": self.from_address,
+            "fromDisplayName": self.from_display_name,
+            "subject": self.subject,
+            "snippet": self.snippet,
+            "dateIso": self.date_iso,
+            "unread": self.unread,
+            "starred": self.starred,
+            "hasAttachments": self.has_attachments,
+        })
+    }
+}
+
+/// Pure read-only scan of downloaded `INBOX` headers for `account_id`.
+/// Strictly excludes drafts and all non-`INBOX` folders (`Sent`, `Archive`, `Trash`, etc.).
+pub fn list_downloaded_inbox_headers(
+    db: &Connection,
+    account_id: &str,
+    inbox_paths: &[String],
+    email_ids: Option<&[String]>,
+) -> Result<Vec<DownloadedInboxMessage>, ApiError> {
+    if inbox_paths.is_empty() || !table_exists(db, "messages") {
+        return Ok(Vec::new());
+    }
+    if email_ids.is_some_and(|ids| ids.is_empty()) {
+        return Ok(Vec::new());
+    }
+    let cols = table_columns(db, "messages");
+    if !cols.contains("id") || !cols.contains("account_id") || !cols.contains("folder_path") {
+        return Ok(Vec::new());
+    }
+    let col_or = |name: &str, fallback: &str| -> String {
+        if cols.contains(name) {
+            format!("COALESCE({name}, {fallback})")
+        } else {
+            fallback.to_owned()
+        }
+    };
+
+    let mut bound: Vec<rusqlite::types::Value> = Vec::new();
+    bound.push(rusqlite::types::Value::Text(account_id.to_owned()));
+
+    let mut folder_placeholders = Vec::with_capacity(inbox_paths.len());
+    for p in inbox_paths {
+        bound.push(rusqlite::types::Value::Text(p.clone()));
+        folder_placeholders.push(format!("?{}", bound.len()));
+    }
+
+    let mut where_clauses = vec![
+        "account_id = ?1".to_owned(),
+        format!("folder_path IN ({})", folder_placeholders.join(", ")),
+    ];
+    if cols.contains("is_draft") {
+        where_clauses.push("COALESCE(is_draft, 0) = 0".to_owned());
+    }
+    if cols.contains("draft_pending") {
+        where_clauses.push("COALESCE(draft_pending, 0) = 0".to_owned());
+    }
+    if let Some(ids) = email_ids {
+        let mut id_placeholders = Vec::with_capacity(ids.len());
+        for id in ids {
+            bound.push(rusqlite::types::Value::Text(id.clone()));
+            id_placeholders.push(format!("?{}", bound.len()));
+        }
+        where_clauses.push(format!("id IN ({})", id_placeholders.join(", ")));
+    }
+
+    let order_by = if cols.contains("list_sort_ts") && cols.contains("uid") {
+        "ORDER BY COALESCE(list_sort_ts, 0) DESC, COALESCE(uid, 0) DESC, id ASC"
+    } else if cols.contains("uid") {
+        "ORDER BY COALESCE(uid, 0) DESC, id ASC"
+    } else {
+        "ORDER BY id ASC"
+    };
+
+    bound.push(rusqlite::types::Value::Integer(
+        i64::try_from(MAX_PREVIEW_SCAN_ROWS).unwrap_or(10_000),
+    ));
+    let limit_param = bound.len();
+
+    let sql = format!(
+        "SELECT id, {}, folder_path, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}
+         FROM messages
+         WHERE {}
+         {}
+         LIMIT ?{limit_param}",
+        col_or("uid", "0"),
+        col_or("from_addr", "''"),
+        col_or("from_address", "''"),
+        col_or("from_display_name", "''"),
+        col_or("to_json", "'[]'"),
+        col_or("cc_json", "'[]'"),
+        col_or("subject", "''"),
+        col_or("snippet", "''"),
+        col_or("text_body", "''"),
+        col_or("date_iso", "''"),
+        col_or("unread", "0"),
+        col_or("starred", "0"),
+        col_or("has_attachments", "0"),
+        col_or("gmail_id", "''"),
+        where_clauses.join(" AND "),
+        order_by,
+    );
+
+    let mut stmt = db
+        .prepare(&sql)
+        .map_err(|_| ApiError::new("mail_db", "Inbox header query failed."))?;
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(bound.iter()), |row| {
+            Ok(DownloadedInboxMessage {
+                id: row.get(0)?,
+                uid: row.get(1)?,
+                folder_path: row.get(2)?,
+                from_addr: row.get(3)?,
+                from_address: row.get(4)?,
+                from_display_name: row.get(5)?,
+                to_json: row.get(6)?,
+                cc_json: row.get(7)?,
+                subject: row.get(8)?,
+                snippet: row.get(9)?,
+                text_body: row.get(10)?,
+                date_iso: row.get(11)?,
+                unread: row.get::<_, i64>(12)? != 0,
+                starred: row.get::<_, i64>(13)? != 0,
+                has_attachments: row.get::<_, i64>(14)? != 0,
+                gmail_id: row.get(15)?,
+            })
+        })
+        .map_err(|_| ApiError::new("mail_db", "Inbox header query failed."))?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|_| ApiError::new("mail_db", "Inbox header query failed."))?;
+    Ok(rows)
+}
+
+#[derive(Debug, Clone)]
+pub struct BatchApplyAction {
+    pub mark_read: bool,
+    pub star: bool,
+    pub archive: bool,
+    pub trash: bool,
+    pub move_to_id: String,
+    pub add_label_ids: Vec<String>,
+    pub target_folder: Option<String>,
+    pub remote_archive_dest_id: Option<String>,
+}
+
+pub fn resolve_batch_apply_action(
+    db: &Connection,
+    account_id: &str,
+    backend: &str,
+    rule: &Value,
+) -> Result<BatchApplyAction, ApiError> {
+    reject_permanent_delete(rule)?;
+    let actions = &rule["actions"];
+    let mark_read = actions["markRead"].as_bool() == Some(true);
+    let star = backend != "microsoft" && actions["star"].as_bool() == Some(true);
+    let archive = actions["archive"].as_bool() == Some(true);
+    let trash = actions["trash"].as_bool() == Some(true);
+    let move_to_id = clean_move_id(actions["moveToId"].as_str().unwrap_or(""), backend)?;
+    let mut add_label_ids = Vec::new();
+    if let Some(items) = actions.get("addLabelIds").and_then(Value::as_array) {
+        if backend != "gmail" && !items.is_empty() {
+            return Err(ApiError::new(
+                "invalid",
+                "Only Gmail rules can add a label.",
+            ));
+        }
+        for item in items {
+            let label = clean_move_id(item.as_str().unwrap_or(""), "gmail")?;
+            if !label.is_empty() && !add_label_ids.contains(&label) {
+                add_label_ids.push(label);
+            }
+        }
+    }
+    if trash && (archive || !move_to_id.is_empty() || !add_label_ids.is_empty()) {
+        return Err(ApiError::new(
+            "invalid",
+            "Trash cannot be combined with move, archive, or label.",
+        ));
+    }
+    if backend != "gmail" && archive && !move_to_id.is_empty() {
+        return Err(ApiError::new(
+            "invalid",
+            "Choose archive or a folder, not both.",
+        ));
+    }
+    if !mark_read
+        && !star
+        && !archive
+        && !trash
+        && move_to_id.is_empty()
+        && add_label_ids.is_empty()
+    {
+        return Err(ApiError::new("invalid", "Choose what the rule should do."));
+    }
+
+    let folders = folders_for(db, account_id);
+    let mut effective_move_to_id = move_to_id.clone();
+    let mut remote_archive_dest_id: Option<String> = None;
+
+    let target_folder = if trash {
+        let found = folders
+            .iter()
+            .find(|f| {
+                !f.path.is_empty()
+                    && (f.well_known.eq_ignore_ascii_case("deleteditems")
+                        || (backend == "gmail" && f.provider_id == "TRASH"))
+            })
+            .map(|f| f.path.clone());
+        let Some(path) = found else {
+            return Err(ApiError::new(
+                "invalid",
+                "This mailbox has no Trash folder for that rule.",
+            ));
+        };
+        Some(path)
+    } else if !move_to_id.is_empty() {
+        let found = folders
+            .iter()
+            .find(|f| !f.path.is_empty() && !f.provider_id.is_empty() && f.provider_id == move_to_id)
+            .or_else(|| folders.iter().find(|f| !f.path.is_empty() && f.path == move_to_id));
+        let Some(folder) = found else {
+            return Err(ApiError::new("invalid", "Choose a folder on this mailbox."));
+        };
+        if folder.well_known.eq_ignore_ascii_case("inbox") {
+            return Err(ApiError::new("invalid", "Choose a folder on this mailbox."));
+        }
+        if !folder.provider_id.is_empty() {
+            effective_move_to_id = folder.provider_id.clone();
+        }
+        Some(folder.path.clone())
+    } else if archive {
+        let found = folders
+            .iter()
+            .find(|f| !f.path.is_empty() && f.well_known.eq_ignore_ascii_case("archive"))
+            .or_else(|| {
+                folders
+                    .iter()
+                    .find(|f| !f.path.is_empty() && f.well_known.eq_ignore_ascii_case("all"))
+            })
+            .or_else(|| {
+                folders
+                    .iter()
+                    .find(|f| !f.path.is_empty() && f.provider_id == "__gmail_all__")
+            });
+        let Some(folder) = found else {
+            return Err(ApiError::new(
+                "invalid",
+                "This mailbox has no Archive folder for that rule.",
+            ));
+        };
+        remote_archive_dest_id = if !folder.provider_id.is_empty()
+            && folder.provider_id != "__gmail_all__"
+        {
+            Some(folder.provider_id.clone())
+        } else {
+            Some("archive".to_owned())
+        };
+        Some(folder.path.clone())
+    } else {
+        None
+    };
+
+    Ok(BatchApplyAction {
+        mark_read,
+        star,
+        archive,
+        trash,
+        move_to_id: effective_move_to_id,
+        add_label_ids,
+        target_folder,
+        remote_archive_dest_id,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalApplyOutcome {
+    Applied,
+    Skipped,
+}
+
+fn refresh_folder_counts_in_tx(tx: &Transaction<'_>, account_id: &str, folder_path: &str) {
+    if folder_path.is_empty() {
+        return;
+    }
+    let fcols = table_columns(tx, "folders");
+    if !fcols.contains("unread") || !fcols.contains("total") {
+        return;
+    }
+    let mcols = table_columns(tx, "messages");
+    let draft_guard = if mcols.contains("draft_pending") {
+        "AND COALESCE(draft_pending, 0) = 0"
+    } else {
+        ""
+    };
+    let unread_expr = if mcols.contains("unread") {
+        "COALESCE(SUM(CASE WHEN COALESCE(unread, 0) != 0 THEN 1 ELSE 0 END), 0)"
+    } else {
+        "0"
+    };
+    let sql = format!(
+        "SELECT COUNT(*), {unread_expr} FROM messages WHERE account_id = ?1 AND folder_path = ?2 {draft_guard}"
+    );
+    if let Ok((total, unread)) = tx.query_row(&sql, params![account_id, folder_path], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+    }) {
+        let _ = tx.execute(
+            "UPDATE folders SET total = ?1, unread = ?2 WHERE account_id = ?3 AND path = ?4",
+            params![total, unread, account_id, folder_path],
+        );
+    }
+}
+
+/// Applies a validated rule action to a single downloaded `INBOX` message inside an explicit
+/// `TransactionBehavior::Immediate` SQLite transaction. Never performs permanent deletion.
+pub fn apply_rule_action_local_tx(
+    db: &Connection,
+    account_id: &str,
+    message_id: &str,
+    gmail_id: &str,
+    inbox_paths: &[String],
+    action: &BatchApplyAction,
+) -> Result<LocalApplyOutcome, ApiError> {
+    let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)
+        .map_err(|_| ApiError::new("mail_db", "Could not start inbox rule write transaction."))?;
+
+    let mcols = table_columns(&tx, "messages");
+    if !mcols.contains("id") || !mcols.contains("account_id") || !mcols.contains("folder_path") {
+        return Ok(LocalApplyOutcome::Skipped);
+    }
+    let draft_expr = if mcols.contains("is_draft") {
+        "COALESCE(is_draft, 0)"
+    } else {
+        "0"
+    };
+    let pending_expr = if mcols.contains("draft_pending") {
+        "COALESCE(draft_pending, 0)"
+    } else {
+        "0"
+    };
+    let select_sql = format!(
+        "SELECT folder_path, {draft_expr}, {pending_expr} FROM messages WHERE account_id = ?1 AND id = ?2 LIMIT 1"
+    );
+    let current: Option<(String, i64, i64)> = tx
+        .query_row(&select_sql, params![account_id, message_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .optional()
+        .map_err(|_| ApiError::new("mail_db", "Could not verify inbox message before update."))?;
+
+    let Some((current_folder, is_draft, draft_pending)) = current else {
+        return Ok(LocalApplyOutcome::Skipped);
+    };
+    if is_draft != 0 || draft_pending != 0 || !inbox_paths.iter().any(|p| p == &current_folder) {
+        return Ok(LocalApplyOutcome::Skipped);
+    }
+
+    if action.mark_read && mcols.contains("unread") {
+        tx.execute(
+            "UPDATE messages SET unread = 0 WHERE account_id = ?1 AND id = ?2",
+            params![account_id, message_id],
+        )
+        .map_err(|_| ApiError::new("mail_db", "Could not mark message read."))?;
+    }
+    if action.star && mcols.contains("starred") {
+        tx.execute(
+            "UPDATE messages SET starred = 1 WHERE account_id = ?1 AND id = ?2",
+            params![account_id, message_id],
+        )
+        .map_err(|_| ApiError::new("mail_db", "Could not star message."))?;
+    }
+    let mut touched_dest: Option<&str> = None;
+    if let Some(ref dest) = action.target_folder {
+        if !dest.is_empty() && dest != &current_folder {
+            tx.execute(
+                "UPDATE messages SET folder_path = ?1 WHERE account_id = ?2 AND id = ?3",
+                params![dest, account_id, message_id],
+            )
+            .map_err(|_| ApiError::new("mail_db", "Could not move message."))?;
+            touched_dest = Some(dest.as_str());
+        }
+    }
+
+    if !gmail_id.is_empty() && table_exists(&tx, "gmail_messages") {
+        let existing_labels: Option<String> = tx
+            .query_row(
+                "SELECT labels_json FROM gmail_messages WHERE account_id = ?1 AND provider_id = ?2",
+                params![account_id, gmail_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|_| ApiError::new("mail_db", "Could not read Gmail labels."))?;
+        if let Some(raw) = existing_labels {
+            let mut labels: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
+            let push_uniq = |list: &mut Vec<String>, item: &str| {
+                if !item.is_empty() && !list.iter().any(|x| x == item) {
+                    list.push(item.to_owned());
+                }
+            };
+            if action.mark_read {
+                labels.retain(|l| l != "UNREAD");
+            }
+            if action.star {
+                push_uniq(&mut labels, "STARRED");
+            }
+            if action.trash {
+                labels.retain(|l| l != "INBOX");
+                push_uniq(&mut labels, "TRASH");
+            } else {
+                if action.archive || !action.move_to_id.is_empty() {
+                    labels.retain(|l| l != "INBOX");
+                }
+                if !action.move_to_id.is_empty() {
+                    push_uniq(&mut labels, &action.move_to_id);
+                }
+                for lbl in &action.add_label_ids {
+                    push_uniq(&mut labels, lbl);
+                }
+            }
+            let updated_json = serde_json::to_string(&labels).unwrap_or_else(|_| "[]".into());
+            tx.execute(
+                "UPDATE gmail_messages SET labels_json = ?1 WHERE account_id = ?2 AND provider_id = ?3",
+                params![updated_json, account_id, gmail_id],
+            )
+            .map_err(|_| ApiError::new("mail_db", "Could not update Gmail labels."))?;
+        }
+    }
+
+    refresh_folder_counts_in_tx(&tx, account_id, &current_folder);
+    if let Some(dest) = touched_dest {
+        refresh_folder_counts_in_tx(&tx, account_id, dest);
+    }
+
+    tx.commit()
+        .map_err(|_| ApiError::new("mail_db", "Could not commit inbox rule update."))?;
+    Ok(LocalApplyOutcome::Applied)
+}
+
+/// Applies a validated rule action remotely via Gmail `messages.modify` (strictly outside DB locks).
+/// Never invokes `DELETE` / permanent deletion.
+pub fn apply_gmail_message_action(
+    host: &mut dyn SpokeHost,
+    account: &AccountRow,
+    gmail_id: &str,
+    action: &BatchApplyAction,
+    check_current: impl Fn(&dyn SpokeHost) -> Result<(), ApiError> + Copy,
+) -> Result<(), ApiError> {
+    let clean_id = clean_rule_id(gmail_id);
+    if clean_id.is_empty() {
+        return Err(ApiError::new("invalid", "Invalid Gmail message id."));
+    }
+    let mut add: Vec<String> = Vec::new();
+    let mut remove: Vec<String> = Vec::new();
+    let push_uniq = |list: &mut Vec<String>, item: &str| {
+        if !item.is_empty() && !list.iter().any(|x| x == item) {
+            list.push(item.to_owned());
+        }
+    };
+    if action.mark_read {
+        push_uniq(&mut remove, "UNREAD");
+    }
+    if action.star {
+        push_uniq(&mut add, "STARRED");
+    }
+    if action.trash {
+        push_uniq(&mut add, "TRASH");
+        push_uniq(&mut remove, "INBOX");
+    } else {
+        if action.archive || !action.move_to_id.is_empty() {
+            push_uniq(&mut remove, "INBOX");
+        }
+        if !action.move_to_id.is_empty() {
+            push_uniq(&mut add, &action.move_to_id);
+        }
+        for lbl in &action.add_label_ids {
+            push_uniq(&mut add, lbl);
+        }
+    }
+    if add.is_empty() && remove.is_empty() {
+        return Ok(());
+    }
+    let overrides = TestLoopbackEndpoints::from_env();
+    let url = format!("{}/messages/{clean_id}/modify", gmail_root(&overrides));
+    let body = json!({
+        "addLabelIds": add,
+        "removeLabelIds": remove,
+    });
+    api_json(
+        host,
+        account,
+        "messages_modify",
+        &url,
+        "POST",
+        Some(&body),
+        check_current,
+    )?;
+    Ok(())
+}
+
+/// Applies a validated rule action remotely via Microsoft Graph (strictly outside DB locks).
+/// Never invokes `DELETE` / permanent deletion.
+pub fn apply_graph_message_action(
+    host: &mut dyn SpokeHost,
+    account: &AccountRow,
+    provider_msg_id: &str,
+    action: &BatchApplyAction,
+    check_current: impl Fn(&dyn SpokeHost) -> Result<(), ApiError> + Copy,
+) -> Result<(), ApiError> {
+    let clean_id = clean_rule_id(provider_msg_id);
+    if clean_id.is_empty() {
+        return Err(ApiError::new("invalid", "Invalid Outlook message id."));
+    }
+    let overrides = TestLoopbackEndpoints::from_env();
+    if action.mark_read {
+        let patch_url = format!("{}/messages/{clean_id}", graph_root(&overrides));
+        let body = json!({ "isRead": true });
+        api_json(
+            host,
+            account,
+            "messages_modify",
+            &patch_url,
+            "PATCH",
+            Some(&body),
+            check_current,
+        )?;
+    }
+    let dest = if action.trash {
+        Some("deleteditems".to_owned())
+    } else if action.archive {
+        action
+            .remote_archive_dest_id
+            .clone()
+            .filter(|s| !s.is_empty())
+            .or_else(|| Some("archive".to_owned()))
+    } else if !action.move_to_id.is_empty() {
+        Some(action.move_to_id.clone())
+    } else {
+        None
+    };
+    if let Some(destination_id) = dest {
+        let move_url = format!("{}/messages/{clean_id}/move", graph_root(&overrides));
+        let body = json!({ "destinationId": destination_id });
+        api_json(
+            host,
+            account,
+            "messages_modify",
+            &move_url,
+            "POST",
+            Some(&body),
+            check_current,
+        )?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2011,6 +2851,142 @@ mod tests {
     }
 
     #[test]
+    fn w14_normalize_block_sender_email_handles_rfc5322_trailing_comments() {
+        for (raw, expected) in [
+            ("scammer@evil.example (Promo)", "scammer@evil.example"),
+            (r#""Promo" <Scammer@Evil.Example> (Mailer)"#, "scammer@evil.example"),
+            (
+                r#"scammer@evil.example (outer (inner) \) \\) (second)"#,
+                "scammer@evil.example",
+            ),
+            (
+                r#""Promo (Dept)" <scammer@evil.example> (促銷)"#,
+                "scammer@evil.example",
+            ),
+        ] {
+            assert_eq!(
+                normalize_block_sender_email(raw)
+                    .unwrap_or_else(|e| panic!("expected valid for {raw:?}, got {e:?}")),
+                expected
+            );
+        }
+
+        for invalid in [
+            "scammer@evil.example (unbalanced",
+            "scammer@evil.example (outer (inner)",
+            "scammer@evil.example (comment))",
+            r#"scammer@evil.example (dangling \)"#,
+            "ceo@example.com <scammer@evil.example> (Promo)",
+            "<ceo@example.com>, <scammer@evil.example> (Promo)",
+            r#""unterminated <scammer@evil.example> (Promo)"#,
+            "(only comment)",
+        ] {
+            let err = normalize_block_sender_email(invalid)
+                .expect_err(&format!("expected rejection for {invalid:?}"));
+            assert_eq!(err.code, "invalid");
+        }
+    }
+
+    #[test]
+    fn w14_table_info_cache_reuses_per_schema_version_and_skips_memory_and_errors() {
+        use std::time::Duration;
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let pid = std::process::id();
+        let dir = std::env::temp_dir().join(format!("morrow-w14-table-info-cache-{pid}-{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("mail.sqlite");
+        {
+            let setup = Connection::open(&db_path).unwrap();
+            setup.pragma_update(None, "journal_mode", "DELETE").unwrap();
+            setup
+                .execute_batch(
+                    "CREATE TABLE accounts (
+                        id TEXT PRIMARY KEY,
+                        email TEXT NOT NULL
+                    );
+                    CREATE TABLE folders (
+                        account_id TEXT NOT NULL,
+                        path TEXT NOT NULL,
+                        name TEXT,
+                        well_known TEXT
+                    );
+                    INSERT INTO accounts (id, email) VALUES ('acc-1', 'user@example.com');
+                    INSERT INTO folders (account_id, path, name, well_known) VALUES ('acc-1', 'INBOX', 'Inbox', 'inbox');",
+                )
+                .unwrap();
+        }
+
+        let db = open_mail_db(Some(&dir)).expect("open_mail_db");
+        let before = TABLE_INFO_PRAGMA_EXECUTIONS.with(std::cell::Cell::get);
+        assert!(account_by_id(&db, "acc-1").is_some());
+        assert!(own_account_emails(&db).contains("user@example.com"));
+        assert!(account_by_id(&db, "acc-1").is_some());
+        let after_accounts = TABLE_INFO_PRAGMA_EXECUTIONS.with(std::cell::Cell::get);
+        assert_eq!(
+            after_accounts.saturating_sub(before),
+            1,
+            "PRAGMA table_info(accounts) should execute once and hit cache"
+        );
+
+        let initial_folders = folders_for(&db, "acc-1");
+        assert_eq!(initial_folders.len(), 1);
+        assert_eq!(initial_folders[0].uid_cursor, 0);
+        assert_eq!(folders_for(&db, "acc-1").len(), 1);
+        let after_folders = TABLE_INFO_PRAGMA_EXECUTIONS.with(std::cell::Cell::get);
+        assert_eq!(
+            after_folders.saturating_sub(after_accounts),
+            1,
+            "PRAGMA table_info(folders) should execute once and hit cache"
+        );
+
+        // Schema change bumps schema_version and invalidates cached columns.
+        db.execute_batch(
+            "ALTER TABLE folders ADD COLUMN uid_cursor INTEGER DEFAULT 0;
+             UPDATE folders SET uid_cursor = 77 WHERE account_id = 'acc-1';",
+        )
+        .unwrap();
+        let updated_folders = folders_for(&db, "acc-1");
+        assert_eq!(updated_folders.len(), 1);
+        assert_eq!(updated_folders[0].uid_cursor, 77);
+        let after_alter = TABLE_INFO_PRAGMA_EXECUTIONS.with(std::cell::Cell::get);
+        assert_eq!(after_alter.saturating_sub(after_folders), 1);
+
+        // :memory: DBs must bypass cache.
+        let mem = Connection::open_in_memory().unwrap();
+        mem.execute_batch("CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT);")
+            .unwrap();
+        let before_mem = TABLE_INFO_PRAGMA_EXECUTIONS.with(std::cell::Cell::get);
+        let _ = own_account_emails(&mem);
+        let _ = own_account_emails(&mem);
+        let after_mem = TABLE_INFO_PRAGMA_EXECUTIONS.with(std::cell::Cell::get);
+        assert_eq!(after_mem.saturating_sub(before_mem), 2);
+
+        // Transient SQLITE_BUSY under EXCLUSIVE lock must not poison cache.
+        let db2 = open_mail_db(Some(&dir)).expect("open_mail_db second");
+        db2.busy_timeout(Duration::ZERO).unwrap();
+        // Bump schema_version via another DDL so cache misses for accounts.
+        db.execute_batch("ALTER TABLE accounts ADD COLUMN username TEXT;")
+            .unwrap();
+        let locker = Connection::open(&db_path).unwrap();
+        locker.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+        assert!(account_by_id(&db2, "acc-1").is_none());
+        locker.execute_batch("ROLLBACK;").unwrap();
+        drop(locker);
+        assert!(
+            account_by_id(&db2, "acc-1").is_some(),
+            "cache must recover after transient lock failure"
+        );
+
+        drop(db2);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn own_account_emails_and_self_block_match_quoted_display_names() {
         let db = Connection::open_in_memory().expect("in-memory sqlite");
         db.execute_batch(
@@ -2045,5 +3021,155 @@ mod tests {
             .expect_err("self-block must reject own alias with quoted display name");
         assert_eq!(alias_err.code, "self_block");
         assert_not_self_block(&db, "other@example.com").expect("external sender allowed");
+    }
+
+    #[test]
+    fn w7_open_mail_db_skips_delete_pragma_under_shared_reader_and_converts_wal() {
+        use std::time::{Duration, Instant};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let pid = std::process::id();
+        let dir = std::env::temp_dir().join(format!("morrow-w7-rules-store-{pid}-{nanos}"));
+        let wal_dir = std::env::temp_dir().join(format!("morrow-w7-rules-store-wal-{pid}-{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(&wal_dir).unwrap();
+
+        let db_path = dir.join("mail.sqlite");
+        {
+            let setup = Connection::open(&db_path).unwrap();
+            setup.pragma_update(None, "journal_mode", "DELETE").unwrap();
+            setup
+                .execute_batch(
+                    "CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1);",
+                )
+                .unwrap();
+        }
+
+        let reader =
+            Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        reader.execute_batch("BEGIN DEFERRED;").unwrap();
+        let count: i64 = reader
+            .query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+
+        let started = Instant::now();
+        let rw = open_mail_db(Some(&dir));
+        let elapsed = started.elapsed();
+        drop(reader);
+
+        let rw = match rw {
+            Ok(conn) => conn,
+            Err(err) => {
+                let _ = fs::remove_dir_all(&dir);
+                let _ = fs::remove_dir_all(&wal_dir);
+                panic!(
+                    "open_mail_db should succeed under SHARED reader, got {}: {} (elapsed {:?})",
+                    err.code, err.message, elapsed
+                );
+            }
+        };
+        let mode: String = rw
+            .pragma_query_value(None, "journal_mode", |r| r.get(0))
+            .unwrap();
+        assert!(mode.eq_ignore_ascii_case("delete"), "got {mode}");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "open_mail_db stalled under SHARED reader: {elapsed:?}"
+        );
+        drop(rw);
+
+        // Hold a RESERVED write lock (BEGIN IMMEDIATE) on a DELETE-mode db; read-only
+        // journal_mode probe must still succeed without stalling on PRAGMA journal_mode = DELETE.
+        let writer = Connection::open(&db_path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE; INSERT INTO t VALUES (2);").unwrap();
+        let started_reserved = Instant::now();
+        let rw_reserved = open_mail_db(Some(&dir)).expect("open_mail_db should succeed under RESERVED lock");
+        let elapsed_reserved = started_reserved.elapsed();
+        drop(rw_reserved);
+        writer.execute_batch("ROLLBACK;").unwrap();
+        drop(writer);
+        assert!(
+            elapsed_reserved < Duration::from_secs(1),
+            "open_mail_db stalled under RESERVED lock: {elapsed_reserved:?}"
+        );
+
+        let wal_db_path = wal_dir.join("mail.sqlite");
+        {
+            let setup = Connection::open(&wal_db_path).unwrap();
+            setup.pragma_update(None, "journal_mode", "WAL").unwrap();
+            setup
+                .execute_batch(
+                    "CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1);",
+                )
+                .unwrap();
+        }
+        let rw_wal = open_mail_db(Some(&wal_dir)).expect("should open WAL mail.sqlite rw");
+        let mode_after: String = rw_wal
+            .pragma_query_value(None, "journal_mode", |r| r.get(0))
+            .unwrap();
+        drop(rw_wal);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&wal_dir);
+        assert!(
+            mode_after.eq_ignore_ascii_case("wal"),
+            "WAL mail.sqlite must stay WAL (managed by MailDbEngine), got {mode_after}"
+        );
+    }
+
+    #[test]
+    fn save_local_rule_propagates_count_query_error_instead_of_bypassing_limit() {
+        let db = Connection::open_in_memory().expect("in-memory sqlite");
+        // Pre-create a corrupted inbox_rules schema lacking account_id so
+        // ensure_inbox_rules_table succeeds as a no-op while SELECT COUNT(*) fails.
+        db.execute_batch("CREATE TABLE inbox_rules (id TEXT PRIMARY KEY);")
+            .expect("create malformed inbox_rules");
+
+        let rule = NormalizedRule {
+            id: String::new(),
+            name: "Should fail on count query".to_owned(),
+            enabled: true,
+            from: "sender@example.test".to_owned(),
+            to: String::new(),
+            subject: String::new(),
+            text: String::new(),
+            has_attachment: None,
+            mark_read: true,
+            star: false,
+            archive: false,
+            trash: false,
+            // Invalid move destination proves we failed at COUNT(*) with mail_db
+            // rather than swallowing the error and reaching assert_local_destination.
+            move_to_id: "NonExistentFolder".to_owned(),
+            add_label_ids: Vec::new(),
+            stop_processing: false,
+        };
+
+        let err = save_local_rule(&db, "acc-1", &rule)
+            .expect_err("COUNT(*) DB error must propagate instead of bypassing MAX_LOCAL_RULES");
+        assert_eq!(err.code, "mail_db", "got unexpected error: {}: {}", err.code, err.message);
+
+        // Verify MAX_LOCAL_RULES enforcement still rejects the 101st rule on a valid table.
+        let valid_db = Connection::open_in_memory().expect("in-memory sqlite");
+        ensure_inbox_rules_table(&valid_db).expect("ensure table");
+        for i in 0..MAX_LOCAL_RULES {
+            valid_db
+                .execute(
+                    "INSERT INTO inbox_rules (account_id, id, name, enabled, match_json, actions_json, since_uid, position, updated_at)
+                     VALUES ('acc-1', ?1, 'r', 1, '{}', '{}', 0, ?2, '2026-01-01T00:00:00Z')",
+                    params![format!("r-{i}"), i + 1],
+                )
+                .expect("seed rule");
+        }
+        let valid_rule = NormalizedRule {
+            move_to_id: String::new(),
+            ..rule
+        };
+        let limit_err = save_local_rule(&valid_db, "acc-1", &valid_rule)
+            .expect_err("101st local rule must fail with too_many");
+        assert_eq!(limit_err.code, "too_many");
     }
 }

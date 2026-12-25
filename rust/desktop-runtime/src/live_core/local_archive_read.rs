@@ -13,6 +13,7 @@ use morrow_attachment_store::{
     saved_location::FileIdentity, store, zip_pack, FILE_BYTES,
 };
 use morrow_ipc_dispatcher::spoke::SpokeHost;
+use morrow_storage_core::{MailDbEngine, ReadLane};
 use regex::Regex;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde::Deserialize;
@@ -594,9 +595,26 @@ fn info_str<'a>(info: &'a Map<String, Value>, key: &str) -> &'a str {
     info.get(key).and_then(Value::as_str).unwrap_or_default()
 }
 
+#[allow(dead_code)]
 pub(crate) fn handle_local_list_from_cache(
     effects: &dyn PlatformEffects,
     directory: &Path,
+    payload: &Value,
+) -> Result<Value, Value> {
+    handle_local_list_from_cache_with_engine(
+        effects,
+        directory,
+        db::SidecarMode::StrictSynthetic,
+        None,
+        payload,
+    )
+}
+
+pub(crate) fn handle_local_list_from_cache_with_engine(
+    effects: &dyn PlatformEffects,
+    directory: &Path,
+    sidecar_mode: db::SidecarMode,
+    mail_engine: Option<&MailDbEngine>,
     payload: &Value,
 ) -> Result<Value, Value> {
     #[derive(Deserialize)]
@@ -610,6 +628,8 @@ pub(crate) fn handle_local_list_from_cache(
         sort_by: Option<String>,
         sort_direction: Option<String>,
         filter_unread: Option<bool>,
+        #[serde(default, rename = "filterToMe")]
+        filter_to_me: bool,
         filter_attachments: Option<bool>,
         #[serde(default, alias = "attachment_kind")]
         attachment_kind: Option<String>,
@@ -650,16 +670,6 @@ pub(crate) fn handle_local_list_from_cache(
     } else {
         ""
     };
-    // Strictly avoid selecting `raw` BLOB and `body` during list queries.
-    let sql = format!(
-        "SELECT id, info, unread, starred, sort_ts
-         FROM main.messages
-         WHERE folder_id COLLATE BINARY = ?1{unread_clause}
-         ORDER BY sort_ts DESC, id COLLATE BINARY DESC"
-    );
-    let mut stmt = conn
-        .prepare_cached(&sql)
-        .map_err(|_| error_envelope("local_archive", "Local message list failed."))?;
     let filter_needle = query
         .list_filter
         .as_deref()
@@ -670,6 +680,93 @@ pub(crate) fn handle_local_list_from_cache(
     let attachment_kind = db::parse_attachment_kind(query.attachment_kind.as_deref())
         .map_err(|msg| error_envelope("invalid_list", msg))?;
 
+    let sort_field = query.sort_by.as_deref().unwrap_or("date");
+    let asc = query.sort_direction.as_deref() == Some("asc");
+    let has_reveal_id = query.reveal_id.as_deref().is_some_and(|s| !s.is_empty());
+    let use_sql_paging = sort_field == "date"
+        && !asc
+        && !query.filter_to_me
+        && !filter_attachments
+        && attachment_kind.is_none()
+        && filter_needle.is_none()
+        && !has_reveal_id;
+
+    if use_sql_paging {
+        let count_sql = format!(
+            "SELECT COUNT(*)
+             FROM main.messages
+             WHERE folder_id COLLATE BINARY = ?1{unread_clause}"
+        );
+        let total: i64 = conn
+            .prepare_cached(&count_sql)
+            .map_err(|_| error_envelope("local_archive", "Local message list failed."))?
+            .query_row([folder_id], |row| row.get(0))
+            .map_err(|_| error_envelope("local_archive", "Local message list failed."))?;
+
+        let offset_i64 = i64::from(query.offset);
+        let limit_i64 = i64::from(query.limit);
+        let mut page = Vec::new();
+        if offset_i64 < total {
+            // Strictly avoid selecting `raw` BLOB and `body` during list queries.
+            let page_sql = format!(
+                "SELECT id, info, unread, starred, sort_ts
+                 FROM main.messages
+                 WHERE folder_id COLLATE BINARY = ?1{unread_clause}
+                 ORDER BY sort_ts DESC, id COLLATE BINARY DESC
+                 LIMIT ?2 OFFSET ?3"
+            );
+            let mut stmt = conn
+                .prepare_cached(&page_sql)
+                .map_err(|_| error_envelope("local_archive", "Local message list failed."))?;
+            let mut rows = stmt
+                .query(params![folder_id, limit_i64, offset_i64])
+                .map_err(|_| error_envelope("local_archive", "Local message list failed."))?;
+            while let Some(r) = rows
+                .next()
+                .map_err(|_| error_envelope("local_archive", "Local message list failed."))?
+            {
+                let id: String = r.get(0).unwrap_or_default();
+                let info_json: String = r.get(1).unwrap_or_else(|_| "{}".into());
+                let unread: i64 = r.get(2).unwrap_or(0);
+                let starred: i64 = r.get(3).unwrap_or(0);
+                let sort_ts: i64 = r.get(4).unwrap_or(0);
+                let (projected, _) = project_local_message(
+                    &id,
+                    folder_id,
+                    &info_json,
+                    None,
+                    unread,
+                    starred,
+                    sort_ts,
+                )?;
+                page.push(projected);
+            }
+        }
+        let has_more = offset_i64.saturating_add(page.len() as i64) < total;
+        return Ok(json!({
+            "emails": page,
+            "total": total,
+            "initialSyncDone": true,
+            "hasMoreInCache": has_more,
+        }));
+    }
+
+    // Strictly avoid selecting `raw` BLOB and `body` during list queries.
+    let sql = format!(
+        "SELECT id, info, unread, starred, sort_ts
+         FROM main.messages
+         WHERE folder_id COLLATE BINARY = ?1{unread_clause}
+         ORDER BY sort_ts DESC, id COLLATE BINARY DESC"
+    );
+    let mut stmt = conn
+        .prepare_cached(&sql)
+        .map_err(|_| error_envelope("local_archive", "Local message list failed."))?;
+    let own_emails = if query.filter_to_me {
+        load_connected_account_emails_with_engine(effects, directory, sidecar_mode, mail_engine)
+    } else {
+        Vec::new()
+    };
+
     struct Entry {
         id: String,
         sort_ts: i64,
@@ -677,7 +774,6 @@ pub(crate) fn handle_local_list_from_cache(
         row: Value,
     }
 
-    let sort_field = query.sort_by.as_deref().unwrap_or("date");
     let mut items = Vec::new();
     let mut rows = stmt
         .query([folder_id])
@@ -693,6 +789,10 @@ pub(crate) fn handle_local_list_from_cache(
         let sort_ts: i64 = r.get(4).unwrap_or(0);
         let (mut projected, info) =
             project_local_message(&id, folder_id, &info_json, None, unread, starred, sort_ts)?;
+
+        if query.filter_to_me && !info_matches_to_me(&info, &own_emails) {
+            continue;
+        }
 
         let att_slice = info
             .get("attachments")
@@ -740,7 +840,6 @@ pub(crate) fn handle_local_list_from_cache(
         });
     }
 
-    let asc = query.sort_direction.as_deref() == Some("asc");
     if sort_field != "date" || asc {
         items.sort_by(|a, b| {
             let ord = match sort_field {
@@ -817,10 +916,7 @@ fn collect_recipient_strings(info: &Map<String, Value>) -> String {
     parts.join(" ")
 }
 
-fn load_connected_account_emails(effects: &dyn PlatformEffects, directory: &Path) -> Vec<String> {
-    let Ok(conn) = db::open_mail_db(effects, directory) else {
-        return Vec::new();
-    };
+fn collect_account_emails_from_conn(conn: &Connection) -> Vec<String> {
     let Ok(mut stmt) = conn.prepare_cached("SELECT email FROM main.accounts") else {
         return Vec::new();
     };
@@ -831,6 +927,28 @@ fn load_connected_account_emails(effects: &dyn PlatformEffects, directory: &Path
         .map(|s| db::bare_address(&s))
         .filter(|s| !s.is_empty())
         .collect()
+}
+
+fn load_connected_account_emails_with_engine(
+    effects: &dyn PlatformEffects,
+    directory: &Path,
+    sidecar_mode: db::SidecarMode,
+    mail_engine: Option<&MailDbEngine>,
+) -> Vec<String> {
+    if let Some(engine) = mail_engine {
+        return engine
+            .read(ReadLane::Pooled, None, |conn| {
+                Ok(collect_account_emails_from_conn(conn))
+            })
+            .unwrap_or_default();
+    }
+    if sidecar_mode == db::SidecarMode::LiveSqlite {
+        return Vec::new();
+    }
+    let Ok(conn) = db::open_mail_db_with_mode(effects, directory, sidecar_mode) else {
+        return Vec::new();
+    };
+    collect_account_emails_from_conn(&conn)
 }
 
 fn info_matches_to_me(info: &Map<String, Value>, own_emails: &[String]) -> bool {
@@ -859,9 +977,88 @@ fn info_matches_to_me(info: &Map<String, Value>, own_emails: &[String]) -> bool 
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    static LAST_SEARCH_BODY_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn extract_body_plain(body_map: &Map<String, Value>) -> String {
+    let raw_text_body = body_map
+        .get("textBody")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let raw_html_body = body_map
+        .get("htmlBody")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if !raw_text_body.trim().is_empty() {
+        raw_text_body.to_owned()
+    } else if !raw_html_body.trim().is_empty() {
+        fts_sync::strip_html_to_text(raw_html_body, fts_sync::MAX_FTS_BODY_CHARS)
+    } else {
+        String::new()
+    }
+}
+
+fn join_non_inline_attachment_names_folded(att_slice: &[Value]) -> String {
+    fold_nfc_lower(
+        &att_slice
+            .iter()
+            .filter_map(Value::as_object)
+            .filter(|obj| !db::is_inline_cid_or_signature_image(obj))
+            .filter_map(|obj| {
+                obj.get("filename")
+                    .or_else(|| obj.get("name"))
+                    .and_then(Value::as_str)
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+}
+
+fn ensure_local_search_body<'a>(
+    body_stmt: &mut rusqlite::CachedStatement<'_>,
+    msg_id: &str,
+    slot: &'a mut Option<Map<String, Value>>,
+) -> Result<&'a Map<String, Value>, Value> {
+    if slot.is_none() {
+        #[cfg(test)]
+        LAST_SEARCH_BODY_LOADS.with(|c| c.set(c.get() + 1));
+        let body_json: Option<String> = body_stmt
+            .query_row([msg_id], |row| {
+                Ok(row.get::<_, String>(0).unwrap_or_else(|_| "{}".into()))
+            })
+            .optional()
+            .map_err(|_| error_envelope("local_archive", "Local search query failed."))?;
+        let parsed = body_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Map<String, Value>>(s).ok())
+            .unwrap_or_default();
+        *slot = Some(parsed);
+    }
+    Ok(slot.as_ref().expect("body map populated"))
+}
+
+#[allow(dead_code)]
 pub(crate) fn handle_local_search(
     effects: &dyn PlatformEffects,
     directory: &Path,
+    payload: &Value,
+) -> Result<Value, Value> {
+    handle_local_search_with_engine(
+        effects,
+        directory,
+        db::SidecarMode::StrictSynthetic,
+        None,
+        payload,
+    )
+}
+
+pub(crate) fn handle_local_search_with_engine(
+    effects: &dyn PlatformEffects,
+    directory: &Path,
+    sidecar_mode: db::SidecarMode,
+    mail_engine: Option<&MailDbEngine>,
     payload: &Value,
 ) -> Result<Value, Value> {
     #[derive(Default, Deserialize)]
@@ -926,20 +1123,25 @@ pub(crate) fn handle_local_search(
     };
 
     let own_emails = if req.filter_to_me {
-        load_connected_account_emails(effects, directory)
+        load_connected_account_emails_with_engine(effects, directory, sidecar_mode, mail_engine)
     } else {
         Vec::new()
     };
 
-    // Strictly select metadata + body JSON ONLY; never SELECT `raw` BLOB.
+    #[cfg(test)]
+    LAST_SEARCH_BODY_LOADS.with(|c| c.set(0));
+
+    // Select metadata only in the main scan; defer loading `body` until filters
+    // pass and body matching, relevance scoring, or preview extraction requires it.
+    // Never SELECT `raw` BLOB.
     let (sql, folder_param) = match req.folder_id.as_deref().filter(|s| !s.is_empty()) {
         Some(fid) => (
-            "SELECT id, folder_id, info, body, unread, starred, sort_ts
+            "SELECT id, folder_id, info, unread, starred, sort_ts
              FROM main.messages WHERE folder_id COLLATE BINARY = ?1",
             Some(fid),
         ),
         None => (
-            "SELECT id, folder_id, info, body, unread, starred, sort_ts
+            "SELECT id, folder_id, info, unread, starred, sort_ts
              FROM main.messages",
             None,
         ),
@@ -955,6 +1157,9 @@ pub(crate) fn handle_local_search(
 
     let sort_field = req.sort_by.as_deref().filter(|s| !s.is_empty());
     let mut hits = Vec::new();
+    let mut body_stmt = conn
+        .prepare_cached("SELECT body FROM main.messages WHERE id COLLATE BINARY = ?1")
+        .map_err(|_| error_envelope("local_archive", "Local search query failed."))?;
     let mut stmt = conn
         .prepare_cached(sql)
         .map_err(|_| error_envelope("local_archive", "Local search query failed."))?;
@@ -972,10 +1177,9 @@ pub(crate) fn handle_local_search(
         let id: String = r.get(0).unwrap_or_default();
         let folder_id: String = r.get(1).unwrap_or_default();
         let info_json: String = r.get(2).unwrap_or_else(|_| "{}".into());
-        let body_json: String = r.get(3).unwrap_or_else(|_| "{}".into());
-        let unread: i64 = r.get(4).unwrap_or(0);
-        let starred: i64 = r.get(5).unwrap_or(0);
-        let sort_ts: i64 = r.get(6).unwrap_or(0);
+        let unread: i64 = r.get(3).unwrap_or(0);
+        let starred: i64 = r.get(4).unwrap_or(0);
+        let sort_ts: i64 = r.get(5).unwrap_or(0);
 
         let (mut projected, info) =
             project_local_message(&id, &folder_id, &info_json, None, unread, starred, sort_ts)?;
@@ -1000,41 +1204,42 @@ pub(crate) fn handle_local_search(
             }
         }
 
-        let body_map: Map<String, Value> = serde_json::from_str(&body_json).unwrap_or_default();
-        let att_slice = info
-            .get("attachments")
-            .and_then(Value::as_array)
-            .filter(|a| !a.is_empty())
-            .or_else(|| body_map.get("attachments").and_then(Value::as_array))
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        if let Some(kind) = attachment_kind {
-            let ok = if kind == db::AttachmentKindFilter::All {
-                has_non_inline_attachments(&info, att_slice)
-            } else {
-                db::attachments_slice_matches_kind(att_slice, kind)
-            };
-            if !ok {
+        let info_atts = info.get("attachments").and_then(Value::as_array);
+        let info_has_non_empty_atts = info_atts.is_some_and(|a| !a.is_empty());
+        let info_definitively_no_atts =
+            info.get("hasAttachments").and_then(Value::as_bool) == Some(false)
+                && info_atts.is_none_or(Vec::is_empty);
+        let mut attachments_resolved = info_has_non_empty_atts || info_definitively_no_atts;
+        let mut body_map_opt: Option<Map<String, Value>> = None;
+
+        if attachment_kind.is_some() || req.filter_attachments {
+            if !attachments_resolved {
+                ensure_local_search_body(&mut body_stmt, &id, &mut body_map_opt)?;
+                attachments_resolved = true;
+            }
+            let att_slice = info_atts
+                .filter(|a| !a.is_empty())
+                .or_else(|| {
+                    body_map_opt
+                        .as_ref()
+                        .and_then(|m| m.get("attachments"))
+                        .and_then(Value::as_array)
+                })
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            if let Some(kind) = attachment_kind {
+                let ok = if kind == db::AttachmentKindFilter::All {
+                    has_non_inline_attachments(&info, att_slice)
+                } else {
+                    db::attachments_slice_matches_kind(att_slice, kind)
+                };
+                if !ok {
+                    continue;
+                }
+            } else if req.filter_attachments && !has_non_inline_attachments(&info, att_slice) {
                 continue;
             }
-        } else if req.filter_attachments && !has_non_inline_attachments(&info, att_slice) {
-            continue;
         }
-        let raw_text_body = body_map
-            .get("textBody")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let raw_html_body = body_map
-            .get("htmlBody")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let body_plain = if !raw_text_body.trim().is_empty() {
-            raw_text_body.to_owned()
-        } else if !raw_html_body.trim().is_empty() {
-            fts_sync::strip_html_to_text(raw_html_body, fts_sync::MAX_FTS_BODY_CHARS)
-        } else {
-            String::new()
-        };
 
         let subj = info_str(&info, "subject");
         let from = info_str(&info, "from");
@@ -1045,40 +1250,80 @@ pub(crate) fn handle_local_search(
         let from_f = fold_nfc_lower(from);
         let snip_f = fold_nfc_lower(snip);
         let recip_f = fold_nfc_lower(&recip);
-        let body_f = fold_nfc_lower(&body_plain);
-        let matched_atts = db::matched_attachment_filenames(att_slice, &tokens, &folded_query);
-        let att_names_joined_f = fold_nfc_lower(
-            &att_slice
-                .iter()
-                .filter_map(Value::as_object)
-                .filter(|obj| !db::is_inline_cid_or_signature_image(obj))
-                .filter_map(|obj| {
-                    obj.get("filename")
-                        .or_else(|| obj.get("name"))
-                        .and_then(Value::as_str)
-                })
-                .collect::<Vec<_>>()
-                .join("\n"),
-        );
 
-        let contains_phrase = subj_f.contains(&folded_query)
+        let initial_att_slice = info_atts
+            .filter(|a| !a.is_empty())
+            .or_else(|| {
+                body_map_opt
+                    .as_ref()
+                    .and_then(|m| m.get("attachments"))
+                    .and_then(Value::as_array)
+            })
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let mut matched_atts =
+            db::matched_attachment_filenames(initial_att_slice, &tokens, &folded_query);
+        let mut att_names_joined_f = join_non_inline_attachment_names_folded(initial_att_slice);
+
+        let meta_contains_phrase = subj_f.contains(&folded_query)
             || from_f.contains(&folded_query)
             || snip_f.contains(&folded_query)
             || recip_f.contains(&folded_query)
-            || body_f.contains(&folded_query)
             || att_names_joined_f.contains(&folded_query);
-        let contains_all_tokens = tokens.len() > 1
+        let meta_contains_all_tokens = tokens.len() > 1
             && tokens.iter().all(|tok| {
                 subj_f.contains(tok)
                     || from_f.contains(tok)
                     || snip_f.contains(tok)
                     || recip_f.contains(tok)
-                    || body_f.contains(tok)
                     || att_names_joined_f.contains(tok)
             });
 
-        if !contains_phrase && !contains_all_tokens {
-            continue;
+        let mut body_plain_opt: Option<String> = None;
+        let mut body_f_opt: Option<String> = None;
+
+        if !meta_contains_phrase && !meta_contains_all_tokens {
+            let body_map = ensure_local_search_body(&mut body_stmt, &id, &mut body_map_opt)?;
+            if !attachments_resolved {
+                let body_atts = body_map
+                    .get("attachments")
+                    .and_then(Value::as_array)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                if !body_atts.is_empty() {
+                    matched_atts =
+                        db::matched_attachment_filenames(body_atts, &tokens, &folded_query);
+                    att_names_joined_f = join_non_inline_attachment_names_folded(body_atts);
+                }
+            }
+            let body_plain = extract_body_plain(body_map);
+            let body_f = fold_nfc_lower(&body_plain);
+            let contains_phrase = body_f.contains(&folded_query)
+                || att_names_joined_f.contains(&folded_query);
+            let contains_all_tokens = tokens.len() > 1
+                && tokens.iter().all(|tok| {
+                    subj_f.contains(tok)
+                        || from_f.contains(tok)
+                        || snip_f.contains(tok)
+                        || recip_f.contains(tok)
+                        || body_f.contains(tok)
+                        || att_names_joined_f.contains(tok)
+                });
+            if !contains_phrase && !contains_all_tokens {
+                continue;
+            }
+            body_plain_opt = Some(body_plain);
+            body_f_opt = Some(body_f);
+        } else if !attachments_resolved {
+            let body_map = ensure_local_search_body(&mut body_stmt, &id, &mut body_map_opt)?;
+            let body_atts = body_map
+                .get("attachments")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            if !body_atts.is_empty() {
+                matched_atts = db::matched_attachment_filenames(body_atts, &tokens, &folded_query);
+            }
         }
 
         if !matched_atts.is_empty() {
@@ -1087,10 +1332,28 @@ pub(crate) fn handle_local_search(
 
         let subj_hit = tokens.iter().any(|t| subj_f.contains(t));
         let from_hit = tokens.iter().any(|t| from_f.contains(t));
-        let body_hit = tokens
-            .iter()
-            .any(|t| body_f.contains(t) || snip_f.contains(t));
+        let snip_hit = tokens.iter().any(|t| snip_f.contains(t));
         let att_hit = !matched_atts.is_empty();
+
+        let need_body_for_relevance = sort_field.is_none() && !snip_hit;
+        let need_body_for_preview = req.include_search_preview
+            && !(subj_hit && !subj.trim().is_empty())
+            && !(from_hit && !from.trim().is_empty());
+        let need_body_folded = need_body_for_relevance
+            || (req.include_search_preview && !subj_hit && !from_hit && !snip_hit && att_hit);
+
+        if (need_body_for_relevance || need_body_for_preview) && body_plain_opt.is_none() {
+            let body_map = ensure_local_search_body(&mut body_stmt, &id, &mut body_map_opt)?;
+            body_plain_opt = Some(extract_body_plain(body_map));
+        }
+        if need_body_folded && body_f_opt.is_none() {
+            body_f_opt = Some(fold_nfc_lower(body_plain_opt.as_deref().unwrap_or_default()));
+        }
+
+        let body_hit = snip_hit
+            || body_f_opt
+                .as_deref()
+                .is_some_and(|bf| tokens.iter().any(|t| bf.contains(t)));
         let relevance = (if subj_hit { 6 } else { 0 })
             + (if from_hit { 4 } else { 0 })
             + (if att_hit { 2 } else { 0 })
@@ -1103,12 +1366,13 @@ pub(crate) fn handle_local_search(
                     "text": db::truncate_attachment_preview(&matched_atts, PREVIEW_MAX_CHARS),
                 });
             } else {
+                let body_plain = body_plain_opt.as_deref().unwrap_or_default();
                 let (preview_field, preview_source) = if subj_hit && !subj.trim().is_empty() {
                     ("subject", subj)
                 } else if from_hit && !from.trim().is_empty() {
                     ("sender", from)
                 } else if !body_plain.trim().is_empty() {
-                    ("body", body_plain.as_str())
+                    ("body", body_plain)
                 } else if !snip.trim().is_empty() {
                     ("body", snip)
                 } else {
@@ -2566,7 +2830,8 @@ mod tests {
             .prefix("morrow-local-save-target-")
             .tempdir()
             .unwrap();
-        let real_dir = fs::canonicalize(dir.path()).unwrap();
+        let real_dir =
+            super::super::updater::strip_windows_verbatim(fs::canonicalize(dir.path()).unwrap());
         let payload = json!({ "directory": dir.path() });
 
         assert_eq!(
@@ -2631,7 +2896,8 @@ mod tests {
             .prefix("morrow-local-dl-dest-")
             .tempdir()
             .unwrap();
-        let real_dest = fs::canonicalize(dest.path()).unwrap();
+        let real_dest =
+            super::super::updater::strip_windows_verbatim(fs::canonicalize(dest.path()).unwrap());
 
         let long_ascii = format!("{}.pdf", "a".repeat(260));
         let long_utf8 = format!("{}.pdf", "報".repeat(90));
@@ -2976,5 +3242,597 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn local_list_from_cache_respects_filter_to_me_and_pagination_totals() {
+        let dir = tempfile::Builder::new()
+            .prefix("morrow-local-filter-to-me-")
+            .tempdir()
+            .unwrap();
+        let ldb_path = dir.path().join(LOCAL_FOLDERS_DB);
+        let ldb = Connection::open(&ldb_path).unwrap();
+        ldb.pragma_update(None, "journal_mode", "DELETE").unwrap();
+        ldb.execute_batch(
+            "CREATE TABLE folders (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                parent_id TEXT,
+                system INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE messages (
+                id TEXT PRIMARY KEY,
+                folder_id TEXT NOT NULL,
+                info TEXT NOT NULL,
+                body TEXT NOT NULL DEFAULT '{}',
+                unread INTEGER NOT NULL DEFAULT 1,
+                starred INTEGER NOT NULL DEFAULT 0,
+                sort_ts INTEGER NOT NULL DEFAULT 1700000000000
+             );
+             INSERT INTO folders VALUES ('local-folder:archive', 'Archive', NULL, 1);",
+        )
+        .unwrap();
+        let msg_to_me_1 = json!({
+            "subject": "For me 1",
+            "from": "sender@example.com",
+            "to": ["Me <me@example.com>"],
+        })
+        .to_string();
+        let msg_to_other = json!({
+            "subject": "For someone else",
+            "from": "sender@example.com",
+            "to": [{ "name": "Other", "address": "other@example.com" }],
+        })
+        .to_string();
+        let msg_to_me_2 = json!({
+            "subject": "For me 2",
+            "from": "sender@example.com",
+            "to": [{ "email": "ME@EXAMPLE.COM" }],
+        })
+        .to_string();
+        ldb.execute(
+            "INSERT INTO messages (id, folder_id, info, body, unread, starred, sort_ts) VALUES
+                ('local-message:m1', 'local-folder:archive', ?1, '{}', 1, 0, 1700000000300),
+                ('local-message:m2', 'local-folder:archive', ?2, '{}', 1, 0, 1700000000200),
+                ('local-message:m3', 'local-folder:archive', ?3, '{}', 0, 0, 1700000000100)",
+            params![msg_to_me_1, msg_to_other, msg_to_me_2],
+        )
+        .unwrap();
+        drop(ldb);
+
+        let effects = LocalOpenTestEffects::default();
+
+        // Without any connected account in mail.sqlite, filterToMe: true returns 0 rows.
+        let no_accounts_filtered = handle_local_list_from_cache(
+            &effects,
+            dir.path(),
+            &json!({
+                "folderId": "local-folder:archive",
+                "filterToMe": true,
+            }),
+        )
+        .unwrap();
+        assert_eq!(no_accounts_filtered["emails"].as_array().unwrap().len(), 0);
+        assert_eq!(no_accounts_filtered["total"], 0);
+        assert_eq!(no_accounts_filtered["hasMoreInCache"], false);
+
+        // Seed connected account in mail.sqlite.
+        let mdb = Connection::open(dir.path().join("mail.sqlite")).unwrap();
+        mdb.pragma_update(None, "journal_mode", "DELETE").unwrap();
+        mdb.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT NOT NULL);
+             INSERT INTO accounts VALUES ('acc-1', 'me@example.com');",
+        )
+        .unwrap();
+        drop(mdb);
+
+        // With filterToMe: true, only the 2 messages addressed to me@example.com are returned.
+        let filtered = handle_local_list_from_cache(
+            &effects,
+            dir.path(),
+            &json!({
+                "folderId": "local-folder:archive",
+                "filterToMe": true,
+            }),
+        )
+        .unwrap();
+        let filtered_ids: Vec<&str> = filtered["emails"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(filtered_ids, vec!["local-message:m1", "local-message:m3"]);
+        assert_eq!(filtered["total"], 2);
+        assert_eq!(filtered["hasMoreInCache"], false);
+
+        // Pagination totals and hasMoreInCache reflect the filtered set.
+        let page1 = handle_local_list_from_cache(
+            &effects,
+            dir.path(),
+            &json!({
+                "folderId": "local-folder:archive",
+                "filterToMe": true,
+                "limit": 1,
+                "offset": 0,
+            }),
+        )
+        .unwrap();
+        assert_eq!(page1["emails"].as_array().unwrap().len(), 1);
+        assert_eq!(page1["emails"][0]["id"], "local-message:m1");
+        assert_eq!(page1["total"], 2);
+        assert_eq!(page1["hasMoreInCache"], true);
+
+        let page2 = handle_local_list_from_cache(
+            &effects,
+            dir.path(),
+            &json!({
+                "folderId": "local-folder:archive",
+                "filterToMe": true,
+                "limit": 1,
+                "offset": 1,
+            }),
+        )
+        .unwrap();
+        assert_eq!(page2["emails"].as_array().unwrap().len(), 1);
+        assert_eq!(page2["emails"][0]["id"], "local-message:m3");
+        assert_eq!(page2["total"], 2);
+        assert_eq!(page2["hasMoreInCache"], false);
+
+        // With filterToMe: false (or omitted), all 3 messages are returned.
+        for payload in [
+            json!({ "folderId": "local-folder:archive", "filterToMe": false }),
+            json!({ "folderId": "local-folder:archive" }),
+        ] {
+            let unfiltered = handle_local_list_from_cache(&effects, dir.path(), &payload).unwrap();
+            assert_eq!(unfiltered["emails"].as_array().unwrap().len(), 3);
+            assert_eq!(unfiltered["total"], 3);
+            assert_eq!(unfiltered["hasMoreInCache"], false);
+        }
+    }
+
+    #[test]
+    fn local_list_from_cache_sql_paging_handles_pages_tiebreak_unread_and_skips_offpage_rows() {
+        let dir = tempfile::Builder::new()
+            .prefix("morrow-local-sql-paging-")
+            .tempdir()
+            .unwrap();
+        let ldb_path = dir.path().join(LOCAL_FOLDERS_DB);
+        let ldb = Connection::open(&ldb_path).unwrap();
+        ldb.pragma_update(None, "journal_mode", "DELETE").unwrap();
+        ldb.execute_batch(
+            "CREATE TABLE folders (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                parent_id TEXT,
+                system INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE messages (
+                id TEXT PRIMARY KEY,
+                folder_id TEXT NOT NULL,
+                info TEXT NOT NULL,
+                body TEXT NOT NULL DEFAULT '{}',
+                unread INTEGER NOT NULL DEFAULT 1,
+                starred INTEGER NOT NULL DEFAULT 0,
+                sort_ts INTEGER NOT NULL DEFAULT 0
+             );
+             INSERT INTO folders VALUES ('local-folder:archive', 'Archive', NULL, 1);",
+        )
+        .unwrap();
+        ldb.execute_batch(
+            "INSERT INTO messages (id, folder_id, info, unread, starred, sort_ts) VALUES
+                ('local-message:m-c', 'local-folder:archive', '{\"subject\":\"C\"}', 1, 0, 300),
+                ('local-message:m-a', 'local-folder:archive', '{\"subject\":\"A\"}', 0, 0, 200),
+                ('local-message:m-b', 'local-folder:archive', '{\"subject\":\"B\"}', 1, 0, 200),
+                ('local-message:m-d', 'local-folder:archive', '{corrupt-offpage-json', 1, 0, 100),
+                ('local-message:m-e', 'local-folder:archive', '{\"subject\":\"E\"}', 0, 0, 50);",
+        )
+        .unwrap();
+        drop(ldb);
+
+        let effects = LocalOpenTestEffects::default();
+
+        // Page 1 (default sort_by=date, desc): tie-break on sort_ts=200 puts m-b before m-a,
+        // and off-page corrupt row m-d is never deserialized.
+        let p1 = handle_local_list_from_cache(
+            &effects,
+            dir.path(),
+            &json!({ "folderId": "local-folder:archive", "limit": 2, "offset": 0 }),
+        )
+        .unwrap();
+        let p1_ids: Vec<&str> = p1["emails"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(p1_ids, vec!["local-message:m-c", "local-message:m-b"]);
+        assert_eq!(p1["total"], 5);
+        assert_eq!(p1["hasMoreInCache"], true);
+        assert_eq!(p1["initialSyncDone"], true);
+        assert!(p1.get("offset").is_none());
+
+        // Single-item page at offset 2 returns m-a without touching m-d.
+        let p2 = handle_local_list_from_cache(
+            &effects,
+            dir.path(),
+            &json!({ "folderId": "local-folder:archive", "limit": 1, "offset": 2 }),
+        )
+        .unwrap();
+        assert_eq!(p2["emails"].as_array().unwrap().len(), 1);
+        assert_eq!(p2["emails"][0]["id"], "local-message:m-a");
+        assert_eq!(p2["total"], 5);
+        assert_eq!(p2["hasMoreInCache"], true);
+
+        // Offset past total returns empty page and accurate total without touching m-d.
+        let past_end = handle_local_list_from_cache(
+            &effects,
+            dir.path(),
+            &json!({ "folderId": "local-folder:archive", "limit": 2, "offset": 5 }),
+        )
+        .unwrap();
+        assert_eq!(past_end["emails"].as_array().unwrap().len(), 0);
+        assert_eq!(past_end["total"], 5);
+        assert_eq!(past_end["hasMoreInCache"], false);
+
+        // filterUnread: true also uses SQL paging without touching off-page m-d.
+        let unread_p1 = handle_local_list_from_cache(
+            &effects,
+            dir.path(),
+            &json!({
+                "folderId": "local-folder:archive",
+                "filterUnread": true,
+                "limit": 2,
+                "offset": 0,
+            }),
+        )
+        .unwrap();
+        let unread_ids: Vec<&str> = unread_p1["emails"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(unread_ids, vec!["local-message:m-c", "local-message:m-b"]);
+        assert_eq!(unread_p1["total"], 3);
+        assert_eq!(unread_p1["hasMoreInCache"], true);
+
+        // Requesting the page containing corrupt m-d fails as expected.
+        let corrupt_err = handle_local_list_from_cache(
+            &effects,
+            dir.path(),
+            &json!({ "folderId": "local-folder:archive", "limit": 1, "offset": 3 }),
+        )
+        .unwrap_err();
+        assert_eq!(corrupt_err["error"]["code"], "local_archive");
+
+        // Repair m-d and verify full multi-page traversal, asc sort, and revealId parity.
+        let ldb = Connection::open(&ldb_path).unwrap();
+        ldb.execute(
+            "UPDATE messages SET info = '{\"subject\":\"D\"}' WHERE id = 'local-message:m-d'",
+            [],
+        )
+        .unwrap();
+        drop(ldb);
+
+        let mut collected = Vec::new();
+        for (offset, expected_more) in [(0, true), (2, true), (4, false)] {
+            let page = handle_local_list_from_cache(
+                &effects,
+                dir.path(),
+                &json!({ "folderId": "local-folder:archive", "limit": 2, "offset": offset }),
+            )
+            .unwrap();
+            assert_eq!(page["total"], 5);
+            assert_eq!(page["hasMoreInCache"], expected_more);
+            for email in page["emails"].as_array().unwrap() {
+                collected.push(email["id"].as_str().unwrap().to_owned());
+            }
+        }
+        assert_eq!(
+            collected,
+            vec![
+                "local-message:m-c",
+                "local-message:m-b",
+                "local-message:m-a",
+                "local-message:m-d",
+                "local-message:m-e",
+            ]
+        );
+
+        let asc_res = handle_local_list_from_cache(
+            &effects,
+            dir.path(),
+            &json!({
+                "folderId": "local-folder:archive",
+                "sortBy": "date",
+                "sortDirection": "asc",
+                "limit": 10,
+            }),
+        )
+        .unwrap();
+        let asc_ids: Vec<&str> = asc_res["emails"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            asc_ids,
+            vec![
+                "local-message:m-e",
+                "local-message:m-d",
+                "local-message:m-a",
+                "local-message:m-b",
+                "local-message:m-c",
+            ]
+        );
+
+        let reveal_res = handle_local_list_from_cache(
+            &effects,
+            dir.path(),
+            &json!({
+                "folderId": "local-folder:archive",
+                "limit": 2,
+                "revealId": "local-message:m-a",
+            }),
+        )
+        .unwrap();
+        assert_eq!(reveal_res["offset"], 2);
+        let reveal_ids: Vec<&str> = reveal_res["emails"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(reveal_ids, vec!["local-message:m-a", "local-message:m-d"]);
+    }
+
+    #[test]
+    fn local_search_defers_body_load_across_filters_metadata_and_body_hits() {
+        let dir = tempfile::Builder::new()
+            .prefix("morrow-local-search-defer-")
+            .tempdir()
+            .unwrap();
+        let mdb = Connection::open(dir.path().join("mail.sqlite")).unwrap();
+        mdb.pragma_update(None, "journal_mode", "DELETE").unwrap();
+        mdb.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT NOT NULL);
+             INSERT INTO accounts VALUES ('acc-1', 'me@example.com');",
+        )
+        .unwrap();
+        drop(mdb);
+
+        let ldb = Connection::open(dir.path().join(LOCAL_FOLDERS_DB)).unwrap();
+        ldb.pragma_update(None, "journal_mode", "DELETE").unwrap();
+        ldb.execute_batch(
+            "CREATE TABLE folders (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                parent_id TEXT,
+                system INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE messages (
+                id TEXT PRIMARY KEY,
+                folder_id TEXT NOT NULL,
+                info TEXT NOT NULL,
+                body TEXT NOT NULL DEFAULT '{}',
+                unread INTEGER NOT NULL DEFAULT 1,
+                starred INTEGER NOT NULL DEFAULT 0,
+                sort_ts INTEGER NOT NULL DEFAULT 0
+             );
+             INSERT INTO folders VALUES ('local-folder:archive', 'Archive', NULL, 1);",
+        )
+        .unwrap();
+
+        let rows = [
+            (
+                "local-message:s-old",
+                json!({
+                    "subject": "Old report",
+                    "from": "Old <old@example.com>",
+                    "to": ["me@example.com"],
+                    "date": "2026-01-05T10:00:00Z",
+                    "snippet": "archived",
+                    "attachments": [],
+                    "hasAttachments": false,
+                }),
+                json!({ "textBody": "obsidian-token budget-2026 quarterly invoice" }),
+                100i64,
+            ),
+            (
+                "local-message:s-other",
+                json!({
+                    "subject": "Someone else",
+                    "from": "Other <other@example.com>",
+                    "to": ["someone@example.com"],
+                    "date": "2026-06-15T10:00:00Z",
+                    "snippet": "not to me",
+                    "attachments": [],
+                    "hasAttachments": false,
+                }),
+                json!({ "textBody": "obsidian-token budget-2026 quarterly invoice" }),
+                150i64,
+            ),
+            (
+                "local-message:s-html-body",
+                json!({
+                    "subject": "Ops digest",
+                    "from": "Ops <ops@example.com>",
+                    "to": ["me@example.com"],
+                    "date": "2026-06-15T11:00:00Z",
+                    "snippet": "routine summary",
+                    "attachments": [],
+                    "hasAttachments": false,
+                }),
+                json!({ "htmlBody": "<div>Deep <strong>obsidian-token</strong> inside HTML</div>" }),
+                200i64,
+            ),
+            (
+                "local-message:s-meta",
+                json!({
+                    "subject": "Quarterly Invoice Alpha",
+                    "from": "Billing <billing@example.com>",
+                    "to": ["me@example.com"],
+                    "date": "2026-06-15T12:00:00Z",
+                    "snippet": "Summary for quarterly invoice",
+                    "attachments": [],
+                    "hasAttachments": false,
+                }),
+                json!({ "htmlBody": "<p>Unrelated body text</p>" }),
+                300i64,
+            ),
+            (
+                "local-message:s-att",
+                json!({
+                    "subject": "Files ready",
+                    "from": "Finance <fin@example.com>",
+                    "to": ["me@example.com"],
+                    "date": "2026-06-15T13:00:00Z",
+                    "snippet": "",
+                    "attachments": [
+                        { "id": "a1", "filename": "budget-2026.pdf", "mimeType": "application/pdf", "size": 120 }
+                    ],
+                    "hasAttachments": true,
+                }),
+                json!({ "textBody": "See attached file" }),
+                400i64,
+            ),
+            (
+                "local-message:s-multi",
+                json!({
+                    "subject": "Project Phoenix",
+                    "from": "Lead <lead@example.com>",
+                    "to": ["me@example.com"],
+                    "date": "2026-06-15T14:00:00Z",
+                    "snippet": "",
+                    "attachments": [],
+                    "hasAttachments": false,
+                }),
+                json!({ "textBody": "Contains emerald-secret in body" }),
+                500i64,
+            ),
+        ];
+
+        for (id, info, body, sort_ts) in rows {
+            ldb.execute(
+                "INSERT INTO messages (id, folder_id, info, body, unread, starred, sort_ts)
+                 VALUES (?1, 'local-folder:archive', ?2, ?3, 1, 0, ?4)",
+                params![id, info.to_string(), body.to_string(), sort_ts],
+            )
+            .unwrap();
+        }
+        drop(ldb);
+
+        let effects = LocalOpenTestEffects::default();
+
+        // 1) Attachment + date + toMe filter with explicit sortBy and no preview:
+        //    metadata resolves the attachment hit with ZERO body loads.
+        let att_no_preview = handle_local_search(
+            &effects,
+            dir.path(),
+            &json!({
+                "query": "budget-2026",
+                "dateFrom": "2026-06-01",
+                "dateThrough": "2026-06-30",
+                "filterToMe": true,
+                "attachmentKind": "pdf",
+                "sortBy": "date",
+                "includeSearchPreview": false,
+            }),
+        )
+        .unwrap();
+        assert_eq!(LAST_SEARCH_BODY_LOADS.with(std::cell::Cell::get), 0);
+        let att_arr = att_no_preview.as_array().unwrap();
+        assert_eq!(att_arr.len(), 1);
+        assert_eq!(att_arr[0]["id"], "local-message:s-att");
+        assert_eq!(att_arr[0]["matchedAttachments"], json!(["budget-2026.pdf"]));
+
+        // 2) Same attachment query with includeSearchPreview: true:
+        //    5 filtered-out rows skip body load; only s-att loads body to verify !body_hit for preview.
+        let att_with_preview = handle_local_search(
+            &effects,
+            dir.path(),
+            &json!({
+                "query": "budget-2026",
+                "dateFrom": "2026-06-01",
+                "dateThrough": "2026-06-30",
+                "filterToMe": true,
+                "filterAttachments": true,
+                "sortBy": "date",
+                "includeSearchPreview": true,
+            }),
+        )
+        .unwrap();
+        assert_eq!(LAST_SEARCH_BODY_LOADS.with(std::cell::Cell::get), 1);
+        assert_eq!(
+            att_with_preview[0]["searchPreview"]["field"],
+            json!("attachment")
+        );
+
+        // 3) Metadata hit (subject + snippet) with date + toMe + sortBy=date + includeSearchPreview:
+        //    s-old (date), s-other (toMe), and s-meta (metadata hit) all skip body load -> 3 loads total.
+        let meta_hit = handle_local_search(
+            &effects,
+            dir.path(),
+            &json!({
+                "query": "Quarterly Invoice",
+                "dateFrom": "2026-06-01",
+                "dateThrough": "2026-06-30",
+                "filterToMe": true,
+                "sortBy": "date",
+                "includeSearchPreview": true,
+            }),
+        )
+        .unwrap();
+        assert_eq!(LAST_SEARCH_BODY_LOADS.with(std::cell::Cell::get), 3);
+        let meta_arr = meta_hit.as_array().unwrap();
+        assert_eq!(meta_arr.len(), 1);
+        assert_eq!(meta_arr[0]["id"], "local-message:s-meta");
+        assert_eq!(meta_arr[0]["searchPreview"]["field"], json!("subject"));
+        assert!(meta_arr[0]["searchPreview"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Quarterly Invoice Alpha"));
+
+        // 4) HTML body-only hit: strips HTML and builds body preview; s-old and s-other never load body.
+        let body_hit = handle_local_search(
+            &effects,
+            dir.path(),
+            &json!({
+                "query": "obsidian-token",
+                "dateFrom": "2026-06-01",
+                "dateThrough": "2026-06-30",
+                "filterToMe": true,
+                "includeSearchPreview": true,
+            }),
+        )
+        .unwrap();
+        assert_eq!(LAST_SEARCH_BODY_LOADS.with(std::cell::Cell::get), 4);
+        let body_arr = body_hit.as_array().unwrap();
+        assert_eq!(body_arr.len(), 1);
+        assert_eq!(body_arr[0]["id"], "local-message:s-html-body");
+        assert_eq!(body_arr[0]["searchPreview"]["field"], json!("body"));
+        let body_preview = body_arr[0]["searchPreview"]["text"].as_str().unwrap();
+        assert!(body_preview.contains("obsidian-token"));
+        assert!(!body_preview.contains("<strong>"));
+
+        // 5) Multi-token query split across subject ("phoenix") and body ("emerald-secret").
+        let multi_hit = handle_local_search(
+            &effects,
+            dir.path(),
+            &json!({
+                "query": "phoenix emerald-secret",
+                "dateFrom": "2026-06-01",
+                "dateThrough": "2026-06-30",
+                "filterToMe": true,
+                "includeSearchPreview": true,
+            }),
+        )
+        .unwrap();
+        let multi_arr = multi_hit.as_array().unwrap();
+        assert_eq!(multi_arr.len(), 1);
+        assert_eq!(multi_arr[0]["id"], "local-message:s-multi");
+        assert_eq!(multi_arr[0]["searchPreview"]["field"], json!("subject"));
     }
 }

@@ -160,7 +160,12 @@ pub(crate) fn skill_schedule_loop<E: PlatformEffects>(core: LiveCore<E>) {
 
     loop {
         let gate_closed = core.admit_unless_quiescent().is_err();
-        if gate_closed {
+        let bg_tick = if gate_closed {
+            None
+        } else {
+            core.enter_bg_db_tick()
+        };
+        if gate_closed || bg_tick.is_none() {
             let mut guard = match core.skill_schedule_wake.state.lock() {
                 Ok(guard) => guard,
                 Err(poisoned) => poisoned.into_inner(),
@@ -170,18 +175,22 @@ pub(crate) fn skill_schedule_loop<E: PlatformEffects>(core: LiveCore<E>) {
             }
             if guard.dirty {
                 guard.dirty = false;
-                continue;
+                if !core.is_bg_db_detached() && core.admit_unless_quiescent().is_ok() {
+                    continue;
+                }
             }
             drop(core.skill_schedule_wake.cv.wait(guard));
             continue;
         }
+        let _bg_tick = bg_tick;
 
         let Some(tick_cancel) = core.skill_schedule_wake.arm_cancel() else {
             break;
         };
         let active_guard = ActiveSpokeGuard::enter(&core.active_spokes);
-        if core.admit_unless_quiescent().is_err() {
+        if core.admit_unless_quiescent().is_err() || core.is_bg_db_detached() {
             drop(active_guard);
+            drop(_bg_tick);
             core.skill_schedule_wake.disarm_cancel();
             core.notify_updater_gate_watch();
             continue;
@@ -193,6 +202,7 @@ pub(crate) fn skill_schedule_loop<E: PlatformEffects>(core: LiveCore<E>) {
             stop_flag.load(Ordering::Acquire)
                 || wake_ref.is_stopping()
                 || core.admit_unless_quiescent().is_err()
+                || core.is_bg_db_detached()
         };
         let outcome = {
             let mut host = CoreSpokeHost::new(&core, WindowKey::Main);
@@ -201,6 +211,7 @@ pub(crate) fn skill_schedule_loop<E: PlatformEffects>(core: LiveCore<E>) {
         };
         core.skill_schedule_wake.disarm_cancel();
         drop(active_guard);
+        drop(_bg_tick);
         core.notify_updater_gate_watch();
 
         if outcome.cancelled {

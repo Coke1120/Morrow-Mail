@@ -2,18 +2,28 @@
 
 use crate::headers::cached_name_matches;
 use crate::identity;
+use morrow_fs_guard::sqlite::{
+    open_sqlite_guarded, verify_sqlite_sidecars, SqliteOpenOptions, SqliteSidecarMode,
+    DEFAULT_DELETE_PENDING_RETRY_BUDGET,
+};
+use morrow_fs_guard::{
+    ensure_clean_dir_chain, file_identity_from_open_file, random_hex_token,
+    read_regular_file_bounded, stat_regular_nofollow, write_file_atomic_nofollow,
+};
 use morrow_ipc_dispatcher::spoke::SpokeHost;
 use morrow_mail_rules::confirmed_writes::{IntentRecord, MutationState};
+use morrow_storage_core::{MailDbEngine, ReadLane, WritePriority};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row};
 use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Write};
-use std::path::Path;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const ATTACHMENT_CAP: u64 = 25 * 1024 * 1024;
 pub const LOCAL_ACCOUNT_ID: &str = "__morrow_local__";
@@ -23,8 +33,55 @@ const LOCAL_FOLDERS_DB: &str = "local-folders.sqlite";
 const SETTINGS_FILE: &str = "settings.json";
 const JOURNAL_FILE: &str = "mail-writes.morrowj1";
 const SQLITE_BUSY_TIMEOUT_MS: u64 = 5_000;
+const PREPARED_STATEMENT_CACHE_CAPACITY: usize = 32;
+const MAX_CACHED_TABLE_SCHEMAS: usize = 128;
 
 static NONCE: AtomicU64 = AtomicU64::new(1);
+type TableColumnCache = HashMap<(DbFileIdentity, i64, String), Arc<HashSet<String>>>;
+static TABLE_COLUMN_CACHE: OnceLock<Mutex<TableColumnCache>> = OnceLock::new();
+#[cfg(test)]
+thread_local! {
+    static TABLE_INFO_PRAGMA_EXECUTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static INJECT_TABLE_INFO_BUSY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct DbFileIdentity {
+    path: PathBuf,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(windows)]
+    creation_time: u64,
+}
+
+impl DbFileIdentity {
+    fn from_path_and_meta(path: PathBuf, meta: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            Self {
+                path,
+                dev: meta.dev(),
+                ino: meta.ino(),
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt as _;
+            Self {
+                path,
+                creation_time: meta.creation_time(),
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = meta;
+            Self { path }
+        }
+    }
+}
 
 pub fn ok(data: Value) -> Value {
     json!({ "value": { "success": true, "data": data } })
@@ -78,6 +135,12 @@ fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
 }
 
 pub fn random_hex(bytes: usize) -> String {
+    if bytes == 0 {
+        return String::new();
+    }
+    if let Ok(token) = random_hex_token(bytes) {
+        return token;
+    }
     let seq = NONCE.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
     let nanos = SystemTime::now()
@@ -142,17 +205,73 @@ pub fn parse_timestamp_ms(value: &Value) -> Option<i64> {
     parse_iso_utc_ms(s)
 }
 
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+fn days_in_month(year: i64, month: u32) -> Option<u32> {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => Some(31),
+        4 | 6 | 9 | 11 => Some(30),
+        2 => Some(if is_leap_year(year) { 29 } else { 28 }),
+        _ => None,
+    }
+}
+
+fn parse_two_ascii_digits(bytes: &[u8]) -> Option<i64> {
+    match bytes {
+        [a, b] if a.is_ascii_digit() && b.is_ascii_digit() => {
+            Some(i64::from(a - b'0') * 10 + i64::from(b - b'0'))
+        }
+        _ => None,
+    }
+}
+
 fn parse_iso_utc_ms(s: &str) -> Option<i64> {
-    let s = s.strip_suffix('Z').or_else(|| s.strip_suffix('z'))?;
-    let (date, time) = s.split_once('T').or_else(|| s.split_once('t'))?;
+    let (date, time_and_tz) = s.split_once('T').or_else(|| s.split_once('t'))?;
+    let (time, offset_ms) = if let Some(rest) = time_and_tz
+        .strip_suffix('Z')
+        .or_else(|| time_and_tz.strip_suffix('z'))
+    {
+        (rest, 0i64)
+    } else {
+        let tz_pos = time_and_tz.rfind(['+', '-'])?;
+        let (rest, tz) = time_and_tz.split_at(tz_pos);
+        let tz_bytes = tz.as_bytes();
+        if tz_bytes.len() != 6 || tz_bytes[3] != b':' {
+            return None;
+        }
+        let sign = if tz_bytes[0] == b'+' { 1i64 } else { -1i64 };
+        let tz_hour = parse_two_ascii_digits(&tz_bytes[1..3])?;
+        let tz_min = parse_two_ascii_digits(&tz_bytes[4..6])?;
+        if tz_hour > 23 || tz_min > 59 {
+            return None;
+        }
+        (rest, sign * (tz_hour * 3_600_000 + tz_min * 60_000))
+    };
+
     let mut dp = date.split('-');
     let year: i64 = dp.next()?.parse().ok()?;
     let month: u32 = dp.next()?.parse().ok()?;
     let day: u32 = dp.next()?.parse().ok()?;
-    if dp.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    let max_day = days_in_month(year, month)?;
+    if dp.next().is_some() || !(1..=max_day).contains(&day) {
         return None;
     }
-    let (hms, frac) = time.split_once('.').unwrap_or((time, "0"));
+
+    let (hms, ms) = if let Some((hms_part, frac)) = time.split_once('.') {
+        if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let bytes = frac.as_bytes();
+        let d0 = i64::from(bytes[0] - b'0');
+        let d1 = bytes.get(1).map_or(0, |&b| i64::from(b - b'0'));
+        let d2 = bytes.get(2).map_or(0, |&b| i64::from(b - b'0'));
+        (hms_part, d0 * 100 + d1 * 10 + d2)
+    } else {
+        (time, 0)
+    };
+
     let mut tp = hms.split(':');
     let hour: i64 = tp.next()?.parse().ok()?;
     let min: i64 = tp.next()?.parse().ok()?;
@@ -164,18 +283,16 @@ fn parse_iso_utc_ms(s: &str) -> Option<i64> {
     {
         return None;
     }
-    let mut ms_str = frac.chars().take(3).collect::<String>();
-    while ms_str.len() < 3 {
-        ms_str.push('0');
-    }
-    let ms: i64 = ms_str.parse().ok()?;
     let days = days_from_civil(year, month, day)?;
     let time_ms = hour * 3_600_000 + min * 60_000 + sec * 1000 + ms;
-    days.checked_mul(86_400_000)?.checked_add(time_ms)
+    days.checked_mul(86_400_000)?
+        .checked_add(time_ms)?
+        .checked_sub(offset_ms)
 }
 
 fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    let max_day = days_in_month(year, month)?;
+    if !(1..=max_day).contains(&day) {
         return None;
     }
     let m = i64::from(month);
@@ -211,160 +328,219 @@ pub fn profile_dir(host: &dyn SpokeHost) -> Result<&Path, Value> {
     })
 }
 
-fn ensure_safe_regular_file(path: &Path, allow_missing: bool) -> Result<bool, Value> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return Err(fail("unsafe_path", "Refusing symlink or non-regular file."));
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                if meta.nlink() != 1 {
-                    return Err(fail("unsafe_path", "Refusing multi-link file."));
-                }
-            }
-            Ok(true)
-        }
-        Err(err) if allow_missing && err.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(_) => Err(fail("unsafe_path", "Path metadata check failed.")),
-    }
-}
-
-#[cfg(windows)]
-fn strip_windows_verbatim(path: std::path::PathBuf) -> std::path::PathBuf {
-    let raw = path.to_string_lossy();
-    if let Some(stripped) = raw.strip_prefix(r"\\?\UNC\") {
-        std::path::PathBuf::from(format!(r"\\{stripped}"))
-    } else if let Some(stripped) = raw.strip_prefix(r"\\?\") {
-        std::path::PathBuf::from(stripped)
-    } else {
-        path
-    }
-}
-
-#[cfg(not(windows))]
-fn strip_windows_verbatim(path: std::path::PathBuf) -> std::path::PathBuf {
-    path
-}
-
 fn check_db_and_sidecars(
     profile: &Path,
     db_name: &str,
     allow_missing: bool,
-) -> Result<Option<std::path::PathBuf>, Value> {
-    let db_path = profile.join(db_name);
-    if !ensure_safe_regular_file(&db_path, allow_missing)? {
+) -> Result<Option<PathBuf>, Value> {
+    let canon_dir = verify_sqlite_sidecars(
+        profile,
+        db_name,
+        SqliteSidecarMode::LiveSqlite,
+        DEFAULT_DELETE_PENDING_RETRY_BUDGET,
+    )
+    .map_err(|err| match err.code {
+        "mail_sidecar" | "mail_journal" => fail(err.code, &err.message),
+        _ => fail("unsafe_path", "Database directory or sidecar check failed."),
+    })?;
+    let canon_db = canon_dir.join(db_name);
+    match fs::symlink_metadata(&canon_db) {
+        Err(err) if allow_missing && err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(fail("unsafe_path", "Path metadata check failed.")),
+        Ok(_) => {
+            stat_regular_nofollow(&canon_db)
+                .map_err(|_| fail("unsafe_path", "Refusing symlink, non-regular, or multi-link file."))?;
+            Ok(Some(canon_dir))
+        }
+    }
+}
+
+pub fn mail_engine_from_host(host: &dyn SpokeHost) -> Option<Arc<MailDbEngine>> {
+    host.storage_handle()
+        .as_ref()
+        .and_then(MailDbEngine::from_storage_handle)
+}
+
+fn map_storage_error(err: morrow_storage_core::StorageError) -> Value {
+    match err.code {
+        "mail_shutdown" | "mail_closed" | "mail_cancelled" => fail(err.code, &err.message),
+        "mail_db" | "mail_busy" => fail("mail_db", "Local mail database could not be opened."),
+        other => fail(other, &err.message),
+    }
+}
+
+pub fn with_mail_write<T, F>(
+    host: &dyn SpokeHost,
+    priority: WritePriority,
+    f: F,
+) -> Result<T, Value>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut Connection) -> Result<T, Value> + Send + 'static,
+{
+    if let Some(engine) = mail_engine_from_host(host) {
+        return engine
+            .write_raw(priority, move |conn| {
+                conn.set_prepared_statement_cache_capacity(PREPARED_STATEMENT_CACHE_CAPACITY);
+                let prev_fk = conn
+                    .query_row("PRAGMA foreign_keys", [], |row| row.get::<_, i64>(0))
+                    .ok()
+                    .unwrap_or(0)
+                    != 0;
+                if prev_fk {
+                    let _ = conn.pragma_update(None, "foreign_keys", false);
+                }
+                let res = f(conn);
+                if prev_fk {
+                    let _ = conn.pragma_update(None, "foreign_keys", true);
+                }
+                Ok(res)
+            })
+            .map_err(map_storage_error)?;
+    }
+    let profile = profile_dir(host)?;
+    let mut conn = open_mail_rw(profile)?;
+    f(&mut conn)
+}
+
+pub fn with_mail_read<T, F>(host: &dyn SpokeHost, f: F) -> Result<T, Value>
+where
+    F: FnOnce(&Connection) -> Result<T, Value>,
+{
+    if let Some(engine) = mail_engine_from_host(host) {
+        let cancel = host.request_cancel_token();
+        return engine
+            .read(ReadLane::Pooled, cancel.as_ref(), |conn| {
+                conn.set_prepared_statement_cache_capacity(PREPARED_STATEMENT_CACHE_CAPACITY);
+                Ok(f(conn))
+            })
+            .map_err(map_storage_error)?;
+    }
+    let profile = profile_dir(host)?;
+    let Some(conn) = open_mail_ro_if_present(profile)? else {
+        return Err(fail(
+            "mail_not_ready",
+            "Local mail is still opening. Try again when the mailbox is ready.",
+        ));
+    };
+    f(&conn)
+}
+
+pub fn with_mail_read_if_present<T, F>(host: &dyn SpokeHost, f: F) -> Result<Option<T>, Value>
+where
+    F: FnOnce(&Connection) -> Result<T, Value>,
+{
+    if let Some(engine) = mail_engine_from_host(host) {
+        let cancel = host.request_cancel_token();
+        let out = engine
+            .read(ReadLane::Pooled, cancel.as_ref(), |conn| {
+                conn.set_prepared_statement_cache_capacity(PREPARED_STATEMENT_CACHE_CAPACITY);
+                Ok(f(conn))
+            })
+            .map_err(map_storage_error)??;
+        return Ok(Some(out));
+    }
+    let profile = profile_dir(host)?;
+    let Some(conn) = open_mail_ro_if_present(profile)? else {
         return Ok(None);
-    }
-    for suffix in ["-wal", "-shm", "-journal"] {
-        let sidecar = profile.join(format!("{db_name}{suffix}"));
-        ensure_safe_regular_file(&sidecar, true)?;
-    }
-    let canon_dir = fs::canonicalize(profile)
-        .map(strip_windows_verbatim)
-        .map_err(|_| fail("unsafe_path", "Database directory could not be resolved."))?;
-    Ok(Some(canon_dir.join(db_name)))
+    };
+    f(&conn).map(Some)
 }
 
 pub fn open_mail_rw(profile: &Path) -> Result<Connection, Value> {
-    let canon_db = match check_db_and_sidecars(profile, MAIL_DB, true) {
-        Ok(Some(p)) => p,
+    let canon_dir = match check_db_and_sidecars(profile, MAIL_DB, true) {
+        Ok(Some(dir)) => dir,
         Ok(None) => {
             return Err(fail(
                 "mail_not_ready",
                 "Local mail is still opening. Try again when the mailbox is ready.",
             ));
         }
-        Err(_) => {
+        Err(err) => {
+            if matches!(
+                err.pointer("/value/error/code").and_then(Value::as_str),
+                Some("mail_sidecar" | "mail_journal")
+            ) {
+                return Err(err);
+            }
             return Err(fail("mail_db", "Local mail database path is unsafe."));
         }
     };
-    let conn = Connection::open_with_flags(
-        &canon_db,
-        OpenFlags::SQLITE_OPEN_READ_WRITE
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX
-            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )
-    .map_err(|_| fail("mail_db", "Local mail database could not be opened."))?;
-    let _ = conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS));
+    let mut opts =
+        SqliteOpenOptions::read_write_create(SqliteSidecarMode::LiveSqlite, SQLITE_BUSY_TIMEOUT_MS);
+    opts.flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let conn = open_sqlite_guarded(&canon_dir, MAIL_DB, &opts).map_err(|err| match err.code {
+        "mail_sidecar" | "mail_journal" => fail(err.code, &err.message),
+        _ => fail("mail_db", "Local mail database could not be opened."),
+    })?;
+    conn.set_prepared_statement_cache_capacity(PREPARED_STATEMENT_CACHE_CAPACITY);
     let _ = conn.pragma_update(None, "foreign_keys", false);
-    let _ = conn.pragma_update(None, "temp_store", "MEMORY");
-    let _ = conn.pragma_update(None, "trusted_schema", false);
-    let _ = conn.pragma_update(None, "journal_mode", "DELETE");
     Ok(conn)
 }
 
 pub fn open_mail_ro_if_present(profile: &Path) -> Result<Option<Connection>, Value> {
-    let canon_db = match check_db_and_sidecars(profile, MAIL_DB, true) {
-        Ok(Some(p)) => p,
+    let canon_dir = match check_db_and_sidecars(profile, MAIL_DB, true) {
+        Ok(Some(dir)) => dir,
         Ok(None) => return Ok(None),
-        Err(_) => {
+        Err(err) => {
+            if matches!(
+                err.pointer("/value/error/code").and_then(Value::as_str),
+                Some("mail_sidecar" | "mail_journal")
+            ) {
+                return Err(err);
+            }
             return Err(fail("mail_db", "Local mail database path is unsafe."));
         }
     };
-    let conn = Connection::open_with_flags(
-        &canon_db,
-        OpenFlags::SQLITE_OPEN_READ_ONLY
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX
-            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )
-    .map_err(|_| fail("mail_db", "Local mail database could not be opened."))?;
-    let _ = conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS));
-    let _ = conn.pragma_update(None, "temp_store", "MEMORY");
-    let _ = conn.pragma_update(None, "trusted_schema", false);
+    let opts = SqliteOpenOptions::read_only(SqliteSidecarMode::LiveSqlite, SQLITE_BUSY_TIMEOUT_MS);
+    let conn = open_sqlite_guarded(&canon_dir, MAIL_DB, &opts).map_err(|err| match err.code {
+        "mail_sidecar" | "mail_journal" => fail(err.code, &err.message),
+        _ => fail("mail_db", "Local mail database could not be opened."),
+    })?;
+    conn.set_prepared_statement_cache_capacity(PREPARED_STATEMENT_CACHE_CAPACITY);
     Ok(Some(conn))
 }
 
 pub fn open_templates_rw_if_present(profile: &Path) -> Option<Connection> {
-    let Ok(Some(canon_db)) = check_db_and_sidecars(profile, TEMPLATES_DB, true) else {
-        return None;
-    };
-    let conn = Connection::open_with_flags(
-        &canon_db,
-        OpenFlags::SQLITE_OPEN_READ_WRITE
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX
-            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )
-    .ok()?;
-    let _ = conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS));
-    let _ = conn.pragma_update(None, "temp_store", "MEMORY");
-    let _ = conn.pragma_update(None, "trusted_schema", false);
-    let _ = conn.pragma_update(None, "journal_mode", "DELETE");
+    let canon_dir = check_db_and_sidecars(profile, TEMPLATES_DB, true).ok()??;
+    let mut opts =
+        SqliteOpenOptions::read_write_create(SqliteSidecarMode::LiveSqlite, SQLITE_BUSY_TIMEOUT_MS);
+    opts.flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let conn = open_sqlite_guarded(&canon_dir, TEMPLATES_DB, &opts).ok()?;
+    conn.set_prepared_statement_cache_capacity(PREPARED_STATEMENT_CACHE_CAPACITY);
     Some(conn)
 }
 
 pub fn open_local_ro(profile: &Path) -> Result<Connection, Value> {
-    let Ok(Some(canon_db)) = check_db_and_sidecars(profile, LOCAL_FOLDERS_DB, false) else {
+    let Ok(Some(canon_dir)) = check_db_and_sidecars(profile, LOCAL_FOLDERS_DB, false) else {
         return Err(fail(
             "local_archive",
             "Local Folders database is unavailable.",
         ));
     };
-    let conn = Connection::open_with_flags(
-        &canon_db,
-        OpenFlags::SQLITE_OPEN_READ_ONLY
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX
-            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )
-    .map_err(|_| {
+    let opts = SqliteOpenOptions::read_only(SqliteSidecarMode::LiveSqlite, SQLITE_BUSY_TIMEOUT_MS);
+    let conn = open_sqlite_guarded(&canon_dir, LOCAL_FOLDERS_DB, &opts).map_err(|_| {
         fail(
             "local_archive",
             "Local Folders database could not be opened.",
         )
     })?;
-    let _ = conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS));
-    let _ = conn.pragma_update(None, "temp_store", "MEMORY");
-    let _ = conn.pragma_update(None, "trusted_schema", false);
+    conn.set_prepared_statement_cache_capacity(PREPARED_STATEMENT_CACHE_CAPACITY);
     Ok(conn)
 }
 
 pub fn load_settings(profile: &Path) -> Value {
-    let path = profile.join(SETTINGS_FILE);
-    let Ok(raw) = fs::read_to_string(path) else {
-        return json!({});
-    };
-    let parsed: Value = serde_json::from_str(&raw).unwrap_or_default();
+    const SETTINGS_CAP: usize = 1024 * 1024;
+    let parsed = (|| -> Option<Value> {
+        let canon_dir = ensure_clean_dir_chain(profile).ok()?;
+        let bytes = read_regular_file_bounded(&canon_dir.join(SETTINGS_FILE), SETTINGS_CAP).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    })()
+    .unwrap_or_default();
     let brain = parsed.get("brainCompose").unwrap_or(&parsed);
     identity::normalize_settings(brain).unwrap_or_else(|_| json!({}))
 }
@@ -389,19 +565,35 @@ pub fn append_morrowj1_record(
     let frame = record
         .encode_morrowj1()
         .map_err(|err| fail(err.code, err.message))?;
-    let journal_path = profile.join(JOURNAL_FILE);
-    ensure_safe_regular_file(&journal_path, true)
-        .map_err(|_| fail("journal_write", "MORROWJ1 journal path is unsafe."))?;
-    let mut options = OpenOptions::new();
-    options.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options
+    let canon_dir = ensure_clean_dir_chain(profile)
+        .map_err(|_| fail("journal_write", "MORROWJ1 profile path is unsafe."))?;
+    let journal_path = canon_dir.join(JOURNAL_FILE);
+    let pre_id = match fs::symlink_metadata(&journal_path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(_) => return Err(fail("journal_write", "MORROWJ1 journal path is unsafe.")),
+        Ok(_) => Some(
+            stat_regular_nofollow(&journal_path)
+                .map_err(|_| fail("journal_write", "MORROWJ1 journal path is unsafe."))?,
+        ),
+    };
+    let mut file = private_append_options()
+        .create(true)
+        .append(true)
         .open(&journal_path)
         .map_err(|_| fail("journal_write", "Could not persist MORROWJ1 intent frame."))?;
+    let metadata = file
+        .metadata()
+        .map_err(|_| fail("journal_write", "Could not verify MORROWJ1 journal metadata."))?;
+    let open_id = file_identity_from_open_file(&file, &metadata)
+        .map_err(|_| fail("journal_write", "MORROWJ1 journal path is unsafe."))?;
+    if let Some(expected) = pre_id {
+        if open_id != expected {
+            return Err(fail(
+                "journal_write",
+                "MORROWJ1 journal path changed during open.",
+            ));
+        }
+    }
     file.write_all(&frame)
         .and_then(|()| file.sync_all())
         .map_err(|_| fail("journal_write", "Could not flush MORROWJ1 intent frame."))
@@ -416,17 +608,68 @@ pub fn table_exists(conn: &Connection, table: &str) -> bool {
     .unwrap_or(false)
 }
 
+fn table_column_cache_key(conn: &Connection, table: &str) -> Option<(DbFileIdentity, i64, String)> {
+    let path = conn.path().filter(|p| !p.is_empty())?;
+    let meta = fs::metadata(path).ok()?;
+    let schema_version: i64 = conn
+        .pragma_query_value(None, "schema_version", |row| row.get(0))
+        .ok()?;
+    Some((
+        DbFileIdentity::from_path_and_meta(PathBuf::from(path), &meta),
+        schema_version,
+        table.to_owned(),
+    ))
+}
+
+pub fn table_columns(conn: &Connection, table: &str) -> Arc<HashSet<String>> {
+    if table.is_empty()
+        || !table
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return Arc::new(HashSet::new());
+    }
+    let cache_key = table_column_cache_key(conn, table);
+    if let Some(ref key) = cache_key {
+        let cache = TABLE_COLUMN_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let guard = cache.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(cols) = guard.get(key) {
+            return Arc::clone(cols);
+        }
+    }
+    #[cfg(test)]
+    TABLE_INFO_PRAGMA_EXECUTIONS.with(|count| count.set(count.get() + 1));
+    let cols_res: rusqlite::Result<HashSet<String>> = (|| {
+        #[cfg(test)]
+        if INJECT_TABLE_INFO_BUSY.with(|flag| flag.replace(false)) {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                Some("injected transient SQLITE_BUSY".to_owned()),
+            ));
+        }
+        let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        rows.collect()
+    })();
+    match cols_res {
+        Ok(cols) => {
+            let cols = Arc::new(cols);
+            if let Some(key) = cache_key {
+                let cache = TABLE_COLUMN_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+                let mut guard = cache.lock().unwrap_or_else(|err| err.into_inner());
+                if guard.len() >= MAX_CACHED_TABLE_SCHEMAS {
+                    guard.clear();
+                }
+                guard.insert(key, Arc::clone(&cols));
+            }
+            cols
+        }
+        Err(_) => Arc::new(HashSet::new()),
+    }
+}
+
 pub fn table_has_column(conn: &Connection, table: &str, col: &str) -> bool {
-    let Ok(mut stmt) = conn.prepare(&format!("PRAGMA table_info({table})")) else {
-        return false;
-    };
-    let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(1)) else {
-        return false;
-    };
-    rows.flatten()
-        .collect::<Vec<_>>()
-        .into_iter()
-        .any(|name| name == col)
+    table_columns(conn, table).contains(col)
 }
 
 #[derive(Debug, Clone)]
@@ -466,13 +709,14 @@ impl AccountRow {
 }
 
 fn account_select_sql(conn: &Connection) -> String {
-    let has_email = table_has_column(conn, "accounts", "email");
-    let has_transport = table_has_column(conn, "accounts", "mail_transport");
-    let has_display = table_has_column(conn, "accounts", "display_name");
-    let has_send_as = table_has_column(conn, "accounts", "send_as_json");
-    let has_auth_error = table_has_column(conn, "accounts", "auth_error");
-    let has_label = table_has_column(conn, "accounts", "label");
-    let has_created_at = table_has_column(conn, "accounts", "created_at");
+    let cols = table_columns(conn, "accounts");
+    let has_email = cols.contains("email");
+    let has_transport = cols.contains("mail_transport");
+    let has_display = cols.contains("display_name");
+    let has_send_as = cols.contains("send_as_json");
+    let has_auth_error = cols.contains("auth_error");
+    let has_label = cols.contains("label");
+    let has_created_at = cols.contains("created_at");
     format!(
         "SELECT id, {email}, {display}, {send_as}, {auth_error}, {transport}, {label}, {created_at}
          FROM accounts",
@@ -614,6 +858,14 @@ pub(crate) fn followup_message_select_sql(conn: &Connection, include_text: bool)
 }
 
 fn message_projection(conn: &Connection, bodies: &str) -> String {
+    let cols = table_columns(conn, "messages");
+    let col = |name: &'static str, fallback: &'static str| {
+        if cols.contains(name) {
+            name
+        } else {
+            fallback
+        }
+    };
     format!(
         "SELECT id, account_id, folder_path, uid, uid_validity, thread_id, rfc_message_id, in_reply_to,
                 subject, from_addr, {from_address}, {from_display_name},
@@ -622,19 +874,19 @@ fn message_projection(conn: &Connection, bodies: &str) -> String {
                 {body_warning}, {recipient_headers_json}, {dsn_redraft_json}, {disposition_json}, {gmail_id},
                 {list_sort_ts}, {forwarded}, {draft_pending}, {list_unsubscribe_json}, {snippet}
          FROM messages",
-        from_address = col_or_null(conn, "from_address", "NULL"),
-        from_display_name = col_or_null(conn, "from_display_name", "NULL"),
-        date_source = col_or_null(conn, "date_source", "NULL"),
-        body_warning = col_or_null(conn, "body_warning", "NULL"),
-        recipient_headers_json = col_or_null(conn, "recipient_headers_json", "NULL"),
-        dsn_redraft_json = col_or_null(conn, "dsn_redraft_json", "NULL"),
-        disposition_json = col_or_null(conn, "disposition_json", "NULL"),
-        gmail_id = col_or_null(conn, "gmail_id", "NULL"),
-        list_sort_ts = col_or_null(conn, "list_sort_ts", "0"),
-        forwarded = col_or_null(conn, "forwarded", "0"),
-        draft_pending = col_or_null(conn, "draft_pending", "0"),
-        list_unsubscribe_json = col_or_null(conn, "list_unsubscribe_json", "NULL"),
-        snippet = col_or_null(conn, "snippet", "''"),
+        from_address = col("from_address", "NULL"),
+        from_display_name = col("from_display_name", "NULL"),
+        date_source = col("date_source", "NULL"),
+        body_warning = col("body_warning", "NULL"),
+        recipient_headers_json = col("recipient_headers_json", "NULL"),
+        dsn_redraft_json = col("dsn_redraft_json", "NULL"),
+        disposition_json = col("disposition_json", "NULL"),
+        gmail_id = col("gmail_id", "NULL"),
+        list_sort_ts = col("list_sort_ts", "0"),
+        forwarded = col("forwarded", "0"),
+        draft_pending = col("draft_pending", "0"),
+        list_unsubscribe_json = col("list_unsubscribe_json", "NULL"),
+        snippet = col("snippet", "''"),
     )
 }
 
@@ -1104,6 +1356,7 @@ pub fn insert_message_row(conn: &Connection, rec: &Value) -> Result<(), Value> {
         text_val_or(&rec["attachmentsJson"], "[]"),
         int_val(i64::from(rec["bodyComplete"].as_bool().unwrap_or(true))),
     ];
+    let existing_cols = table_columns(conn, "messages");
     for (col, key, default) in [
         ("from_address", "from", None),
         ("from_display_name", "fromDisplayName", None),
@@ -1116,7 +1369,7 @@ pub fn insert_message_row(conn: &Connection, rec: &Value) -> Result<(), Value> {
         ("dsn_redraft_json", "dsnRedraftJson", None),
         ("disposition_json", "dispositionJson", None),
     ] {
-        if table_has_column(conn, "messages", col) {
+        if existing_cols.contains(col) {
             cols.push(col);
             if col == "draft_pending" {
                 vals.push(int_val(i64::from(rec[key].as_bool().unwrap_or(false))));
@@ -1321,13 +1574,12 @@ fn normalize_followup_settings(value: &Value) -> FollowupSettings {
     }
 }
 
-fn private_followup_options() -> OpenOptions {
+fn private_append_options() -> OpenOptions {
     let mut options = OpenOptions::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
-        // O_NOFOLLOW and O_NONBLOCK also reject symlink/FIFO swaps at open.
         #[cfg(any(
             target_os = "macos",
             target_os = "ios",
@@ -1355,27 +1607,13 @@ fn private_followup_options() -> OpenOptions {
 
 pub fn load_followup_settings(profile_dir: &Path) -> FollowupSettings {
     let value = (|| {
-        let path = profile_dir.join(FOLLOWUP_SETTINGS_FILE);
-        ensure_safe_regular_file(&path, false).ok()?;
-        let file = private_followup_options().read(true).open(path).ok()?;
-        let metadata = file.metadata().ok()?;
-        if !metadata.is_file() || metadata.len() > FOLLOWUP_SETTINGS_CAP {
-            return None;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if metadata.nlink() != 1 {
-                return None;
-            }
-        }
-        let mut bytes = Vec::new();
-        file.take(FOLLOWUP_SETTINGS_CAP + 1)
-            .read_to_end(&mut bytes)
-            .ok()?;
-        (bytes.len() as u64 <= FOLLOWUP_SETTINGS_CAP)
-            .then(|| serde_json::from_slice(&bytes).ok())
-            .flatten()
+        let canon_dir = ensure_clean_dir_chain(profile_dir).ok()?;
+        let bytes = read_regular_file_bounded(
+            &canon_dir.join(FOLLOWUP_SETTINGS_FILE),
+            FOLLOWUP_SETTINGS_CAP as usize,
+        )
+        .ok()?;
+        serde_json::from_slice(&bytes).ok()
     })()
     .unwrap_or(Value::Null);
     normalize_followup_settings(&value)
@@ -1437,36 +1675,442 @@ pub fn save_followup_settings(
         return Err(invalid());
     }
 
-    let path = profile_dir.join(FOLLOWUP_SETTINGS_FILE);
-    ensure_safe_regular_file(&path, true)?;
     let write_error = || fail("followup_settings", "Could not save follow-up settings.");
     let bytes = serde_json::to_vec(&settings).map_err(|_| write_error())?;
-    // The name only avoids collisions. Exclusive creation establishes ownership of the file.
-    for _ in 0..2 {
-        let temp = profile_dir.join(format!(
-            ".followup-settings-{}-{}.tmp",
+    let canon_dir = ensure_clean_dir_chain(profile_dir)
+        .map_err(|_| fail("unsafe_path", "Refusing symlink or non-directory profile path."))?;
+    write_file_atomic_nofollow(&canon_dir, FOLLOWUP_SETTINGS_FILE, &bytes)
+        .map_err(|err| {
+            if err.code == "destination-changed" {
+                fail("unsafe_path", "Refusing symlink, non-regular, or multi-link file.")
+            } else {
+                write_error()
+            }
+        })?;
+    if settings != previous {
+        *revision = revision.wrapping_add(1);
+    }
+    Ok(settings)
+}
+
+#[cfg(test)]
+mod w4_rs1_storage_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn unique_test_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "morrow-compose-storage-{tag}-{}-{}",
             std::process::id(),
             NONCE.fetch_add(1, Ordering::Relaxed)
         ));
-        let mut file = match private_followup_options()
-            .write(true)
-            .create_new(true)
-            .open(&temp)
-        {
-            Ok(file) => file,
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(_) => return Err(write_error()),
-        };
-        let flushed = file.write_all(&bytes).and_then(|()| file.sync_all());
-        drop(file);
-        if flushed.and_then(|()| fs::rename(&temp, &path)).is_err() {
-            let _ = fs::remove_file(temp);
-            return Err(write_error());
-        }
-        if settings != previous {
-            *revision = revision.wrapping_add(1);
-        }
-        return Ok(settings);
+        fs::create_dir_all(&dir).unwrap();
+        dir
     }
-    Err(write_error())
+
+    #[test]
+    fn open_mail_rw_skips_delete_pragma_write_under_shared_reader_and_caches_identity() {
+        let dir = unique_test_dir("shared-reader");
+        let db_path = dir.join(MAIL_DB);
+        {
+            let setup = Connection::open(&db_path).unwrap();
+            setup.pragma_update(None, "journal_mode", "DELETE").unwrap();
+            setup
+                .execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1);")
+                .unwrap();
+        }
+
+        // Hold a SHARED read lock on mail.sqlite; an unconditional `PRAGMA journal_mode = DELETE`
+        // would stall waiting for a write lock upgrade, whereas read-only probe + identity cache
+        // succeeds immediately.
+        let reader = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        reader.execute_batch("BEGIN DEFERRED;").unwrap();
+        let count: i64 = reader
+            .query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+
+        let started = Instant::now();
+        let rw1 = open_mail_rw(&dir).unwrap();
+        let mode1: String = rw1
+            .pragma_query_value(None, "journal_mode", |r| r.get(0))
+            .unwrap();
+        assert!(mode1.eq_ignore_ascii_case("delete"), "got {mode1}");
+        drop(rw1);
+
+        let rw2 = open_mail_rw(&dir).unwrap();
+        let mode2: String = rw2
+            .pragma_query_value(None, "journal_mode", |r| r.get(0))
+            .unwrap();
+        assert!(mode2.eq_ignore_ascii_case("delete"), "got {mode2}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "open_mail_rw must not stall on SHARED reader"
+        );
+        drop(rw2);
+        drop(reader);
+
+        let ro = open_mail_ro_if_present(&dir).unwrap().unwrap();
+        let ro_count: i64 = ro
+            .query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ro_count, 1);
+        drop(ro);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_rw_preserves_wal_without_forcing_delete_mode() {
+        let dir = unique_test_dir("wal-preserved");
+        for name in [MAIL_DB, TEMPLATES_DB] {
+            let db_path = dir.join(name);
+            let setup = Connection::open(&db_path).unwrap();
+            setup.pragma_update(None, "journal_mode", "WAL").unwrap();
+            setup
+                .execute_batch("CREATE TABLE k (id INTEGER PRIMARY KEY); INSERT INTO k VALUES (1);")
+                .unwrap();
+        }
+
+        let mail_conn = open_mail_rw(&dir).unwrap();
+        let mail_mode: String = mail_conn
+            .pragma_query_value(None, "journal_mode", |r| r.get(0))
+            .unwrap();
+        assert!(
+            mail_mode.eq_ignore_ascii_case("wal"),
+            "mail.sqlite must not force DELETE mode, got {mail_mode}"
+        );
+        drop(mail_conn);
+
+        let tpl_conn = open_templates_rw_if_present(&dir).unwrap();
+        let tpl_mode: String = tpl_conn
+            .pragma_query_value(None, "journal_mode", |r| r.get(0))
+            .unwrap();
+        assert!(
+            tpl_mode.eq_ignore_ascii_case("wal"),
+            "templates.sqlite must not force DELETE mode, got {tpl_mode}"
+        );
+        drop(tpl_conn);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod w7_rust3_storage_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn parse_iso_utc_ms_supports_offsets_calendar_days_and_ascii_fraction() {
+        let base_utc = parse_iso_utc_ms("2026-01-01T00:00:00Z").expect("valid UTC");
+        assert_eq!(
+            parse_iso_utc_ms("2026-01-01T08:00:00+08:00"),
+            Some(base_utc)
+        );
+        assert_eq!(
+            parse_iso_utc_ms("2025-12-31T19:00:00-05:00"),
+            Some(base_utc)
+        );
+        assert_eq!(
+            parse_iso_utc_ms("2026-01-01T00:00:00+00:00"),
+            Some(base_utc)
+        );
+        assert_eq!(
+            parse_iso_utc_ms("2026-01-01T00:00:00-00:00"),
+            Some(base_utc)
+        );
+        assert_eq!(parse_iso_utc_ms("2026-01-01T00:00:00+24:00"), None);
+        assert_eq!(parse_iso_utc_ms("2026-01-01T00:00:00+08:60"), None);
+        assert_eq!(parse_iso_utc_ms("2026-01-01T00:00:00+0800"), None);
+        assert_eq!(parse_iso_utc_ms("2026-01-01T00:00:00"), None);
+
+        // Leap-year and per-month day validation
+        assert!(parse_iso_utc_ms("2024-02-29T00:00:00Z").is_some());
+        assert!(parse_iso_utc_ms("2000-02-29T00:00:00Z").is_some());
+        assert_eq!(parse_iso_utc_ms("2025-02-29T00:00:00Z"), None);
+        assert_eq!(parse_iso_utc_ms("1900-02-29T00:00:00Z"), None);
+        assert_eq!(parse_iso_utc_ms("2026-02-30T00:00:00Z"), None);
+        assert_eq!(parse_iso_utc_ms("2026-04-31T00:00:00Z"), None);
+        assert_eq!(parse_iso_utc_ms("2026-06-31T00:00:00Z"), None);
+
+        // Fractional seconds must be non-empty ASCII digits
+        assert_eq!(
+            parse_iso_utc_ms("2026-01-01T00:00:00.1Z"),
+            Some(base_utc + 100)
+        );
+        assert_eq!(
+            parse_iso_utc_ms("2026-01-01T00:00:00.12Z"),
+            Some(base_utc + 120)
+        );
+        assert_eq!(
+            parse_iso_utc_ms("2026-01-01T00:00:00.123456Z"),
+            Some(base_utc + 123)
+        );
+        assert_eq!(parse_iso_utc_ms("2026-01-01T00:00:00.Z"), None);
+        assert_eq!(parse_iso_utc_ms("2026-01-01T00:00:00.123abcZ"), None);
+        assert_eq!(parse_iso_utc_ms("2026-01-01T00:00:00.+12Z"), None);
+    }
+
+    #[test]
+    fn table_columns_caches_per_schema_version_and_invalidates_on_alter_table() {
+        let dir = std::env::temp_dir().join(format!(
+            "morrow-w7-rust3-table-info-{}-{}",
+            std::process::id(),
+            NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join(MAIL_DB);
+        {
+            let setup = Connection::open(&db_path).unwrap();
+            setup
+                .execute_batch(
+                    "CREATE TABLE messages (
+                        id TEXT PRIMARY KEY,
+                        account_id TEXT NOT NULL,
+                        folder_path TEXT NOT NULL
+                    );",
+                )
+                .unwrap();
+        }
+
+        let conn = open_mail_rw(&dir).unwrap();
+        let before = TABLE_INFO_PRAGMA_EXECUTIONS.with(std::cell::Cell::get);
+        for _ in 0..50 {
+            let sql = followup_message_select_sql(&conn, false);
+            assert!(sql.contains("FROM messages"));
+            assert!(!table_has_column(&conn, "messages", "snippet"));
+        }
+        let after_cached = TABLE_INFO_PRAGMA_EXECUTIONS.with(std::cell::Cell::get);
+        assert!(
+            after_cached.saturating_sub(before) <= 2,
+            "expected cached PRAGMA table_info (delta <= 2), got delta {}",
+            after_cached.saturating_sub(before)
+        );
+
+        // ALTER TABLE increments schema_version and invalidates the cache immediately.
+        conn.execute_batch("ALTER TABLE messages ADD COLUMN snippet TEXT;")
+            .unwrap();
+        assert!(table_has_column(&conn, "messages", "snippet"));
+        assert!(followup_message_select_sql(&conn, false).contains(", snippet"));
+
+        drop(conn);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn table_columns_transient_busy_error_does_not_poison_cache() {
+        let dir = std::env::temp_dir().join(format!(
+            "morrow-w7-rust3-table-info-busy-{}-{}",
+            std::process::id(),
+            NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join(MAIL_DB);
+        {
+            let setup = Connection::open(&db_path).unwrap();
+            setup
+                .execute_batch(
+                    "CREATE TABLE messages (
+                        id TEXT PRIMARY KEY,
+                        account_id TEXT NOT NULL,
+                        folder_path TEXT NOT NULL
+                    );
+                    CREATE TABLE drafts (
+                        id TEXT PRIMARY KEY,
+                        body TEXT NOT NULL
+                    );",
+                )
+                .unwrap();
+        }
+
+        let conn = open_mail_rw(&dir).unwrap();
+        // 1. PRAGMA schema_version succeeds (cache_key is Some), then PRAGMA table_info
+        //    encounters a transient SQLITE_BUSY error: result must be empty and NOT cached.
+        let key = table_column_cache_key(&conn, "messages").expect("expected valid cache key");
+        INJECT_TABLE_INFO_BUSY.with(|flag| flag.set(true));
+        let failed = table_columns(&conn, "messages");
+        assert!(failed.is_empty());
+        {
+            let cache = TABLE_COLUMN_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+            let guard = cache.lock().unwrap_or_else(|err| err.into_inner());
+            assert!(
+                !guard.contains_key(&key),
+                "transient PRAGMA table_info error must not poison TABLE_COLUMN_CACHE"
+            );
+        }
+
+        let before_retry = TABLE_INFO_PRAGMA_EXECUTIONS.with(std::cell::Cell::get);
+        let recovered = table_columns(&conn, "messages");
+        assert!(recovered.contains("id"));
+        assert!(recovered.contains("account_id"));
+        assert!(recovered.contains("folder_path"));
+        let after_retry = TABLE_INFO_PRAGMA_EXECUTIONS.with(std::cell::Cell::get);
+        assert_eq!(after_retry.saturating_sub(before_retry), 1);
+
+        // Subsequent lookup hits the now-populated cache without re-running PRAGMA table_info.
+        assert!(table_has_column(&conn, "messages", "account_id"));
+        let after_hit = TABLE_INFO_PRAGMA_EXECUTIONS.with(std::cell::Cell::get);
+        assert_eq!(after_hit, after_retry);
+
+        // 2. Real cross-connection EXCLUSIVE lock contention must also recover cleanly.
+        conn.busy_timeout(Duration::ZERO).unwrap();
+        let locker = Connection::open(&db_path).unwrap();
+        locker.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+        assert!(table_columns(&conn, "drafts").is_empty());
+        locker.execute_batch("ROLLBACK;").unwrap();
+        drop(locker);
+
+        let drafts_cols = table_columns(&conn, "drafts");
+        assert!(drafts_cols.contains("id"));
+        assert!(drafts_cols.contains("body"));
+
+        drop(conn);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod w17_rust2_storage_tests {
+    use super::*;
+
+    fn unique_test_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "morrow-w17-rust2-storage-{tag}-{}-{}",
+            std::process::id(),
+            NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn load_settings_rejects_oversized_and_unsafe_paths_while_loading_valid_file() {
+        let dir = unique_test_dir("settings-valid-and-cap");
+        let valid_json = json!({
+            "brainCompose": {
+                "ccByDomain": { "example.test": ["cc@example.test"] }
+            }
+        });
+        fs::write(dir.join(SETTINGS_FILE), valid_json.to_string()).unwrap();
+        let loaded = load_settings(&dir);
+        assert_eq!(loaded["ccByDomain"]["example.test"], json!(["cc@example.test"]));
+
+        // Oversized (> 1 MiB) settings.json must be rejected.
+        let padding = " ".repeat(1024 * 1024 + 32);
+        let huge = format!("{{\"brainCompose\":{{\"ccByDomain\":{{\"example.test\":[\"cc@example.test\"]}}}}{padding}}}");
+        fs::write(dir.join(SETTINGS_FILE), huge).unwrap();
+        assert_eq!(load_settings(&dir), json!({}));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            // Symlink settings.json must be rejected.
+            let outside = unique_test_dir("settings-outside");
+            let secret = outside.join("secret.json");
+            fs::write(&secret, valid_json.to_string()).unwrap();
+            let sym_profile = unique_test_dir("settings-symlink");
+            symlink(&secret, sym_profile.join(SETTINGS_FILE)).unwrap();
+            assert_eq!(load_settings(&sym_profile), json!({}));
+
+            // Hardlink settings.json (nlink == 2) must be rejected.
+            let hl_profile = unique_test_dir("settings-hardlink");
+            fs::hard_link(&secret, hl_profile.join(SETTINGS_FILE)).unwrap();
+            assert_eq!(load_settings(&hl_profile), json!({}));
+
+            // Symlink profile directory must be rejected by load_settings and check_db_and_sidecars.
+            let real_profile = unique_test_dir("profile-real");
+            fs::write(real_profile.join(SETTINGS_FILE), valid_json.to_string()).unwrap();
+            let link_parent = unique_test_dir("profile-link-parent");
+            let link_profile = link_parent.join("profile-link");
+            symlink(&real_profile, &link_profile).unwrap();
+            assert_eq!(load_settings(&link_profile), json!({}));
+            assert!(check_db_and_sidecars(&link_profile, MAIL_DB, true).is_err());
+
+            let _ = fs::remove_dir_all(&outside);
+            let _ = fs::remove_dir_all(&sym_profile);
+            let _ = fs::remove_dir_all(&hl_profile);
+            let _ = fs::remove_dir_all(&real_profile);
+            let _ = fs::remove_dir_all(&link_parent);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn append_morrowj1_record_enforces_safe_profile_and_rejects_symlinks_and_hardlinks() {
+        let dir = unique_test_dir("journal-ok");
+        append_morrowj1_record(
+            &dir,
+            "req-1",
+            "acc-1",
+            "send",
+            b"payload",
+            MutationState::Prepared,
+            None,
+        )
+        .expect("regular profile journal write should succeed");
+        assert!(dir.join(JOURNAL_FILE).is_file());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            // Symlink journal target must be rejected without modifying the outside file.
+            let outside = unique_test_dir("journal-outside");
+            let target = outside.join("victim.txt");
+            fs::write(&target, b"untouched").unwrap();
+            let sym_profile = unique_test_dir("journal-symlink");
+            symlink(&target, sym_profile.join(JOURNAL_FILE)).unwrap();
+            assert!(append_morrowj1_record(
+                &sym_profile,
+                "req-2",
+                "acc-1",
+                "send",
+                b"payload",
+                MutationState::Prepared,
+                None,
+            )
+            .is_err());
+            assert_eq!(fs::read(&target).unwrap(), b"untouched");
+
+            // Hardlink journal target (nlink == 2) must be rejected.
+            let hl_profile = unique_test_dir("journal-hardlink");
+            fs::hard_link(&target, hl_profile.join(JOURNAL_FILE)).unwrap();
+            assert!(append_morrowj1_record(
+                &hl_profile,
+                "req-3",
+                "acc-1",
+                "send",
+                b"payload",
+                MutationState::Prepared,
+                None,
+            )
+            .is_err());
+            assert_eq!(fs::read(&target).unwrap(), b"untouched");
+
+            // Symlink profile directory must be rejected.
+            let link_parent = unique_test_dir("journal-link-parent");
+            let link_profile = link_parent.join("profile-link");
+            symlink(&dir, &link_profile).unwrap();
+            assert!(append_morrowj1_record(
+                &link_profile,
+                "req-4",
+                "acc-1",
+                "send",
+                b"payload",
+                MutationState::Prepared,
+                None,
+            )
+            .is_err());
+
+            let _ = fs::remove_dir_all(&outside);
+            let _ = fs::remove_dir_all(&sym_profile);
+            let _ = fs::remove_dir_all(&hl_profile);
+            let _ = fs::remove_dir_all(&link_parent);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

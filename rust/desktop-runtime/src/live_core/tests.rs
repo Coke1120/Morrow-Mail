@@ -7877,10 +7877,19 @@ fn local_first_rapid_toggle_convergence_offline_flush_and_quiescence_gate() {
     assert!(
         !offline_events.iter().any(|(_, evs)| {
             evs.iter().any(|ev| {
-                ev.get("channel").and_then(Value::as_str) == Some("mail:emailsUpdated")
+                ev.get("channel").and_then(Value::as_str) == Some("mail:actionsSettled")
             })
         }),
-        "deferred offline action must not emit mail:emailsUpdated: {offline_events:?}"
+        "deferred offline action must not emit mail:actionsSettled: {offline_events:?}"
+    );
+    assert!(
+        !offline_events.iter().any(|(_, evs)| {
+            evs.iter().any(|ev| {
+                ev.get("channel").and_then(Value::as_str) == Some("mail:emailsUpdated")
+                    && ev.pointer("/payload/delta/kind").and_then(Value::as_str) != Some("patch")
+            })
+        }),
+        "deferred offline action may only emit incremental patch mail:emailsUpdated: {offline_events:?}"
     );
 
     let _ = core.reply(
@@ -8606,10 +8615,7 @@ fn bu4_http_call_bot(bearer: &str, installation_id: &str, body: &Value) -> (u16,
             .or_insert_with(|| json!("11111111-1111-4111-8111-111111111111"));
     }
     let body_text = payload.to_string();
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let rt = super::app_runtime::AppRuntime::new().unwrap();
     rt.block_on(async {
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(10))
@@ -9745,12 +9751,25 @@ fn bu4_updater_ephemeral_http_macos_preflight_cache_and_bu5_cancel_reset() {
 
 #[test]
 fn bu4_updater_windows_nsis_latest_yml_and_sha512_preflight() {
+    use morrow_updater_policy::manifest::{
+        verify_windows_manifest_with_key, Options as ManifestOptions, TrustedKey,
+        WINDOWS_MANIFEST_NAME, WINDOWS_SIGNATURE_NAME,
+    };
     use std::time::{Duration, Instant};
 
-    const WIN_EXE: &[u8] = b"morrow-win-setup-v9.9.0-payload-bytes";
-    const WIN_SHA512: &str = "0qhz57FRVi5bUpv/mdczvP3p7BFzx3r7Gwvwb2btCTLuDXlKdJ8iuWJY9fi5W9dSS6sHs9a1u1O/9GDlJbEwng==";
+    const WIN_TEST_SPKI: [u8; 44] = [
+        48, 42, 48, 5, 6, 3, 43, 101, 112, 3, 33, 0, 138, 102, 144, 154, 6, 195, 81, 190, 190, 41,
+        164, 35, 111, 37, 177, 105, 104, 136, 45, 108, 19, 178, 13, 19, 213, 47, 119, 53, 177, 198,
+        97, 63,
+    ];
+    const WIN_EXE: &[u8] = b"synthetic-nsis-installer-payload";
+    const WIN_SHA512: &str =
+        "rCh+wpt4JMa+WE9s1r26M2UKl3YO88Lyy9RttG9WCn2DMKk7Cyo+AmncV3XS9cQd7MkU1rw+8RjrCKZ75Qc3sw==";
+    const WIN_MANIFEST_JSON: &str = "{\"schemaVersion\":1,\"version\":\"2.3.0\",\"platform\":\"win32\",\"arch\":\"x64\",\"url\":\"https://github.com/Coke1120/Morrow-Mail/releases/download/v2.3.0/Morrow-Mail-Setup.exe\",\"size\":32,\"sha256\":\"6c0565a6aca4764e3d6f951437864f1d0c46ecf2b8f1bc90fcbb801e642a45ff\"}\n";
+    const WIN_MANIFEST_SIG: &str =
+        "DkxQHFYNlk/vP6K4B6ak0de9RI/2lrCUrFWRENhhTKEqTTC4UiRYYkr6nKwwuPkFMb6FCe15sTcGCecbXg8pAg==\n";
     let latest_yml = json!({
-        "version": "9.9.0",
+        "version": "2.3.0",
         "files": [{ "url": "Morrow-Mail-Setup.exe", "sha512": WIN_SHA512, "size": WIN_EXE.len() }],
         "path": "Morrow-Mail-Setup.exe",
         "sha512": WIN_SHA512,
@@ -9758,10 +9777,14 @@ fn bu4_updater_windows_nsis_latest_yml_and_sha512_preflight() {
     })
     .to_string();
 
-    let exe_route = "/download/v9.9.0/Morrow-Mail-Setup.exe".to_owned();
+    let exe_route = "/download/v2.3.0/Morrow-Mail-Setup.exe".to_owned();
+    let manifest_route = format!("/download/v2.3.0/{WINDOWS_MANIFEST_NAME}");
+    let sig_route = format!("/download/v2.3.0/{WINDOWS_SIGNATURE_NAME}");
     let srv = bu4_spawn_update_http_server(
         vec![
             ("/latest/download/latest.yml".to_owned(), latest_yml.into_bytes()),
+            (manifest_route, WIN_MANIFEST_JSON.as_bytes().to_vec()),
+            (sig_route, WIN_MANIFEST_SIG.as_bytes().to_vec()),
             (exe_route.clone(), WIN_EXE.to_vec()),
         ],
         exe_route,
@@ -9786,7 +9809,7 @@ fn bu4_updater_windows_nsis_latest_yml_and_sha512_preflight() {
         },
         srv.base_url.clone(),
         "2.2.0".to_owned(),
-        None,
+        TrustedKey::from_ed25519_spki(&WIN_TEST_SPKI),
         None,
     );
 
@@ -9815,12 +9838,38 @@ fn bu4_updater_windows_nsis_latest_yml_and_sha512_preflight() {
     let commit_path = dir.path().join("updates").join("pending-install-commit.json");
     let commit: Value = serde_json::from_slice(&std::fs::read(&commit_path).unwrap()).unwrap();
     assert_eq!(commit["platform"], "win32");
-    assert_eq!(commit["version"], "9.9.0");
+    assert_eq!(commit["version"], "2.3.0");
     assert_eq!(commit["expectedDigest"], WIN_SHA512);
     assert!(commit["artifactPath"]
         .as_str()
         .unwrap()
         .ends_with("Morrow-Mail-Setup.exe"));
+
+    // Verify signed manifest + .sig were atomically persisted into updates/v2.3.0/ and re-verify cleanly.
+    let staging_dir = std::path::PathBuf::from(commit["stagingDir"].as_str().unwrap());
+    let persisted_manifest = std::fs::read(staging_dir.join(WINDOWS_MANIFEST_NAME)).unwrap();
+    let persisted_sig = std::fs::read_to_string(staging_dir.join(WINDOWS_SIGNATURE_NAME)).unwrap();
+    assert_eq!(persisted_manifest, WIN_MANIFEST_JSON.as_bytes());
+    assert_eq!(persisted_sig, WIN_MANIFEST_SIG);
+    let key = TrustedKey::from_ed25519_spki(&WIN_TEST_SPKI).unwrap();
+    let verified = verify_windows_manifest_with_key(
+        &persisted_manifest,
+        &persisted_sig,
+        ManifestOptions {
+            platform: "win32",
+            arch: "x64",
+            current_version: "2.2.0",
+            expected_version: Some("2.3.0"),
+            highest_accepted_version: None,
+        },
+        &key,
+    )
+    .unwrap();
+    morrow_updater_policy::execution::verify_artifact_file(
+        std::path::Path::new(commit["artifactPath"].as_str().unwrap()),
+        &verified,
+    )
+    .unwrap();
 
     // Explicit cancel_pending_update clears commit & resets gate/installing cleanly.
     core.cancel_pending_update();
@@ -19093,4 +19142,2753 @@ fn warm_attachment_meta_cache_udf_insert_does_not_leak_to_account_zero_and_chunk
         0,
         "unmanaged UDF-inserted row must not leak into accounts[0] search results"
     );
+}
+
+#[test]
+fn search_sender_mailbox_latest_returns_exact_incoming_and_sent_excluding_drafts_other_addresses_and_accounts(
+) {
+    let dir = temp_profile();
+    let db_path = dir.path().join(MAIL_DB);
+    {
+        let db = Connection::open(&db_path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE morrow_storage (id INTEGER PRIMARY KEY, generation TEXT, sequence INTEGER);
+             INSERT INTO morrow_storage VALUES (1, 'w4-rs-2-a', 1);
+             CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, label TEXT, profile TEXT, mail_transport TEXT);
+             INSERT INTO accounts VALUES ('acct-1', 'me@work.example', 'Work', 'custom', 'imap');
+             INSERT INTO accounts VALUES ('acct-2', 'me@home.example', 'Home', 'custom', 'imap');
+             CREATE TABLE folders (account_id TEXT, path TEXT, name TEXT, well_known TEXT);
+             INSERT INTO folders VALUES ('acct-1', 'INBOX', 'Inbox', 'inbox');
+             INSERT INTO folders VALUES ('acct-1', 'Sent Items', 'Sent Items', 'sentitems');
+             INSERT INTO folders VALUES ('acct-1', 'Drafts', 'Drafts', 'drafts');
+             INSERT INTO folders VALUES ('acct-1', 'Trash', 'Trash', 'trash');
+             INSERT INTO folders VALUES ('acct-1', 'Outbox', 'Outbox', 'outbox');
+             INSERT INTO folders VALUES ('acct-2', 'INBOX', 'Inbox', 'inbox');
+             INSERT INTO folders VALUES ('acct-2', 'Sent', 'Sent', 'sent');
+             CREATE TABLE messages (
+               id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+               uid INTEGER NOT NULL DEFAULT 0, uid_validity INTEGER NOT NULL DEFAULT 0,
+               thread_id TEXT NOT NULL DEFAULT '', rfc_message_id TEXT, in_reply_to TEXT,
+               subject TEXT NOT NULL DEFAULT '', snippet TEXT NOT NULL DEFAULT '',
+               from_addr TEXT NOT NULL DEFAULT '',
+               to_json TEXT NOT NULL DEFAULT '[]', cc_json TEXT NOT NULL DEFAULT '[]', bcc_json TEXT NOT NULL DEFAULT '[]',
+               date_iso TEXT NOT NULL, list_sort_ts INTEGER NOT NULL,
+               unread INTEGER NOT NULL DEFAULT 0, starred INTEGER NOT NULL DEFAULT 0,
+               is_draft INTEGER NOT NULL DEFAULT 0, has_attachments INTEGER NOT NULL DEFAULT 0,
+               html_body TEXT, text_body TEXT, attachments_json TEXT NOT NULL DEFAULT '[]',
+               body_complete INTEGER NOT NULL DEFAULT 1, body_warning TEXT,
+               draft_pending INTEGER NOT NULL DEFAULT 0,
+               from_display_name TEXT, from_address TEXT, gmail_id TEXT, has_body INTEGER
+             );
+             INSERT INTO messages (
+               id, account_id, folder_path, thread_id, rfc_message_id, subject, snippet,
+               from_addr, to_json, cc_json, bcc_json,
+               date_iso, list_sort_ts, unread, is_draft, draft_pending,
+               from_display_name, from_address, has_body
+             ) VALUES
+             (
+               'm-in-old', 'acct-1', 'INBOX', 't-1', '<in-old@building.example>', 'Older Reply', 'Earlier',
+               'Alex Manager <alex@building.example>', '[\"me@work.example\"]', '[]', '[]',
+               '2026-12-01T10:00:00Z', 1796119200000, 0, 0, 0,
+               'Alex Manager', 'alex@building.example', 1
+             ),
+             (
+               'm-in-latest', 'acct-1', 'INBOX', 't-2', '<in-latest@building.example>', 'Latest Building Reply', 'Confirmed',
+               'Alex Manager <ALEX@building.example>', '[\"me@work.example\"]', '[]', '[]',
+               '2026-12-05T10:00:00Z', 1796464800000, 1, 0, 0,
+               'Alex Manager', 'alex@building.example', 1
+             ),
+             (
+               'm-in-trash-newer', 'acct-1', 'Trash', 't-trash', '<in-trash@building.example>', 'Trashed Reply', 'Deleted',
+               'Alex Manager <alex@building.example>', '[\"me@work.example\"]', '[]', '[]',
+               '2026-12-09T10:00:00Z', 1796810400000, 1, 0, 0,
+               'Alex Manager', 'alex@building.example', 1
+             ),
+             (
+               'm-in-samename-otheraddr', 'acct-1', 'INBOX', 't-other', '<other@gmail.example>', 'Wrong Address Reply', 'Noise',
+               'Alex Manager <alex.other@gmail.example>', '[\"me@work.example\"]', '[]', '[]',
+               '2026-12-10T10:00:00Z', 1796896800000, 1, 0, 0,
+               'Alex Manager', 'alex.other@gmail.example', 1
+             ),
+             (
+               'm-sent-old', 'acct-1', 'Sent Items', 't-1', '<sent-old@work.example>', 'Older Question', 'Old ask',
+               'Me <me@work.example>', '[\"other@work.example\"]', '[\"Alex Manager <alex@building.example>\"]', '[]',
+               '2026-12-02T10:00:00Z', 1796205600000, 0, 0, 0,
+               'Me', 'me@work.example', 1
+             ),
+             (
+               'm-sent-latest', 'acct-1', 'Sent Items', 't-2', '<sent-latest@work.example>', 'Latest Ask To Alex', 'Leak fix?',
+               'Me <me@work.example>', '[{\"name\":\"Alex Manager\",\"address\":\"ALEX@building.example\"}]', '[]', '[]',
+               '2026-12-06T10:00:00Z', 1796551200000, 0, 0, 0,
+               'Me', 'me@work.example', 1
+             ),
+             (
+               'm-draft-newer', 'acct-1', 'Drafts', 't-draft', '<draft-new@work.example>', 'Unsent Draft To Alex', 'Not sent yet',
+               'Me <me@work.example>', '[\"alex@building.example\"]', '[]', '[]',
+               '2026-12-11T10:00:00Z', 1796983200000, 0, 1, 0,
+               'Me', 'me@work.example', 1
+             ),
+             (
+               'm-sent-pending-draft', 'acct-1', 'Sent Items', 't-pend', '<pending@work.example>', 'Pending Draft In Sent', 'Pending',
+               'Me <me@work.example>', '[\"alex@building.example\"]', '[]', '[]',
+               '2026-12-12T10:00:00Z', 1797069600000, 0, 0, 1,
+               'Me', 'me@work.example', 1
+             ),
+             (
+               'm-outbox-newer', 'acct-1', 'Outbox', 't-out', '<outbox@work.example>', 'Queued Outbox Mail', 'Scheduled',
+               'Me <me@work.example>', '[\"alex@building.example\"]', '[]', '[]',
+               '2026-12-13T10:00:00Z', 1797156000000, 0, 0, 0,
+               'Me', 'me@work.example', 1
+             ),
+             (
+               'm-sent-samename-otheraddr', 'acct-1', 'Sent Items', 't-other2', '<sent-other@work.example>', 'Sent To Wrong Alex', 'Other',
+               'Me <me@work.example>', '[\"Alex Manager <alex.other@gmail.example>\"]', '[]', '[]',
+               '2026-12-14T10:00:00Z', 1797242400000, 0, 0, 0,
+               'Me', 'me@work.example', 1
+             ),
+             (
+               'm-acct2-in-newer', 'acct-2', 'INBOX', 't-a2-1', '<a2-in@building.example>', 'Acct2 Incoming', 'Other mailbox',
+               'Alex Manager <alex@building.example>', '[\"me@home.example\"]', '[]', '[]',
+               '2026-12-15T10:00:00Z', 1797328800000, 1, 0, 0,
+               'Alex Manager', 'alex@building.example', 1
+             ),
+             (
+               'm-acct2-sent-newer', 'acct-2', 'Sent', 't-a2-2', '<a2-sent@home.example>', 'Acct2 Sent', 'Other mailbox sent',
+               'Me <me@home.example>', '[\"alex@building.example\"]', '[]', '[]',
+               '2026-12-16T10:00:00Z', 1797415200000, 0, 0, 0,
+               'Me', 'me@home.example', 1
+             );",
+        )
+        .unwrap();
+    }
+
+    let core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+
+    let res = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:searchSender",
+            "payload": {
+                "address": "Alex Manager <alex@building.example>",
+                "preferAccountId": "acct-1",
+                "limit": 50
+            }
+        }),
+    );
+    assert_eq!(res["value"]["success"], true);
+    let data = &res["value"]["data"];
+    assert_eq!(data["exhausted"], true);
+    assert!(data["rows"].is_array());
+    assert!(data["accounts"].is_array());
+
+    let latest = &data["mailboxLatest"];
+    assert_eq!(latest["accountId"], "acct-1");
+    assert_eq!(latest["scope"], "downloaded");
+    assert_eq!(latest["incoming"]["id"], "m-in-latest");
+    assert_eq!(latest["incoming"]["subject"], "Latest Building Reply");
+    assert_eq!(latest["incoming"]["unread"], true);
+    assert_eq!(latest["sent"]["id"], "m-sent-latest");
+    assert_eq!(latest["sent"]["subject"], "Latest Ask To Alex");
+
+    // Switching mailbox scope via selectedAccountId isolates to acct-2.
+    let res_acct2 = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:searchSender",
+            "payload": {
+                "address": "alex@building.example",
+                "selectedAccountId": "acct-2",
+                "preferAccountId": "acct-1",
+                "limit": 50
+            }
+        }),
+    );
+    let latest2 = &res_acct2["value"]["data"]["mailboxLatest"];
+    assert_eq!(latest2["accountId"], "acct-2");
+    assert_eq!(latest2["scope"], "downloaded");
+    assert_eq!(latest2["incoming"]["id"], "m-acct2-in-newer");
+    assert_eq!(latest2["sent"]["id"], "m-acct2-sent-newer");
+
+    // Verify unread flag was never mutated by the lookup.
+    let db = Connection::open(&db_path).unwrap();
+    let unread: i64 = db
+        .query_row(
+            "SELECT unread FROM main.messages WHERE id = 'm-in-latest'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(unread, 1);
+}
+
+#[test]
+fn search_sender_mailbox_latest_respects_gmail_labels_sent_draft_trash() {
+    let dir = temp_profile();
+    let db_path = dir.path().join(MAIL_DB);
+    {
+        let db = Connection::open(&db_path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE morrow_storage (id INTEGER PRIMARY KEY, generation TEXT, sequence INTEGER);
+             INSERT INTO morrow_storage VALUES (1, 'w4-rs-2-gmail', 1);
+             CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, label TEXT, profile TEXT, mail_transport TEXT);
+             INSERT INTO accounts VALUES ('gm-1', 'me@gmail.example', 'Gmail', 'gmail', 'gmail');
+             CREATE TABLE folders (account_id TEXT, path TEXT, name TEXT, well_known TEXT, provider_id TEXT);
+             INSERT INTO folders VALUES ('gm-1', 'INBOX', 'Inbox', 'inbox', 'INBOX');
+             INSERT INTO folders VALUES ('gm-1', '[Gmail]/All Mail', 'All Mail', 'archive', 'ALL');
+             INSERT INTO folders VALUES ('gm-1', '[Gmail]/Sent Mail', 'Sent', 'sent', 'SENT');
+             CREATE TABLE gmail_messages (account_id TEXT NOT NULL, provider_id TEXT NOT NULL, labels_json TEXT NOT NULL, PRIMARY KEY (account_id, provider_id));
+             INSERT INTO gmail_messages VALUES
+               ('gm-1', 'g-in-ok', '[\"INBOX\"]'),
+               ('gm-1', 'g-in-trash', '[\"INBOX\",\"TRASH\"]'),
+               ('gm-1', 'g-sent-allmail', '[\"SENT\"]'),
+               ('gm-1', 'g-sent-draft', '[\"SENT\",\"DRAFT\"]');
+             CREATE TABLE messages (
+               id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+               uid INTEGER NOT NULL DEFAULT 0, uid_validity INTEGER NOT NULL DEFAULT 0,
+               thread_id TEXT NOT NULL DEFAULT '', rfc_message_id TEXT, in_reply_to TEXT,
+               subject TEXT NOT NULL DEFAULT '', snippet TEXT NOT NULL DEFAULT '',
+               from_addr TEXT NOT NULL DEFAULT '',
+               to_json TEXT NOT NULL DEFAULT '[]', cc_json TEXT NOT NULL DEFAULT '[]', bcc_json TEXT NOT NULL DEFAULT '[]',
+               date_iso TEXT NOT NULL, list_sort_ts INTEGER NOT NULL,
+               unread INTEGER NOT NULL DEFAULT 0, starred INTEGER NOT NULL DEFAULT 0,
+               is_draft INTEGER NOT NULL DEFAULT 0, has_attachments INTEGER NOT NULL DEFAULT 0,
+               html_body TEXT, text_body TEXT, attachments_json TEXT NOT NULL DEFAULT '[]',
+               body_complete INTEGER NOT NULL DEFAULT 1, body_warning TEXT,
+               draft_pending INTEGER NOT NULL DEFAULT 0,
+               from_display_name TEXT, from_address TEXT, gmail_id TEXT, has_body INTEGER
+             );
+             INSERT INTO messages (
+               id, account_id, folder_path, thread_id, subject,
+               from_addr, to_json, cc_json, bcc_json,
+               date_iso, list_sort_ts, is_draft, gmail_id, has_body
+             ) VALUES
+             (
+               'm-g-in-ok', 'gm-1', 'INBOX', 't-1', 'Lesson Confirmed',
+               'Music Tutor <tutor@music.example>', '[\"me@gmail.example\"]', '[]', '[]',
+               '2026-12-03T09:00:00Z', 1796288400000, 0, 'g-in-ok', 1
+             ),
+             (
+               'm-g-in-trash', 'gm-1', 'INBOX', 't-2', 'Trashed Tutor Note',
+               'Music Tutor <tutor@music.example>', '[\"me@gmail.example\"]', '[]', '[]',
+               '2026-12-08T09:00:00Z', 1796720400000, 0, 'g-in-trash', 1
+             ),
+             (
+               'm-g-sent-allmail', 'gm-1', '[Gmail]/All Mail', 't-3', 'Proposed Lesson Date',
+               'Me <me@gmail.example>', '[]', '[\"Music Tutor <tutor@music.example>\"]', '[]',
+               '2026-12-04T09:00:00Z', 1796374800000, 0, 'g-sent-allmail', 1
+             ),
+             (
+               'm-g-sent-draft', 'gm-1', '[Gmail]/Sent Mail', 't-4', 'Draft Labeled In Sent',
+               'Me <me@gmail.example>', '[\"tutor@music.example\"]', '[]', '[]',
+               '2026-12-09T09:00:00Z', 1796806800000, 0, 'g-sent-draft', 1
+             );",
+        )
+        .unwrap();
+    }
+
+    let core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+    let res = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:searchSender",
+            "payload": {
+                "address": "tutor@music.example",
+                "preferAccountId": "gm-1"
+            }
+        }),
+    );
+    assert_eq!(res["value"]["success"], true);
+    let latest = &res["value"]["data"]["mailboxLatest"];
+    assert_eq!(latest["accountId"], "gm-1");
+    assert_eq!(latest["scope"], "downloaded");
+    assert_eq!(latest["incoming"]["id"], "m-g-in-ok");
+    assert_eq!(latest["sent"]["id"], "m-g-sent-allmail");
+}
+
+#[test]
+fn search_sender_mailbox_latest_handles_uncached_direction_incoming_only_or_sent_only() {
+    let dir = temp_profile();
+    let db_path = dir.path().join(MAIL_DB);
+    {
+        let db = Connection::open(&db_path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE morrow_storage (id INTEGER PRIMARY KEY, generation TEXT, sequence INTEGER);
+             INSERT INTO morrow_storage VALUES (1, 'w4-rs-2-dir', 1);
+             CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, label TEXT, profile TEXT, mail_transport TEXT);
+             INSERT INTO accounts VALUES ('acct-1', 'me@work.example', 'Work', 'custom', 'imap');
+             CREATE TABLE folders (account_id TEXT, path TEXT, name TEXT, well_known TEXT);
+             INSERT INTO folders VALUES ('acct-1', 'INBOX', 'Inbox', 'inbox');
+             INSERT INTO folders VALUES ('acct-1', 'Sent', 'Sent', 'sent');
+             CREATE TABLE messages (
+               id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+               uid INTEGER NOT NULL DEFAULT 0, uid_validity INTEGER NOT NULL DEFAULT 0,
+               thread_id TEXT NOT NULL DEFAULT '', rfc_message_id TEXT, in_reply_to TEXT,
+               subject TEXT NOT NULL DEFAULT '', snippet TEXT NOT NULL DEFAULT '',
+               from_addr TEXT NOT NULL DEFAULT '',
+               to_json TEXT NOT NULL DEFAULT '[]', cc_json TEXT NOT NULL DEFAULT '[]', bcc_json TEXT NOT NULL DEFAULT '[]',
+               date_iso TEXT NOT NULL, list_sort_ts INTEGER NOT NULL,
+               unread INTEGER NOT NULL DEFAULT 0, starred INTEGER NOT NULL DEFAULT 0,
+               is_draft INTEGER NOT NULL DEFAULT 0, has_attachments INTEGER NOT NULL DEFAULT 0,
+               html_body TEXT, text_body TEXT, attachments_json TEXT NOT NULL DEFAULT '[]',
+               body_complete INTEGER NOT NULL DEFAULT 1, body_warning TEXT,
+               draft_pending INTEGER NOT NULL DEFAULT 0,
+               from_display_name TEXT, from_address TEXT, gmail_id TEXT, has_body INTEGER
+             );
+             INSERT INTO messages (
+               id, account_id, folder_path, thread_id, subject,
+               from_addr, to_json, cc_json, bcc_json,
+               date_iso, list_sort_ts, is_draft, has_body
+             ) VALUES
+             (
+               'm-only-in', 'acct-1', 'INBOX', 't-in', 'Only Received',
+               'inbound-only@example.invalid', '[\"me@work.example\"]', '[]', '[]',
+               '2026-12-01T10:00:00Z', 1796119200000, 0, 1
+             ),
+             (
+               'm-only-sent-bcc', 'acct-1', 'Sent', 't-sent', 'Only Sent Via Bcc',
+               'me@work.example', '[\"someone@example.invalid\"]', '[]', '[\"sent-only@example.invalid\"]',
+               '2026-12-02T10:00:00Z', 1796205600000, 0, 1
+             );",
+        )
+        .unwrap();
+    }
+
+    let core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+
+    let incoming_only = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:searchSender",
+            "payload": { "address": "inbound-only@example.invalid", "preferAccountId": "acct-1" }
+        }),
+    );
+    assert_eq!(
+        incoming_only["value"]["data"]["mailboxLatest"]["incoming"]["id"],
+        "m-only-in"
+    );
+    assert!(incoming_only["value"]["data"]["mailboxLatest"]["sent"].is_null());
+
+    let sent_only = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:searchSender",
+            "payload": { "address": "sent-only@example.invalid", "preferAccountId": "acct-1" }
+        }),
+    );
+    assert!(sent_only["value"]["data"]["mailboxLatest"]["incoming"].is_null());
+    assert_eq!(
+        sent_only["value"]["data"]["mailboxLatest"]["sent"]["id"],
+        "m-only-sent-bcc"
+    );
+
+    let neither = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:searchSender",
+            "payload": { "address": "uncached@example.invalid", "preferAccountId": "acct-1" }
+        }),
+    );
+    assert_eq!(
+        neither["value"]["data"]["mailboxLatest"]["accountId"],
+        "acct-1"
+    );
+    assert_eq!(
+        neither["value"]["data"]["mailboxLatest"]["scope"],
+        "downloaded"
+    );
+    assert!(neither["value"]["data"]["mailboxLatest"]["incoming"].is_null());
+    assert!(neither["value"]["data"]["mailboxLatest"]["sent"].is_null());
+}
+
+#[test]
+fn search_sender_mailbox_latest_handles_missing_and_unavailable_mailbox_scope() {
+    let dir = temp_profile();
+    let db_path = dir.path().join(MAIL_DB);
+    {
+        let db = Connection::open(&db_path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE morrow_storage (id INTEGER PRIMARY KEY, generation TEXT, sequence INTEGER);
+             INSERT INTO morrow_storage VALUES (1, 'w4-rs-2-scope', 1);
+             CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, label TEXT, profile TEXT, mail_transport TEXT);
+             INSERT INTO accounts VALUES ('acct-1', 'me@work.example', 'Work', 'custom', 'imap');
+             CREATE TABLE folders (account_id TEXT, path TEXT, name TEXT, well_known TEXT);
+             INSERT INTO folders VALUES ('acct-1', 'INBOX', 'Inbox', 'inbox');
+             CREATE TABLE messages (
+               id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+               uid INTEGER NOT NULL DEFAULT 0, uid_validity INTEGER NOT NULL DEFAULT 0,
+               thread_id TEXT NOT NULL DEFAULT '', rfc_message_id TEXT, in_reply_to TEXT,
+               subject TEXT NOT NULL DEFAULT '', snippet TEXT NOT NULL DEFAULT '',
+               from_addr TEXT NOT NULL DEFAULT '',
+               to_json TEXT NOT NULL DEFAULT '[]', cc_json TEXT NOT NULL DEFAULT '[]', bcc_json TEXT NOT NULL DEFAULT '[]',
+               date_iso TEXT NOT NULL, list_sort_ts INTEGER NOT NULL,
+               unread INTEGER NOT NULL DEFAULT 0, starred INTEGER NOT NULL DEFAULT 0,
+               is_draft INTEGER NOT NULL DEFAULT 0, has_attachments INTEGER NOT NULL DEFAULT 0,
+               html_body TEXT, text_body TEXT, attachments_json TEXT NOT NULL DEFAULT '[]',
+               body_complete INTEGER NOT NULL DEFAULT 1, body_warning TEXT,
+               draft_pending INTEGER NOT NULL DEFAULT 0,
+               from_display_name TEXT, from_address TEXT, gmail_id TEXT, has_body INTEGER
+             );
+             INSERT INTO messages (
+               id, account_id, folder_path, thread_id, subject,
+               from_addr, date_iso, list_sort_ts, is_draft, has_body
+             ) VALUES (
+               'm-1', 'acct-1', 'INBOX', 't-1', 'Hello',
+               'alice@example.invalid', '2026-12-01T10:00:00Z', 1796119200000, 0, 1
+             );",
+        )
+        .unwrap();
+    }
+
+    let core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+
+    // 1. Missing preferAccountId / selectedAccountId -> mailboxLatest is null, rows unchanged.
+    let no_scope = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:searchSender",
+            "payload": { "address": "alice@example.invalid" }
+        }),
+    );
+    assert_eq!(no_scope["value"]["success"], true);
+    assert_eq!(
+        no_scope["value"]["data"]["rows"].as_array().unwrap().len(),
+        1
+    );
+    assert!(no_scope["value"]["data"]["mailboxLatest"].is_null());
+
+    // 2. Empty preferAccountId -> mailboxLatest is null.
+    let empty_scope = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:searchSender",
+            "payload": { "address": "alice@example.invalid", "preferAccountId": "   " }
+        }),
+    );
+    assert!(empty_scope["value"]["data"]["mailboxLatest"].is_null());
+
+    // 3. Unavailable/unknown account -> mailboxLatest is null.
+    let missing_acct = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:searchSender",
+            "payload": { "address": "alice@example.invalid", "selectedAccountId": "acct-missing" }
+        }),
+    );
+    assert_eq!(missing_acct["value"]["success"], true);
+    assert!(missing_acct["value"]["data"]["mailboxLatest"].is_null());
+}
+
+#[test]
+fn search_sender_mailbox_latest_non_fts_fallback_legacy_html_overflow_and_empty_from_addr() {
+    let dir = temp_profile();
+    let db_path = dir.path().join(MAIL_DB);
+    {
+        let db = Connection::open(&db_path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE morrow_storage (id INTEGER PRIMARY KEY, generation TEXT, sequence INTEGER);
+             INSERT INTO morrow_storage VALUES (1, 'w4-rs-2-overflow', 1);
+             CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, label TEXT, profile TEXT, mail_transport TEXT);
+             INSERT INTO accounts VALUES ('acct-1', 'me@work.example', 'Work', 'custom', 'imap');
+             CREATE TABLE folders (account_id TEXT, path TEXT, name TEXT, well_known TEXT);
+             INSERT INTO folders VALUES ('acct-1', 'INBOX', 'Inbox', 'inbox');
+             INSERT INTO folders VALUES ('acct-1', 'Sent', 'Sent', 'sent');
+             CREATE TABLE messages (
+               id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+               uid INTEGER NOT NULL DEFAULT 0, uid_validity INTEGER NOT NULL DEFAULT 0,
+               thread_id TEXT NOT NULL DEFAULT '', rfc_message_id TEXT, in_reply_to TEXT,
+               subject TEXT NOT NULL DEFAULT '', snippet TEXT NOT NULL DEFAULT '',
+               from_addr TEXT NOT NULL DEFAULT '',
+               to_json TEXT NOT NULL DEFAULT '[]', cc_json TEXT NOT NULL DEFAULT '[]', bcc_json TEXT NOT NULL DEFAULT '[]',
+               date_iso TEXT NOT NULL, list_sort_ts INTEGER NOT NULL,
+               unread INTEGER NOT NULL DEFAULT 0, starred INTEGER NOT NULL DEFAULT 0,
+               is_draft INTEGER NOT NULL DEFAULT 0, has_attachments INTEGER NOT NULL DEFAULT 0,
+               html_body TEXT, text_body TEXT, attachments_json TEXT NOT NULL DEFAULT '[]',
+               body_complete INTEGER NOT NULL DEFAULT 1, body_warning TEXT,
+               draft_pending INTEGER NOT NULL DEFAULT 0,
+               from_display_name TEXT, from_address TEXT, gmail_id TEXT, has_body INTEGER
+             );",
+        )
+        .unwrap();
+
+        let big_html = format!("<p>{}</p>", "x".repeat(40 * 1024));
+        let tx = db.unchecked_transaction().unwrap();
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO messages (
+                       id, account_id, folder_path, thread_id, subject,
+                       from_addr, to_json, date_iso, list_sort_ts, is_draft,
+                       html_body, from_address, has_body
+                     ) VALUES (?1, 'acct-1', ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9, ?10, 1)",
+                )
+                .unwrap();
+            for i in 0..200_i64 {
+                let id = format!("m-noise-{i}");
+                let from_addr = format!("Other {i} <other{i}@example.invalid>");
+                let from_address = format!("other{i}@example.invalid");
+                stmt.execute(rusqlite::params![
+                    id,
+                    "INBOX",
+                    format!("t-noise-{i}"),
+                    format!("Noise {i}"),
+                    from_addr,
+                    "[]",
+                    "2026-12-01T00:00:00Z",
+                    1796100000000_i64 + i * 1000,
+                    &big_html,
+                    from_address,
+                ])
+                .unwrap();
+            }
+            // Normal row with '@' in from_addr (short-circuits before from_address overflow read).
+            stmt.execute(rusqlite::params![
+                "m-in-normal",
+                "INBOX",
+                "t-alice",
+                "Normal incoming",
+                "Alice <alice@example.invalid>",
+                "[]",
+                "2026-12-02T10:00:00Z",
+                1796205600000_i64,
+                &big_html,
+                Option::<String>::None,
+            ])
+            .unwrap();
+            stmt.execute(rusqlite::params![
+                "m-sent-alice",
+                "Sent",
+                "t-alice",
+                "Reply to Alice",
+                "Me <me@work.example>",
+                r#"[{"address":"alice@example.invalid"}]"#,
+                "2026-12-02T11:00:00Z",
+                1796209200000_i64,
+                &big_html,
+                Some("me@work.example"),
+            ])
+            .unwrap();
+            // Legacy row with empty from_addr (no '@') that must fall back to from_address.
+            stmt.execute(rusqlite::params![
+                "m-in-legacy",
+                "INBOX",
+                "t-bob",
+                "Legacy incoming",
+                "",
+                "[]",
+                "2026-12-02T12:00:00Z",
+                1796212800000_i64,
+                &big_html,
+                Some("bob@example.invalid"),
+            ])
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+
+    let core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+
+    // Non-FTS fallback with preferAccountId matches normal from_addr and sent.
+    let res_alice = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:searchSender",
+            "payload": { "address": "alice@example.invalid", "preferAccountId": "acct-1" }
+        }),
+    );
+    assert_eq!(res_alice["value"]["success"], true);
+    assert_eq!(
+        res_alice["value"]["data"]["mailboxLatest"]["incoming"]["id"],
+        "m-in-normal"
+    );
+    assert_eq!(
+        res_alice["value"]["data"]["mailboxLatest"]["sent"]["id"],
+        "m-sent-alice"
+    );
+
+    // Legacy empty from_addr still resolves via CASE ELSE -> from_address.
+    let res_bob = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:searchSender",
+            "payload": { "address": "bob@example.invalid", "preferAccountId": "acct-1" }
+        }),
+    );
+    assert_eq!(res_bob["value"]["success"], true);
+    assert_eq!(
+        res_bob["value"]["data"]["mailboxLatest"]["incoming"]["id"],
+        "m-in-legacy"
+    );
+    assert!(res_bob["value"]["data"]["mailboxLatest"]["sent"].is_null());
+}
+
+#[test]
+fn search_sender_mailbox_latest_excludes_explicit_non_sent_folders_named_sent() {
+    let dir = temp_profile();
+    let db_path = dir.path().join(MAIL_DB);
+    {
+        let db = Connection::open(&db_path).unwrap();
+        db.execute_batch(
+            r#"CREATE TABLE morrow_storage (id INTEGER PRIMARY KEY, generation TEXT, sequence INTEGER);
+             INSERT INTO morrow_storage VALUES (1, 'w4-rs-2-sent-role', 1);
+             CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, label TEXT, profile TEXT, mail_transport TEXT);
+             INSERT INTO accounts VALUES ('acct-1', 'me@work.example', 'Work', 'custom', 'imap');
+             INSERT INTO accounts VALUES ('acct-2', 'legacy@work.example', 'Legacy', 'custom', 'imap');
+             CREATE TABLE folders (account_id TEXT, path TEXT, name TEXT, well_known TEXT);
+             INSERT INTO folders VALUES ('acct-1', 'INBOX', 'Inbox', 'inbox');
+             INSERT INTO folders VALUES ('acct-1', 'Sent', 'Sent', 'archive');
+             INSERT INTO folders VALUES ('acct-1', 'Sent Items', 'Sent Items', 'inbox');
+             INSERT INTO folders VALUES ('acct-2', 'INBOX', 'Inbox', 'inbox');
+             CREATE TABLE messages (
+               id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+               uid INTEGER NOT NULL DEFAULT 0, uid_validity INTEGER NOT NULL DEFAULT 0,
+               thread_id TEXT NOT NULL DEFAULT '', rfc_message_id TEXT, in_reply_to TEXT,
+               subject TEXT NOT NULL DEFAULT '', snippet TEXT NOT NULL DEFAULT '',
+               from_addr TEXT NOT NULL DEFAULT '',
+               to_json TEXT NOT NULL DEFAULT '[]', cc_json TEXT NOT NULL DEFAULT '[]', bcc_json TEXT NOT NULL DEFAULT '[]',
+               date_iso TEXT NOT NULL, list_sort_ts INTEGER NOT NULL,
+               unread INTEGER NOT NULL DEFAULT 0, starred INTEGER NOT NULL DEFAULT 0,
+               is_draft INTEGER NOT NULL DEFAULT 0, has_attachments INTEGER NOT NULL DEFAULT 0,
+               html_body TEXT, text_body TEXT, attachments_json TEXT NOT NULL DEFAULT '[]',
+               body_complete INTEGER NOT NULL DEFAULT 1, body_warning TEXT,
+               draft_pending INTEGER NOT NULL DEFAULT 0,
+               from_display_name TEXT, from_address TEXT, gmail_id TEXT, has_body INTEGER
+             );
+             INSERT INTO messages (
+               id, account_id, folder_path, thread_id, subject,
+               from_addr, to_json, date_iso, list_sort_ts, is_draft, has_body
+             ) VALUES
+               ('m-in-1', 'acct-1', 'INBOX', 't-1', 'Incoming', 'alice@example.invalid', '[]', '2026-12-01T10:00:00Z', 1796119200000, 0, 1),
+               ('m-fake-sent-archive', 'acct-1', 'Sent', 't-2', 'Archived named Sent', 'me@work.example', '[{"address":"alice@example.invalid"}]', '2026-12-01T11:00:00Z', 1796122800000, 0, 1),
+               ('m-fake-sent-inbox', 'acct-1', 'Sent Items', 't-3', 'Inbox named Sent Items', 'me@work.example', '[{"address":"alice@example.invalid"}]', '2026-12-01T12:00:00Z', 1796126400000, 0, 1),
+               ('m-legacy-sent', 'acct-2', 'Sent', 't-4', 'Legacy Sent without folder row', 'legacy@work.example', '[{"address":"alice@example.invalid"}]', '2026-12-01T13:00:00Z', 1796130000000, 0, 1);"#,
+        )
+        .unwrap();
+    }
+
+    let core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+
+    // acct-1 has no well_known='sent' folder; folders named 'Sent'/'Sent Items' are explicitly archive/inbox.
+    let res_acct1 = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:searchSender",
+            "payload": { "address": "alice@example.invalid", "preferAccountId": "acct-1" }
+        }),
+    );
+    assert_eq!(res_acct1["value"]["success"], true);
+    assert_eq!(
+        res_acct1["value"]["data"]["mailboxLatest"]["incoming"]["id"],
+        "m-in-1"
+    );
+    assert!(
+        res_acct1["value"]["data"]["mailboxLatest"]["sent"].is_null(),
+        "folders explicitly marked archive/inbox must not be treated as Sent: {:?}",
+        res_acct1["value"]["data"]["mailboxLatest"]["sent"]
+    );
+
+    // acct-2 has no folder row for 'Sent', so legacy name-based fallback still resolves it as Sent.
+    let res_acct2 = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:searchSender",
+            "payload": { "address": "alice@example.invalid", "preferAccountId": "acct-2" }
+        }),
+    );
+    assert_eq!(res_acct2["value"]["success"], true);
+    assert_eq!(
+        res_acct2["value"]["data"]["mailboxLatest"]["sent"]["id"],
+        "m-legacy-sent"
+    );
+}
+
+#[test]
+fn html_tokenizer_preserves_text_after_unclosed_quote_and_missing_gt_open_tag() {
+    let unclosed_quote_html = "<p>Item 1 <a title=\"unclosed>Total $500</p>";
+    let tokens = html::tokenize_simple_html(unclosed_quote_html);
+    let combined_text: String = tokens
+        .iter()
+        .filter_map(|t| match t {
+            document::HtmlEvent::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        combined_text.contains("Item 1 ") && combined_text.contains("Total $500"),
+        "expected unclosed quote tag not to truncate trailing receipt text, got: {combined_text:?}"
+    );
+    assert!(
+        tokens
+            .iter()
+            .any(|t| matches!(t, document::HtmlEvent::Close { tag } if tag == "p")),
+        "expected enclosing <p> to still close cleanly"
+    );
+
+    let receipt = document::receipt_html(
+        &document::Email {
+            html_body: Some(unclosed_quote_html.to_owned()),
+            has_body: true,
+            body_complete: true,
+            ..Default::default()
+        },
+        "html",
+        html::tokenize_simple_html,
+    )
+    .expect("receipt_html should render text after unclosed quote");
+    assert!(
+        receipt.contains("Item 1 ") && receipt.contains("Total $500"),
+        "expected receipt HTML to preserve trailing text, got: {receipt}"
+    );
+
+    let missing_gt_eof = "<p>Item 1 <span class=\"badge";
+    let eof_tokens = html::tokenize_simple_html(missing_gt_eof);
+    let eof_text: String = eof_tokens
+        .iter()
+        .filter_map(|t| match t {
+            document::HtmlEvent::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        eof_text.contains("Item 1 ") && eof_text.contains("<span class=\"badge"),
+        "expected missing '>' at EOF to preserve literal tail, got: {eof_text:?}"
+    );
+    assert!(
+        eof_tokens
+            .iter()
+            .any(|t| matches!(t, document::HtmlEvent::Close { tag } if tag == "p")),
+        "expected enclosing <p> to close at EOF"
+    );
+
+    let trailing_tags = "<p>A <a title=\"x>B &amp; <b>C</b></p>";
+    let trailing_tokens = html::tokenize_simple_html(trailing_tags);
+    let trailing_text: String = trailing_tokens
+        .iter()
+        .filter_map(|t| match t {
+            document::HtmlEvent::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        trailing_text.contains("B & ") && trailing_text.contains("C"),
+        "expected entities and subsequent tags to still parse, got: {trailing_text:?}"
+    );
+    assert!(
+        trailing_tokens
+            .iter()
+            .any(|t| matches!(t, document::HtmlEvent::Open { tag, .. } if tag == "b")),
+        "expected <b> after unclosed tag to still tokenize as an element"
+    );
+}
+
+#[test]
+fn html_tokenizer_decodes_entities_in_unclosed_title_and_textarea() {
+    let title_tokens = html::tokenize_simple_html("<title>Invoice &amp; Receipt &lt;2026&gt;");
+    let title_texts: Vec<&str> = title_tokens
+        .iter()
+        .filter_map(|t| match t {
+            document::HtmlEvent::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        title_texts.iter().any(|&text| text == "Invoice & Receipt <2026>"),
+        "expected unclosed <title> to decode HTML entities, got: {title_texts:?}"
+    );
+    assert!(
+        title_tokens
+            .iter()
+            .any(|t| matches!(t, document::HtmlEvent::Close { tag } if tag == "title"))
+    );
+
+    let textarea_tokens =
+        html::tokenize_simple_html("<textarea>Notes &quot;A &amp; B&quot;");
+    let textarea_texts: Vec<&str> = textarea_tokens
+        .iter()
+        .filter_map(|t| match t {
+            document::HtmlEvent::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        textarea_texts.iter().any(|&text| text == "Notes \"A & B\""),
+        "expected unclosed <textarea> to decode HTML entities, got: {textarea_texts:?}"
+    );
+    assert!(
+        textarea_tokens
+            .iter()
+            .any(|t| matches!(t, document::HtmlEvent::Close { tag } if tag == "textarea"))
+    );
+}
+
+#[test]
+fn html_tokenizer_unclosed_script_and_style_stay_omitted_and_undecoded() {
+    let script_html = "<p>Visible</p><script>if (a &lt; b) { alert(1) }";
+    let script_tokens = html::tokenize_simple_html(script_html);
+    let script_texts: Vec<&str> = script_tokens
+        .iter()
+        .filter_map(|t| match t {
+            document::HtmlEvent::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        script_texts
+            .iter()
+            .any(|&text| text == "if (a &lt; b) { alert(1) }"),
+        "expected unclosed <script> to keep rawtext undecoded, got: {script_texts:?}"
+    );
+    let script_receipt = document::receipt_html(
+        &document::Email {
+            html_body: Some(script_html.to_owned()),
+            has_body: true,
+            body_complete: true,
+            ..Default::default()
+        },
+        "html",
+        html::tokenize_simple_html,
+    )
+    .expect("receipt_html should ignore unclosed <script>");
+    assert!(script_receipt.contains("Visible"));
+    assert!(
+        !script_receipt.contains("alert") && !script_receipt.contains("a &lt; b"),
+        "unclosed <script> must not leak into receipt text: {script_receipt}"
+    );
+
+    let style_html = "<p>Visible</p><style>.secret::after { content: \"&amp;\"; }";
+    let style_tokens = html::tokenize_simple_html(style_html);
+    let style_texts: Vec<&str> = style_tokens
+        .iter()
+        .filter_map(|t| match t {
+            document::HtmlEvent::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        style_texts
+            .iter()
+            .any(|&text| text == ".secret::after { content: \"&amp;\"; }"),
+        "expected unclosed <style> to keep rawtext undecoded, got: {style_texts:?}"
+    );
+    let style_receipt = document::receipt_html(
+        &document::Email {
+            html_body: Some(style_html.to_owned()),
+            has_body: true,
+            body_complete: true,
+            ..Default::default()
+        },
+        "html",
+        html::tokenize_simple_html,
+    )
+    .expect("receipt_html should ignore unclosed <style>");
+    assert!(style_receipt.contains("<main dir=\"auto\"><p>Visible</p></main>"));
+    assert!(
+        !style_receipt.contains(".secret") && !style_receipt.contains("secret::after"),
+        "unclosed <style> must not leak into receipt text: {style_receipt}"
+    );
+}
+
+#[test]
+fn html_tokenizer_unclosed_tags_stay_linear_time() {
+    // Case A: repeated unclosed open tags with no '>' anywhere in the input.
+    let case_a_count = 170_000;
+    let mut case_a = "<a ".repeat(case_a_count);
+    case_a.push_str("Tail");
+    let start_a = std::time::Instant::now();
+    let tokens_a = html::tokenize_simple_html(&case_a);
+    let elapsed_a = start_a.elapsed();
+    assert!(
+        elapsed_a < std::time::Duration::from_secs(5),
+        "Case A took too long ({elapsed_a:?}), expected linear time"
+    );
+    let text_a: String = tokens_a
+        .iter()
+        .filter_map(|t| match t {
+            document::HtmlEvent::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(text_a.len(), case_a.len());
+    assert!(
+        text_a.ends_with("<a Tail"),
+        "expected Case A to preserve full literal content without truncation"
+    );
+
+    // Case B: repeated unclosed quoted attributes with a trailing '>' so last_gt is Some.
+    let case_b_count = 50_000;
+    let mut case_b = "<a x='".repeat(case_b_count);
+    case_b.push_str("<a y=\">");
+    let start_b = std::time::Instant::now();
+    let tokens_b = html::tokenize_simple_html(&case_b);
+    let elapsed_b = start_b.elapsed();
+    assert!(
+        elapsed_b < std::time::Duration::from_secs(5),
+        "Case B took too long ({elapsed_b:?}), expected linear time"
+    );
+    let text_b: String = tokens_b
+        .iter()
+        .filter_map(|t| match t {
+            document::HtmlEvent::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(text_b.len(), case_b.len());
+    assert!(
+        text_b.ends_with("<a y=\">"),
+        "expected Case B to preserve full literal content without truncation"
+    );
+}
+
+#[test]
+fn p1_w3_a_live_core_wires_app_runtime_mail_db_engine_and_drains_on_drop() {
+    use std::sync::Arc;
+    use morrow_ipc_dispatcher::{
+        runtime_seam::{DomainMutation, HttpProfile, QoSLane},
+        spoke::SpokeHost,
+    };
+    use morrow_storage_core::{EffectiveJournalMode, MailDbEngine, ReadLane, WritePriority};
+
+    // 1. StrictSynthetic / --smoke-readonly mode keeps mail_db_engine None and creates zero files.
+    let ro_dir = tempfile::tempdir().unwrap();
+    let ro_core = LiveCore::new(ro_dir.path().to_path_buf(), TestEffects::default()).unwrap();
+    assert!(ro_core.mail_db_engine().is_none());
+    assert!(ro_core.storage_handle().is_none());
+    assert!(!ro_dir.path().join(MAIL_DB).exists());
+    let ro_root_tok = ro_core.root_cancel_token();
+    assert!(!ro_root_tok.is_cancelled());
+    drop(ro_core);
+    assert!(
+        ro_root_tok.is_cancelled(),
+        "LiveCore::drop must cancel AppRuntime root CancelToken"
+    );
+
+    // 2. Live mode mounts MailDbEngine in LiveDeleteFallback + wires SpokeHost seams.
+    let live_dir = tempfile::tempdir().unwrap();
+    let core =
+        LiveCore::new_with_settlement(live_dir.path().to_path_buf(), TestEffects::default(), true)
+            .unwrap();
+    let engine = core
+        .mail_db_engine()
+        .expect("live_sqlite LiveCore must mount MailDbEngine");
+    assert_eq!(
+        engine.effective_mode(),
+        EffectiveJournalMode::LiveDeleteFallback
+    );
+
+    // Verify SpokeHost exposes AppRuntime, MailDbEngine, isolated HTTP pools, and mutation sink.
+    let host = super::handlers::CoreSpokeHost::new(&core, WindowKey::Main);
+    assert!(host
+        .runtime_handle()
+        .as_ref()
+        .and_then(|h| h.downcast_ref::<tokio::runtime::Handle>())
+        .is_some());
+    let rt_handle = host
+        .runtime_handle()
+        .expect("SpokeHost must expose RuntimeHandle");
+    let recovered_handle = rt_handle
+        .downcast_ref::<tokio::runtime::Handle>()
+        .expect("RuntimeHandle must downcast to tokio::runtime::Handle");
+    assert_eq!(recovered_handle.id(), core.app_runtime().handle().id());
+    assert_eq!(
+        recovered_handle.runtime_flavor(),
+        tokio::runtime::RuntimeFlavor::MultiThread
+    );
+
+    let st_handle = host
+        .storage_handle()
+        .expect("SpokeHost must expose StorageHandle");
+    let recovered_db = MailDbEngine::from_storage_handle(&st_handle)
+        .expect("StorageHandle must downcast to MailDbEngine");
+    assert!(Arc::ptr_eq(&engine, &recovered_db));
+
+    let std_http = host
+        .http_client_handle(HttpProfile::StandardNoRedirect)
+        .expect("StandardNoRedirect handle");
+    let upd_http = host
+        .http_client_handle(HttpProfile::UpdaterBoundedRedirect)
+        .expect("UpdaterBoundedRedirect handle");
+    assert!(std_http
+        .downcast_ref::<reqwest::Client>(HttpProfile::StandardNoRedirect)
+        .is_some());
+    assert!(std_http
+        .downcast_ref::<reqwest::Client>(HttpProfile::UpdaterBoundedRedirect)
+        .is_none());
+    assert!(upd_http
+        .downcast_ref::<reqwest::Client>(HttpProfile::UpdaterBoundedRedirect)
+        .is_some());
+    assert_eq!(host.qos_lane(), Some(QoSLane::Foreground));
+    let req_tok = host
+        .request_cancel_token()
+        .expect("SpokeHost must expose request CancelToken");
+    assert!(!req_tok.is_cancelled());
+    drop(host);
+
+    // Verify post-commit DomainMutation bumps db_cache_epoch and queues FTS dirty IDs outside locks.
+    let epoch_before = core.db_cache_epoch.load(std::sync::atomic::Ordering::SeqCst);
+    engine
+        .write_with_mutations(WritePriority::Foreground, |tx| {
+            tx.execute(
+                "CREATE TABLE IF NOT EXISTS p1_w3_a_probe (id TEXT PRIMARY KEY)",
+                [],
+            )?;
+            tx.execute("INSERT OR REPLACE INTO p1_w3_a_probe (id) VALUES ('m-1')", [])?;
+            Ok((
+                (),
+                vec![DomainMutation::FlagsChanged {
+                    account_id: "acct-p1".to_owned(),
+                    message_ids: vec!["m-1".to_owned()],
+                }],
+            ))
+        })
+        .unwrap();
+    let epoch_after = core.db_cache_epoch.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        epoch_after > epoch_before,
+        "post-commit DomainMutation must bump db_cache_epoch"
+    );
+    assert!(
+        core.snapshot_fts_dirty_ids().iter().any(|id| id == "m-1"),
+        "post-commit DomainMutation must queue dirty message IDs for FTS"
+    );
+    let count: i64 = engine
+        .read(ReadLane::Fast, Some(&req_tok), |conn| {
+            Ok(conn.query_row("SELECT COUNT(*) FROM p1_w3_a_probe", [], |r| r.get(0))?)
+        })
+        .unwrap();
+    assert_eq!(count, 1);
+
+    // 3. Dropping LiveCore cancels root token (and descendant request token) and shuts down cleanly.
+    let root_tok = core.root_cancel_token();
+    drop(engine);
+    drop(core);
+    assert!(root_tok.is_cancelled());
+    assert!(req_tok.is_cancelled());
+}
+
+#[test]
+fn p1_w3_a_close_cached_db_releases_mail_db_engine_and_remounts_after_self_heal() {
+    use morrow_storage_core::{MailDbEngine, ReadLane, WritePriority};
+
+    let live_dir = tempfile::tempdir().unwrap();
+    let core =
+        LiveCore::new_with_settlement(live_dir.path().to_path_buf(), TestEffects::default(), true)
+            .unwrap();
+    let db_path = live_dir.path().join(MAIL_DB);
+    assert!(db_path.exists());
+
+    // Write a marker table into the initial DB instance so we can prove remount points to the new DB file.
+    let old_engine = core
+        .mail_db_engine()
+        .expect("initial live_sqlite LiveCore must mount MailDbEngine");
+    old_engine
+        .write(WritePriority::Foreground, |tx| {
+            tx.execute(
+                "CREATE TABLE IF NOT EXISTS p1_w3_a_old_inode_probe (id TEXT PRIMARY KEY)",
+                [],
+            )?;
+            tx.execute("INSERT INTO p1_w3_a_old_inode_probe (id) VALUES ('old')", [])?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Closing cached DB must shut down MailDbEngine so removing mail.db succeeds even on Windows.
+    drop(old_engine);
+    core.close_cached_db();
+    std::fs::remove_file(&db_path).expect("remove_file must succeed after close_cached_db");
+    assert!(!db_path.exists());
+
+    // While mail.db is absent, lazy getters must return None and not create an uninitialized DB file.
+    assert!(core.mail_db_engine().is_none());
+    assert!(core.storage_handle().is_none());
+    assert!(!db_path.exists());
+
+    // Runtime self-heal in dispatch_spoke recreates mail.db with full schema.
+    let connect = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:connectImapSmtp", "payload": {} }),
+    );
+    assert_ne!(
+        connect["value"]["error"]["code"], "mail_not_ready",
+        "{connect}"
+    );
+    assert!(db_path.exists(), "dispatch_spoke must self-heal mail.db");
+
+    // Lazy remount via storage_handle() must point to a fresh MailDbEngine on the new DB, not the deleted inode.
+    let st_handle = core
+        .storage_handle()
+        .expect("storage_handle must lazily remount after self-heal");
+    let new_engine = MailDbEngine::from_storage_handle(&st_handle)
+        .expect("StorageHandle must downcast to MailDbEngine");
+
+    let (has_old_probe, has_accounts): (i64, i64) = new_engine
+        .read(ReadLane::Fast, None, |conn| {
+            let old_probe: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='p1_w3_a_old_inode_probe'",
+                [],
+                |r| r.get(0),
+            )?;
+            let accounts: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='accounts'",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok((old_probe, accounts))
+        })
+        .unwrap();
+    assert_eq!(
+        has_old_probe, 0,
+        "remounted MailDbEngine must not point to the deleted unlinked inode"
+    );
+    assert_eq!(
+        has_accounts, 1,
+        "remounted MailDbEngine must read the freshly self-healed mail.db schema"
+    );
+}
+
+#[test]
+fn p1_w3_a_spoke_cancel_token_cascades_per_window_without_affecting_main() {
+    use morrow_ipc_dispatcher::spoke::SpokeHost;
+
+    let dir = tempfile::tempdir().unwrap();
+    let core = LiveCore::new(dir.path().to_path_buf(), TestEffects::default()).unwrap();
+    let reader_key = WindowKey::Reader(1);
+
+    let main_host = super::handlers::CoreSpokeHost::new(&core, WindowKey::Main);
+    let reader_host = super::handlers::CoreSpokeHost::new(&core, reader_key);
+
+    let main_tok = main_host
+        .request_cancel_token()
+        .expect("Main host must expose request CancelToken");
+    let reader_tok = reader_host
+        .request_cancel_token()
+        .expect("Reader host must expose request CancelToken");
+    drop((main_host, reader_host));
+
+    assert!(!main_tok.is_cancelled());
+    assert!(!reader_tok.is_cancelled());
+
+    // Closing Reader(1) cancels only Reader(1)'s spoke token, leaving Main untouched.
+    core.close_window(reader_key);
+    assert!(
+        reader_tok.is_cancelled(),
+        "close_window(Reader(1)) must cancel Reader(1) spoke token"
+    );
+    assert!(
+        !main_tok.is_cancelled(),
+        "close_window(Reader(1)) must not cancel Main spoke token"
+    );
+
+    // Dropping LiveCore cascades root cancellation to remaining Main spoke tokens.
+    drop(core);
+    assert!(
+        main_tok.is_cancelled(),
+        "LiveCore::drop must cancel remaining Main spoke token"
+    );
+}
+
+struct CountingMailOpenEffects {
+    inner: TestEffects,
+    mail_db_opens: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl CountingMailOpenEffects {
+    fn new(mail_db_opens: std::sync::Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        Self {
+            inner: TestEffects::default(),
+            mail_db_opens,
+        }
+    }
+}
+
+impl PlatformEffects for CountingMailOpenEffects {
+    fn platform_tag(&self) -> &'static str {
+        self.inner.platform_tag()
+    }
+    fn update_nonce_prefix(&self) -> &'static str {
+        self.inner.update_nonce_prefix()
+    }
+    fn manual_update_message(&self) -> &'static str {
+        self.inner.manual_update_message()
+    }
+    fn write_clipboard(&mut self, text: &str) -> Result<ClipboardOutput, String> {
+        self.inner.write_clipboard(text)
+    }
+    fn smoke_clipboard_text(&self) -> Option<&str> {
+        self.inner.smoke_clipboard_text()
+    }
+    fn open_external_url(&mut self, url: &str) -> Result<ExternalUrlOutput, String> {
+        self.inner.open_external_url(url)
+    }
+    fn smoke_external_urls(&self) -> &[String] {
+        self.inner.smoke_external_urls()
+    }
+    fn validate_profile_dir(&self, directory: &Path) -> io::Result<PathBuf> {
+        self.inner.validate_profile_dir(directory)
+    }
+    fn open_regular_profile_file(&self, directory: &Path, filename: &str) -> io::Result<File> {
+        if filename == MAIL_DB {
+            self.mail_db_opens
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.inner.open_regular_profile_file(directory, filename)
+    }
+    fn read_secret(&self, account: &str) -> Result<Option<String>, String> {
+        self.inner.read_secret(account)
+    }
+    fn write_secret(&mut self, account: &str, secret_json: &str) -> Result<(), String> {
+        self.inner.write_secret(account, secret_json)
+    }
+    fn delete_secret(&mut self, account: &str) -> Result<bool, String> {
+        self.inner.delete_secret(account)
+    }
+    fn secrets_service(&self) -> &str {
+        self.inner.secrets_service()
+    }
+    fn secrets_status(&self) -> Value {
+        self.inner.secrets_status()
+    }
+}
+
+#[test]
+fn p1_w4_e_live_background_and_handler_writes_bypass_zero_raw_rw_opens() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use morrow_storage_core::WritePriority;
+
+    let live_dir = tempfile::tempdir().unwrap();
+    let raw_mail_opens = Arc::new(AtomicUsize::new(0));
+    let core = LiveCore::new_with_settlement(
+        live_dir.path().to_path_buf(),
+        CountingMailOpenEffects::new(Arc::clone(&raw_mail_opens)),
+        true,
+    )
+    .unwrap();
+
+    // Seed an account, message, and interrupted scheduled send via MailDbEngine.
+    let engine = core
+        .mail_db_engine()
+        .expect("live_sqlite LiveCore must mount MailDbEngine");
+    engine
+        .write(WritePriority::Foreground, |tx| {
+            tx.execute(
+                "INSERT INTO accounts (id, email, label, profile, mail_transport, imap_host, imap_port, smtp_host, smtp_port, created_at)
+                 VALUES ('acct-1', 'me@example.com', 'Me', 'custom', 'imap', 'imap.example.com', 993, 'smtp.example.com', 465, 1000)",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO messages (id, account_id, folder_path, subject, from_addr, date_iso, list_sort_ts, unread, text_body)
+                 VALUES ('msg-1', 'acct-1', 'INBOX', 'Hello P1-W4-E', 'alice@example.com', '2026-12-25T00:00:00Z', 1766620800000, 1, 'Body content')",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO scheduled_sends (id, account_id, payload_json, send_at, status, created_at)
+                 VALUES ('sched-1', 'acct-1', '{}', 1000, 'sending', 1000)",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Warm managed RO caches (fast_db_cache / slow_db_pool) before zeroing the raw-open counter;
+    // then verify all MailDbEngine-routed writes and bot/local reads perform ZERO raw mail.db opens.
+    core.with_optional_mail_db(|_| ());
+    core.with_slow_optional_mail_db(|_| ());
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    raw_mail_opens.store(0, Ordering::SeqCst);
+
+    // 1. Scheduled send recovery (RW-1) via MailDbEngine
+    super::handlers::recover_interrupted_scheduled_sends(&core);
+
+    // 2. Due reminders pass (RW-4) via MailDbEngine
+    let _ = super::handlers::process_due_reminder_notifications_at(
+        &core,
+        jiff::Timestamp::now(),
+        None,
+        || None,
+    );
+
+    // 3. FTS catch-up & restored message indexing (RW-10) via MailDbEngine
+    let _ = core.run_fts_catch_up_slice().unwrap();
+    super::fts_sync::index_restored_messages(&core, &["msg-1".to_owned()]);
+
+    // 4. Bot backend read-only queries (RO-11) via MailDbEngine(Pooled)
+    let bot_ops = super::bot_backend::make_host_mail_ops(&core);
+    let accts = bot_ops.list_accounts().unwrap();
+    assert_eq!(accts.len(), 1);
+    assert_eq!(accts[0].account_id, "acct-1");
+    assert!(bot_ops.account_exists("acct-1").unwrap());
+    assert!(bot_ops.message_exists("acct-1", "msg-1").unwrap());
+
+    // 5. Local archive To:Me filter (RO-12) via MailDbEngine(Pooled)
+    {
+        let ldb = Connection::open(live_dir.path().join(super::LOCAL_FOLDERS_DB)).unwrap();
+        ldb.pragma_update(None, "journal_mode", "DELETE").unwrap();
+        ldb.execute_batch(
+            "CREATE TABLE folders (id TEXT PRIMARY KEY, name TEXT NOT NULL, parent_id TEXT, system INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE messages (id TEXT PRIMARY KEY, folder_id TEXT NOT NULL, info TEXT NOT NULL, body TEXT NOT NULL DEFAULT '{}', unread INTEGER NOT NULL DEFAULT 1, starred INTEGER NOT NULL DEFAULT 0, sort_ts INTEGER NOT NULL DEFAULT 1700000000000);
+             INSERT INTO folders VALUES ('local-folder:archive', 'Archive', NULL, 1);
+             INSERT INTO messages (id, folder_id, info, body, unread, starred, sort_ts) VALUES
+                ('local-message:to-me', 'local-folder:archive', '{\"subject\":\"To Me\",\"to\":[\"me@example.com\"]}', '{\"text\":\"Body 1\"}', 1, 0, 1700000000100),
+                ('local-message:other', 'local-folder:archive', '{\"subject\":\"Other\",\"to\":[\"other@example.com\"]}', '{\"text\":\"Body 2\"}', 1, 0, 1700000000200);",
+        )
+        .unwrap();
+    }
+    let local_res = core.with_effects(|effects| {
+        super::local_archive_read::handle_local_list_from_cache_with_engine(
+            effects,
+            &core.directory,
+            core.sidecar_mode,
+            Some(engine.as_ref()),
+            &json!({ "folderId": "local-folder:archive", "filterToMe": true }),
+        )
+    });
+    let local_val = local_res.expect("local archive list should succeed");
+    let local_emails = local_val["emails"].as_array().unwrap();
+    assert_eq!(local_emails.len(), 1);
+    assert_eq!(local_emails[0]["id"], "local-message:to-me");
+
+    assert_eq!(
+        raw_mail_opens.load(Ordering::SeqCst),
+        0,
+        "all MailDbEngine-routed background/handler writes and bot/local reads must perform zero raw open_regular_profile_file(mail.db) opens"
+    );
+
+    // Verify scheduled_sends row was recovered to 'unknown'.
+    let status: String = engine
+        .read(morrow_storage_core::ReadLane::Fast, None, |conn| {
+            Ok(conn.query_row(
+                "SELECT status FROM scheduled_sends WHERE id = 'sched-1'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(status, "unknown");
+}
+
+#[test]
+fn p1_w4_e_fts_sync_uses_immediate_tx_and_preserves_mail_send_clean_flag() {
+    use std::sync::atomic::Ordering;
+    use morrow_storage_core::{ReadLane, WritePriority};
+
+    let live_dir = tempfile::tempdir().unwrap();
+    let core =
+        LiveCore::new_with_settlement(live_dir.path().to_path_buf(), TestEffects::default(), true)
+            .unwrap();
+    let engine = core
+        .mail_db_engine()
+        .expect("live_sqlite LiveCore must mount MailDbEngine");
+
+    // Insert an unindexed message and a sent message + draft.
+    engine
+        .write(WritePriority::Foreground, |tx| {
+            tx.execute(
+                "INSERT INTO accounts (id, email, label, profile, mail_transport, imap_host, imap_port, smtp_host, smtp_port, created_at)
+                 VALUES ('acct-fts', 'fts@example.com', 'FTS', 'custom', 'imap', 'imap.example.com', 993, 'smtp.example.com', 465, 1000)",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO messages (id, account_id, folder_path, subject, from_addr, date_iso, list_sort_ts, unread, text_body)
+                 VALUES ('msg-unindexed', 'acct-fts', 'INBOX', 'Unindexed Backlog', 'bob@example.com', '2026-12-25T00:00:00Z', 1766620800000, 1, 'backlog body')",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO messages (id, account_id, folder_path, subject, from_addr, date_iso, list_sort_ts, unread, text_body)
+                 VALUES ('msg-sent', 'acct-fts', 'Sent', 'Sent Mail', 'fts@example.com', '2026-12-25T00:01:00Z', 1766620860000, 0, 'sent body')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Mark fts_catch_up_clean false and fts_resync_needed false (simulating mail:send with backlog).
+    core.fts_catch_up_clean.store(false, Ordering::SeqCst);
+    core.fts_resync_needed.store(false, Ordering::SeqCst);
+    let _ = core.take_fts_dirty_ids();
+
+    super::fts_sync::sync_after_write(
+        &core,
+        "mail:send",
+        &json!({ "draftId": "draft-deleted" }),
+        &json!({ "value": { "success": true, "data": { "emailId": "msg-sent" } } }),
+    );
+
+    assert!(
+        !core.fts_catch_up_clean.load(Ordering::SeqCst),
+        "mail:send sync_after_write must preserve fts_catch_up_clean=false when catch-up did not run"
+    );
+
+    // Sent message must be indexed in message_fts_doc.
+    let sent_indexed: i64 = engine
+        .read(ReadLane::Fast, None, |conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM main.message_fts_doc WHERE message_id = 'msg-sent'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(sent_indexed, 1);
+
+    // Running cooperative catch-up slice indexes the remaining backlog and flips clean=true.
+    let report = core.run_fts_catch_up_slice().unwrap();
+    assert!(!report.remaining);
+    assert!(core.fts_catch_up_clean.load(Ordering::SeqCst));
+}
+
+#[test]
+fn p1_w4_e_close_cached_db_quiesces_active_bg_wakes_before_remove_file_and_remounts() {
+    use std::sync::atomic::Ordering;
+
+    let live_dir = tempfile::tempdir().unwrap();
+    let core =
+        LiveCore::new_with_settlement(live_dir.path().to_path_buf(), TestEffects::default(), true)
+            .unwrap();
+    let db_path = live_dir.path().join(MAIL_DB);
+    assert!(db_path.exists());
+
+    // Mark startup ready so background loops (bg_sync, imap_idle, skill_scheduler) leave startup sleep.
+    let _ = core.reply(
+        Window::Main,
+        &json!({ "channel": "host:startupReady", "payload": {} }),
+    );
+
+    for round in 0..3 {
+        // Wake all 5 background threads concurrently right before close_cached_db().
+        core.notify_scheduled_wake();
+        core.notify_action_wake();
+        core.notify_bg_sync_wake();
+        core.notify_idle_wake();
+        core.notify_skill_schedule_wake();
+        std::thread::yield_now();
+
+        core.close_cached_db();
+        assert!(
+            core.is_bg_db_detached(),
+            "round {round}: close_cached_db must set BgDbGate detached=true"
+        );
+        assert_eq!(
+            core.bg_db_gate.active_bg_ticks.load(Ordering::SeqCst),
+            0,
+            "round {round}: close_cached_db must wait until active_bg_ticks == 0"
+        );
+        assert!(
+            core.enter_bg_db_tick().is_none(),
+            "round {round}: background ticks must be rejected while detached"
+        );
+
+        std::fs::remove_file(&db_path)
+            .unwrap_or_else(|e| panic!("round {round}: remove_file failed after close_cached_db: {e}"));
+        assert!(!db_path.exists());
+
+        // While mail.db is absent, mail_db_engine() stays None and BgDbGate stays detached.
+        assert!(core.mail_db_engine().is_none());
+        assert!(core.is_bg_db_detached());
+        assert!(!db_path.exists());
+
+        // Foreground IPC self-heals mail.db and reattaches BgDbGate.
+        let connect = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:connectImapSmtp", "payload": {} }),
+        );
+        assert_ne!(
+            connect["value"]["error"]["code"], "mail_not_ready",
+            "round {round}: {connect}"
+        );
+        assert!(db_path.exists(), "round {round}: dispatch_spoke must self-heal mail.db");
+        assert!(
+            core.mail_db_engine().is_some(),
+            "round {round}: mail_db_engine must remount after self-heal"
+        );
+        assert!(
+            !core.is_bg_db_detached(),
+            "round {round}: BgDbGate must reattach after foreground self-heal"
+        );
+    }
+}
+
+#[test]
+fn p1_w4_e_bot_ops_rejects_reads_while_bg_db_detached_and_recovers_on_reattach() {
+    let live_dir = tempfile::tempdir().unwrap();
+    let core =
+        LiveCore::new_with_settlement(live_dir.path().to_path_buf(), TestEffects::default(), true)
+            .unwrap();
+    let bot_ops = super::bot_backend::make_host_mail_ops(&core);
+
+    assert!(bot_ops.list_accounts().is_ok());
+
+    core.close_cached_db();
+    assert!(core.is_bg_db_detached());
+    assert!(
+        bot_ops.list_accounts().is_err(),
+        "LiveBotMailOps must reject reads with HOST_NOT_READY while BgDbGate is detached"
+    );
+
+    // Foreground reattach via mail_db_engine() restores bot reads.
+    assert!(core.mail_db_engine().is_some());
+    assert!(!core.is_bg_db_detached());
+    assert!(bot_ops.list_accounts().is_ok());
+}
+
+#[test]
+fn p1_w4_e_live_detached_bg_tick_performs_zero_raw_mail_db_opens() {
+    use std::{
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+        time::Duration,
+    };
+    use morrow_bot_server::runtime_bridge::{MailActionKind, SendMailReq};
+    use morrow_storage_core::WritePriority;
+
+    let live_dir = tempfile::tempdir().unwrap();
+    let raw_mail_opens = Arc::new(AtomicUsize::new(0));
+    let core = LiveCore::new_with_settlement(
+        live_dir.path().to_path_buf(),
+        CountingMailOpenEffects::new(Arc::clone(&raw_mail_opens)),
+        true,
+    )
+    .unwrap();
+
+    let engine = core
+        .mail_db_engine()
+        .expect("live_sqlite LiveCore must mount MailDbEngine");
+    engine
+        .write(WritePriority::Foreground, |tx| {
+            tx.execute(
+                "INSERT INTO accounts (id, email, label, profile, mail_transport, imap_host, imap_port, smtp_host, smtp_port, created_at)
+                 VALUES ('acct-1', 'me@example.com', 'Me', 'custom', 'imap', 'imap.example.com', 993, 'smtp.example.com', 465, 1000)",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO messages (id, account_id, folder_path, subject, from_addr, date_iso, list_sort_ts, unread, text_body)
+                 VALUES ('msg-1', 'acct-1', 'INBOX', 'Hello', 'alice@example.com', '2026-12-25T00:00:00Z', 1766620800000, 1, 'Body')",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO scheduled_sends (id, account_id, payload_json, send_at, status, created_at)
+                 VALUES ('sched-1', 'acct-1', '{}', 1000, 'sending', 1000)",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    drop(engine);
+
+    {
+        let ldb = Connection::open(live_dir.path().join(super::LOCAL_FOLDERS_DB)).unwrap();
+        ldb.pragma_update(None, "journal_mode", "DELETE").unwrap();
+        ldb.execute_batch(
+            "CREATE TABLE folders (id TEXT PRIMARY KEY, name TEXT NOT NULL, parent_id TEXT, system INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE messages (id TEXT PRIMARY KEY, folder_id TEXT NOT NULL, info TEXT NOT NULL, body TEXT NOT NULL DEFAULT '{}', unread INTEGER NOT NULL DEFAULT 1, starred INTEGER NOT NULL DEFAULT 0, sort_ts INTEGER NOT NULL DEFAULT 1700000000000);
+             INSERT INTO folders VALUES ('local-folder:archive', 'Archive', NULL, 1);
+             INSERT INTO messages (id, folder_id, info, body, unread, starred, sort_ts) VALUES
+                ('local-message:to-me', 'local-folder:archive', '{\"subject\":\"To Me\",\"to\":[\"me@example.com\"]}', '{\"text\":\"Body 1\"}', 1, 0, 1700000000100);",
+        )
+        .unwrap();
+    }
+
+    // Enter a background DB tick, then simulate concurrent close_cached_db() detach:
+    // now in_bg_db_tick() == true && is_bg_db_detached() == true, so mail_db_engine() returns None
+    // even while mail.db still exists on disk.
+    let bg_tick = core
+        .enter_bg_db_tick()
+        .expect("should enter bg tick while attached");
+    core.bg_db_gate.detached.store(true, Ordering::SeqCst);
+    assert!(core.mail_db_engine().is_none());
+
+    let t0 = 1_766_620_000_000i64;
+    core.with_state(|state| state.last_snooze_check_ms = Some(t0));
+    raw_mail_opens.store(0, Ordering::SeqCst);
+
+    // 1. FTS paths must defer with zero raw mail.db opens.
+    super::fts_sync::sync_after_write(
+        &core,
+        "mail:send",
+        &json!({}),
+        &json!({ "value": { "success": true, "data": { "emailId": "msg-1" } } }),
+    );
+    let (catch_up_report, ran) =
+        super::fts_sync::catch_up_slice_on_core(&core, 10, Duration::from_millis(50), &[]).unwrap();
+    assert!(!ran);
+    assert!(catch_up_report.remaining);
+    super::fts_sync::index_restored_messages(&core, &["msg-1".to_owned()]);
+
+    // 2. Scheduled sends recovery and due reminders must defer with zero raw opens
+    //    and must not advance last_snooze_check_ms.
+    super::handlers::recover_interrupted_scheduled_sends(&core);
+    let wake = super::handlers::process_due_reminder_notifications_at(
+        &core,
+        jiff::Timestamp::from_millisecond(t0 + 60_000).unwrap(),
+        None,
+        || None,
+    );
+    assert!(wake.is_none());
+    assert_eq!(
+        core.with_state(|state| state.last_snooze_check_ms),
+        Some(t0),
+        "last_snooze_check_ms must not advance when reminder pass defers"
+    );
+
+    // 3. Local archive To:Me filter in LiveSqlite mode with mail_engine == None must return empty Vec
+    //    (zero raw mail.db opens).
+    let local_res = core.with_effects(|effects| {
+        super::local_archive_read::handle_local_list_from_cache_with_engine(
+            effects,
+            &core.directory,
+            core.sidecar_mode,
+            None,
+            &json!({ "folderId": "local-folder:archive", "filterToMe": true }),
+        )
+    });
+    let local_val = local_res.expect("local archive list should succeed with empty own_emails");
+    assert_eq!(local_val["emails"].as_array().unwrap().len(), 0);
+
+    // 4. Bot ops (read + write) must reject with HOST_NOT_READY and zero raw opens while detached.
+    let bot_ops = super::bot_backend::make_host_mail_ops(&core);
+    assert!(bot_ops.list_accounts().is_err());
+    assert!(bot_ops
+        .apply_mail_action("acct-1", MailActionKind::Archive, "msg-1")
+        .is_err());
+    assert!(bot_ops
+        .send_mail(
+            "acct-1",
+            SendMailReq {
+                account_id: "acct-1".to_owned(),
+                from_address: None,
+                to: vec!["bob@example.com".to_owned()],
+                cc: Vec::new(),
+                bcc: Vec::new(),
+                subject: "Subj".to_owned(),
+                body_text: "Body".to_owned(),
+                in_reply_to_message_id: None,
+            },
+        )
+        .is_err());
+
+    assert_eq!(
+        raw_mail_opens.load(Ordering::SeqCst),
+        0,
+        "live_sqlite + detached bg tick must perform zero raw mail.db opens across all paths"
+    );
+
+    drop(bg_tick);
+    core.bg_db_gate.detached.store(false, Ordering::SeqCst);
+
+    // Once reattached, reminder pass succeeds and advances last_snooze_check_ms.
+    let t1 = t0 + 120_000;
+    let _ = super::handlers::process_due_reminder_notifications_at(
+        &core,
+        jiff::Timestamp::from_millisecond(t1).unwrap(),
+        None,
+        || None,
+    );
+    assert_eq!(
+        core.with_state(|state| state.last_snooze_check_ms),
+        Some(t1),
+        "last_snooze_check_ms must advance after reminder pass succeeds"
+    );
+}
+
+#[test]
+fn p3_w2a_1_domain_mutation_sink_marks_recipient_index_and_coalesces_60ms_deltas() {
+    use super::delta_push::{
+        UiDeltaCoalescer, DELTA_COALESCE_WINDOW_MS, DELTA_MAX_FLAGS, DELTA_MAX_UPSERTED,
+    };
+    use morrow_ipc_dispatcher::runtime_seam::DomainMutation;
+    use std::time::{Duration, Instant};
+
+    // 1. Unit-verify UiDeltaCoalescer 60ms window, monotonic seq, dedup/precedence, and overflow degradation.
+    let mut coalescer = UiDeltaCoalescer::default();
+    assert_eq!(
+        coalescer.window(),
+        Duration::from_millis(DELTA_COALESCE_WINDOW_MS)
+    );
+    let t0 = Instant::now();
+    assert!(coalescer.push_at(
+        &DomainMutation::MessagesUpserted {
+            account_id: "acct-1".to_owned(),
+            folder: Some("INBOX".to_owned()),
+            message_ids: vec!["m1".to_owned(), "m2".to_owned()],
+        },
+        t0,
+    ));
+    assert!(coalescer.push_at(
+        &DomainMutation::FlagsChanged {
+            account_id: "acct-1".to_owned(),
+            message_ids: vec!["m2".to_owned(), "m3".to_owned()],
+        },
+        t0 + Duration::from_millis(10),
+    ));
+    assert!(coalescer.push_at(
+        &DomainMutation::MessagesDeleted {
+            account_id: "acct-1".to_owned(),
+            message_ids: vec!["m1".to_owned()],
+        },
+        t0 + Duration::from_millis(20),
+    ));
+    // Not due yet at +30ms (< 60ms window).
+    assert!(coalescer
+        .drain_due(t0 + Duration::from_millis(30), false)
+        .is_empty());
+
+    // Due at +60ms -> seq=1, m1 moved to removed, m2 kept in upserted, m3 in flags.
+    let flushed = coalescer.drain_due(t0 + Duration::from_millis(60), false);
+    assert_eq!(flushed.len(), 1);
+    assert_eq!(flushed[0].account_id, "acct-1");
+    assert_eq!(flushed[0].seq, 1);
+    assert!(!flushed[0].invalidate);
+    assert_eq!(flushed[0].upserted_ids, vec!["m2".to_owned()]);
+    assert_eq!(flushed[0].flag_ids, vec!["m3".to_owned()]);
+    assert_eq!(flushed[0].removed_ids, vec!["m1".to_owned()]);
+
+    // Overflow (>64 upserted) degrades to invalidate with seq=2.
+    let many_ids: Vec<String> = (0..=DELTA_MAX_UPSERTED)
+        .map(|i| format!("bulk-{i}"))
+        .collect();
+    coalescer.push_at(
+        &DomainMutation::MessagesUpserted {
+            account_id: "acct-1".to_owned(),
+            folder: Some("INBOX".to_owned()),
+            message_ids: many_ids,
+        },
+        t0 + Duration::from_millis(70),
+    );
+    let flushed2 = coalescer.drain_due(t0 + Duration::from_millis(140), false);
+    assert_eq!(flushed2.len(), 1);
+    assert_eq!(flushed2[0].seq, 2);
+    assert!(flushed2[0].invalidate);
+
+    // Overflow (>256 flags) degrades to invalidate with seq=3.
+    let many_flags: Vec<String> = (0..=DELTA_MAX_FLAGS)
+        .map(|i| format!("flag-{i}"))
+        .collect();
+    coalescer.push_at(
+        &DomainMutation::FlagsChanged {
+            account_id: "acct-1".to_owned(),
+            message_ids: many_flags,
+        },
+        t0 + Duration::from_millis(150),
+    );
+    let flushed3 = coalescer.drain_due(t0 + Duration::from_millis(220), false);
+    assert_eq!(flushed3.len(), 1);
+    assert_eq!(flushed3[0].seq, 3);
+    assert!(flushed3[0].invalidate);
+    assert_eq!(coalescer.current_seq("acct-1"), 3);
+
+    // 2. End-to-end LiveCore DomainMutationSink -> RecipientIndex dirty + head-only delta on "mail:emailsUpdated".
+    let dir = temp_profile();
+    let mut effects = TestEffects::default();
+    seed_live_action_imap_db(dir.path(), &mut effects, "acct-delta");
+    let core = LiveCore::new_with_settlement(dir.path().to_path_buf(), effects, true).unwrap();
+    let _ = core.reply(
+        Window::Main,
+        &json!({ "operation": "subscribe", "channel": "mail:emailsUpdated" }),
+    );
+    let _ = core.drain_all_events();
+
+    let sink = core.domain_mutation_sink();
+    sink(DomainMutation::FlagsChanged {
+        account_id: "acct-delta".to_owned(),
+        message_ids: vec!["m-async".to_owned()],
+    });
+    assert!(
+        !core.recipient_index.lock().unwrap().is_dirty(),
+        "FlagsChanged must not mark RecipientIndex dirty"
+    );
+    sink(DomainMutation::FoldersChanged {
+        account_id: "acct-delta".to_owned(),
+    });
+    assert!(
+        core.recipient_index.lock().unwrap().is_dirty(),
+        "FoldersChanged must mark RecipientIndex dirty"
+    );
+    // Flush FoldersChanged (invalidate, seq=1).
+    let sent1 = core.flush_pending_deltas_now();
+    assert_eq!(sent1, 1);
+    let evs1: Vec<Value> = core
+        .drain_all_events()
+        .into_iter()
+        .flat_map(|(_, evs)| evs)
+        .collect();
+    let inv = evs1
+        .iter()
+        .find(|e| e["channel"] == "mail:emailsUpdated" && e["payload"]["delta"]["seq"] == 1)
+        .expect("expected seq=1 invalidate delta on mail:emailsUpdated");
+    assert_eq!(inv["payload"]["accountId"], "acct-delta");
+    assert_eq!(inv["payload"]["delta"]["v"], 1);
+    assert_eq!(inv["payload"]["delta"]["kind"], "invalidate");
+
+    // Emit MessagesUpserted -> flush -> seq=2 patch with head-only fields (no htmlBody/textBody).
+    sink(DomainMutation::MessagesUpserted {
+        account_id: "acct-delta".to_owned(),
+        folder: Some("INBOX".to_owned()),
+        message_ids: vec!["m-async".to_owned()],
+    });
+    let sent2 = core.flush_pending_deltas_now();
+    assert_eq!(sent2, 1);
+    let evs2: Vec<Value> = core
+        .drain_all_events()
+        .into_iter()
+        .flat_map(|(_, evs)| evs)
+        .collect();
+    let patch = evs2
+        .iter()
+        .find(|e| e["channel"] == "mail:emailsUpdated" && e["payload"]["delta"]["seq"] == 2)
+        .expect("expected seq=2 patch delta on mail:emailsUpdated");
+    assert_eq!(patch["payload"]["delta"]["kind"], "patch");
+    let upserted = patch["payload"]["delta"]["upserted"]
+        .as_array()
+        .expect("upserted array");
+    assert_eq!(upserted.len(), 1);
+    assert_eq!(upserted[0]["id"], "m-async");
+    assert_eq!(upserted[0]["accountId"], "acct-delta");
+    assert!(upserted[0].get("htmlBody").is_none());
+    assert!(upserted[0].get("textBody").is_none());
+    assert!(patch["payload"]["delta"]["folderCounts"]["INBOX"]["total"]
+        .as_i64()
+        .is_some());
+    drop(core);
+}
+
+#[test]
+fn p3_w2a_1_track_b_undo_grace_window_zero_remote_and_qos_background_sync() {
+    use morrow_ipc_dispatcher::runtime_seam::QoSLane;
+
+    let _env_guard = super::handlers::lock_test_env();
+    let prev_online = morrow_mail_engine::transport::is_online();
+    morrow_mail_engine::transport::set_online(true);
+    struct OnlineRestore(bool);
+    impl Drop for OnlineRestore {
+        fn drop(&mut self) {
+            morrow_mail_engine::transport::set_online(self.0);
+        }
+    }
+    let _online_restore = OnlineRestore(prev_online);
+
+    let dir = temp_profile();
+    let mut effects = TestEffects::default();
+    seed_live_action_imap_db(dir.path(), &mut effects, "im-grace");
+    let core = LiveCore::new_with_settlement(dir.path().to_path_buf(), effects, true).unwrap();
+
+    // 1. Archive sets a 4s local Undo grace window -> background settlement pass must NOT claim/send remotely yet.
+    let arch = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:archive", "payload": { "emailId": "m-async" } }),
+    );
+    assert_eq!(arch["value"]["success"], true, "{arch}");
+    let action_id = arch["value"]["data"]["pending"][0]["actionId"]
+        .as_str()
+        .expect("archive actionId")
+        .to_owned();
+    assert!(
+        arch["value"]["data"]["pending"][0]["settleNotBeforeMs"]
+            .as_i64()
+            .is_some(),
+        "archive must carry settleNotBeforeMs for 4s grace window: {arch}"
+    );
+
+    let pass = super::handlers::settle_pending_actions_pass_with_grace(&core, false);
+    assert!(
+        !pass.any_settled,
+        "archive inside 4s Undo grace window must not settle remotely"
+    );
+    assert!(
+        pass.next_grace_due_ms.is_some(),
+        "settlement pass must report next_grace_due_ms while waiting out 4s grace window"
+    );
+
+    // Undo within 4s grace window settles locally with 0 remote requests!
+    let undo = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:undoRemoval", "payload": { "actionIds": [&action_id] } }),
+    );
+    assert_eq!(undo["value"]["success"], true, "{undo}");
+    let settled_undo = undo["value"]["data"]["outcomes"]
+        .as_array()
+        .and_then(|arr| arr.first())
+        .unwrap_or_else(|| panic!("expected localFastPath undo outcome in {undo}"));
+    assert_eq!(
+        settled_undo["localFastPath"], true,
+        "undo within 4s grace window must take localFastPath with zero remote I/O: {undo}"
+    );
+    assert_eq!(settled_undo["remoteCalls"], 0, "{undo}");
+    {
+        let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        let phase: String = db
+            .query_row(
+                "SELECT phase FROM mail_actions WHERE id = ?1",
+                [&action_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(phase, "closed");
+    }
+
+    // 2. QoSLane::BackgroundSync admission: saturating BackgroundSync defers settlement cleanly.
+    morrow_mail_engine::transport::set_online(false);
+    let mr = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:markRead", "payload": { "emailId": "m-async", "isRead": true } }),
+    );
+    assert_eq!(mr["value"]["success"], true, "{mr}");
+
+    // Hold both QoSLane::BackgroundSync permits (limit = 2).
+    let p1 = core
+        .app_runtime()
+        .try_acquire_lane(QoSLane::BackgroundSync)
+        .expect("bg permit 1");
+    let p2 = core
+        .app_runtime()
+        .try_acquire_lane(QoSLane::BackgroundSync)
+        .expect("bg permit 2");
+    morrow_mail_engine::transport::set_online(true);
+
+    let qos_pass = super::handlers::settle_pending_actions_pass_with_grace(&core, false);
+    assert!(
+        qos_pass.any_deferred && !qos_pass.any_settled,
+        "saturated QoSLane::BackgroundSync must defer action settlement instead of exceeding cap: {qos_pass:?}"
+    );
+    drop((p1, p2));
+
+    // 3. Reconnect (mail:setOnline(true)) immediately wakes action_wake.
+    {
+        let mut g = core.action_wake.state.lock().unwrap();
+        g.dirty = false;
+    }
+    let _ = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:setOnline", "payload": { "online": false } }),
+    );
+    let _ = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:setOnline", "payload": { "online": true } }),
+    );
+    // Reconnect must have woken action_wake (either dirty or already consumed by worker).
+    assert!(morrow_mail_engine::transport::is_online());
+    drop(core);
+}
+
+#[test]
+fn p3_w2a_1_track_c_neighbor_cold_priority_slot_cap_4_and_window_boundary() {
+    let dir = temp_profile();
+    let mut effects = TestEffects::default();
+    seed_live_action_imap_db(dir.path(), &mut effects, "im-nbr");
+    let core = LiveCore::new_with_settlement(dir.path().to_path_buf(), effects, true).unwrap();
+
+    // 1. Direct enqueue caps at MAX_NEIGHBOR_PREFETCH_SLOTS (4) and deduplicates.
+    let accepted = core.enqueue_neighbor_body_prefetch(
+        "im-nbr",
+        &[
+            "n1".to_owned(),
+            "n2".to_owned(),
+            "n2".to_owned(),
+            "n3".to_owned(),
+            "n4".to_owned(),
+            "n5".to_owned(),
+            "n6".to_owned(),
+        ],
+    );
+    assert_eq!(accepted, super::MAX_NEIGHBOR_PREFETCH_SLOTS);
+    let stored: Vec<String> = core.with_state(|s| {
+        s.bg_accounts["im-nbr"]
+            .priority_body_fill_ids
+            .iter()
+            .cloned()
+            .collect()
+    });
+    assert_eq!(stored, vec!["n1", "n2", "n3", "n4"]);
+
+    // 2. Respects 429 circuit breaker (paused_until_ms > now): does not clear next_body_fill_at_ms.
+    let future_pause = super::now_epoch_ms().saturating_add(600_000);
+    core.with_state(|s| {
+        let entry = s.bg_accounts.entry("im-nbr".to_owned()).or_default();
+        entry.paused_until_ms = future_pause;
+        entry.next_body_fill_at_ms = future_pause;
+        entry.priority_body_fill_ids.clear();
+    });
+    let _ = core.enqueue_neighbor_body_prefetch("im-nbr", &["n-rate".to_owned()]);
+    core.with_state(|s| {
+        assert_eq!(
+            s.bg_accounts["im-nbr"].next_body_fill_at_ms, future_pause,
+            "neighbor prefetch must honor 429 paused_until_ms circuit breaker"
+        );
+    });
+
+    // 3. Window::Reader boundary: Reader window must NOT inject cross-email neighbor prefetch.
+    core.with_state(|s| {
+        s.reader_seed = Some(json!({ "accountId": "im-nbr", "messageId": "m-async" }));
+        let entry = s.bg_accounts.entry("im-nbr".to_owned()).or_default();
+        entry.paused_until_ms = 0;
+        entry.priority_body_fill_ids.clear();
+    });
+    let _ = core.reply(
+        Window::Reader,
+        &json!({
+            "channel": "mail:readCachedBody",
+            "payload": {
+                "accountId": "im-nbr",
+                "emailId": "m-async",
+                "neighborEmailIds": ["n-reader-1", "n-reader-2"]
+            }
+        }),
+    );
+    assert!(
+        core.with_state(|s| s.bg_accounts["im-nbr"].priority_body_fill_ids.is_empty()),
+        "Window::Reader must never enqueue cross-email neighbor prefetch"
+    );
+
+    // 4. Window::Main accepts up to 4 neighborEmailIds (excluding current emailId).
+    let _ = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:readCachedBody",
+            "payload": {
+                "accountId": "im-nbr",
+                "emailId": "m-async",
+                "neighborEmailIds": ["m-async", "c1", "c2", "c3", "c4", "c5"]
+            }
+        }),
+    );
+    let main_stored: Vec<String> = core.with_state(|s| {
+        s.bg_accounts["im-nbr"]
+            .priority_body_fill_ids
+            .iter()
+            .cloned()
+            .collect()
+    });
+    assert_eq!(main_stored, vec!["c1", "c2", "c3", "c4"]);
+    drop(core);
+}
+
+#[test]
+fn p3_w2a_1_regression_detached_delta_push_sleeps_and_resumes_on_reattach() {
+    use morrow_ipc_dispatcher::runtime_seam::DomainMutation;
+    use std::time::{Duration, Instant};
+
+    let dir = temp_profile();
+    let mut effects = TestEffects::default();
+    seed_live_action_imap_db(dir.path(), &mut effects, "acct-detach");
+    let core = LiveCore::new_with_settlement(dir.path().to_path_buf(), effects, true).unwrap();
+    let _ = core.reply(
+        Window::Main,
+        &json!({ "operation": "subscribe", "channel": "mail:emailsUpdated" }),
+    );
+
+    // Detach background DB (simulating update/backup quiescence gate) before emitting a delta.
+    core.close_cached_db();
+    assert!(core.is_bg_db_detached());
+    let _ = core.drain_all_events();
+
+    let sink = core.domain_mutation_sink();
+    sink(DomainMutation::MessagesUpserted {
+        account_id: "acct-detach".to_owned(),
+        folder: Some("INBOX".to_owned()),
+        message_ids: vec!["m-async".to_owned()],
+    });
+
+    // Wait past the 60ms coalescing window: delta_push_loop must stay parked on cv.wait
+    // (no busy-spin draining, no broadcast while detached).
+    std::thread::sleep(Duration::from_millis(120));
+    assert!(
+        core.delta_coalescer.lock().unwrap().next_deadline().is_some(),
+        "detached delta_push_loop must keep pending delta queued instead of draining while detached"
+    );
+    let detached_evs: Vec<Value> = core
+        .drain_all_events()
+        .into_iter()
+        .flat_map(|(_, evs)| evs)
+        .filter(|e| e["channel"] == "mail:emailsUpdated")
+        .collect();
+    assert!(
+        detached_evs.is_empty(),
+        "detached delta_push_loop must not broadcast while bg DB is detached: {detached_evs:?}"
+    );
+
+    // Reattaching bg DB (via remounting mail_db_engine -> reattach_bg_db_if_needed ->
+    // notify_delta_push_wake) must wake delta_push_loop and flush the queued delta.
+    assert!(core.mail_db_engine().is_some());
+    assert!(!core.is_bg_db_detached());
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut received_patch = None;
+    while Instant::now() < deadline {
+        let evs: Vec<Value> = core
+            .drain_all_events()
+            .into_iter()
+            .flat_map(|(_, evs)| evs)
+            .collect();
+        if let Some(ev) = evs.into_iter().find(|e| {
+            e["channel"] == "mail:emailsUpdated"
+                && e["payload"]["accountId"] == "acct-detach"
+                && e["payload"]["delta"]["kind"] == "patch"
+        }) {
+            received_patch = Some(ev);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let patch = received_patch.expect(
+        "reattach_bg_db_if_needed must wake delta_push_loop to flush queued delta after reattach",
+    );
+    assert_eq!(patch["payload"]["delta"]["seq"], 1);
+    drop(core);
+}
+
+#[test]
+fn p3_w2a_1_regression_hydrate_sqlite_error_degrades_to_invalidate_without_fake_removed_ids() {
+    use morrow_ipc_dispatcher::runtime_seam::DomainMutation;
+    use std::time::Instant;
+
+    // 1. Direct unit check: SQLite error during hydration returns Err instead of fabricating removedIds.
+    let mem = Connection::open_in_memory().unwrap();
+    mem.execute_batch("CREATE TABLE accounts (id TEXT PRIMARY KEY); INSERT INTO accounts (id) VALUES ('acct-err');")
+        .unwrap();
+    // Intentionally omit `messages` table so load_folder_counts / message queries return a SQLite error.
+    let mut coalescer = super::delta_push::UiDeltaCoalescer::default();
+    assert!(coalescer.push(&DomainMutation::MessagesUpserted {
+        account_id: "acct-err".to_owned(),
+        folder: Some("INBOX".to_owned()),
+        message_ids: vec!["m-1".to_owned()],
+    }));
+    let flushed = coalescer.drain_due(Instant::now(), true);
+    assert_eq!(flushed.len(), 1);
+    let err = super::delta_push::hydrate_delta_payload_on_conn(&mem, &flushed[0]);
+    assert!(
+        err.is_err(),
+        "hydrate_delta_payload_on_conn must propagate SQLite errors instead of returning fake removedIds: {err:?}"
+    );
+
+    // 2. End-to-end check: broadcast_flushed_delta degrades SQLite errors to kind: "invalidate"
+    //    preserving seq and never emitting fake removedIds.
+    let dir = temp_profile();
+    let mut effects = TestEffects::default();
+    seed_live_action_imap_db(dir.path(), &mut effects, "acct-db-fail");
+    let core = LiveCore::new_with_settlement(dir.path().to_path_buf(), effects, true).unwrap();
+    let _ = core.reply(
+        Window::Main,
+        &json!({ "operation": "subscribe", "channel": "mail:emailsUpdated" }),
+    );
+    let _ = core.drain_all_events();
+
+    // Drop `messages` while keeping `accounts` so hydration hits a SQLite error on the Fast read lane.
+    {
+        let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        db.execute_batch("DROP TABLE messages;").unwrap();
+    }
+
+    let sink = core.domain_mutation_sink();
+    sink(DomainMutation::MessagesUpserted {
+        account_id: "acct-db-fail".to_owned(),
+        folder: Some("INBOX".to_owned()),
+        message_ids: vec!["m-async".to_owned()],
+    });
+    let sent = core.flush_pending_deltas_now();
+    assert_eq!(sent, 1);
+
+    let evs: Vec<Value> = core
+        .drain_all_events()
+        .into_iter()
+        .flat_map(|(_, evs)| evs)
+        .collect();
+    let inv = evs
+        .iter()
+        .find(|e| e["channel"] == "mail:emailsUpdated" && e["payload"]["accountId"] == "acct-db-fail")
+        .expect("expected fallback invalidate delta on mail:emailsUpdated");
+    assert_eq!(inv["payload"]["delta"]["kind"], "invalidate");
+    assert_eq!(inv["payload"]["delta"]["seq"], 1);
+    assert!(
+        inv["payload"]["delta"].get("removedIds").is_none(),
+        "SQLite error fallback must never emit fake removedIds: {inv}"
+    );
+    drop(core);
+}
+
+#[test]
+fn p3_w2a_1_regression_undo_grace_due_during_settlement_still_schedules_wake() {
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    let (server, seen_started) = spawn_mock_imap_action_server(Duration::ZERO, false);
+    let _env_guard = acquire_action_loopback_guard(server.port);
+    let prev_online = morrow_mail_engine::transport::is_online();
+    struct OnlineRestore(bool);
+    impl Drop for OnlineRestore {
+        fn drop(&mut self) {
+            morrow_mail_engine::transport::set_online(self.0);
+        }
+    }
+    let _online_restore = OnlineRestore(prev_online);
+
+    let dir = temp_profile();
+    let mut effects = TestEffects::default();
+    seed_live_action_imap_db(dir.path(), &mut effects, "im-grace-race");
+
+    // Disable background settlement thread so only our explicit settlement pass runs.
+    let core = LiveCore::new_with_settlement(dir.path().to_path_buf(), effects, false).unwrap();
+    morrow_mail_engine::transport::set_online(false);
+
+    let mr = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:markRead", "payload": { "emailId": "m-async", "isRead": true } }),
+    );
+    assert_eq!(mr["value"]["success"], true, "{mr}");
+
+    let arch = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:archive", "payload": { "emailId": "m-arch" } }),
+    );
+    assert_eq!(arch["value"]["success"], true, "{arch}");
+    let arch_action_id = arch["value"]["data"]["pending"][0]["actionId"]
+        .as_str()
+        .expect("archive actionId")
+        .to_owned();
+
+    // Start with archive's settleNotBeforeMs far in the future so list_due_pending_action_ids
+    // is guaranteed to skip archive regardless of disk/fsync latency.
+    let db_path = dir.path().join(MAIL_DB);
+    let now_ms = i64::try_from(super::now_epoch_ms()).unwrap_or(i64::MAX);
+    let far_future_ms = now_ms.saturating_add(60_000);
+    let expired_due_ms = now_ms.saturating_sub(1_000);
+    {
+        let db = Connection::open(&db_path).unwrap();
+        db.busy_timeout(Duration::from_secs(5)).unwrap();
+        db.execute(
+            "UPDATE mail_actions SET intent_json = json_set(intent_json, '$.settleNotBeforeMs', ?1) WHERE id = ?2",
+            rusqlite::params![far_future_ms, arch_action_id],
+        )
+        .unwrap();
+    }
+
+    // Hold mock IMAP responses so markRead blocks mid-flight inside UID STORE; once observed via
+    // seen_started >= 1, expire archive's settleNotBeforeMs (<= after_ms) and release the server.
+    server.hold_responses();
+    morrow_mail_engine::transport::set_online(true);
+
+    let (pass, saw_started) = std::thread::scope(|s| {
+        let helper = s.spawn(|| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut started = false;
+            while Instant::now() < deadline {
+                if seen_started.load(Ordering::SeqCst) >= 1 {
+                    started = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if started {
+                let db = Connection::open(&db_path).unwrap();
+                db.busy_timeout(Duration::from_secs(5)).unwrap();
+                db.execute(
+                    "UPDATE mail_actions SET intent_json = json_set(intent_json, '$.settleNotBeforeMs', ?1) WHERE id = ?2",
+                    rusqlite::params![expired_due_ms, arch_action_id],
+                )
+                .unwrap();
+            }
+            server.release_responses();
+            started
+        });
+
+        let pass = super::handlers::settle_pending_actions_pass_with_grace(&core, false);
+        let saw_started = helper.join().expect("helper thread panicked");
+        (pass, saw_started)
+    });
+
+    assert!(
+        saw_started,
+        "markRead must enter remote IMAP UID STORE before releasing mock server"
+    );
+    assert!(
+        pass.any_settled && !pass.any_deferred,
+        "markRead must settle cleanly via loopback IMAP: {pass:?}"
+    );
+    assert_eq!(
+        pass.next_grace_due_ms,
+        Some(expired_due_ms),
+        "archive whose 4s Undo grace expired mid-settlement must still be returned in next_grace_due_ms so the loop wakes immediately: {pass:?}"
+    );
+    drop(core);
+}
+
+#[test]
+fn p3_w2a_1_regression_priority_body_fill_respects_safety_filters_and_next_body_fill_at_ms() {
+    let _env_guard = super::handlers::lock_test_env();
+    let prev_online = morrow_mail_engine::transport::is_online();
+    morrow_mail_engine::transport::set_online(true);
+    struct OnlineRestore(bool);
+    impl Drop for OnlineRestore {
+        fn drop(&mut self) {
+            morrow_mail_engine::transport::set_online(self.0);
+        }
+    }
+    let _online_restore = OnlineRestore(prev_online);
+
+    // 1. Safety filters matching BodyFillSqlParts.
+    let mem = Connection::open_in_memory().unwrap();
+    mem.execute_batch(
+        "CREATE TABLE folders (
+            account_id TEXT NOT NULL,
+            path TEXT NOT NULL,
+            well_known TEXT,
+            provider_id TEXT
+         );
+         CREATE TABLE messages (
+            id TEXT PRIMARY KEY,
+            account_id TEXT NOT NULL,
+            folder_path TEXT NOT NULL,
+            uid INTEGER DEFAULT 0,
+            gmail_id TEXT DEFAULT '',
+            body_complete INTEGER DEFAULT 0,
+            is_draft INTEGER DEFAULT 0,
+            draft_pending INTEGER DEFAULT 0,
+            body_retry_blocked INTEGER DEFAULT 0
+         );
+         CREATE TABLE gmail_messages (
+            account_id TEXT NOT NULL,
+            provider_id TEXT NOT NULL,
+            labels_json TEXT NOT NULL
+         );
+         INSERT INTO folders (account_id, path, well_known, provider_id) VALUES
+            ('a1', 'INBOX', 'inbox', 'INBOX'),
+            ('a1', 'CustomBin', 'trash', 'CustomBin'),
+            ('a1', 'Archive', 'archive', 'Archive');
+         INSERT INTO messages (id, account_id, folder_path, uid, gmail_id, body_complete, is_draft, draft_pending, body_retry_blocked) VALUES
+            ('ok-imap', 'a1', 'INBOX', 10, '', 0, 0, 0, 0),
+            ('ok-gmail', 'a1', 'INBOX', 0, 'gm-ok', 0, 0, 0, 0),
+            ('blocked', 'a1', 'INBOX', 11, '', 0, 0, 0, 1),
+            ('draft-pending', 'a1', 'INBOX', 12, '', 0, 0, 1, 0),
+            ('no-remote', 'a1', 'INBOX', 0, '', 0, 0, 0, 0),
+            ('in-trash', 'a1', 'Trash', 13, '', 0, 0, 0, 0),
+            ('in-spam', 'a1', '[Gmail]/Spam', 14, '', 0, 0, 0, 0),
+            ('in-junk', 'a1', 'Junk', 15, '', 0, 0, 0, 0),
+            ('in-drafts', 'a1', 'Drafts', 16, '', 0, 0, 0, 0),
+            ('in-internal', 'a1', '__morrow_archive', 17, '', 0, 0, 0, 0),
+            ('in-search', 'a1', '__search__', 18, '', 0, 0, 0, 0),
+            ('in-wellknown-trash', 'a1', 'CustomBin', 19, '', 0, 0, 0, 0),
+            ('gmail-trash', 'a1', 'INBOX', 0, 'gm-trash', 0, 0, 0, 0),
+            ('gmail-spam', 'a1', 'INBOX', 0, 'gm-spam', 0, 0, 0, 0);
+         INSERT INTO gmail_messages (account_id, provider_id, labels_json) VALUES
+            ('a1', 'gm-ok', '[\"INBOX\"]'),
+            ('a1', 'gm-trash', '[\"INBOX\",\"TRASH\"]'),
+            ('a1', 'gm-spam', '[\"SPAM\"]');",
+    )
+    .unwrap();
+
+    assert!(super::handlers::is_priority_body_fill_eligible(&mem, "a1", "ok-imap"));
+    assert!(super::handlers::is_priority_body_fill_eligible(&mem, "a1", "ok-gmail"));
+    for excluded in [
+        "blocked",
+        "draft-pending",
+        "no-remote",
+        "in-trash",
+        "in-spam",
+        "in-junk",
+        "in-drafts",
+        "in-internal",
+        "in-search",
+        "in-wellknown-trash",
+        "gmail-trash",
+        "gmail-spam",
+    ] {
+        assert!(
+            !super::handlers::is_priority_body_fill_eligible(&mem, "a1", excluded),
+            "priority body fill must reject excluded message {excluded}"
+        );
+    }
+
+    // 2. Respects backoff_until_ms in enqueue_neighbor_body_prefetch and next_body_fill_at_ms in tick.
+    let dir = temp_profile();
+    let mut effects = TestEffects::default();
+    seed_live_action_imap_db(dir.path(), &mut effects, "im-backoff");
+    let core = LiveCore::new_with_settlement(dir.path().to_path_buf(), effects, true).unwrap();
+
+    let now_ms = super::now_epoch_ms();
+    let future_backoff = now_ms.saturating_add(120_000);
+    let future_fill = now_ms.saturating_add(60_000);
+    core.with_state(|s| {
+        let entry = s.bg_accounts.entry("im-backoff".to_owned()).or_default();
+        entry.backoff_until_ms = future_backoff;
+        entry.next_body_fill_at_ms = future_fill;
+        entry.priority_body_fill_ids.clear();
+    });
+    let _ = core.enqueue_neighbor_body_prefetch("im-backoff", &["n-backoff".to_owned()]);
+    core.with_state(|s| {
+        assert_eq!(
+            s.bg_accounts["im-backoff"].next_body_fill_at_ms, future_fill,
+            "enqueue_neighbor_body_prefetch must honor backoff_until_ms > now_ms"
+        );
+    });
+
+    // Clear backoff_until_ms, keep next_body_fill_at_ms in the future with a queued priority ID:
+    // run_background_sync_tick must NOT bypass next_body_fill_at_ms and must schedule wake <= next_body_fill_at_ms.
+    core.with_state(|s| {
+        let entry = s.bg_accounts.entry("im-backoff".to_owned()).or_default();
+        entry.backoff_until_ms = 0;
+        entry.paused_until_ms = 0;
+        entry.healthy = true;
+        entry.last_poll_at_ms = now_ms;
+        entry.body_caught_up = true;
+        entry.next_body_fill_at_ms = future_fill;
+        entry.priority_body_fill_ids.clear();
+        entry.priority_body_fill_ids.push_back("m-async".to_owned());
+    });
+    let wake = super::handlers::run_background_sync_tick(&core);
+    assert!(
+        wake.is_some_and(|w| w <= future_fill),
+        "tick must schedule wake at or before next_body_fill_at_ms ({future_fill}), got {wake:?}"
+    );
+    let remaining: Vec<String> = core.with_state(|s| {
+        s.bg_accounts["im-backoff"]
+            .priority_body_fill_ids
+            .iter()
+            .cloned()
+            .collect()
+    });
+    assert_eq!(
+        remaining,
+        vec!["m-async".to_owned()],
+        "priority_body_fill_ids must not bypass next_body_fill_at_ms backoff"
+    );
+    drop(core);
+}
+
+#[test]
+fn wave_a_domain_mutation_production_spoke_writes_coalesce_and_mark_recipient_index() {
+    let dir = temp_profile();
+    let mut effects = TestEffects::default();
+    seed_live_action_imap_db(dir.path(), &mut effects, "acct-wa1");
+    let core = LiveCore::new_with_settlement(dir.path().to_path_buf(), effects, true).unwrap();
+
+    // 1. Flag write (mail:markRead) queues FlagsChanged without marking RecipientIndex dirty.
+    core.recipient_index.lock().unwrap().reset();
+    let _ = core.reply_for_key(
+        WindowKey::Main,
+        &json!({ "operation": "subscribe", "channel": "mail:emailsUpdated" }),
+    );
+    let mark_res = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:markRead",
+            "payload": { "accountId": "acct-wa1", "emailId": "m-async", "isRead": true }
+        }),
+    );
+    assert_eq!(mark_res["value"]["success"], true, "markRead failed: {mark_res}");
+    assert!(
+        core.delta_coalescer.lock().unwrap().has_pending(),
+        "mail:markRead must feed UiDeltaCoalescer"
+    );
+    assert!(
+        !core.recipient_index.lock().unwrap().is_dirty(),
+        "FlagsChanged from mail:markRead must not mark RecipientIndex dirty"
+    );
+    let flushed = core.flush_pending_deltas_now();
+    assert_eq!(flushed, 1, "expected 1 flushed delta after mail:markRead");
+    let events: Vec<Value> = core
+        .drain_all_events()
+        .into_iter()
+        .flat_map(|(_, evs)| evs)
+        .collect();
+    let patch_ev = events
+        .iter()
+        .find(|ev| ev["channel"] == "mail:emailsUpdated" && ev["payload"]["delta"]["kind"] == "patch")
+        .expect("expected patch mail:emailsUpdated after mail:markRead");
+    assert_eq!(patch_ev["payload"]["delta"]["accountId"], "acct-wa1");
+    assert!(
+        patch_ev["payload"]["delta"]["flags"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|r| r["id"] == "m-async")),
+        "expected m-async in delta flags: {patch_ev}"
+    );
+
+    // 2. Structural move write (mail:archive) queues MessagesUpserted and marks RecipientIndex dirty.
+    let archive_res = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:archive",
+            "payload": { "accountId": "acct-wa1", "emailId": "m-async" }
+        }),
+    );
+    assert_eq!(archive_res["value"]["success"], true, "archive failed: {archive_res}");
+    assert!(
+        core.recipient_index.lock().unwrap().is_dirty(),
+        "mail:archive must mark RecipientIndex dirty via DomainMutation::MessagesUpserted"
+    );
+    assert!(
+        core.delta_coalescer.lock().unwrap().has_pending(),
+        "mail:archive must feed UiDeltaCoalescer"
+    );
+    let flushed_arch = core.flush_pending_deltas_now();
+    assert_eq!(flushed_arch, 1);
+
+    // 3. Draft upsert emits DraftChanged without dirtying RecipientIndex.
+    core.mail_db_engine()
+        .unwrap()
+        .write_raw(morrow_storage_core::WritePriority::Foreground, |conn| {
+            conn.execute(
+                "INSERT OR IGNORE INTO folders (account_id, path, name, well_known) VALUES ('acct-wa1', 'Drafts', 'Drafts', 'drafts')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    core.recipient_index.lock().unwrap().reset();
+    let draft_res = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:upsertDraft",
+            "payload": {
+                "accountId": "acct-wa1",
+                "to": ["bob@example.com"],
+                "subject": "Wave A draft",
+                "text": "hello"
+            }
+        }),
+    );
+    assert_eq!(draft_res["value"]["success"], true, "upsertDraft failed: {draft_res}");
+    assert!(
+        core.delta_coalescer.lock().unwrap().has_pending(),
+        "mail:upsertDraft must feed UiDeltaCoalescer"
+    );
+    assert!(
+        !core.recipient_index.lock().unwrap().is_dirty(),
+        "DraftChanged must not mark RecipientIndex dirty"
+    );
+    assert_eq!(core.flush_pending_deltas_now(), 1);
+    drop(core);
+}
+
+#[test]
+fn wave_a_load_folder_counts_uses_dual_covering_indexes_and_pooled_lane() {
+    let dir = temp_profile();
+    let mut effects = TestEffects::default();
+    seed_live_action_imap_db(dir.path(), &mut effects, "acct-wa2");
+    let core = LiveCore::new_with_settlement(dir.path().to_path_buf(), effects, true).unwrap();
+
+    // Verify both covering-index query plans on live mail.sqlite.
+    let (total_plan, unread_plan) = core
+        .with_mail_db(|cached| {
+            let explain = |sql: &str| -> Vec<String> {
+                let mut stmt = cached.conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+                stmt.query_map([], |r| r.get::<_, String>(3))
+                    .unwrap()
+                    .map(Result::unwrap)
+                    .collect()
+            };
+            Ok((
+                explain(
+                    "SELECT folder_path, COUNT(*) FROM main.messages WHERE account_id = 'acct-wa2' GROUP BY folder_path",
+                ),
+                explain(
+                    "SELECT folder_path, COUNT(*) FROM main.messages WHERE account_id = 'acct-wa2' AND unread = 1 GROUP BY folder_path",
+                ),
+            ))
+        })
+        .unwrap();
+    assert!(
+        total_plan
+            .iter()
+            .any(|l| l.contains("USING COVERING INDEX idx_messages_account_folder_")),
+        "total folder_counts query must use COVERING INDEX on (account_id, folder_path): {total_plan:?}"
+    );
+    assert!(
+        unread_plan
+            .iter()
+            .any(|l| l.contains("COVERING INDEX messages_unread_counts")),
+        "unread folder_counts query must use COVERING INDEX messages_unread_counts: {unread_plan:?}"
+    );
+
+    // Verify broadcast_flushed_delta uses ReadLane::Pooled and never touches ReadLane::Fast.
+    let _ = core.reply_for_key(
+        WindowKey::Main,
+        &json!({ "operation": "subscribe", "channel": "mail:emailsUpdated" }),
+    );
+    let engine = core.mail_db_engine().expect("live MailDbEngine");
+    let before = engine.stats().readers;
+    core.emit_post_commit_domain_mutation(
+        morrow_ipc_dispatcher::runtime_seam::DomainMutation::FlagsChanged {
+            account_id: "acct-wa2".to_owned(),
+            message_ids: vec!["m-async".to_owned()],
+        },
+    );
+    assert_eq!(core.flush_pending_deltas_now(), 1);
+    let after = engine.stats().readers;
+    assert_eq!(
+        after.fast_open, before.fast_open,
+        "delta push hydration must not open ReadLane::Fast: before={before:?} after={after:?}"
+    );
+    assert!(
+        !after.fast_in_use && after.pooled_idle >= 1 && after.pooled_in_use == 0,
+        "delta push hydration must run on ReadLane::Pooled and release cleanly: after={after:?}"
+    );
+    let events: Vec<Value> = core
+        .drain_all_events()
+        .into_iter()
+        .flat_map(|(_, evs)| evs)
+        .collect();
+    let ev = events
+        .iter()
+        .find(|e| e["channel"] == "mail:emailsUpdated" && e["payload"]["delta"]["kind"] == "patch")
+        .expect("expected patch event");
+    assert!(
+        ev["payload"]["delta"]["folderCounts"]["INBOX"]["total"]
+            .as_i64()
+            .unwrap_or(0)
+            >= 1,
+        "expected INBOX total >= 1: {ev}"
+    );
+    assert!(
+        ev["payload"]["delta"]["folderCounts"]["INBOX"]["unread"]
+            .as_i64()
+            .unwrap_or(0)
+            >= 1,
+        "expected INBOX unread >= 1: {ev}"
+    );
+    drop(core);
+}
+
+#[test]
+fn wave_a_mail_actions_partial_index_and_prior_row_json_maintenance() {
+    let dir = temp_profile();
+    let effects = TestEffects::default();
+    super::mail_schema::ensure_live_mail_db(&effects, dir.path()).unwrap();
+    let db_path = dir.path().join(super::MAIL_DB);
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS mail_actions (
+                 id TEXT PRIMARY KEY,
+                 batch_id TEXT NOT NULL,
+                 message_id TEXT NOT NULL,
+                 account_id TEXT NOT NULL,
+                 generation INTEGER NOT NULL,
+                 intent_json TEXT NOT NULL,
+                 prior_json TEXT NOT NULL,
+                 prior_row_json TEXT,
+                 source_json TEXT NOT NULL,
+                 phase TEXT NOT NULL,
+                 receipt TEXT,
+                 error TEXT,
+                 undo_op_id TEXT,
+                 created_at INTEGER NOT NULL
+             );
+             DROP INDEX IF EXISTS idx_mail_actions_open_phase_account;
+             DELETE FROM mail_schema_state WHERE key = 'mail_actions_maint_v1';
+             INSERT INTO mail_actions VALUES
+                 ('act-closed', 'b1', 'm1', 'a1', 1, '{}', '{}', '{\"text_body\":\"leaked-blob\"}', '{}', 'closed', 'completed', NULL, NULL, 100),
+                 ('act-open', 'b2', 'm2', 'a1', 2, '{}', '{}', '{\"text_body\":\"keep-open\"}', '{}', 'accepted', NULL, NULL, NULL, 200);",
+        )
+        .unwrap();
+    }
+
+    super::mail_schema::ensure_live_mail_db(&effects, dir.path()).unwrap();
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let closed_prior: Option<String> = conn
+        .query_row(
+            "SELECT prior_row_json FROM mail_actions WHERE id = 'act-closed'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let open_prior: Option<String> = conn
+        .query_row(
+            "SELECT prior_row_json FROM mail_actions WHERE id = 'act-open'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        closed_prior.is_none(),
+        "closed mail_actions row must have prior_row_json cleared"
+    );
+    assert!(
+        open_prior.is_some(),
+        "open accepted mail_actions row must preserve prior_row_json"
+    );
+
+    let explain = |sql: &str| -> Vec<String> {
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        stmt.query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    let pending_plan = explain(
+        "SELECT id FROM mail_actions WHERE account_id = 'a1' AND phase = 'accepted' AND phase <> 'closed' ORDER BY created_at ASC, generation ASC",
+    );
+    assert!(
+        pending_plan
+            .iter()
+            .any(|l| l.contains("idx_mail_actions_open_phase_account")),
+        "expected idx_mail_actions_open_phase_account: {pending_plan:?}"
+    );
+    let pub_plan = explain("SELECT EXISTS (SELECT 1 FROM mail_actions WHERE phase = 'publishing' AND phase <> 'closed' LIMIT 1)");
+    assert!(
+        pub_plan
+            .iter()
+            .any(|l| l.contains("idx_mail_actions_open_phase_account")),
+        "expected idx_mail_actions_open_phase_account for publishing check: {pub_plan:?}"
+    );
+}
+
+#[test]
+fn wave_a_list_from_network_sync_error_emits_no_domain_mutation() {
+    let payload = json!({ "accountId": "acct-err" });
+    let err_reply_empty = json!({
+        "value": {
+            "success": true,
+            "data": {
+                "accountId": "acct-err",
+                "emails": [],
+                "sync": { "state": "error", "message": "offline" }
+            }
+        }
+    });
+    assert!(
+        super::delta_push::collect_spoke_domain_mutations(
+            "mail:listFromNetwork",
+            &payload,
+            &err_reply_empty,
+        )
+        .is_empty(),
+        "mail:listFromNetwork with sync.state == error must not emit DomainMutation"
+    );
+
+    let err_reply_with_cached = json!({
+        "value": {
+            "success": true,
+            "data": {
+                "accountId": "acct-err",
+                "emails": [{ "id": "m-cached", "accountId": "acct-err" }],
+                "sync": { "state": "error", "message": "timeout" }
+            }
+        }
+    });
+    assert!(
+        super::delta_push::collect_spoke_domain_mutations(
+            "mail:listFromNetwork",
+            &payload,
+            &err_reply_with_cached,
+        )
+        .is_empty(),
+        "mail:listFromNetwork with sync.state == error must not emit DomainMutation even with fallback emails"
+    );
+
+    let ok_reply = json!({
+        "value": {
+            "success": true,
+            "data": {
+                "accountId": "acct-err",
+                "emails": [{ "id": "m-fresh", "accountId": "acct-err" }],
+                "sync": { "state": "ok" }
+            }
+        }
+    });
+    let mutations = super::delta_push::collect_spoke_domain_mutations(
+        "mail:listFromNetwork",
+        &payload,
+        &ok_reply,
+    );
+    assert_eq!(mutations.len(), 1, "expected 1 DomainMutation on sync.state == ok: {mutations:?}");
 }

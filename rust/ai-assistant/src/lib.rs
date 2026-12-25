@@ -5,6 +5,7 @@ pub mod ipc;
 mod agent;
 mod agent_handlers;
 mod brain_handlers;
+mod calendar_context;
 mod consent_client;
 pub mod followup_semantic;
 mod learning;

@@ -157,7 +157,8 @@
   }
 
   function providerName(value) {
-    try { return displayName(value || ""); } catch { return ""; }
+    if (typeof value !== "string") return "";
+    try { return displayName(value); } catch { return ""; }
   }
 
   // Plain-text preview only. MIME quoting/encoding belongs to MailComposer.
@@ -219,47 +220,55 @@
   }
 
   function accountSettings(settings, account) {
-    return (settings && settings.accounts && Object.hasOwn(settings.accounts, account.id) && settings.accounts[account.id]) || {};
+    const acctId = account && typeof account === "object" && typeof account.id === "string" ? account.id : "";
+    return (acctId && settings && typeof settings === "object" && settings.accounts && typeof settings.accounts === "object" && Object.hasOwn(settings.accounts, acctId) && settings.accounts[acctId]) || {};
   }
 
   function identities(account, settings) {
-    const primary = address(account.email);
+    const acct = account && typeof account === "object" ? account : {};
+    const primary = address(acct.email);
     const rows = new Map(primary ? [[primary, { email: primary, source: "account", verified: true }]] : []);
-    for (const item of account.sendAs || []) {
+    for (const item of Array.isArray(acct.sendAs) ? acct.sendAs : []) {
+      if (!item || typeof item !== "object") continue;
       const email = address(item.email || item.sendAsEmail);
       if (!email || item.verificationStatus === "pending" || item.verified === false) continue;
       rows.set(email, { ...item, email, source: item.source || "provider" });
     }
-    const prefs = accountSettings(settings, account);
-    const configured = [...(prefs.aliases || [])];
-    if (prefs.preferredFromAddress) configured.push({ address: prefs.preferredFromAddress });
+    const prefs = accountSettings(settings, acct);
+    const configured = [...(Array.isArray(prefs.aliases) ? prefs.aliases : [])];
+    const prefAddr = address(prefs.preferredFromAddress);
+    if (prefAddr) configured.push({ address: prefAddr });
     for (const item of configured) {
-      if (!rows.has(item.address)) rows.set(item.address, { email: item.address, source: "configured", verified: false });
+      const aliasAddr = address(item && typeof item === "object" ? item.address : "");
+      if (aliasAddr && !rows.has(aliasAddr)) rows.set(aliasAddr, { email: aliasAddr, source: "configured", verified: false });
     }
     const primaryRow = rows.get(primary);
-    const primaryName = primaryRow?.source === "gmail" ? providerName(primaryRow.name) : providerName(account.senderName || account.display_name || account.name);
+    const primaryName = primaryRow?.source === "gmail" ? providerName(primaryRow.name) : providerName(acct.senderName || acct.display_name || acct.name);
+    const senderNames = prefs && prefs.senderNames && typeof prefs.senderNames === "object" && !Array.isArray(prefs.senderNames) ? prefs.senderNames : null;
     return [...rows.values()].map((row) => {
       const ownName = providerName(row.name);
       const defaultName = row.source === "gmail" ? (ownName || primaryName) : (ownName || (row.email === primary ? primaryName : ""));
-      const overridden = Object.hasOwn(prefs.senderNames || {}, row.email);
+      const overridden = !!(senderNames && Object.hasOwn(senderNames, row.email));
       return { ...row, isPrimary: row.email === primary, defaultName,
-        displayName: overridden ? displayName(prefs.senderNames[row.email]) : defaultName,
+        displayName: overridden ? providerName(senderNames[row.email]) : defaultName,
         nameSource: overridden ? "morrow" : row.source === "gmail" ? "gmail" : defaultName ? "account" : "address",
         nameOverridden: overridden };
     });
   }
 
   function preferredFrom(account, settings) {
-    const rows = identities(account, settings);
-    const prefs = accountSettings(settings, account);
-    const selected = address(prefs.preferredFromAddress || account.preferredFromAddress);
+    const acct = account && typeof account === "object" ? account : {};
+    const rows = identities(acct, settings);
+    const prefs = accountSettings(settings, acct);
+    const selected = address(prefs.preferredFromAddress || acct.preferredFromAddress);
     return (rows.find((row) => row.email === selected) || rows.find((row) => row.isDefault) || rows[0] || {}).email || "";
   }
 
   function policyDomain(fromAddress, account, settings) {
     const from = address(fromAddress);
     const prefs = accountSettings(settings, account);
-    const mapped = (prefs.aliases || []).find((row) => row.address === from && row.domain);
+    const aliases = Array.isArray(prefs.aliases) ? prefs.aliases : [];
+    const mapped = aliases.find((row) => row && typeof row === "object" && row.address === from && row.domain);
     if (mapped) return mapped.domain;
     return from.split("@")[1] || "";
   }
@@ -267,32 +276,36 @@
   function ccDomain(fromAddress, account, settings, kind) {
     const key = policyDomain(fromAddress, account, settings);
     const prefs = accountSettings(settings, account);
-    if ((!kind || kind === "new") && !Object.hasOwn(settings.ccByDomain || {}, key) && prefs.defaultDomain) return prefs.defaultDomain;
+    const ccMap = (settings && typeof settings === "object" && settings.ccByDomain && typeof settings.ccByDomain === "object") ? settings.ccByDomain : {};
+    if ((!kind || kind === "new") && !Object.hasOwn(ccMap, key) && prefs.defaultDomain) return prefs.defaultDomain;
     return key;
   }
 
   function recipientDefaults(fromAddress, account, settings, kind) {
     const policyKey = policyDomain(fromAddress, account, settings);
     const ccKey = ccDomain(fromAddress, account, settings, kind);
-    const ccMap = (settings && settings.ccByDomain) || {};
-    const bccMap = (settings && settings.bccByDomain) || {};
-    return { policyDomain: policyKey, ccDomain: ccKey, cc: ccMap[ccKey] || [], bcc: bccMap[policyKey] || [] };
+    const ccMap = (settings && typeof settings === "object" && settings.ccByDomain && typeof settings.ccByDomain === "object") ? settings.ccByDomain : {};
+    const bccMap = (settings && typeof settings === "object" && settings.bccByDomain && typeof settings.bccByDomain === "object") ? settings.bccByDomain : {};
+    return { policyDomain: policyKey, ccDomain: ccKey, cc: Object.hasOwn(ccMap, ccKey) ? ccMap[ccKey] : [], bcc: Object.hasOwn(bccMap, policyKey) ? bccMap[policyKey] : [] };
   }
 
   function resolve(account, message, settings, kind, explicitFrom) {
-    const rows = identities(account, settings);
+    const acct = account && typeof account === "object" ? account : {};
+    const rows = identities(acct, settings);
     const mine = new Set(rows.map((row) => row.email));
-    const primary = address(account.email);
-    const headers = (message && message.recipientHeaders) || {};
+    const primary = address(acct.email);
+    const headers = (message && typeof message === "object" && message.recipientHeaders && typeof message.recipientHeaders === "object") ? message.recipientHeaders : {};
     // Prefer an owned business alias over a delivery hop addressed to primary Gmail.
     const candidates = addresses([
-      ...(headers.originalTo || []), ...(headers.envelopeTo || []), ...(headers.deliveredTo || []),
+      ...(Array.isArray(headers.originalTo) ? headers.originalTo : []),
+      ...(Array.isArray(headers.envelopeTo) ? headers.envelopeTo : []),
+      ...(Array.isArray(headers.deliveredTo) ? headers.deliveredTo : []),
       ...addresses(message && message.to), ...addresses(message && message.cc), ...addresses(message && message.bcc),
     ]).filter((email) => mine.has(email));
     const received = candidates.find((email) => email !== primary) || candidates[0] || "";
     const ownFrom = addresses(message && (message.fromAddress || message.from)).find((email) => mine.has(email));
-    const fromAddress = address(explicitFrom) || received || ownFrom || preferredFrom(account, settings);
-    const defaults = recipientDefaults(fromAddress, account, settings, kind);
+    const fromAddress = address(explicitFrom) || received || ownFrom || preferredFrom(acct, settings);
+    const defaults = recipientDefaults(fromAddress, acct, settings, kind);
     return { fromAddress, fromDisplayName: rows.find((row) => row.email === fromAddress)?.displayName || "", receivedAddress: received, domain: defaults.ccDomain, policyDomain: defaults.policyDomain,
       sendAs: rows, selfAddresses: [...mine], defaultCc: defaults.cc, defaultBcc: defaults.bcc,
       fallback: !!message && !received && !ownFrom && !explicitFrom };
@@ -315,11 +328,15 @@
   }
 
   function applyRecipientSeeds(seeds, defaults, fields, self) {
+    const fallbackSeeds = openRecipientSeeds(false, "", "");
+    const safeSeeds = seeds && typeof seeds === "object" ? seeds : fallbackSeeds;
+    const ccSeed = safeSeeds.cc && typeof safeSeeds.cc === "object" ? safeSeeds.cc : fallbackSeeds.cc;
+    const bccSeed = safeSeeds.bcc && typeof safeSeeds.bcc === "object" ? safeSeeds.bcc : fallbackSeeds.bcc;
     const lists = defaults || {};
     const current = fields || {};
-    const bccExclude = seeds.bcc.locked ? current.bcc : seeds.bcc.base;
-    const cc = seeds.cc.locked ? current.cc : seedRecipients(seeds.cc.base, lists.cc, [current.to, bccExclude], self);
-    const bcc = seeds.bcc.locked ? current.bcc : seedRecipients(seeds.bcc.base, lists.bcc, [current.to, cc], self);
+    const bccExclude = bccSeed.locked ? current.bcc : bccSeed.base;
+    const cc = ccSeed.locked ? current.cc : seedRecipients(ccSeed.base, lists.cc, [current.to, bccExclude], self);
+    const bcc = bccSeed.locked ? current.bcc : seedRecipients(bccSeed.base, lists.bcc, [current.to, cc], self);
     return { to: current.to, cc, bcc };
   }
 

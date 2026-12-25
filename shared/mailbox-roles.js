@@ -5,22 +5,39 @@
 })(typeof window === "object" ? window : globalThis, function () {
   const GMAIL_ALL_PATHS = ["[Gmail]/All Mail", "[Google Mail]/All Mail"];
 
+  function firstNonBlank() {
+    for (let i = 0; i < arguments.length; i += 1) {
+      const value = arguments[i];
+      if (typeof value === "string") {
+        const trimmed = value.trim();
+        if (trimmed) return trimmed;
+      }
+    }
+    return "";
+  }
+
   function isGmailAllPath(value) {
-    return GMAIL_ALL_PATHS.indexOf(String(value || "")) >= 0;
+    if (typeof value !== "string") return false;
+    const clean = value.trim().toLowerCase();
+    return clean === "[gmail]/all mail" || clean === "[google mail]/all mail";
   }
 
   function isAllMail(folder) {
     if (!folder || typeof folder !== "object") return false;
-    const well = folder.wellKnownName || folder.well_known || folder.wellKnown || "";
-    if (well === "all") return true;
-    return isGmailAllPath(folder.path || folder.id);
+    if (firstNonBlank(folder.wellKnownName, folder.well_known, folder.wellKnown).toLowerCase() === "all") return true;
+    return isGmailAllPath(firstNonBlank(folder.path, folder.id));
   }
 
   function allMailLabel(folder) {
-    const name = String((folder && (folder.name || folder.label)) || "");
-    if (!isAllMail(folder)) return name;
-    if (!name || isGmailAllPath(name)) return "All Mail";
-    return name;
+    if (!folder || typeof folder !== "object") return "";
+    const raw = (typeof folder.name === "string" && folder.name.trim())
+      ? folder.name
+      : (typeof folder.label === "string" && folder.label.trim())
+        ? folder.label
+        : "";
+    if (!isAllMail(folder)) return raw;
+    const trimmed = raw.trim();
+    return (!trimmed || isGmailAllPath(trimmed)) ? "All Mail" : trimmed;
   }
 
   return { GMAIL_ALL_PATHS: GMAIL_ALL_PATHS, isGmailAllPath: isGmailAllPath, isAllMail: isAllMail, allMailLabel: allMailLabel };

@@ -10,7 +10,24 @@ const mailTriage = (() => {
   }
 
   function setKeepInboxUnread(enabled) {
-    localStorage.setItem(unreadKey, enabled ? "1" : "0");
+    try { localStorage.setItem(unreadKey, enabled ? "1" : "0"); } catch { /* Optional convenience. */ }
+  }
+
+  function clearAccount(accountId) {
+    if (!accountId) return;
+    try {
+      const prefix = "morrow.recentMove:";
+      const toRemove = [];
+      for (let i = 0; i < localStorage.length; i += 1) {
+        const key = localStorage.key(i);
+        if (!key || !key.startsWith(prefix)) continue;
+        try {
+          const parsed = JSON.parse(key.slice(prefix.length));
+          if (Array.isArray(parsed) && parsed[0] === accountId) toRemove.push(key);
+        } catch { /* ignore malformed key */ }
+      }
+      for (const key of toRemove) localStorage.removeItem(key);
+    } catch { /* Optional convenience. */ }
   }
 
   function recentMoves(accountId, kind) {
@@ -32,5 +49,5 @@ const mailTriage = (() => {
       && ![folder.flags, folder.attributes].flat().some(flag => String(flag).toLowerCase() === "\\noselect");
   }
 
-  return { keepInboxUnread, setKeepInboxUnread, recentMoves, rememberMove, writableFolder };
+  return { keepInboxUnread, setKeepInboxUnread, recentMoves, rememberMove, clearAccount, writableFolder };
 })();

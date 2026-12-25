@@ -3,14 +3,17 @@
 //! Route the bundled preload wire API. The desktop host authenticates the
 //! current document and retains the feature handlers and their permissions.
 
+pub mod cancel;
 pub mod dedicated;
 pub mod domain;
 pub mod event_bus;
 pub mod recipients;
+pub mod runtime_seam;
 pub mod session;
 pub mod spoke;
 
 pub const DEFAULT_MAX_PAYLOAD_BYTES: usize = 4096;
+pub const MEDIUM_MAX_PAYLOAD_BYTES: usize = 262_144;
 pub const LARGE_MAX_PAYLOAD_BYTES: usize = 38_000_000;
 
 /// Returns the maximum admitted bridge JSON payload size in bytes for `channel`.
@@ -19,6 +22,12 @@ pub fn max_payload_bytes(channel: &str) -> usize {
         return DEFAULT_MAX_PAYLOAD_BYTES;
     };
     use InvokeChannel::*;
+    if matches!(
+        invoke,
+        CalendarList | EmailBrainFixCategory | EmailBrainFixItem | MailListFromCache
+    ) {
+        return MEDIUM_MAX_PAYLOAD_BYTES;
+    }
     if matches!(
         invoke,
         ComposeOpen
@@ -167,7 +176,10 @@ pub fn route(
         _ => Surface::Renderer,
     };
     if operation == Operation::Subscribe {
-        surface.subscribe(channel).map_err(|_| UnsupportedChannel)?;
+        let event = surface.subscribe(channel).map_err(|_| UnsupportedChannel)?;
+        if !subscribe_allowed(window, event) {
+            return Err(UnsupportedChannel);
+        }
         return if payload == Payload::None {
             Ok(Owner::Event)
         } else {
@@ -236,6 +248,176 @@ pub fn route(
     Ok(invoke_owner(invoke))
 }
 
+pub fn subscribe_allowed(window: Window, event: EventChannel) -> bool {
+    match window {
+        Window::Main => true,
+        Window::Reader => matches!(
+            event,
+            EventChannel::MailTranslateEvent
+                | EventChannel::MailBodyUpdated
+                | EventChannel::MailEmailsUpdated
+                | EventChannel::MailActionsSettled
+                | EventChannel::MailAccountsUpdated
+                | EventChannel::MailLocalFoldersUpdated
+                | EventChannel::MailAttachmentProgress
+                | EventChannel::TimelineProgress
+        ),
+        Window::Compose => matches!(
+            event,
+            EventChannel::ComposeRequestClose
+                | EventChannel::AiDraftWriteEvent
+                | EventChannel::MailAccountsUpdated
+                | EventChannel::MailAttachmentProgress
+        ),
+        Window::Translate => matches!(
+            event,
+            EventChannel::TranslateUpdate | EventChannel::MailTranslateEvent
+        ),
+        Window::AiSetup | Window::ReceiptPdf => false,
+    }
+}
+
+fn reader_bus_allowed(invoke: InvokeChannel) -> bool {
+    use InvokeChannel::*;
+    matches!(
+        invoke,
+        // Boot & Reader-scoped preference reads
+        MailListAccounts
+            | ConfigGetTheme
+            | MorrowConfigGetAccent
+            | MorrowConfigGetAutoLoadRemoteImages
+            | MorrowConfigGetTranslateTargetLanguage
+            | MorrowConfigGetTimeFormat
+            | MorrowConfigGetDateFormat
+            | MorrowConfigGetConversationViewEnabled
+            | MorrowConfigGetSnoozeEffective
+            // Reading, summary, translation
+            | MailOpenEmail
+            | MailReadCachedBody
+            | MailPreviewAttachmentData
+            | MailPrepareSummary
+            | MailSummarizeEmail
+            | MailCancelSummary
+            | MailTranslateStart
+            | MailTranslateCancel
+            // Single-message state & folder/label actions (seed-scoped in spokes)
+            | MailMarkRead
+            | MailMarkReadBatch
+            | MailToggleStar
+            | MailToggleStarBatch
+            | MailArchive
+            | MailDelete
+            | MailMoveToFolder
+            | MailSnoozeThread
+            | MailUnsnoozeThread
+            | MailListProviderFolders
+            | MailModifyMessageLabels
+            | MailMoveProviderMessage
+            | MailUnsubscribe
+            // Reader-scoped rules & local archive actions
+            | MailGrantRules
+            | MailListInboxRules
+            | MailSaveInboxRule
+            | MailDeleteInboxRule
+            | MailLocalFolders
+            | MailMoveLocalMessage
+            | MailExportLocalMessage
+            | MailListSnoozed
+            // Attachment download & preview (upload excluded)
+            | MailDownloadAttachment
+            | MailRevealSavedAttachment
+            | MailDownloadAttachmentsZip
+            | MailAttachmentSaveList
+            | MailFetchAttachmentBytes
+            | MailPreviewAttachedMessage
+            | MailCancelAttachmentRequest
+            | MailOpenAttachmentExternally
+            // Reply / forward preparation & AI reply suggestions
+            | MailPrepareForward
+            | MailReviewForwardOriginals
+            | MailStageForwardOriginals
+            | MailPrepareDraft
+            | MailReadDraftWording
+            | MailGetComposeContext
+            | MailDsnRedraft
+            | MailSentFollowups
+            | AiDraftWriteReplySuggestions
+            // Reader-scoped timeline (timeline:delete excluded)
+            | TimelineCheck
+            | TimelineSearch
+            | TimelineSource
+            | TimelinePrepare
+            | TimelineGenerate
+            | TimelineCancel
+            | TimelineList
+            | TimelineGet
+            | TimelineExport
+    )
+}
+
+fn compose_bus_allowed(invoke: InvokeChannel) -> bool {
+    use InvokeChannel::*;
+    matches!(
+        invoke,
+        // Boot & Compose-scoped preference reads
+        MailListAccounts
+            | ConfigGetTheme
+            | MorrowConfigGetAccent
+            | MorrowConfigGetAiWriteAutoOpenOnReply
+            | MorrowConfigGetAutoLoadRemoteImages
+            | MorrowConfigGetMarkReadCompletesAgentTodos
+            | MorrowConfigGetTranslateTargetLanguage
+            | MorrowConfigGetUndoSendDelaySeconds
+            | MorrowConfigGetComposeQuoteWidth
+            | MorrowConfigGetDefaultScheduleDelayMinutes
+            | MorrowConfigGetTimeFormat
+            | MorrowConfigGetDateFormat
+            // Drafting, sending, scheduling, read-only templates & signatures
+            | MailSend
+            | MailGetComposeContext
+            | MailPrepareDraft
+            | MailPrepareForward
+            | MailReviewForwardOriginals
+            | MailStageForwardOriginals
+            | MailDsnRedraft
+            | MailUpsertDraft
+            | MailReadDraftWording
+            | MailScheduleSend
+            | MailListScheduled
+            | MailCancelScheduled
+            | MailRestoreScheduled
+            | MailEditScheduled
+            | MailListTemplates
+            | MailListSignatures
+            | MailUpsertSignature
+            | MailDeleteSignature
+            // Recipient suggestions, Attach from Inbox, thread/body context, AI draft & calendar slots
+            | MailSuggestRecipients
+            | MailListFromCache
+            | MailListThreadMessages
+            | MailReadCachedBody
+            | MailOpenEmail
+            | MailPreviewAttachmentData
+            | EmailBrainGetComposeSettings
+            | AiDraftWriteStart
+            | AiDraftWriteCancel
+            | AiDraftWriteReplySuggestions
+            | CalendarList
+            | NativeAgentHomeReplyTarget
+            | NativeAgentHomeTodoUpdate
+            // Attachment upload, download & preview
+            | MailUploadAttachment
+            | MailDownloadAttachment
+            | MailRevealSavedAttachment
+            | MailDownloadAttachmentsZip
+            | MailAttachmentSaveList
+            | MailFetchAttachmentBytes
+            | MailPreviewAttachedMessage
+            | MailCancelAttachmentRequest
+            | MailOpenAttachmentExternally
+    )
+}
+
 fn send_allowed(window: Window, channel: SendChannel) -> bool {
     matches!(
         (window, channel),
@@ -265,12 +447,14 @@ fn invoke_allowed(window: Window, invoke: InvokeChannel) -> bool {
         ),
         Window::Main => !matches!(invoke, ReaderPullSeed),
         Window::Reader => match invoke_owner(invoke) {
-            Owner::Reader | Owner::Bus | Owner::Translate => true,
+            Owner::Reader | Owner::Translate => true,
+            Owner::Bus => reader_bus_allowed(invoke),
             Owner::Compose => matches!(invoke, ComposeOpen | ComposePullSeed | ComposeSetTitle),
             Owner::Main | Owner::AiSetup | Owner::ReceiptPdf | Owner::Event => false,
         },
         Window::Compose => match invoke_owner(invoke) {
-            Owner::Compose | Owner::Bus => true,
+            Owner::Compose => true,
+            Owner::Bus => compose_bus_allowed(invoke),
             Owner::Reader => matches!(invoke, ReaderOpen),
             Owner::Translate => matches!(invoke, TranslatePullSeed),
             Owner::Main | Owner::AiSetup | Owner::ReceiptPdf | Owner::Event => false,
@@ -439,6 +623,21 @@ mod tests {
             (Window::Reader, "mail-list:copyAsTable"),
             (Window::Reader, "compose:translateSelection"),
             (Window::Reader, "host:aiSaveConfig"),
+            (Window::Reader, "mail:send"),
+            (Window::Reader, "mail:upsertDraft"),
+            (Window::Reader, "mail:uploadAttachment"),
+            (Window::Reader, "mail:addAccount"),
+            (Window::Reader, "mail:removeAccount"),
+            (Window::Reader, "mail:listFromCache"),
+            (Window::Reader, "mail:vacationPut"),
+            (Window::Reader, "calendar:list"),
+            (Window::Reader, "emailBrain:fixItem"),
+            (Window::Reader, "bot:getAccess"),
+            (Window::Reader, "nativeAgent:chat"),
+            (Window::Reader, "timeline:delete"),
+            (Window::Reader, "config:setTheme"),
+            (Window::Reader, "morrow:configGetLayoutPanes"),
+            (Window::Reader, "host:getDebugLog"),
             (Window::Compose, "host:updateInstall"),
             (Window::Compose, "mail-list:copyAsTable"),
             (Window::Compose, "reader:pullSeed"),
@@ -446,6 +645,21 @@ mod tests {
             (Window::Compose, "translate:open"),
             (Window::Compose, "translate:report"),
             (Window::Compose, "host:aiSaveConfig"),
+            (Window::Compose, "mail:delete"),
+            (Window::Compose, "mail:archive"),
+            (Window::Compose, "mail:addAccount"),
+            (Window::Compose, "mail:removeAccount"),
+            (Window::Compose, "mail:saveTemplate"),
+            (Window::Compose, "mail:deleteTemplate"),
+            (Window::Compose, "mail:unsubscribe"),
+            (Window::Compose, "calendar:createEvent"),
+            (Window::Compose, "emailBrain:saveCategories"),
+            (Window::Compose, "bot:getAccess"),
+            (Window::Compose, "nativeAgent:chat"),
+            (Window::Compose, "timeline:check"),
+            (Window::Compose, "config:setTheme"),
+            (Window::Compose, "morrow:configGetLayoutPanes"),
+            (Window::Compose, "host:getDebugLog"),
         ] {
             assert_eq!(
                 call(win, Operation::Invoke, blocked, Payload::String),
@@ -453,6 +667,63 @@ mod tests {
                 "expected {win:?} to reject {blocked}"
             );
         }
+
+        // Legitimate Reader & Compose Owner::Bus channels remain allowed.
+        for allowed in [
+            "mail:openEmail",
+            "mail:markRead",
+            "mail:markReadBatch",
+            "mail:toggleStarBatch",
+            "mail:unsubscribe",
+            "mail:downloadAttachment",
+            "mail:prepareSummary",
+            "mail:translateStart",
+            "mail:listProviderFolders",
+            "mail:grantRules",
+            "mail:exportLocalMessage",
+            "timeline:generate",
+            "aiDraftWrite:replySuggestions",
+            "config:getTheme",
+            "morrow:configGetConversationViewEnabled",
+        ] {
+            assert_eq!(
+                call(Window::Reader, Operation::Invoke, allowed, Payload::Object),
+                Ok(Owner::Bus),
+                "expected Reader to allow {allowed}"
+            );
+        }
+        for allowed in [
+            "mail:upsertDraft",
+            "mail:send",
+            "mail:suggestRecipients",
+            "mail:listFromCache",
+            "mail:uploadAttachment",
+            "mail:listTemplates",
+            "mail:listSignatures",
+            "calendar:list",
+            "emailBrain:getComposeSettings",
+            "aiDraftWrite:start",
+            "nativeAgent:home:replyTarget",
+            "nativeAgent:home:todoUpdate",
+            "morrow:configGetComposeQuoteWidth",
+            "morrow:configGetMarkReadCompletesAgentTodos",
+        ] {
+            assert_eq!(
+                call(Window::Compose, Operation::Invoke, allowed, Payload::Object),
+                Ok(Owner::Bus),
+                "expected Compose to allow {allowed}"
+            );
+        }
+        assert_eq!(
+            call(
+                Window::Compose,
+                Operation::Invoke,
+                "compose:translateSelection",
+                Payload::Object
+            ),
+            Ok(Owner::Compose),
+            "expected Compose to allow compose:translateSelection"
+        );
 
         // Send channels are strictly scoped to their owning window.
         assert_eq!(
@@ -463,6 +734,130 @@ mod tests {
             call(Window::Compose, Operation::Send, "host:updateStartupReady", Payload::None),
             Err(Rejection::UnsupportedChannel)
         );
+
+        // Subscribe perimeter: Translate, Reader, and Compose are locked to their explicit event allowlists.
+        for allowed in ["translate:update", "mail:translate:event"] {
+            assert_eq!(
+                call(Window::Translate, Operation::Subscribe, allowed, Payload::None),
+                Ok(Owner::Event),
+                "expected Translate to allow subscribe {allowed}"
+            );
+            assert_eq!(
+                call(Window::Translate, Operation::Subscribe, allowed, Payload::Object),
+                Err(Rejection::InvalidPayload),
+                "expected Translate to reject non-none payload for {allowed}"
+            );
+        }
+        for blocked in [
+            "mail:bodyUpdated",
+            "mail:emailsUpdated",
+            "aiDraftWrite:event",
+            "emailBrain:updated",
+            "mail:accountsUpdated",
+            "mail:actionsSettled",
+            "host:updateState",
+            "compose:requestClose",
+            "reader:openFailed",
+            "nativeAgent:homeUpdated",
+            "timeline:progress",
+        ] {
+            assert_eq!(
+                call(Window::Translate, Operation::Subscribe, blocked, Payload::None),
+                Err(Rejection::UnsupportedChannel),
+                "expected Translate to reject subscribe {blocked}"
+            );
+            assert_eq!(
+                call(Window::Translate, Operation::Subscribe, blocked, Payload::Object),
+                Err(Rejection::UnsupportedChannel),
+                "expected Translate to reject subscribe {blocked} before payload check"
+            );
+        }
+        for allowed in [
+            "mail:translate:event",
+            "mail:bodyUpdated",
+            "mail:emailsUpdated",
+            "mail:actionsSettled",
+            "mail:accountsUpdated",
+            "mail:localFoldersUpdated",
+            "mail:attachmentProgress",
+            "timeline:progress",
+        ] {
+            assert_eq!(
+                call(Window::Reader, Operation::Subscribe, allowed, Payload::None),
+                Ok(Owner::Event),
+                "expected Reader to allow subscribe {allowed}"
+            );
+        }
+        for blocked in [
+            "compose:requestClose",
+            "aiDraftWrite:event",
+            "emailBrain:updated",
+            "host:updateState",
+            "host:menuAction",
+            "nativeAgent:homeUpdated",
+            "reader:openFailed",
+            "translate:update",
+        ] {
+            assert_eq!(
+                call(Window::Reader, Operation::Subscribe, blocked, Payload::None),
+                Err(Rejection::UnsupportedChannel),
+                "expected Reader to reject subscribe {blocked}"
+            );
+        }
+        for allowed in [
+            "compose:requestClose",
+            "aiDraftWrite:event",
+            "mail:accountsUpdated",
+            "mail:attachmentProgress",
+        ] {
+            assert_eq!(
+                call(Window::Compose, Operation::Subscribe, allowed, Payload::None),
+                Ok(Owner::Event),
+                "expected Compose to allow subscribe {allowed}"
+            );
+        }
+        for blocked in [
+            "mail:bodyUpdated",
+            "mail:emailsUpdated",
+            "mail:actionsSettled",
+            "mail:translate:event",
+            "translate:update",
+            "emailBrain:updated",
+            "host:updateState",
+            "host:menuAction",
+            "nativeAgent:homeUpdated",
+            "reader:openFailed",
+            "timeline:progress",
+        ] {
+            assert_eq!(
+                call(Window::Compose, Operation::Subscribe, blocked, Payload::None),
+                Err(Rejection::UnsupportedChannel),
+                "expected Compose to reject subscribe {blocked}"
+            );
+        }
+        for ch in [
+            "translate:update",
+            "mail:translate:event",
+            "mail:bodyUpdated",
+            "mail:emailsUpdated",
+            "aiDraftWrite:event",
+            "emailBrain:updated",
+            "host:updateState",
+            "compose:requestClose",
+        ] {
+            assert_eq!(
+                call(Window::Main, Operation::Subscribe, ch, Payload::None),
+                Ok(Owner::Event),
+                "expected Main to keep subscribe permission for {ch}"
+            );
+        }
+        for win in [Window::AiSetup, Window::ReceiptPdf] {
+            assert_eq!(
+                call(win, Operation::Subscribe, "translate:update", Payload::None),
+                Err(Rejection::UnsupportedChannel),
+                "expected {win:?} to reject subscribe"
+            );
+        }
 
         // AI config/consent/ChatGPT payload shapes are enforced on Window::Main as well as Window::AiSetup.
         for ch in ["host:aiSaveConfig", "host:aiConsentGrant", "host:chatgptPreferences"] {
@@ -544,6 +939,16 @@ mod tests {
             let cap = max_payload_bytes(ch);
             assert_eq!(cap, LARGE_MAX_PAYLOAD_BYTES, "{ch}");
             assert!(cap > DEFAULT_MAX_PAYLOAD_BYTES, "{ch}");
+        }
+        for ch in [
+            "calendar:list",
+            "emailBrain:fixCategory",
+            "emailBrain:fixItem",
+            "mail:listFromCache",
+        ] {
+            let cap = max_payload_bytes(ch);
+            assert_eq!(cap, MEDIUM_MAX_PAYLOAD_BYTES, "{ch}");
+            assert!(cap > DEFAULT_MAX_PAYLOAD_BYTES && cap < LARGE_MAX_PAYLOAD_BYTES, "{ch}");
         }
         for ch in [
             "mail:listAccounts",

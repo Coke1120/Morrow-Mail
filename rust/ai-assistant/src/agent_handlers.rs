@@ -1,7 +1,8 @@
 use crate::{
     brain_handlers::{execute_skill, fail, ok},
     consent_client::{
-        chat_completions, extract_json, verify_automatic_consent, AiConfig, CONSENT_REQUIRED_CODE,
+        chat_completions, extract_json, load_ai_config, verify_automatic_consent,
+        verify_manual_skill_consent, AiConfig, CONSENT_REQUIRED_CODE,
     },
     learning, mailbox,
     store::{
@@ -60,6 +61,7 @@ fn triage_items_from_snapshot(snapshot: &Value) -> Vec<Value> {
 }
 
 fn project_sections(
+    host: Option<&dyn SpokeHost>,
     categories: &[BrainCategory],
     items: &[Value],
     todos: &Map<String, Value>,
@@ -81,6 +83,27 @@ fn project_sections(
                     .is_some_and(|n| n.eq_ignore_ascii_case("other"))
         })
         .or_else(|| sections.len().checked_sub(1));
+
+    let cached_messages = if let Some(dir) = profile_dir {
+        let lookup_ids: Vec<&str> = items
+            .iter()
+            .filter_map(|item| {
+                let mid = item["messageId"].as_str().unwrap_or("");
+                if mid.is_empty() {
+                    return None;
+                }
+                if let Some(mark) = todos.get(mid) {
+                    if matches!(mark["status"].as_str(), Some("done" | "dismissed")) {
+                        return None;
+                    }
+                }
+                Some(mid)
+            })
+            .collect();
+        mailbox::messages_by_ids_with_host(host, dir, &lookup_ids)
+    } else {
+        HashMap::new()
+    };
 
     for item in items {
         let mid = item["messageId"].as_str().unwrap_or("");
@@ -104,15 +127,13 @@ fn project_sections(
         let thread_clipped = clip_str(&thread_direct, 120);
         let mut folder_id = String::new();
         let mut cached_thread = String::new();
-        if let Some(dir) = profile_dir {
-            if let Some(cached) = mailbox::message_by_id(dir, mid) {
-                let item_account = item["accountId"].as_str().unwrap_or("");
-                if item_account == cached.account_id {
-                    folder_id = cached.folder_path;
-                }
-                if item_account.is_empty() || item_account == cached.account_id {
-                    cached_thread = clip_str(&cached.thread_id, 120);
-                }
+        if let Some(cached) = cached_messages.get(mid) {
+            let item_account = item["accountId"].as_str().unwrap_or("");
+            if item_account == cached.account_id {
+                folder_id = cached.folder_path.clone();
+            }
+            if item_account.is_empty() || item_account == cached.account_id {
+                cached_thread = clip_str(&cached.thread_id, 120);
             }
         }
         projected["threadId"] = json!(if thread_clipped.is_empty() {
@@ -152,7 +173,7 @@ fn gate(
             "Choose ChatGPT or add an API key in Settings -> AI.",
         ));
     }
-    if !mailbox::has_accounts(profile_dir) {
+    if !mailbox::has_accounts_with_host(Some(host), profile_dir) {
         return Some((
             "needs_mailbox",
             "Connect a mailbox. Sample mail is not used.",
@@ -168,7 +189,7 @@ pub fn home_payload(
     cfg: &AiConfig,
     extra: Option<Map<String, Value>>,
 ) -> Value {
-    crate::brain_handlers::reconcile_filing_store(ai_dir, profile_dir);
+    crate::brain_handlers::reconcile_filing_store(Some(host), ai_dir, profile_dir);
     project_home_payload(host, ai_dir, profile_dir, cfg, extra)
 }
 
@@ -189,6 +210,7 @@ fn project_home_payload(
     };
     let sections = match snapshot {
         Some(snap) => project_sections(
+            Some(host),
             &brain.categories,
             &triage_items_from_snapshot(snap),
             &store.todos,
@@ -309,10 +331,7 @@ pub fn todo_update(
     if effective_status == "open" {
         store.todos.remove(&message_id);
     } else {
-        store.todos.insert(
-            message_id,
-            json!({ "status": effective_status, "at": now_iso() }),
-        );
+        store.set_todo(message_id, effective_status, now_iso());
     }
     if let Err(e) = store.save(ai_dir) {
         return fail("ai-error", &e);
@@ -323,7 +342,12 @@ pub fn todo_update(
     ok(payload)
 }
 
-pub fn reply_target(ai_dir: &Path, profile_dir: &Path, params: &Value) -> Value {
+pub fn reply_target(
+    host: &dyn SpokeHost,
+    ai_dir: &Path,
+    profile_dir: &Path,
+    params: &Value,
+) -> Value {
     let message_id = clip_str(params["messageId"].as_str().unwrap_or(""), 120);
     let account_id = clip_str(params["accountId"].as_str().unwrap_or(""), 120);
     if message_id.is_empty() {
@@ -335,6 +359,7 @@ pub fn reply_target(ai_dir: &Path, profile_dir: &Path, params: &Value) -> Value 
         return ok(Value::Null);
     };
     let sections = project_sections(
+        Some(host),
         &brain.categories,
         &triage_items_from_snapshot(snap),
         &store.todos,
@@ -485,7 +510,8 @@ pub fn move_category(
             .unwrap_or(learning::pile_name(to_id)),
         40,
     );
-    let _ = learning::observe(
+    let _ = learning::observe_with_host(
+        Some(host),
         ai_dir,
         Some(profile_dir),
         &json!({
@@ -553,7 +579,9 @@ pub fn execute_triage(
         None if automatic => verify_automatic_consent(host, ai_dir, cfg)
             .err()
             .map(|err| ("consent_required", err)),
-        None => None,
+        None => verify_manual_skill_consent(host, ai_dir, cfg)
+            .err()
+            .map(|err| ("consent_required", err)),
     };
     if let Some((reason, message)) = refusal {
         let guard = AgentStore::lock();
@@ -578,7 +606,7 @@ pub fn execute_triage(
 
     let brain = BrainStore::load(ai_dir);
     let categories = &brain.categories;
-    let messages = mailbox::inbox_messages(profile_dir, 24);
+    let messages = mailbox::inbox_messages_with_host(Some(host), profile_dir, 24);
     let updated_at = now_iso();
 
     if messages.is_empty() {
@@ -639,7 +667,33 @@ pub fn execute_triage(
         }),
     ];
 
-    match chat_completions(host, cfg, prompt, 0.2).and_then(|t| extract_json(&t)) {
+    let model_res = chat_completions(host, cfg, prompt, 0.2).and_then(|t| extract_json(&t));
+    let latest_cfg = load_ai_config(host, ai_dir);
+    let post_consent = if automatic {
+        verify_automatic_consent(host, ai_dir, &latest_cfg)
+    } else {
+        verify_manual_skill_consent(host, ai_dir, &latest_cfg)
+    };
+    if let Err(err) = post_consent {
+        let guard = AgentStore::lock();
+        let mut store = AgentStore::load(ai_dir);
+        remember_triage_precheck(&mut store, trigger_source, "consent_required", &err, &now_iso());
+        let save_error = store.save(ai_dir).err();
+        drop(guard);
+        let mut extra = Map::new();
+        extra.insert("accepted".into(), json!(false));
+        extra.insert("reason".into(), json!("consent_required"));
+        extra.insert("status".into(), json!("not_started"));
+        extra.insert("errorCode".into(), json!(CONSENT_REQUIRED_CODE));
+        let message = save_error.map_or_else(
+            || err.clone(),
+            |save_err| format!("{err} (failed to save triage run: {save_err})"),
+        );
+        extra.insert("error".into(), json!(message));
+        return project_home_payload(host, ai_dir, profile_dir, &latest_cfg, Some(extra));
+    }
+
+    match model_res {
         Ok(parsed) => {
             let mut sections = blank_sections(categories);
             let mut by_cat: HashMap<String, usize> = HashMap::new();
@@ -840,8 +894,8 @@ fn project_runs_with_proposals(store: &AgentStore) -> (Vec<Value>, Vec<&Value>) 
     (runs, proposals)
 }
 
-pub fn history(ai_dir: &Path, profile_dir: &Path) -> Value {
-    crate::brain_handlers::reconcile_filing_store(ai_dir, profile_dir);
+pub fn history(host: &dyn SpokeHost, ai_dir: &Path, profile_dir: &Path) -> Value {
+    crate::brain_handlers::reconcile_filing_store(Some(host), ai_dir, profile_dir);
     let store = AgentStore::load(ai_dir);
     let (runs, proposals) = project_runs_with_proposals(&store);
     ok(json!({ "runs": runs, "proposals": proposals }))
@@ -1121,6 +1175,7 @@ fn cmp_draft_candidates(a: &DraftCandidate, b: &DraftCandidate) -> Ordering {
 }
 
 fn collect_draft_candidates(
+    host: &dyn SpokeHost,
     profile_dir: &Path,
     params: &Value,
     text: &str,
@@ -1175,7 +1230,7 @@ fn collect_draft_candidates(
         };
 
     if let Some(open_id) = open_email_id {
-        if let Some(msg) = mailbox::message_by_id(profile_dir, open_id) {
+        if let Some(msg) = mailbox::message_by_id_with_host(Some(host), profile_dir, open_id) {
             if preferred_account.is_none_or(|acc| msg.account_id == acc) {
                 upsert(msg, true, false, usize::MAX - 1);
             }
@@ -1183,7 +1238,13 @@ fn collect_draft_candidates(
     }
 
     if !contact_email.is_empty() {
-        for msg in mailbox::person_messages_for_account(profile_dir, preferred_account, contact_email, 8) {
+        for msg in mailbox::person_messages_for_account_with_host(
+            Some(host),
+            profile_dir,
+            preferred_account,
+            contact_email,
+            8,
+        ) {
             let from_addr = address_in(&msg.from);
             let disp_addr = address_in(&msg.from_display);
             let incoming_match =
@@ -1193,18 +1254,35 @@ fn collect_draft_candidates(
     }
 
     if !text_email.is_empty() && text_email != contact_email {
-        for msg in mailbox::person_messages_for_account(profile_dir, preferred_account, text_email, 8) {
+        for msg in mailbox::person_messages_for_account_with_host(
+            Some(host),
+            profile_dir,
+            preferred_account,
+            text_email,
+            8,
+        ) {
             upsert(msg, false, false, usize::MAX - 1);
         }
     }
 
     if !query_terms.is_empty() {
-        for msg in mailbox::search_inbox_messages_for_account(profile_dir, preferred_account, query_terms, 12) {
+        for msg in mailbox::search_inbox_messages_for_account_with_host(
+            Some(host),
+            profile_dir,
+            preferred_account,
+            query_terms,
+            12,
+        ) {
             upsert(msg, false, false, usize::MAX - 1);
         }
     }
 
-    for (rank, msg) in mailbox::inbox_messages_for_account(profile_dir, preferred_account, 24)
+    for (rank, msg) in mailbox::inbox_messages_for_account_with_host(
+        Some(host),
+        profile_dir,
+        preferred_account,
+        24,
+    )
         .into_iter()
         .enumerate()
     {
@@ -1376,6 +1454,27 @@ pub fn chat(
                     json!({ "intent": "draft", "turn": turn, "turns": turns, "result": { "accepted": false, "error": err, "drafts": [] } }),
                 );
             }
+            if let Err(err) = verify_manual_skill_consent(host, ai_dir, cfg) {
+                let (turn, turns) = match append_chat_turn(
+                    ai_dir,
+                    json!({ "role": "agent", "kind": "draft", "text": err, "error": true }),
+                ) {
+                    Ok(pair) => pair,
+                    Err(e) => return fail("ai-error", &e),
+                };
+                return ok(json!({
+                    "intent": "draft",
+                    "turn": turn,
+                    "turns": turns,
+                    "result": {
+                        "accepted": false,
+                        "reason": "consent_required",
+                        "errorCode": CONSENT_REQUIRED_CODE,
+                        "error": err,
+                        "drafts": []
+                    }
+                }));
+            }
             let preferred_account = params
                 .get("accountId")
                 .and_then(Value::as_str)
@@ -1390,6 +1489,7 @@ pub fn chat(
             let text_email = address_in(&text);
             let query_terms = extract_draft_query_terms(&text);
             let candidates = collect_draft_candidates(
+                host,
                 profile_dir,
                 params,
                 &text,
@@ -1444,7 +1544,30 @@ pub fn chat(
                     })).unwrap_or_default()
                 }),
             ];
-            let data = match chat_completions(host, cfg, prompt, 0.2).and_then(|t| extract_json(&t))
+            let raw_draft_res = chat_completions(host, cfg, prompt, 0.2).and_then(|t| extract_json(&t));
+            let latest_cfg = load_ai_config(host, ai_dir);
+            if let Err(err) = verify_manual_skill_consent(host, ai_dir, &latest_cfg) {
+                let (turn, turns) = match append_chat_turn(
+                    ai_dir,
+                    json!({ "role": "agent", "kind": "draft", "text": err, "error": true }),
+                ) {
+                    Ok(pair) => pair,
+                    Err(e) => return fail("ai-error", &e),
+                };
+                return ok(json!({
+                    "intent": "draft",
+                    "turn": turn,
+                    "turns": turns,
+                    "result": {
+                        "accepted": false,
+                        "reason": "consent_required",
+                        "errorCode": CONSENT_REQUIRED_CODE,
+                        "error": err,
+                        "drafts": []
+                    }
+                }));
+            }
+            let data = match raw_draft_res
             {
                 Ok(parsed) => {
                     let body = clip_str(parsed["body"].as_str().unwrap_or(""), 2000);
@@ -1536,12 +1659,33 @@ pub fn chat(
                 };
                 return ok(json!({ "intent": "chat", "turn": turn, "turns": turns }));
             }
+            if let Err(err) = verify_manual_skill_consent(host, ai_dir, cfg) {
+                let (turn, turns) = match append_chat_turn(
+                    ai_dir,
+                    json!({ "role": "agent", "kind": "chat", "text": err, "error": true }),
+                ) {
+                    Ok(pair) => pair,
+                    Err(e) => return fail("ai-error", &e),
+                };
+                return ok(json!({
+                    "intent": "chat",
+                    "turn": turn,
+                    "turns": turns,
+                    "reason": "consent_required",
+                    "errorCode": CONSENT_REQUIRED_CODE,
+                }));
+            }
             let preferred_account = params
                 .get("accountId")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            let mail: Vec<Value> = mailbox::inbox_messages_for_account(profile_dir, preferred_account, 8)
+            let mail: Vec<Value> = mailbox::inbox_messages_for_account_with_host(
+                Some(host),
+                profile_dir,
+                preferred_account,
+                8,
+            )
                 .into_iter()
                 .map(|m| {
                     json!({
@@ -1566,7 +1710,25 @@ pub fn chat(
                     })).unwrap_or_default()
                 }),
             ];
-            let (reply_text, is_err) = match chat_completions(host, cfg, prompt, 0.2) {
+            let raw_chat_res = chat_completions(host, cfg, prompt, 0.2);
+            let latest_cfg = load_ai_config(host, ai_dir);
+            if let Err(err) = verify_manual_skill_consent(host, ai_dir, &latest_cfg) {
+                let (turn, turns) = match append_chat_turn(
+                    ai_dir,
+                    json!({ "role": "agent", "kind": "chat", "text": err, "error": true }),
+                ) {
+                    Ok(pair) => pair,
+                    Err(e) => return fail("ai-error", &e),
+                };
+                return ok(json!({
+                    "intent": "chat",
+                    "turn": turn,
+                    "turns": turns,
+                    "reason": "consent_required",
+                    "errorCode": CONSENT_REQUIRED_CODE,
+                }));
+            }
+            let (reply_text, is_err) = match raw_chat_res {
                 Ok(t) => {
                     let c = clip_str(&t, 4000);
                     if c.is_empty() {
@@ -1593,10 +1755,13 @@ pub fn chat(
 }
 
 pub fn chat_history(ai_dir: &Path) -> Value {
-    ok(json!({
-        "turns": read_turns(ai_dir),
-        "memory": read_memory(ai_dir),
-    }))
+    match read_turns(ai_dir) {
+        Ok(turns) => ok(json!({
+            "turns": turns,
+            "memory": read_memory(ai_dir),
+        })),
+        Err(e) => fail("ai-error", &e),
+    }
 }
 
 pub fn chat_show(ai_dir: &Path, params: &Value) -> Value {

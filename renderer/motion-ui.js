@@ -62,7 +62,15 @@ media.addEventListener("change", () => {
 function whenDone(animation, ms) {
   return new Promise((resolve) => {
     const timer = setTimeout(resolve, ms);
-    Promise.resolve(animation && animation.finished).then(() => {
+    let finished;
+    try {
+      finished = animation && animation.finished;
+    } catch {
+      clearTimeout(timer);
+      resolve();
+      return;
+    }
+    Promise.resolve(finished).then(() => {
       clearTimeout(timer);
       resolve();
     }, () => {
@@ -101,20 +109,25 @@ function prepare(el) {
 }
 
 function enter(el) {
-  if (!el) return;
+  if (!el) return Promise.resolve();
   if (reduced() || document.hidden) {
     clearStyles(el);
-    return;
+    return Promise.resolve();
   }
   const value = token(el);
-  finish(el, value, animate(el, { opacity: [0, 1], y: [8, 0] }, { duration: 0.16 }));
+  try {
+    return finish(el, value, animate(el, { opacity: [0, 1], y: [8, 0] }, { duration: 0.16 }));
+  } catch {
+    reset(el);
+    return Promise.resolve();
+  }
 }
 
 function dialogIn(dialog) {
-  if (!dialog) return;
+  if (!dialog) return Promise.resolve();
   if (reduced() || document.hidden) {
     clearStyles(dialog);
-    return;
+    return Promise.resolve();
   }
   const value = token(dialog);
   try {
@@ -125,11 +138,16 @@ function dialogIn(dialog) {
       );
     }
   } catch { /* pseudoElement ::backdrop animation may be unsupported */ }
-  finish(
-    dialog,
-    value,
-    animate(dialog, { opacity: [0, 1], y: [8, 0], scale: [0.97, 1] }, { type: spring, visualDuration: 0.2, bounce: 0.08, opacity: { duration: 0.16 } }),
-  );
+  try {
+    return finish(
+      dialog,
+      value,
+      animate(dialog, { opacity: [0, 1], y: [8, 0], scale: [0.97, 1] }, { type: spring, visualDuration: 0.2, bounce: 0.08, opacity: { duration: 0.16 } }),
+    );
+  } catch {
+    reset(dialog);
+    return Promise.resolve();
+  }
 }
 
 function dialogOut(dialog) {
@@ -248,10 +266,15 @@ function wantsCloseMotion() {
 }
 
 function fadePane(el, axis) {
-  if (!el || reduced() || el.hidden) return;
+  if (!el || reduced() || el.hidden) return Promise.resolve();
   const value = token(el);
   const from = axis === "x" ? { opacity: [0, 1], x: [-10, 0] } : { opacity: [0, 1], y: [8, 0] };
-  finish(el, value, animate(el, from, { type: spring, visualDuration: 0.17, bounce: 0.05 }));
+  try {
+    return finish(el, value, animate(el, from, { type: spring, visualDuration: 0.17, bounce: 0.05 }));
+  } catch {
+    reset(el);
+    return Promise.resolve();
+  }
 }
 
 function sections(nodes) {

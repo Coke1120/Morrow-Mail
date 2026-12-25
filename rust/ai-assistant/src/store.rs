@@ -1,17 +1,22 @@
+use morrow_fs_guard::{
+    create_private_dir_nofollow, ensure_clean_absolute_path, inspect_regular_dir,
+    open_regular_file_nofollow as guard_open_regular_file_nofollow, write_file_atomic_nofollow,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::{
     collections::{BTreeMap, HashSet},
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{self, Read},
-    path::{Component, Path},
+    path::Path,
     sync::{Mutex, MutexGuard},
     time::{SystemTime, UNIX_EPOCH},
 };
-use tempfile::NamedTempFile;
 use uuid::Uuid;
 
 pub const MAX_STORE_BYTES: u64 = 2 * 1024 * 1024;
+pub const MAX_TODOS: usize = 500;
+pub const MAX_CHAT_TURN_BYTES: usize = 32 * 1024;
 pub const MAX_CUSTOM_SKILLS: usize = 40;
 pub const MAX_SKILL_NAME: usize = 80;
 pub const MAX_SKILL_DESCRIPTION: usize = 240;
@@ -322,74 +327,19 @@ pub fn address_in(value: &str) -> String {
     String::new()
 }
 
-fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return true;
-        }
-    }
-    meta.file_type().is_symlink()
-}
-
 /// Open a regular file without following symlinks/reparse points or hardlink aliases.
 pub fn open_regular_file_nofollow(path: &Path) -> io::Result<File> {
     if let Some(parent) = path.parent() {
-        let pmeta = fs::symlink_metadata(parent)?;
-        if is_reparse_or_symlink(&pmeta) || !pmeta.is_dir() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Refusing non-regular or redirected parent directory",
-            ));
-        }
+        inspect_regular_dir(parent)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.message))?;
     }
-    let lmeta = fs::symlink_metadata(path)?;
-    if is_reparse_or_symlink(&lmeta) || !lmeta.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Refusing symlink or non-regular file",
-        ));
+    match fs::symlink_metadata(path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Err(err),
+        Err(err) => return Err(err),
+        Ok(_) => {}
     }
-
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        #[cfg(target_os = "macos")]
-        opts.custom_flags(0x0100);
-        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
-        opts.custom_flags(0o400000);
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        opts.custom_flags(0o100000);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-
-    let file = opts.open(path)?;
-    let fmeta = file.metadata()?;
-    if is_reparse_or_symlink(&fmeta) || !fmeta.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Refusing non-regular file after open",
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if fmeta.nlink() != 1 || fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Refusing file with extra hardlinks or changed inode",
-            ));
-        }
-    }
+    let (file, _) = guard_open_regular_file_nofollow(path)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.message))?;
     Ok(file)
 }
 
@@ -428,15 +378,13 @@ pub fn read_json_or(path: &Path, fallback: Value) -> Result<Value, String> {
     }
 }
 
-fn ensure_safe_dir_for_atomic_write(path: &Path) -> Result<&Path, String> {
-    if !path.is_absolute()
-        || path.file_name().is_none()
-        || path
-            .components()
-            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
-    {
-        return Err("Refusing non-absolute or relative store path".to_owned());
-    }
+fn ensure_safe_dir_for_atomic_write(path: &Path) -> Result<(std::path::PathBuf, String), String> {
+    ensure_clean_absolute_path(path).map_err(|e| e.message)?;
+    let filename = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| "Missing store filename".to_owned())?
+        .to_owned();
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -446,10 +394,8 @@ fn ensure_safe_dir_for_atomic_write(path: &Path) -> Result<&Path, String> {
     let mut cursor = parent.to_path_buf();
     loop {
         match fs::symlink_metadata(&cursor) {
-            Ok(meta) => {
-                if !meta.is_dir() || is_reparse_or_symlink(&meta) {
-                    return Err("Refusing symlink or non-directory ancestor".to_owned());
-                }
+            Ok(_) => {
+                inspect_regular_dir(&cursor).map_err(|e| e.message)?;
                 break;
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
@@ -464,66 +410,20 @@ fn ensure_safe_dir_for_atomic_write(path: &Path) -> Result<&Path, String> {
     }
 
     for part in missing.into_iter().rev() {
-        match fs::create_dir(&part) {
-            Ok(()) => {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    fs::set_permissions(&part, fs::Permissions::from_mode(0o700))
-                        .map_err(|e| e.to_string())?;
-                }
-            }
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(err) => return Err(err.to_string()),
-        }
-        let meta = fs::symlink_metadata(&part).map_err(|e| e.to_string())?;
-        if !meta.is_dir() || is_reparse_or_symlink(&meta) {
-            return Err("Refusing symlink or non-directory ancestor".to_owned());
-        }
+        create_private_dir_nofollow(&part).map_err(|e| e.message)?;
     }
 
-    let pmeta = fs::symlink_metadata(parent).map_err(|e| e.to_string())?;
-    if !pmeta.is_dir() || is_reparse_or_symlink(&pmeta) {
-        return Err("Refusing non-regular or redirected parent directory".to_owned());
-    }
-
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if is_reparse_or_symlink(&meta) || !meta.is_file() {
-                return Err("Refusing symlink or non-regular file".to_owned());
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                if meta.nlink() != 1 {
-                    return Err("Refusing file with extra hardlinks".to_owned());
-                }
-            }
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err.to_string()),
-    }
-
-    Ok(parent)
+    let (real_parent, _) = inspect_regular_dir(parent).map_err(|e| e.message)?;
+    Ok((real_parent, filename))
 }
 
-pub fn write_json_atomic(path: &Path, value: &Value, private_mode: bool) -> Result<(), String> {
-    #[cfg(not(unix))]
-    let _ = private_mode;
-    let parent = ensure_safe_dir_for_atomic_write(path)?;
-    let tmp = NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    if private_mode {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o600))
-            .map_err(|e| e.to_string())?;
-    }
-    serde_json::to_writer_pretty(tmp.as_file(), value).map_err(|e| e.to_string())?;
-    if tmp.as_file().metadata().map_err(|e| e.to_string())?.len() > MAX_STORE_BYTES {
+pub fn write_json_atomic(path: &Path, value: &Value, _private_mode: bool) -> Result<(), String> {
+    let (parent, filename) = ensure_safe_dir_for_atomic_write(path)?;
+    let bytes = serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?;
+    if (bytes.len() as u64) > MAX_STORE_BYTES {
         return Err("Store file exceeds size limit".into());
     }
-    tmp.as_file().sync_all().map_err(|e| e.to_string())?;
-    tmp.persist(path).map_err(|e| e.error.to_string())?;
+    write_file_atomic_nofollow(&parent, &filename, &bytes).map_err(|e| e.message)?;
     Ok(())
 }
 
@@ -742,11 +642,15 @@ impl AgentStore {
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default(),
-            todos: map
-                .get("todos")
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_default(),
+            todos: {
+                let mut todos = map
+                    .get("todos")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                Self::prune_todos_map(&mut todos);
+                todos
+            },
             schedules: map
                 .get("schedules")
                 .and_then(Value::as_array)
@@ -755,17 +659,45 @@ impl AgentStore {
         }
     }
 
+    pub fn prune_todos_map(todos: &mut Map<String, Value>) {
+        if todos.len() <= MAX_TODOS {
+            return;
+        }
+        let mut entries: Vec<(u64, String)> = todos
+            .iter()
+            .map(|(k, v)| (parse_iso_opt(v["at"].as_str()).unwrap_or(0), k.clone()))
+            .collect();
+        entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let remove_count = todos.len() - MAX_TODOS;
+        for (_, key) in entries.into_iter().take(remove_count) {
+            todos.remove(&key);
+        }
+    }
+
+    pub fn set_todo(&mut self, message_id: String, status: &str, at: String) {
+        self.todos
+            .insert(message_id, json!({ "status": status, "at": at }));
+        Self::prune_todos_map(&mut self.todos);
+    }
+
     pub fn save(&self, ai_dir: &Path) -> Result<(), String> {
         if let Some(err) = &self.load_error {
             return Err(format!("Agent data could not be read. {err}"));
         }
+        let todos = if self.todos.len() > MAX_TODOS {
+            let mut pruned = self.todos.clone();
+            Self::prune_todos_map(&mut pruned);
+            pruned
+        } else {
+            self.todos.clone()
+        };
         let val = json!({
             "installedSkillIds": self.installed_skill_ids,
             "runs": self.runs,
             "precheckRuns": self.precheck_runs,
             "triage": self.triage,
             "proposals": self.proposals,
-            "todos": self.todos,
+            "todos": todos,
             "schedules": self.schedules,
         });
         write_json_atomic(&ai_dir.join("agent.json"), &val, false)
@@ -1056,31 +988,86 @@ pub fn write_memory(ai_dir: &Path, notes: &str) -> Result<Value, String> {
     Ok(doc)
 }
 
-pub fn read_turns(ai_dir: &Path) -> Vec<Value> {
-    let val = read_json_or(&ai_dir.join("agent-chat.json"), json!({ "turns": [] }))
-        .unwrap_or_else(|_| json!({ "turns": [] }));
-    let mut turns: Vec<Value> = val["turns"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
-        .into_iter()
+fn chat_lock() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+fn json_byte_len(value: &Value) -> usize {
+    serde_json::to_vec(value)
+        .map(|b| b.len())
+        .unwrap_or(usize::MAX)
+}
+
+fn bound_chat_turn(next: &mut Value) {
+    if json_byte_len(next) <= MAX_CHAT_TURN_BYTES {
+        return;
+    }
+    for (key, empty) in [
+        ("triage", Value::Null),
+        ("reply", Value::Null),
+        ("sections", json!([])),
+        ("drafts", json!([])),
+        ("followUps", json!([])),
+        ("proposals", json!([])),
+    ] {
+        if let Some(obj) = next.as_object_mut() {
+            obj.insert(key.to_owned(), empty);
+        }
+        if json_byte_len(next) <= MAX_CHAT_TURN_BYTES {
+            return;
+        }
+    }
+    if let Some(text) = next.get("text").and_then(Value::as_str).map(str::to_owned) {
+        next["text"] = json!(clip_str(&text, 2000));
+    }
+}
+
+fn read_turns_unlocked(ai_dir: &Path) -> Result<Vec<Value>, String> {
+    let path = ai_dir.join("agent-chat.json");
+    let raw = match read_regular_text_bounded(&path, MAX_STORE_BYTES) {
+        Ok(Some(raw)) => raw,
+        Ok(None) => return Ok(Vec::new()),
+        Err(err) => return Err(format!("Agent chat history could not be read. {err}")),
+    };
+    let val: Value = serde_json::from_str(&raw)
+        .map_err(|_| "Agent chat history could not be read. Invalid agent-chat.json".to_owned())?;
+    let Some(obj) = val.as_object() else {
+        return Err("Agent chat history could not be read. Invalid agent-chat.json".to_owned());
+    };
+    let turns_val = match obj.get("turns") {
+        Some(Value::Array(arr)) => arr,
+        None => return Ok(Vec::new()),
+        Some(_) => {
+            return Err("Agent chat history could not be read. Invalid agent-chat.json".to_owned());
+        }
+    };
+    let mut turns: Vec<Value> = turns_val
+        .iter()
         .filter(|t| matches!(t["role"].as_str(), Some("user" | "agent")))
+        .cloned()
         .collect();
     if turns.len() > CHAT_KEEP {
         let keep_from = turns.len() - CHAT_KEEP;
         turns = turns.split_off(keep_from);
     }
-    turns
+    Ok(turns)
+}
+
+pub fn read_turns(ai_dir: &Path) -> Result<Vec<Value>, String> {
+    let _guard = chat_lock();
+    read_turns_unlocked(ai_dir)
 }
 
 pub fn append_chat_turn(ai_dir: &Path, turn: Value) -> Result<(Value, Vec<Value>), String> {
-    let mut turns = read_turns(ai_dir);
+    let _guard = chat_lock();
+    let mut turns = read_turns_unlocked(ai_dir)?;
     let role = if turn["role"].as_str() == Some("user") {
         "user"
     } else {
         "agent"
     };
-    let next = json!({
+    let mut next = json!({
         "id": format!("turn-{}", Uuid::new_v4().simple()),
         "at": now_iso(),
         "role": role,
@@ -1097,22 +1084,59 @@ pub fn append_chat_turn(ai_dir: &Path, turn: Value) -> Result<(Value, Vec<Value>
         "triage": if turn["triage"].is_object() { turn["triage"].clone() } else { Value::Null },
         "reply": if turn["reply"].is_object() { turn["reply"].clone() } else { Value::Null },
     });
+    bound_chat_turn(&mut next);
     turns.push(next.clone());
     if turns.len() > CHAT_KEEP {
         let keep_from = turns.len() - CHAT_KEEP;
         turns = turns.split_off(keep_from);
     }
-    write_json_atomic(
-        &ai_dir.join("agent-chat.json"),
-        &json!({ "version": 1, "turns": turns }),
-        true,
-    )?;
+    loop {
+        let doc = json!({ "version": 1, "turns": turns });
+        let bytes_len = serde_json::to_vec_pretty(&doc)
+            .map(|b| b.len() as u64)
+            .unwrap_or(u64::MAX);
+        if bytes_len <= MAX_STORE_BYTES || turns.len() <= 1 {
+            write_json_atomic(&ai_dir.join("agent-chat.json"), &doc, true)?;
+            break;
+        }
+        turns.remove(0);
+    }
     Ok((next, turns))
 }
 
 #[derive(Clone, Debug)]
 struct CronField {
     allowed: Vec<u32>,
+}
+
+impl CronField {
+    fn first(&self) -> u32 {
+        self.allowed[0]
+    }
+
+    fn next_at_or_after(&self, value: u32) -> Option<u32> {
+        let idx = self.allowed.partition_point(|&v| v < value);
+        self.allowed.get(idx).copied()
+    }
+}
+
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
 }
 
 fn parse_cron_digits(text: &str) -> Option<u32> {
@@ -1191,27 +1215,124 @@ pub fn next_cron_ms(expr: &str, from_ms: u64) -> Option<u64> {
     let months = parse_cron_field(fields[3], 1, 12, false)?;
     let dow = parse_cron_field(fields[4], 0, 6, true)?;
 
-    // Start from the next whole minute after from_ms, scan up to 366 days.
+    // Start from the next whole minute after from_ms and jump forward across
+    // year/month/day/hour/minute fields. Span up to 8 years so leap-day schedules
+    // (including across non-leap century boundaries like 2096 -> 2104) resolve
+    // while impossible dates (e.g. Feb 31) fail fast in microseconds.
     let start_min = (from_ms / 60_000).checked_add(1)?;
-    let limit_min = start_min.saturating_add(366 * 24 * 60);
-    let mut minute_ts = start_min;
-    while minute_ts < limit_min {
-        let secs = i64::try_from(minute_ts.checked_mul(60)?).ok()?;
-        let days = secs.div_euclid(86_400);
-        let sod = secs.rem_euclid(86_400) as u32;
-        let (_year, month, day) = civil_from_days(days);
-        let weekday = weekday_from_days(days);
-        let hour = sod / 3600;
-        let minute = (sod % 3600) / 60;
-        if months.allowed.contains(&month)
-            && dom.allowed.contains(&day)
-            && dow.allowed.contains(&weekday)
-            && hours.allowed.contains(&hour)
-            && minutes.allowed.contains(&minute)
-        {
-            return minute_ts.checked_mul(60_000);
+    let start_secs = i64::try_from(start_min.checked_mul(60)?).ok()?;
+    let start_days = start_secs.div_euclid(86_400);
+    let start_sod = start_secs.rem_euclid(86_400) as u32;
+    let (start_year, mut month, mut day) = civil_from_days(start_days);
+    let mut year = start_year;
+    let mut hour = start_sod / 3600;
+    let mut minute = (start_sod % 3600) / 60;
+    let max_year = start_year.saturating_add(8);
+
+    while year <= max_year {
+        match months.next_at_or_after(month) {
+            Some(m) if m == month => {}
+            Some(m) => {
+                month = m;
+                day = 1;
+                hour = 0;
+                minute = 0;
+            }
+            None => {
+                year = year.checked_add(1)?;
+                month = months.first();
+                day = 1;
+                hour = 0;
+                minute = 0;
+                continue;
+            }
         }
-        minute_ts = minute_ts.checked_add(1)?;
+
+        let dim = days_in_month(year, month);
+        let mut found_day = None;
+        let mut candidate_day = day;
+        while let Some(d) = dom.next_at_or_after(candidate_day) {
+            if d > dim {
+                break;
+            }
+            let days = days_from_civil(year, month, d)?;
+            if dow.allowed.binary_search(&weekday_from_days(days)).is_ok() {
+                found_day = Some(d);
+                break;
+            }
+            candidate_day = d + 1;
+        }
+        match found_day {
+            Some(d) if d == day => {}
+            Some(d) => {
+                day = d;
+                hour = 0;
+                minute = 0;
+            }
+            None => {
+                if month == 12 {
+                    year = year.checked_add(1)?;
+                    month = months.first();
+                } else {
+                    month += 1;
+                }
+                day = 1;
+                hour = 0;
+                minute = 0;
+                continue;
+            }
+        }
+
+        match hours.next_at_or_after(hour) {
+            Some(h) if h == hour => {}
+            Some(h) => {
+                hour = h;
+                minute = 0;
+            }
+            None => {
+                day += 1;
+                hour = 0;
+                minute = 0;
+                if day > dim {
+                    if month == 12 {
+                        year = year.checked_add(1)?;
+                        month = months.first();
+                    } else {
+                        month += 1;
+                    }
+                    day = 1;
+                }
+                continue;
+            }
+        }
+
+        match minutes.next_at_or_after(minute) {
+            Some(min) => {
+                let days = days_from_civil(year, month, day)?;
+                let total_secs = days
+                    .checked_mul(86_400)?
+                    .checked_add(i64::from(hour) * 3600 + i64::from(min) * 60)?;
+                return u64::try_from(total_secs).ok()?.checked_mul(1_000);
+            }
+            None => {
+                hour += 1;
+                minute = 0;
+                if hour >= 24 {
+                    day += 1;
+                    hour = 0;
+                    if day > dim {
+                        if month == 12 {
+                            year = year.checked_add(1)?;
+                            month = months.first();
+                        } else {
+                            month += 1;
+                        }
+                        day = 1;
+                    }
+                }
+                continue;
+            }
+        }
     }
     None
 }
@@ -1400,5 +1521,148 @@ mod tests {
         assert_eq!(parse_iso_opt(Some("2026-12-15T12:你:00Z")), None);
         assert_eq!(parse_iso_opt(Some("你1-12-15T12:00:00Z")), None);
         assert_eq!(parse_iso_opt(None), None);
+    }
+
+    #[test]
+    fn w6_next_cron_ms_jump_forward_supports_leap_day_and_fast_fails_invalid_dates() {
+        use std::time::{Duration, Instant};
+
+        let from_2025 = parse_iso_opt(Some("2025-03-01T00:00:00Z")).unwrap();
+        let leap_2028 = parse_iso_opt(Some("2028-02-29T09:00:00Z")).unwrap();
+        assert_eq!(next_cron_ms("0 9 29 2 *", from_2025), Some(leap_2028));
+
+        // 2100 is not a leap year; 8-year span covers 2096-03-01 -> 2104-02-29.
+        let from_2096 = parse_iso_opt(Some("2096-03-01T00:00:00Z")).unwrap();
+        let leap_2104 = parse_iso_opt(Some("2104-02-29T09:00:00Z")).unwrap();
+        assert_eq!(next_cron_ms("0 9 29 2 *", from_2096), Some(leap_2104));
+
+        // Impossible calendar dates must return None in milliseconds (no 527k-minute scan).
+        let started = Instant::now();
+        assert_eq!(next_cron_ms("0 9 31 2 *", from_2025), None);
+        assert_eq!(next_cron_ms("0 9 31 4,6,9,11 *", from_2025), None);
+        assert!(
+            started.elapsed() < Duration::from_millis(50),
+            "impossible cron dates should fail fast, took {:?}",
+            started.elapsed()
+        );
+
+        // Preserve dom AND dow semantics (Friday the 13th in Feb 2026) and year rollover.
+        let from_2026 = parse_iso_opt(Some("2026-01-01T00:00:00Z")).unwrap();
+        let fri_13_feb_2026 = parse_iso_opt(Some("2026-02-13T09:00:00Z")).unwrap();
+        assert_eq!(next_cron_ms("0 9 13 * 5", from_2026), Some(fri_13_feb_2026));
+
+        let end_of_2026 = parse_iso_opt(Some("2026-12-31T23:58:00Z")).unwrap();
+        let start_of_2027 = parse_iso_opt(Some("2027-01-01T00:00:00Z")).unwrap();
+        assert_eq!(next_cron_ms("0 0 * * *", end_of_2026), Some(start_of_2027));
+    }
+
+    #[test]
+    fn todos_are_bounded_with_oldest_eviction_and_lru_refresh() {
+        let dir = TempDir::new().unwrap();
+        let mut store = AgentStore::default();
+        let base_ms = parse_iso_opt(Some("2026-12-01T00:00:00Z")).unwrap();
+        for i in 0..(MAX_TODOS + 40) {
+            let ts = iso_from_ms(base_ms + (i as u64) * 1_000);
+            store.set_todo(format!("msg-{i:04}"), "done", ts);
+        }
+        assert_eq!(store.todos.len(), MAX_TODOS);
+        assert!(
+            !store.todos.contains_key("msg-0000"),
+            "oldest todo must be evicted"
+        );
+        assert!(
+            !store.todos.contains_key("msg-0039"),
+            "oldest 40 todos must be evicted"
+        );
+        assert!(store.todos.contains_key("msg-0040"));
+
+        // Refreshing msg-0040 moves it to newest (LRU) so the next insert evicts msg-0041 instead.
+        let refresh_ts = iso_from_ms(base_ms + ((MAX_TODOS + 100) as u64) * 1_000);
+        store.set_todo("msg-0040".into(), "done", refresh_ts);
+        let newest_ts = iso_from_ms(base_ms + ((MAX_TODOS + 101) as u64) * 1_000);
+        store.set_todo("msg-newest".into(), "done", newest_ts);
+        assert_eq!(store.todos.len(), MAX_TODOS);
+        assert!(store.todos.contains_key("msg-0040"));
+        assert!(!store.todos.contains_key("msg-0041"));
+        assert!(store.todos.contains_key("msg-newest"));
+
+        store.save(dir.path()).unwrap();
+        let meta = fs::metadata(dir.path().join("agent.json")).unwrap();
+        assert!(meta.len() < MAX_STORE_BYTES);
+
+        let reloaded = AgentStore::load(dir.path());
+        assert!(!reloaded.has_load_error());
+        assert_eq!(reloaded.todos.len(), MAX_TODOS);
+    }
+
+    #[test]
+    fn chat_turns_serialize_concurrent_appends_bound_payload_and_preserve_unreadable_file() {
+        use std::thread;
+
+        let dir = TempDir::new().unwrap();
+
+        // 1. Concurrent appends do not lose updates.
+        let mut handles = Vec::new();
+        for idx in 0..8 {
+            let ai_dir = dir.path().to_path_buf();
+            handles.push(thread::spawn(move || {
+                append_chat_turn(
+                    &ai_dir,
+                    json!({ "role": "user", "kind": "chat", "text": format!("msg-{idx}") }),
+                )
+                .unwrap();
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let turns = read_turns(dir.path()).unwrap();
+        assert_eq!(turns.len(), 8);
+
+        // 2. Oversized embedded payload is bounded per turn so agent-chat.json stays small.
+        let huge_blob = "x".repeat(MAX_CHAT_TURN_BYTES * 2);
+        let (bounded_turn, _) = append_chat_turn(
+            dir.path(),
+            json!({
+                "role": "agent",
+                "kind": "skill",
+                "text": "Summary survives",
+                "triage": { "huge": huge_blob },
+                "sections": [{ "blob": "y".repeat(MAX_CHAT_TURN_BYTES) }],
+            }),
+        )
+        .unwrap();
+        assert_eq!(bounded_turn["text"], json!("Summary survives"));
+        assert!(json_byte_len(&bounded_turn) <= MAX_CHAT_TURN_BYTES);
+
+        // 3. Oversized or corrupt agent-chat.json returns Err and preserves original file intact.
+        let chat_path = dir.path().join("agent-chat.json");
+        let oversized = vec![b' '; (MAX_STORE_BYTES as usize) + 128];
+        fs::write(&chat_path, &oversized).unwrap();
+        assert!(read_turns(dir.path()).is_err());
+        assert!(append_chat_turn(
+            dir.path(),
+            json!({ "role": "user", "kind": "chat", "text": "must not wipe" })
+        )
+        .is_err());
+        assert_eq!(
+            fs::metadata(&chat_path).unwrap().len(),
+            oversized.len() as u64,
+            "oversized agent-chat.json must be preserved on disk"
+        );
+
+        let corrupt = b"{not-valid-json";
+        fs::write(&chat_path, corrupt).unwrap();
+        assert!(read_turns(dir.path()).is_err());
+        assert!(append_chat_turn(
+            dir.path(),
+            json!({ "role": "user", "kind": "chat", "text": "must not wipe corrupt" })
+        )
+        .is_err());
+        assert_eq!(
+            fs::read(&chat_path).unwrap(),
+            corrupt,
+            "corrupt agent-chat.json must be preserved on disk"
+        );
     }
 }

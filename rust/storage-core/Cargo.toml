@@ -1,0 +1,10 @@
+[package]
+name = "morrow-storage-core"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+morrow-fs-guard = { path = "../fs-guard", features = ["sqlite"] }
+morrow-ipc-dispatcher = { path = "../ipc-dispatcher" }
+rusqlite = { version = "0.38", features = ["bundled", "serialize", "functions"] }

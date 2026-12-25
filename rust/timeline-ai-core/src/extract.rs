@@ -873,12 +873,16 @@ pub fn plan_chunks(
             remaining = rest;
 
             if !chunk.is_empty() {
-                let mut test_chunk = chunk.clone();
-                test_chunk.push(next_row.clone());
-                if chunk.len() >= MAX_ROWS_PER_CHUNK
-                    || chunk_est_out.saturating_add(next_out) > CHUNK_EST_OUTPUT_CAP
-                    || !fits(&test_chunk)?
-                {
+                let exceeds_cheap_limits = chunk.len() >= MAX_ROWS_PER_CHUNK
+                    || chunk_est_out.saturating_add(next_out) > CHUNK_EST_OUTPUT_CAP;
+                let must_split = if exceeds_cheap_limits {
+                    true
+                } else {
+                    let mut test_chunk = chunk.clone();
+                    test_chunk.push(next_row.clone());
+                    !fits(&test_chunk)?
+                };
+                if must_split {
                     chunks.push(std::mem::take(&mut chunk));
                     chunk_est_out = 0;
                     let total_with_case = chunks.len().saturating_add(case_reserve);

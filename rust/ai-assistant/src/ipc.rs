@@ -138,9 +138,9 @@ pub fn dispatch(host: &mut dyn SpokeHost, channel: &str, payload: &Value) -> Opt
             brain_handlers::save_categories(&ai_dir, categories_param(payload))
         }
         "emailBrain:addCategoryViaPrompt" => {
-            brain_handlers::add_category_via_prompt(host, &cfg, params)
+            brain_handlers::add_category_via_prompt(host, &ai_dir, &cfg, params)
         }
-        "emailBrain:fixCategory" => brain_handlers::fix_category(host, &cfg, params),
+        "emailBrain:fixCategory" => brain_handlers::fix_category(host, &ai_dir, &cfg, params),
         "emailBrain:fixItem" => brain_handlers::fix_item(host, &ai_dir, &profile_dir, &cfg, params),
         "emailBrain:getSkills" => {
             let store = AgentStore::load(&ai_dir);
@@ -189,7 +189,7 @@ pub fn dispatch(host: &mut dyn SpokeHost, channel: &str, payload: &Value) -> Opt
             agent_handlers::todo_update(host, &ai_dir, &profile_dir, &cfg, params)
         }
         "nativeAgent:home:replyTarget" => {
-            agent_handlers::reply_target(&ai_dir, &profile_dir, params)
+            agent_handlers::reply_target(host, &ai_dir, &profile_dir, params)
         }
         "nativeAgent:learning:list" => match learning::list(&ai_dir) {
             Some(view) => brain_handlers::ok(view),
@@ -200,7 +200,7 @@ pub fn dispatch(host: &mut dyn SpokeHost, channel: &str, payload: &Value) -> Opt
             None => brain_handlers::fail("ai-error", "Learned patterns could not be read."),
         },
         "nativeAgent:learning:observe" => {
-            match learning::observe(&ai_dir, Some(&profile_dir), params) {
+            match learning::observe_with_host(Some(host), &ai_dir, Some(&profile_dir), params) {
                 Some(view) => brain_handlers::ok(view),
                 None => brain_handlers::fail("ai-error", "Learned patterns could not be read."),
             }
@@ -209,7 +209,7 @@ pub fn dispatch(host: &mut dyn SpokeHost, channel: &str, payload: &Value) -> Opt
             agent_handlers::move_category(host, &ai_dir, &profile_dir, &cfg, params)
         }
         "nativeAgent:triage" => agent_handlers::triage(host, &ai_dir, &profile_dir, &cfg, params),
-        "nativeAgent:history" => agent_handlers::history(&ai_dir, &profile_dir),
+        "nativeAgent:history" => agent_handlers::history(host, &ai_dir, &profile_dir),
         "nativeAgent:chat" => agent_handlers::chat(host, &ai_dir, &profile_dir, &cfg, params),
         "nativeAgent:chatHistory" => agent_handlers::chat_history(&ai_dir),
         "nativeAgent:chatShow" => agent_handlers::chat_show(&ai_dir, params),
@@ -3110,5 +3110,128 @@ mod tests {
         );
         h.secrets.insert("ai:api_key".to_owned(), "fixture-key".to_owned());
         h
+    }
+
+    #[test]
+    fn p1_w4c_ai_assistant_reads_and_confirm_proposal_route_through_mail_db_engine() {
+        use morrow_ipc_dispatcher::runtime_seam::StorageHandle;
+        use morrow_storage_core::{JournalPolicy, MailDbConfig, MailDbEngine};
+
+        struct EngineTestHost {
+            profile_dir: PathBuf,
+            engine: Arc<MailDbEngine>,
+            events: Vec<(String, Value)>,
+            secrets: HashMap<String, String>,
+        }
+
+        impl SpokeHost for EngineTestHost {
+            fn profile_dir(&self) -> Option<&Path> {
+                Some(&self.profile_dir)
+            }
+            fn window(&self) -> Window {
+                Window::Main
+            }
+            fn reader_seed(&self) -> Option<&Value> {
+                None
+            }
+            fn emit_event(&mut self, event: &str, payload: Value) {
+                self.events.push((event.to_owned(), payload));
+            }
+            fn read_secret(&self, key: &str) -> Result<Option<String>, String> {
+                Ok(self.secrets.get(key).cloned())
+            }
+            fn write_secret(&mut self, _account: &str, _secret_json: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn delete_secret(&mut self, _account: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
+            fn storage_handle(&self) -> Option<StorageHandle> {
+                Some(Arc::clone(&self.engine).into_storage_handle())
+            }
+        }
+
+        let dir = TempDir::new().unwrap();
+        seed_synthetic_mail_db(dir.path());
+        let engine = Arc::new(
+            MailDbEngine::open(
+                MailDbConfig::new(dir.path(), "mail.sqlite")
+                    .with_policy(JournalPolicy::LiveDeleteFallback),
+            )
+            .unwrap(),
+        );
+        let mut host = EngineTestHost {
+            profile_dir: dir.path().to_path_buf(),
+            engine: Arc::clone(&engine),
+            events: Vec::new(),
+            secrets: HashMap::new(),
+        };
+        host.secrets.insert(
+            "ai-config".to_owned(),
+            json!({ "authMode": "api_key", "baseUrl": "http://127.0.0.1:1", "model": "test" })
+                .to_string(),
+        );
+        host.secrets
+            .insert("ai:api_key".to_owned(), "test-key".to_owned());
+
+        // 1. Read path: emailBrain:getCached reads recent mail via MailDbEngine.
+        let cached = dispatch(&mut host, "emailBrain:getCached", &json!({})).unwrap();
+        assert_eq!(cached["value"]["success"], json!(true), "{cached}");
+
+        // 2. Read path: nativeAgent:learning:observe resolves message sender via MailDbEngine.
+        let obs = dispatch(
+            &mut host,
+            "nativeAgent:learning:observe",
+            &json!({
+                "kind": "action",
+                "action": "archive",
+                "items": [{ "messageId": "m-1" }]
+            }),
+        )
+        .unwrap();
+        assert_eq!(obs["value"]["success"], json!(true), "{obs}");
+
+        // 3. Write path: emailBrain:confirmProposal reads message/folder and moves message via MailDbEngine Single-Writer.
+        let mut store = AgentStore::load(dir.path());
+        store.proposals.push(json!({
+            "id": "prop-engine-1",
+            "status": "pending",
+            "kind": "move",
+            "messageId": "m-1",
+            "accountId": "acc-1",
+            "labelName": "Planning",
+        }));
+        store.save(dir.path()).unwrap();
+
+        let confirmed = dispatch(
+            &mut host,
+            "emailBrain:confirmProposal",
+            &json!({
+                "proposalId": "prop-engine-1",
+                "messageId": "m-1",
+                "accountId": "acc-1",
+                "labelName": "Planning"
+            }),
+        )
+        .unwrap();
+        assert_eq!(confirmed["value"]["success"], json!(true), "{confirmed}");
+        assert_eq!(confirmed["value"]["data"]["accepted"], json!(true), "{confirmed}");
+
+        let moved_folder: String = engine
+            .read(
+                morrow_storage_core::ReadLane::Pooled,
+                None,
+                |conn| {
+                    conn.query_row(
+                        "SELECT folder_path FROM main.messages WHERE id = 'm-1'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| morrow_storage_core::StorageError::new("mail_db", e.to_string()))
+                },
+            )
+            .unwrap();
+        assert_eq!(moved_folder, "Planning");
     }
 }

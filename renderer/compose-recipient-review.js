@@ -10,18 +10,70 @@
   let checked = null;
   let view;
 
+  function normalizeDomain(raw) {
+    const candidate = String(raw || "").trim().replace(/^@/, "");
+    if (!candidate) return "";
+    if (/[^\x00-\x7f]/.test(candidate)) {
+      if (!/^[a-z0-9.\-\u0080-\u{10ffff}]+$/iu.test(candidate)) return "";
+      const UrlCtor = (typeof window === "object" && window.URL) || globalThis.URL;
+      if (typeof UrlCtor !== "function") return "";
+      try {
+        return policy.domain(new UrlCtor("https://" + candidate).hostname);
+      } catch {
+        return "";
+      }
+    }
+    return policy.domain(candidate);
+  }
+
+  function mailboxKey(mailbox) {
+    if (!mailbox || /[<>\p{Cc}\p{Cf}]/u.test(mailbox)) return "";
+    const trimmed = mailbox.trim();
+    const at = trimmed.lastIndexOf("@");
+    if (at <= 0) return "";
+    const domain = normalizeDomain(trimmed.slice(at + 1));
+    if (!domain) return "";
+    return policy.address(trimmed.slice(0, at + 1) + domain);
+  }
+
+  function maskComments(text) {
+    let malformed = false;
+    const header = text.replace(/"(?:[^"\\]|\\.)*"|\((?:[^()\\]|\\.)*\)|["()\\]/g, part => {
+      if (part.length === 1) malformed = true;
+      return part.startsWith("(") ? " ".repeat(part.length) : part;
+    });
+    return { header, malformed };
+  }
+
   function readRecipients(text = "") {
     const emails = new Set();
     const unreadable = [];
     for (const { start, end, mailboxEnd } of recipientRanges(text, { trailingComments: true })) {
       const token = text.slice(start, end).trim();
       if (!token) continue;
-      const prefix = mailboxEnd === undefined ? token : text.slice(start, mailboxEnd).trim();
+      if (/[\p{Cc}\p{Cf}]/u.test(token)) {
+        unreadable.push(token);
+        continue;
+      }
+      const rawPrefix = mailboxEnd === undefined ? token : text.slice(start, mailboxEnd).trim();
+      const { header, malformed } = maskComments(rawPrefix);
+      if (malformed) {
+        unreadable.push(token);
+        continue;
+      }
+      const prefix = header.trim();
       // Identify the terminal mailbox so an angle address in a quoted name
       // cannot be mistaken for the recipient.
-      const named = /^(?:[^"<>]|"(?:[^"\\]|\\.)*")*<([^<>]+)>$/.exec(prefix);
-      const mailbox = named ? named[1] : prefix;
-      const email = /[<>]/.test(mailbox) ? "" : policy.address(mailbox);
+      const named = /^((?:[^"<>]|"(?:[^"\\]|\\.)*")*)<([^<>]+)>$/.exec(prefix);
+      let email = "";
+      if (named) {
+        const unquoted = named[1].replace(/"(?:[^"\\]|\\.)*"/g, " ");
+        if (!/(?:^|\s)\S+@\S+\.\S+(?:\s|$)/.test(unquoted) && policy.addresses(unquoted).length === 0) {
+          email = mailboxKey(named[2]);
+        }
+      } else {
+        email = mailboxKey(prefix);
+      }
       if (email && !/[\p{Cc}\p{Cf}]/u.test(email)) emails.add(email);
       else unreadable.push(token);
     }
@@ -112,7 +164,7 @@
       view.status.textContent = "Enter expected domains to check this preview.";
       return;
     }
-    const domains = new Set(text.split(/[\s,;]+/u).filter(Boolean).map(policy.domain));
+    const domains = new Set(text.split(/[\s,;]+/u).filter(Boolean).map(normalizeDomain));
     if (!domains.size || domains.has("")) {
       view.input.setAttribute("aria-invalid", "true");
       view.status.textContent = "Enter valid domains such as example.test, or clear the field to skip the check.";
@@ -127,7 +179,7 @@
       const recipients = readRecipients(preview.payload[role.toLowerCase()]);
       for (const token of recipients.unreadable) unreadable.push(role + " · " + token);
       for (const email of recipients.emails) {
-        const domain = policy.domain(email.slice(email.lastIndexOf("@") + 1));
+        const domain = normalizeDomain(email.slice(email.lastIndexOf("@") + 1));
         if (!domain) unreadable.push(role + " · " + email);
         else if (!domains.has(domain)) outside.push(role + " · " + email);
         else matches += 1;

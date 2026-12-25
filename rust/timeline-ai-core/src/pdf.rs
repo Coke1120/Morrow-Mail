@@ -3,6 +3,7 @@ use std::fmt::Write as _;
 use std::fs::File;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use serde_json::Value;
 
@@ -1501,15 +1502,30 @@ pub fn export_pdf_bytes_with_font_data(
     export_with_faces(&title, &body_lines, primary, fallback)
 }
 
+static PRIMARY_FONT_CACHE: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+static CJK_FONT_CACHE: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+
+fn cached_primary_font() -> Option<&'static [u8]> {
+    PRIMARY_FONT_CACHE
+        .get_or_init(|| load_first_valid_font(&primary_font_paths()))
+        .as_deref()
+}
+
+fn cached_cjk_font() -> Option<&'static [u8]> {
+    CJK_FONT_CACHE
+        .get_or_init(|| load_first_valid_font(&cjk_font_paths()))
+        .as_deref()
+}
+
 pub fn export_pdf_bytes(doc: &Value) -> Result<Vec<u8>, &'static str> {
     let raw_lines = plain_lines(doc)?;
     let title = sanitize_pdf_line(doc["title"].as_str().unwrap_or("Timeline"));
     let body_lines = normalize_input_lines(raw_lines);
 
-    let Some(primary_bytes) = load_first_valid_font(&primary_font_paths()) else {
+    let Some(primary_bytes) = cached_primary_font() else {
         return Ok(export_winansi_fallback(&title, &body_lines));
     };
-    let Some(primary) = SfntFace::parse(&primary_bytes) else {
+    let Some(primary) = SfntFace::parse(primary_bytes) else {
         return Ok(export_winansi_fallback(&title, &body_lines));
     };
 
@@ -1519,11 +1535,11 @@ pub fn export_pdf_bytes(doc: &Value) -> Result<Vec<u8>, &'static str> {
         .any(|ch| primary.lookup_gid(ch) == 0);
 
     let fallback_bytes = if needs_fallback {
-        load_first_valid_font(&cjk_font_paths())
+        cached_cjk_font()
     } else {
         None
     };
-    let fallback = fallback_bytes.as_deref().and_then(SfntFace::parse);
+    let fallback = fallback_bytes.and_then(SfntFace::parse);
 
     export_with_faces(&title, &body_lines, &primary, fallback.as_ref())
 }
@@ -1814,5 +1830,24 @@ mod tests {
         assert!(fb_text.contains("/WinAnsiEncoding"));
         assert!(fb_text.contains("Source: thr-17 / msg-017"));
         assert!(fb_text.contains(&format!("Page {fb_pages} of {fb_pages}")));
+    }
+
+    #[test]
+    fn w8_pdf_font_cache_reuses_static_bytes_across_exports() {
+        let p1 = cached_primary_font().expect("primary font must load");
+        let p2 = cached_primary_font().expect("primary font must remain cached");
+        assert!(
+            std::ptr::eq(p1.as_ptr(), p2.as_ptr()) && p1.len() == p2.len(),
+            "primary font cache must reuse the same static byte slice"
+        );
+
+        let c1 = cached_cjk_font();
+        let c2 = cached_cjk_font();
+        assert_eq!(c1.map(|s| (s.as_ptr(), s.len())), c2.map(|s| (s.as_ptr(), s.len())));
+
+        let doc = make_long_multilingual_timeline_doc();
+        let pdf1 = export_pdf_bytes(&doc).expect("first cached export");
+        let pdf2 = export_pdf_bytes(&doc).expect("second cached export");
+        assert_eq!(pdf1, pdf2, "cached font exports must be deterministic");
     }
 }

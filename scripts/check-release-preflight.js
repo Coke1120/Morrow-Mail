@@ -54,6 +54,20 @@ const { verifyManifest } = require('./lib/update-manifest');
     const other = crypto.generateKeyPairSync('ed25519');
     await assert.rejects(signRelease({ ...base, artifact, outputDir: path.join(temporary, 'mismatch'), privateKey: other.privateKey.export({ type: 'pkcs8', format: 'pem' }) }), /does not match/);
     await assert.rejects(signRelease({ ...base, artifact, outputDir: path.join(temporary, 'missing'), privateKey: '' }), /secret/);
+    await assert.rejects(signRelease({ ...base, artifact, outputDir: path.join(temporary, 'missing-buf'), privateKey: Buffer.alloc(0) }), /secret/);
+    // Windows Ed25519 manifest signing and verification parity.
+    const winArtifact = path.join(temporary, 'Morrow-Mail-Setup.exe');
+    await fs.writeFile(winArtifact, Buffer.from('ephemeral windows installer fixture'));
+    const winOutDir = path.join(temporary, 'win-manifest');
+    await signRelease({ ...base, artifact: winArtifact, outputDir: winOutDir, privateKey, platform: 'win32', arch: 'x64' });
+    const winBytes = await fs.readFile(path.join(winOutDir, 'update-manifest-windows-x64.json'));
+    const winSig = await fs.readFile(path.join(winOutDir, 'update-manifest-windows-x64.json.sig'), 'utf8');
+    assert.equal(verifyManifest(winBytes, winSig, { publicKey, currentVersion: '0.2.5', platform: 'win32', arch: 'x64' }).version, '0.2.6');
+    assert.throws(() => verifyManifest(winBytes, winSig, { publicKey, currentVersion: '0.2.5', platform: 'darwin', arch: 'arm64' }), /platform/);
+    assert.throws(() => verifyManifest(bytes, signature, { publicKey, currentVersion: '0.2.5', platform: 'win32', arch: 'x64' }), /platform/);
+    assert.throws(() => verifyManifest(winBytes, winSig, { publicKey, currentVersion: '0.2.6', platform: 'win32', arch: 'x64' }), /already installed/);
+    assert.throws(() => verifyManifest(winBytes, winSig, { publicKey, currentVersion: '0.2.5', highestAcceptedVersion: '0.2.6', platform: 'win32', arch: 'x64' }), /replay/);
+    await assert.rejects(signRelease({ ...base, artifact: winArtifact, outputDir: path.join(temporary, 'win-missing'), privateKey: Buffer.alloc(0), platform: 'win32', arch: 'x64' }), /secret/);
   } finally { await fs.rm(temporary, { recursive: true, force: true }); }
 
   let extractedPath;
@@ -152,8 +166,11 @@ const { verifyManifest } = require('./lib/update-manifest');
   const workflow = checkout.replace(/\r\n/g, '\n');
   const windows = workflow.split('\n  windows:\n')[1].split('\n  macos:\n')[0];
   const macos = workflow.split('\n  macos:\n')[1].split('\n  publish:\n')[0];
-  assert.ok(!windows.includes('MORROW_UPDATE_SIGNING_KEY:'));
   assert.ok(windows.includes("SIGNING_KEY_AVAILABLE: ${{ secrets.MORROW_UPDATE_SIGNING_KEY != '' }}"));
+  assert.ok(windows.includes('MORROW_UPDATE_SIGNING_KEY: ${{ secrets.MORROW_UPDATE_SIGNING_KEY }}'));
+  assert.ok(windows.includes('node scripts/sign-release-manifest.js --platform windows'));
+  assert.ok(windows.indexOf('dist:win -- --publish never') < windows.indexOf('sign-release-manifest.js --platform windows'));
+  assert.ok(windows.indexOf('sign-release-manifest.js --platform windows') < windows.indexOf('prepare-release-assets.js --platform windows'));
   assert.ok(windows.indexOf('release-preflight.js') < windows.indexOf('npm ci'));
   assert.ok(!workflow.includes('setuptools'));
   assert.ok(!workflow.includes('better-sqlite3'));
@@ -165,8 +182,8 @@ const { verifyManifest } = require('./lib/update-manifest');
   assert.ok(!workflow.includes('--publish always'));
   assert.ok(workflow.includes('dist:win -- --publish never'));
   assert.ok(workflow.includes('dist:mac -- --arm64 --publish never'));
-  assert.ok(workflow.indexOf('verify-release-macos.js') < workflow.indexOf('sign-release-manifest.js'));
-  assert.ok(workflow.indexOf('sign-release-manifest.js') < workflow.indexOf('Publish and verify paired release'));
+  assert.ok(macos.indexOf('verify-release-macos.js') < macos.indexOf('sign-release-manifest.js'));
+  assert.ok(workflow.lastIndexOf('sign-release-manifest.js') < workflow.indexOf('Publish and verify paired release'));
   assert.ok(workflow.indexOf('actions/download-artifact@v4') < workflow.indexOf('Publish and verify paired release'));
   }
   const nativeCheck = yaml.load(await fs.readFile(path.join(__dirname, '..', '.github/workflows/macos-release-check.yml'), 'utf8'), { schema: yaml.JSON_SCHEMA });

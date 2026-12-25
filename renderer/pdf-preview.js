@@ -13,6 +13,10 @@ function previewWorker() {
   return sharedWorker;
 }
 
+function yieldToMainThread() {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
 function pdfAssetUrl(path) {
   return new URL(path, window.location.href).href;
 }
@@ -71,10 +75,20 @@ function mountPdfPreviewControls({ stage, total, entries, getEntry, readText, qu
   toolbar.className = "pdf-preview-controls";
   toolbar.setAttribute("role", "group");
   toolbar.addEventListener("keydown", event => {
-    if (event.key !== "Escape") return;
+    if (event.key !== "Escape" || event.isComposing || event.keyCode === 229 || event.defaultPrevented) return;
     const dialog = stage.closest("dialog");
     if (!dialog) return;
     event.preventDefault();
+    const closeButton = typeof dialog.querySelector === "function" ? dialog.querySelector("#attachment-preview-close") : null;
+    if (closeButton && !closeButton.disabled) {
+      closeButton.click();
+      return;
+    }
+    if (typeof Event === "function" && typeof dialog.dispatchEvent === "function") {
+      const cancelEvent = new Event("cancel", { bubbles: false, cancelable: true });
+      if (dialog.dispatchEvent(cancelEvent)) dialog.close();
+      return;
+    }
     dialog.close();
   });
   const navigation = control("form");
@@ -359,32 +373,65 @@ async function renderPdfPages(options) {
   let task = null;
   let observer = null;
   let resize = null;
+  let resizeTimer = null;
   let disposeControls;
   let syncAlignment = () => {};
   let settled = false;
   let armed = false;
   const entries = [];
   let paintChain = Promise.resolve();
+  let paintInFlight = false;
+  let paintsCompleted = 0;
   const shutdown = () => {
     if (settled) return;
     settled = true;
+    if (signal) signal.removeEventListener("abort", shutdown);
     syncAlignment = () => {};
+    if (resizeTimer) {
+      clearTimeout(resizeTimer);
+      resizeTimer = null;
+    }
     if (observer) observer.disconnect();
     if (resize) resize.disconnect();
     disposeControls?.();
     pages.removeAttribute("aria-busy");
     for (const entry of entries) {
       entry.dropped = true;
+      entry.painted = false;
       if (entry.renderTask) {
         try { entry.renderTask.cancel(); } catch { /* already finished */ }
         entry.renderTask = null;
+      }
+      if (entry.canvas) {
+        entry.canvas.width = 0;
+        entry.canvas.height = 0;
       }
     }
     const done = task ? task.destroy().catch(() => {}) : Promise.resolve();
     done.finally(releaseChain);
   };
   const enqueue = (fn) => {
-    const run = paintChain.then(fn, fn);
+    const run = paintChain.then(async () => {
+      if (paintsCompleted > 0) await yieldToMainThread();
+      if (settled || (signal && signal.aborted)) return;
+      paintInFlight = true;
+      try {
+        return await fn();
+      } finally {
+        paintInFlight = false;
+        paintsCompleted += 1;
+      }
+    }, async () => {
+      if (paintsCompleted > 0) await yieldToMainThread();
+      if (settled || (signal && signal.aborted)) return;
+      paintInFlight = true;
+      try {
+        return await fn();
+      } finally {
+        paintInFlight = false;
+        paintsCompleted += 1;
+      }
+    });
     paintChain = run.then(() => {}, () => {});
     return run;
   };
@@ -444,6 +491,7 @@ async function renderPdfPages(options) {
         canvas,
         text,
         error: null,
+        retryHadFocus: false,
         renderTask: null,
         token: 0,
         painted: false,
@@ -479,6 +527,10 @@ async function renderPdfPages(options) {
       })();
       return entry.textPromise;
     };
+
+    const isFocusUnanchored = (active) => (
+      !active || active === document.body || active === document.documentElement
+    );
 
     const paint = async (entry) => {
       if (settled || entry.dropped || (signal && signal.aborted)) return;
@@ -523,36 +575,89 @@ async function renderPdfPages(options) {
       entry.painted = true;
       entry.atWidth = cssWidth;
       entry.canvas.hidden = false;
-      if (entry.error && entry.error.contains(document.activeElement)) stage.focus();
-      if (entry.error) entry.error.remove();
+      if (entry.error) {
+        const active = document.activeElement;
+        if (entry.error.contains(active) || (entry.retryHadFocus && isFocusUnanchored(active))) {
+          stage.focus();
+        }
+        entry.error.remove();
+      }
       entry.error = null;
+      entry.errorTextNode = null;
+      entry.retryButton = null;
+      entry.retryHadFocus = false;
+      entry.errorCount = 0;
       syncAlignment();
+    };
+
+    const setErrorStatus = (entry, text) => {
+      if (!entry.error) return;
+      if (entry.errorTextNode) {
+        entry.errorTextNode.data = text;
+      } else {
+        entry.error.textContent = text;
+        if (entry.retryButton) entry.error.appendChild(entry.retryButton);
+      }
     };
 
     const showSlotError = (entry) => {
       entry.painted = false;
       entry.atWidth = 0;
       entry.canvas.hidden = true;
-      if (entry.error) return;
+      if (entry.error) {
+        entry.errorCount = (entry.errorCount || 1) + 1;
+        if (entry.retryButton) entry.retryButton.disabled = false;
+        setErrorStatus(entry, "This page still could not be previewed (attempt " + entry.errorCount + "). ");
+        return;
+      }
+      entry.errorCount = 1;
       const note = document.createElement("p");
       note.className = "attachment-preview-page-error";
       note.setAttribute("role", "status");
-      note.textContent = "This page could not be previewed. ";
       const retry = document.createElement("button");
       retry.type = "button";
       retry.className = "ghost";
       retry.textContent = "Retry";
       retry.setAttribute("aria-label", "Retry page " + entry.pageNumber);
-      retry.addEventListener("click", () => queuePaint(entry));
-      note.appendChild(retry);
+      const textNode = typeof document.createTextNode === "function"
+        ? document.createTextNode("This page could not be previewed. ")
+        : null;
+      if (textNode) {
+        note.append(textNode, retry);
+      } else {
+        note.textContent = "This page could not be previewed. ";
+        note.appendChild(retry);
+      }
       entry.error = note;
+      entry.errorTextNode = textNode;
+      entry.retryButton = retry;
+      retry.addEventListener("click", () => {
+        if (settled || retry.disabled) return;
+        const active = document.activeElement;
+        entry.retryHadFocus = active === retry || Boolean(entry.error && entry.error.contains(active));
+        retry.disabled = true;
+        setErrorStatus(entry, "Retrying page " + entry.pageNumber + "… ");
+        void queuePaint(entry).finally(() => {
+          const restoreFocus = Boolean(entry.retryHadFocus);
+          entry.retryHadFocus = false;
+          if (!settled && entry.error && entry.retryButton === retry) {
+            retry.disabled = false;
+            if (restoreFocus && isFocusUnanchored(document.activeElement)) {
+              retry.focus();
+            }
+          }
+        });
+      });
       entry.slot.appendChild(note);
     };
 
-    const queuePaint = (entry) => enqueue(() => paint(entry).catch((error) => {
-      if (settled || (signal && signal.aborted) || isCancelled(error)) return;
-      showSlotError(entry);
-    }));
+    const queuePaint = (entry) => enqueue(() => {
+      if (settled || entry.dropped || !entry.visible || (signal && signal.aborted)) return;
+      return paint(entry).catch((error) => {
+        if (settled || (signal && signal.aborted) || isCancelled(error)) return;
+        showSlotError(entry);
+      });
+    });
 
     const firstPage = await pdf.getPage(1);
     if (settled || (signal && signal.aborted)) return;
@@ -615,16 +720,21 @@ async function renderPdfPages(options) {
     }, { root: stage, rootMargin: "800px 0px" });
     observer.observe(first.slot);
 
-    let resizeTick = 0;
+    let lastResizeWidth = contentWidth(pages);
     resize = new ResizeObserver(() => {
-      const tick = ++resizeTick;
-      requestAnimationFrame(() => {
-        if (tick !== resizeTick || settled) return;
+      if (settled) return;
+      if (resizeTimer) clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(() => {
+        resizeTimer = null;
+        if (settled) return;
+        const width = contentWidth(pages);
+        if (Math.abs(width - lastResizeWidth) < 2) return;
+        lastResizeWidth = width;
         for (const entry of entries) {
           if (!entry.visible) continue;
           queuePaint(entry);
         }
-      });
+      }, 120);
     });
     resize.observe(stage);
 
@@ -645,23 +755,31 @@ async function renderPdfPages(options) {
     await readText(first);
     if (settled) return;
 
-    // Fake-worker promises can settle in microtasks; yield to input between batches.
+    // Fake-worker promises can settle in microtasks; yield to input between pages
+    // and defer to active visible page paints so large PDFs never lock the main thread.
     // Admit page slots progressively without eagerly extracting text for every page;
     // Find extracts and caches page text on demand.
     void (async () => {
+      let lastYield = typeof performance !== "undefined" ? performance.now() : Date.now();
       for (let pageNumber = 2; pageNumber <= total; pageNumber += 1) {
-        if (pageNumber % 8 === 2) await new Promise((resolve) => setTimeout(resolve, 0));
+        if (paintInFlight) await paintChain;
+        const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+        if (pageNumber === 2 || pageNumber % 2 === 0 || now - lastYield >= 8) {
+          await yieldToMainThread();
+          lastYield = typeof performance !== "undefined" ? performance.now() : Date.now();
+        }
         if (settled || (signal && signal.aborted)) return;
         await getEntry(pageNumber);
       }
     })();
   } catch (error) {
-    if (!settled && !(signal && signal.aborted)) {
+    const clearPages = !settled && !(signal && signal.aborted);
+    shutdown();
+    if (clearPages) {
       pages.replaceChildren();
       pages.classList?.remove("is-revealed");
       pages.hidden = true;
     }
-    shutdown();
     throw error;
   } finally {
     if (!armed) shutdown();

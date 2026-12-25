@@ -171,7 +171,7 @@
       <button type="button" class="ghost" id="undo-schedule" hidden>Undo cancel</button>
     </div>
     <div class="stage">
-    <div class="stage-main">
+    <main class="stage-main">
     <div class="shell" id="shell">
       <div class="side">
         <div id="side-mail" class="side-pane">
@@ -858,6 +858,11 @@
         <button type="button" id="features-tab-cli" data-features-tab="cli" role="tab" aria-controls="features-pane-cli" aria-selected="false" aria-current="false" tabindex="-1">CLI</button>
       </div>
       <div id="features-pane-catalog" role="tabpanel" aria-labelledby="features-tab-catalog" tabindex="0">
+        <div class="features-filter-bar" role="search" aria-label="Search features">
+          <input id="features-search" type="search" placeholder="Search features…" autocomplete="off" spellcheck="false" aria-label="Search features">
+          <button type="button" id="features-search-clear" class="ghost" hidden>Clear</button>
+          <span id="features-search-status" class="hint" role="status" hidden></span>
+        </div>
         <div id="features-catalog"></div>
         <p id="features-empty" class="hint">No features listed</p>
       </div>
@@ -962,7 +967,7 @@
       <p id="log-status" role="status"></p>
       <ol id="log-lines"></ol>
     </section>
-    </div>
+    </main>
     </div>
     </div>
     </div>
@@ -1161,11 +1166,12 @@
       </form>
     </dialog>
     <dialog id="compose-close-review" aria-labelledby="draft-close-title">
-      <h2 id="draft-close-title">Discard unsaved changes?</h2>
-      <p>Close discards edits since the last save. A saved draft stays as it was. Save draft, next to Send, keeps this message without closing.</p>
+      <h2 id="draft-close-title">Save unsaved changes?</h2>
+      <p>Save draft and close keeps your latest edits as a draft. Discard closes without saving changes since the last save.</p>
       <div class="row">
-        <button type="button" class="primary" id="draft-close-discard">Discard</button>
-        <button type="button" class="ghost" id="draft-close-keep">Keep editing</button>
+        <button type="button" class="primary" id="draft-close-save">Save draft and close</button>
+        <button type="button" class="ghost" id="draft-close-discard">Discard</button>
+        <button type="button" class="ghost" id="draft-close-keep">Cancel</button>
       </div>
     </dialog>
     <dialog id="compose" aria-labelledby="compose-title" data-quote="off" data-layout="" data-quote-collapsed="false">
@@ -2740,6 +2746,10 @@
 {
   "scripts": [
     { "src": "./motion.bundle.js" },
+    { "src": "./ipc-cancel-client.js", "roles": ["reader", "compose"] },
+    { "src": "./mail-list-engine.js" },
+    { "src": "./reader-controller.js", "roles": ["reader", "compose"] },
+    { "src": "./attachment-preview-controller.js", "roles": ["reader", "compose"] },
     { "src": "../shared/compose-policy.js", "roles": ["reader", "compose"] },
     { "src": "../shared/mail-context-owner.js", "roles": ["reader", "compose"] },
     { "src": "../shared/recipient-suggest.js", "roles": ["compose"] },

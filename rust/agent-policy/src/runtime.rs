@@ -1,17 +1,21 @@
 use crate::{chatgpt, config, consent, provider, Error};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use morrow_ipc_dispatcher::spoke::SpokeHost;
+use morrow_fs_guard::{
+    create_private_dir_nofollow, ensure_clean_absolute_path, inspect_regular_dir,
+    read_regular_file_bounded, write_file_atomic_nofollow,
+};
+use morrow_ipc_dispatcher::{runtime_seam::HttpProfile, spoke::SpokeHost};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
-    fs::{self, OpenOptions},
+    fs,
     io::{Read, Write},
     net::{TcpListener, TcpStream},
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, Mutex, OnceLock,
+        mpsc, Arc, Mutex, OnceLock,
     },
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -23,10 +27,31 @@ pub(crate) const CHATGPT_SECRET: &str = "ai:chatgpt_credentials";
 const LOGIN_TIMEOUT_MS: i64 = 10 * 60 * 1000;
 const MAX_HTTP_BYTES: usize = 4 * 1024 * 1024;
 const MAX_JSON_FILE_BYTES: usize = 1024 * 1024;
+const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 
+const MAX_CANONICAL_CACHE_ENTRIES: usize = 256;
+
+struct RuntimeStore {
+    runtimes: HashMap<PathBuf, ProfileRuntime>,
+    canonical_paths: HashMap<PathBuf, PathBuf>,
+    #[cfg(test)]
+    canonicalize_calls_by_dir: HashMap<PathBuf, usize>,
+}
+
+impl RuntimeStore {
+    fn new() -> Self {
+        Self {
+            runtimes: HashMap::new(),
+            canonical_paths: HashMap::new(),
+            #[cfg(test)]
+            canonicalize_calls_by_dir: HashMap::new(),
+        }
+    }
+}
+
 static SEQ: AtomicU64 = AtomicU64::new(1);
-static RUNTIMES: OnceLock<Mutex<HashMap<PathBuf, ProfileRuntime>>> = OnceLock::new();
+static RUNTIMES: OnceLock<Mutex<RuntimeStore>> = OnceLock::new();
 
 pub(crate) fn next_seq() -> u64 {
     SEQ.fetch_add(1, Ordering::Relaxed)
@@ -69,6 +94,8 @@ pub(crate) struct ProfileRuntime {
     pub last_message: String,
     pub paused: HashSet<String>,
     pub ended: HashSet<String>,
+    pub canonical_key_verified: bool,
+    pub legacy_api_key_migrated: bool,
     #[cfg(test)]
     pub test_endpoints: Option<chatgpt::TestEndpoints>,
     #[cfg(test)]
@@ -96,6 +123,8 @@ impl ProfileRuntime {
             last_message: String::new(),
             paused: HashSet::new(),
             ended: HashSet::new(),
+            canonical_key_verified: false,
+            legacy_api_key_migrated: false,
             #[cfg(test)]
             test_endpoints: None,
             #[cfg(test)]
@@ -141,20 +170,68 @@ pub(crate) fn effective_now_ms(rt: &ProfileRuntime) -> i64 {
     }
 }
 
+fn is_regular_non_symlink_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
+}
+
+fn resolve_runtime_key(store: &mut RuntimeStore, profile_dir: &Path) -> (PathBuf, bool) {
+    let regular_dir = is_regular_non_symlink_dir(profile_dir);
+    if regular_dir {
+        if store
+            .runtimes
+            .get(profile_dir)
+            .is_some_and(|rt| rt.canonical_key_verified)
+        {
+            return (profile_dir.to_path_buf(), true);
+        }
+        if let Some(canonical) = store.canonical_paths.get(profile_dir) {
+            return (canonical.clone(), true);
+        }
+    } else {
+        store.canonical_paths.remove(profile_dir);
+    }
+
+    #[cfg(test)]
+    {
+        *store
+            .canonicalize_calls_by_dir
+            .entry(profile_dir.to_path_buf())
+            .or_insert(0) += 1;
+    }
+
+    match fs::canonicalize(profile_dir) {
+        Ok(canonical) => {
+            if regular_dir && canonical != profile_dir {
+                if store.canonical_paths.len() >= MAX_CANONICAL_CACHE_ENTRIES {
+                    store.canonical_paths.clear();
+                }
+                store
+                    .canonical_paths
+                    .insert(profile_dir.to_path_buf(), canonical.clone());
+            }
+            (canonical, true)
+        }
+        Err(_) => (profile_dir.to_path_buf(), false),
+    }
+}
+
 pub(crate) fn with_runtime<R>(
     profile_dir: &Path,
     f: impl FnOnce(&mut ProfileRuntime) -> R,
 ) -> Result<R, String> {
     use std::collections::hash_map::Entry;
-    let key = fs::canonicalize(profile_dir).unwrap_or_else(|_| profile_dir.to_path_buf());
-    let lock = RUNTIMES.get_or_init(|| Mutex::new(HashMap::new()));
+    let lock = RUNTIMES.get_or_init(|| Mutex::new(RuntimeStore::new()));
     let mut guard = lock
         .lock()
         .map_err(|_| "Agent policy runtime state poisoned".to_owned())?;
-    let entry = match guard.entry(key.clone()) {
+    let (key, canonical_verified) = resolve_runtime_key(&mut guard, profile_dir);
+    let entry = match guard.runtimes.entry(key.clone()) {
         Entry::Occupied(entry) => entry.into_mut(),
         Entry::Vacant(entry) => entry.insert(ProfileRuntime::try_new(&key)?),
     };
+    if canonical_verified {
+        entry.canonical_key_verified = true;
+    }
     let cur_now = effective_now_ms(entry);
     if let Some(pending) = &entry.pending_login {
         if cur_now >= pending.expires_at {
@@ -210,197 +287,62 @@ pub(crate) fn random_token() -> Result<String, String> {
     Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
 
-fn ensure_safe_config_path_shape(path: &Path) -> Result<&Path, String> {
-    if !path.is_absolute()
-        || path
-            .components()
-            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
-    {
-        return Err("Refusing a non-absolute or relative configuration path.".to_owned());
-    }
-    path.parent()
-        .ok_or_else(|| "Configuration path is missing a parent directory.".to_owned())
-}
-
-fn check_no_reparse_or_symlink(meta: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return false;
-        }
-    }
-    !meta.file_type().is_symlink()
-}
-
-fn check_regular_single_link(meta: &fs::Metadata) -> Result<(), String> {
-    if !check_no_reparse_or_symlink(meta) || !meta.is_file() {
-        return Err("Refusing to access a non-regular configuration file.".to_owned());
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if meta.nlink() != 1 {
-            return Err("Refusing to access a hard-linked configuration file.".to_owned());
-        }
-    }
-    Ok(())
-}
-
-fn check_parent_dir_safe(parent: &Path) -> Result<(), String> {
-    let meta = fs::symlink_metadata(parent)
-        .map_err(|_| "Configuration directory is unavailable.".to_owned())?;
-    if !check_no_reparse_or_symlink(&meta) || !meta.is_dir() {
-        return Err("Refusing a symbolic link configuration directory.".to_owned());
-    }
-    Ok(())
-}
-
-fn apply_nofollow_flags(opts: &mut OpenOptions) {
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(0x0100); // O_NOFOLLOW
-    }
-    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(0o400000); // O_NOFOLLOW
-    }
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(0o100000); // O_NOFOLLOW
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let _ = opts;
+fn ensure_safe_config_path_shape(path: &Path) -> Result<(&Path, &str), String> {
+    ensure_clean_absolute_path(path).map_err(|e| e.message)?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| "Configuration path is missing a parent directory.".to_owned())?;
+    let filename = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| "Configuration path is missing a filename.".to_owned())?;
+    Ok((parent, filename))
 }
 
 pub(crate) fn write_json_atomic(path: &Path, value: &Value) -> Result<(), String> {
-    let parent = ensure_safe_config_path_shape(path)?;
-    match fs::symlink_metadata(parent) {
-        Ok(meta) => {
-            if !check_no_reparse_or_symlink(&meta) || !meta.is_dir() {
-                return Err("Refusing a symbolic link configuration directory.".to_owned());
+    let (parent, filename) = ensure_safe_config_path_shape(path)?;
+    let mut missing = Vec::new();
+    let mut cursor = parent.to_path_buf();
+    loop {
+        match fs::symlink_metadata(&cursor) {
+            Ok(_) => {
+                inspect_regular_dir(&cursor).map_err(|e| e.message)?;
+                break;
             }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let Some(up) = cursor.parent().map(Path::to_path_buf) else {
+                    return Err("Configuration path is missing a parent root directory.".to_owned());
+                };
+                missing.push(cursor);
+                cursor = up;
+            }
+            Err(err) => return Err(err.to_string()),
         }
-        Err(_) => {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            check_parent_dir_safe(parent)?;
-        }
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+    for part in missing.into_iter().rev() {
+        create_private_dir_nofollow(&part).map_err(|e| e.message)?;
     }
-
-    match fs::symlink_metadata(path) {
-        Ok(meta) => check_regular_single_link(&meta)?,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err.to_string()),
-    }
+    let (real_parent, _) = inspect_regular_dir(parent).map_err(|e| e.message)?;
 
     let bytes = serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?;
     if bytes.len() > MAX_JSON_FILE_BYTES {
         return Err("Configuration record exceeds size limit.".to_owned());
     }
-
-    let tmp = path.with_extension(format!(
-        "json.{}.{}.tmp",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    apply_nofollow_flags(&mut opts);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut f = opts.open(&tmp).map_err(|e| e.to_string())?;
-    if let Err(err) = f
-        .metadata()
-        .map_err(|e| e.to_string())
-        .and_then(|m| check_regular_single_link(&m))
-    {
-        drop(f);
-        let _ = fs::remove_file(&tmp);
-        return Err(err);
-    }
-    if let Err(err) = f.write_all(&bytes).and_then(|()| f.sync_all()) {
-        drop(f);
-        let _ = fs::remove_file(&tmp);
-        return Err(err.to_string());
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Err(err) = f.set_permissions(fs::Permissions::from_mode(0o600)) {
-            drop(f);
-            let _ = fs::remove_file(&tmp);
-            return Err(err.to_string());
-        }
-    }
-    drop(f);
-    if let Err(err) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err.to_string());
-    }
+    write_file_atomic_nofollow(&real_parent, filename, &bytes).map_err(|e| e.message)?;
     Ok(())
 }
 
 pub(crate) fn read_json_or_empty(path: &Path) -> Value {
-    let Ok(parent) = ensure_safe_config_path_shape(path) else {
+    let Ok((parent, _)) = ensure_safe_config_path_shape(path) else {
         return json!({});
     };
-    if check_parent_dir_safe(parent).is_err() {
+    if inspect_regular_dir(parent).is_err() {
         return json!({});
     }
-    let Ok(link_meta) = fs::symlink_metadata(path) else {
+    let Ok(raw) = read_regular_file_bounded(path, MAX_JSON_FILE_BYTES) else {
         return json!({});
     };
-    if check_regular_single_link(&link_meta).is_err()
-        || link_meta.len() > MAX_JSON_FILE_BYTES as u64
-    {
-        return json!({});
-    }
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    apply_nofollow_flags(&mut opts);
-    let Ok(file) = opts.open(path) else {
-        return json!({});
-    };
-    let Ok(file_meta) = file.metadata() else {
-        return json!({});
-    };
-    if check_regular_single_link(&file_meta).is_err()
-        || file_meta.len() > MAX_JSON_FILE_BYTES as u64
-    {
-        return json!({});
-    }
-    let mut raw = Vec::new();
-    if file
-        .take(MAX_JSON_FILE_BYTES as u64 + 1)
-        .read_to_end(&mut raw)
-        .is_err()
-        || raw.len() > MAX_JSON_FILE_BYTES
-    {
-        return json!({});
-    }
     serde_json::from_slice::<Value>(&raw)
         .ok()
         .filter(Value::is_object)
@@ -412,39 +354,31 @@ pub fn migrate_legacy_plaintext_api_key(
     profile_dir: &Path,
 ) -> Result<bool, String> {
     let ai_path = profile_dir.join("ai.json");
-    let parent = ensure_safe_config_path_shape(&ai_path)?;
-    let link_meta = match fs::symlink_metadata(&ai_path) {
-        Ok(meta) => meta,
+    let (parent, _) = ensure_safe_config_path_shape(&ai_path)?;
+    if is_regular_non_symlink_dir(profile_dir)
+        && with_runtime(profile_dir, |rt| rt.legacy_api_key_migrated)?
+    {
+        return Ok(false);
+    }
+    match fs::symlink_metadata(&ai_path) {
+        Ok(_) => {}
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(err) => return Err(err.to_string()),
-    };
-    check_parent_dir_safe(parent)?;
-    check_regular_single_link(&link_meta)?;
-    if link_meta.len() > MAX_JSON_FILE_BYTES as u64 {
-        return Err("Configuration record exceeds size limit.".to_owned());
     }
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    apply_nofollow_flags(&mut opts);
-    let file = opts.open(&ai_path).map_err(|e| e.to_string())?;
-    let file_meta = file.metadata().map_err(|e| e.to_string())?;
-    check_regular_single_link(&file_meta)?;
-    if file_meta.len() > MAX_JSON_FILE_BYTES as u64 {
-        return Err("Configuration record exceeds size limit.".to_owned());
-    }
-    let mut raw = Vec::new();
-    file.take(MAX_JSON_FILE_BYTES as u64 + 1)
-        .read_to_end(&mut raw)
-        .map_err(|e| e.to_string())?;
-    if raw.len() > MAX_JSON_FILE_BYTES {
-        return Err("Configuration record exceeds size limit.".to_owned());
-    }
+    inspect_regular_dir(parent).map_err(|e| e.message)?;
+    let raw = read_regular_file_bounded(&ai_path, MAX_JSON_FILE_BYTES).map_err(|e| e.message)?;
     let mut parsed: Value = serde_json::from_slice(&raw)
         .map_err(|_| "Could not parse legacy ai.json during credential migration.".to_owned())?;
     let Some(obj) = parsed.as_object_mut() else {
+        with_runtime(profile_dir, |rt| {
+            rt.legacy_api_key_migrated = true;
+        })?;
         return Ok(false);
     };
     if !obj.contains_key("apiKey") {
+        with_runtime(profile_dir, |rt| {
+            rt.legacy_api_key_migrated = true;
+        })?;
         return Ok(false);
     }
     let legacy_key = obj
@@ -468,6 +402,9 @@ pub fn migrate_legacy_plaintext_api_key(
     }
     obj.remove("apiKey");
     write_json_atomic(&ai_path, &Value::Object(obj.clone()))?;
+    with_runtime(profile_dir, |rt| {
+        rt.legacy_api_key_migrated = true;
+    })?;
     Ok(true)
 }
 
@@ -695,16 +632,17 @@ pub(crate) fn save_config_record(
         return Err(err);
     }
 
-    if prepared.invalidate_chatgpt_requests {
-        with_runtime(profile_dir, |rt| {
+    with_runtime(profile_dir, |rt| {
+        rt.legacy_api_key_migrated = true;
+        if prepared.invalidate_chatgpt_requests {
             rt.request_epoch += 1;
             if let Some(pending) = rt.pending_login.take() {
                 pending.cancel_flag.store(true, Ordering::Release);
                 pending.listener_stop.store(true, Ordering::Release);
             }
             rt.staged_login = None;
-        })?;
-    }
+        }
+    })?;
 
     let reloaded = load_config_record(host, profile_dir)?;
     Ok(public_config_json(&reloaded))
@@ -1062,19 +1000,15 @@ fn spawn_chatgpt_callback_listener(
     expires_at: i64,
     cancel_flag: Arc<AtomicBool>,
     listener_stop: Arc<AtomicBool>,
-) {
+) -> Option<thread::JoinHandle<()>> {
     if listener.set_nonblocking(true).is_err() {
-        return;
+        return None;
     }
-    thread::spawn(move || {
+    Some(thread::spawn(move || {
         while !cancel_flag.load(Ordering::Acquire)
             && !listener_stop.load(Ordering::Acquire)
+            && now_ms() < expires_at
         {
-            let expired = with_runtime(&profile_dir, |rt| effective_now_ms(rt) >= expires_at)
-                .unwrap_or(true);
-            if expired {
-                break;
-            }
             match listener.accept() {
                 Ok((mut stream, _)) => {
                     if let Some(target) =
@@ -1101,7 +1035,7 @@ fn spawn_chatgpt_callback_listener(
                 Err(_) => break,
             }
         }
-    });
+    }))
 }
 
 fn fail_pending_login(profile_dir: &Path, message: &str) -> Result<(), String> {
@@ -1170,7 +1104,7 @@ pub(crate) fn chatgpt_start(
             .to_owned()
     };
 
-    if chatgpt::ensure_discovery_on_start(profile_dir).is_err() {
+    if chatgpt::ensure_discovery_on_start(Some(host), profile_dir).is_err() {
         let msg = start_err();
         fail_pending_login(profile_dir, &msg)?;
         return Err(msg);
@@ -1249,7 +1183,7 @@ pub(crate) fn chatgpt_start(
         rt.last_message =
             "Complete ChatGPT sign-in in your browser. Waiting for the callback…".to_owned();
     })?;
-    spawn_chatgpt_callback_listener(
+    let _ = spawn_chatgpt_callback_listener(
         listener,
         profile_dir.to_path_buf(),
         addr.to_string(),
@@ -1447,6 +1381,7 @@ fn complete_chatgpt_callback_exchange(
     accepted: AcceptedCallback,
 ) -> Result<(), String> {
     let exchange_res = chatgpt::exchange_tokens(
+        None,
         profile_dir,
         chatgpt::TokenGrant::AuthorizationCode {
             code: &accepted.code,
@@ -1788,10 +1723,20 @@ pub(crate) fn chatgpt_sign_out(
         let revoked = if latest_refresh.is_empty() {
             !uncertain_refresh
         } else if uncertain_refresh {
-            let _ = chatgpt::revoke_refresh_token(profile_dir, &client_id, latest_refresh.as_str());
+            let _ = chatgpt::revoke_refresh_token(
+                Some(host),
+                profile_dir,
+                &client_id,
+                latest_refresh.as_str(),
+            );
             false
         } else {
-            chatgpt::revoke_refresh_token(profile_dir, &client_id, latest_refresh.as_str())
+            chatgpt::revoke_refresh_token(
+                Some(host),
+                profile_dir,
+                &client_id,
+                latest_refresh.as_str(),
+            )
         };
         Ok(revoked)
     })();
@@ -2108,7 +2053,7 @@ fn ai_list_models_inner(
         return Err("Add an API key in Morrow Mail → AI Setup.".to_owned());
     }
 
-    let (status, payload) = http_get_json(&models_endpoint, api_key)?;
+    let (status, payload) = http_get_json_for_host(Some(host), &models_endpoint, api_key)?;
     if !(200..300).contains(&status) {
         return Err(format!("HTTP {status}"));
     }
@@ -2239,7 +2184,8 @@ fn execute_api_completion(
         require_complete,
         || permit.check(false, || consent_snapshot(host, profile_dir)),
         || {
-            let (status, raw) = http_post_json(url, api_key, body).map_err(Error::new)?;
+            let (status, raw) =
+                http_post_json_for_host(Some(host), url, api_key, body).map_err(Error::new)?;
             *http_outcome.borrow_mut() = Some((status, raw));
             Ok(status)
         },
@@ -2278,20 +2224,112 @@ fn execute_api_completion(
     }
 }
 
-fn http_get_json(url: &str, api_key: &str) -> Result<(u16, Value), String> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| e.to_string())?;
-    rt.block_on(async {
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(HTTP_TIMEOUT)
-            .build()
-            .map_err(|e| e.to_string())?;
+pub(crate) fn shared_http_runtime() -> Result<&'static tokio::runtime::Runtime, String> {
+    static TOKIO_RT: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
+    TOKIO_RT
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+pub(crate) fn shared_http_client() -> Result<&'static reqwest::Client, String> {
+    static HTTP_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    HTTP_CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(HTTP_CONNECT_TIMEOUT)
+                .build()
+                .map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+pub(crate) fn is_https_url(url: &str) -> bool {
+    url.trim_start()
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"https://"))
+}
+
+pub(crate) fn resolve_http_client(
+    host: Option<&dyn SpokeHost>,
+    url: &str,
+) -> Result<reqwest::Client, String> {
+    if is_https_url(url) {
+        if let Some(shared) = host
+            .and_then(|h| h.http_client_handle(HttpProfile::StandardNoRedirect))
+            .and_then(|ch| {
+                ch.downcast_ref::<reqwest::Client>(HttpProfile::StandardNoRedirect)
+                    .cloned()
+            })
+        {
+            return Ok(shared);
+        }
+    }
+    shared_http_client().cloned()
+}
+
+pub(crate) fn run_http_future<F, T>(
+    host: Option<&dyn SpokeHost>,
+    fut: F,
+) -> Result<T, String>
+where
+    F: std::future::Future<Output = Result<T, String>> + Send + 'static,
+    T: Send + 'static,
+{
+    if let Some(handle) = host
+        .and_then(SpokeHost::runtime_handle)
+        .and_then(|rh| rh.downcast_ref::<tokio::runtime::Handle>().cloned())
+    {
+        let (tx, rx) = mpsc::sync_channel(1);
+        handle.spawn(async move {
+            let _ = tx.send(fut.await);
+        });
+        return rx
+            .recv()
+            .map_err(|_| "Shared HTTP runtime task ended unexpectedly.".to_owned())?;
+    }
+    shared_http_runtime()?.block_on(fut)
+}
+
+fn http_get_json_for_host(
+    host: Option<&dyn SpokeHost>,
+    url: &str,
+    api_key: &str,
+) -> Result<(u16, Value), String> {
+    http_get_json_with_timeout_for_host(host, url, api_key, HTTP_TIMEOUT)
+}
+
+#[cfg(test)]
+fn http_get_json_with_timeout(
+    url: &str,
+    api_key: &str,
+    timeout: Duration,
+) -> Result<(u16, Value), String> {
+    http_get_json_with_timeout_for_host(None, url, api_key, timeout)
+}
+
+fn http_get_json_with_timeout_for_host(
+    host: Option<&dyn SpokeHost>,
+    url: &str,
+    api_key: &str,
+    timeout: Duration,
+) -> Result<(u16, Value), String> {
+    let client = resolve_http_client(host, url)?;
+    let url = url.to_owned();
+    let auth = format!("Bearer {api_key}");
+    run_http_future(host, async move {
         let resp = client
-            .get(url)
-            .header(reqwest::header::AUTHORIZATION, format!("Bearer {api_key}"))
+            .get(&url)
+            .timeout(timeout)
+            .header(reqwest::header::AUTHORIZATION, auth)
             .send()
             .await
             .map_err(|e| e.to_string())?;
@@ -2302,21 +2340,41 @@ fn http_get_json(url: &str, api_key: &str) -> Result<(u16, Value), String> {
     })
 }
 
-fn http_post_json(url: &str, api_key: &str, body: &Value) -> Result<(u16, String), String> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| e.to_string())?;
-    rt.block_on(async {
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(HTTP_TIMEOUT)
-            .build()
-            .map_err(|e| e.to_string())?;
-        let payload_bytes = serde_json::to_vec(body).map_err(|e| e.to_string())?;
+fn http_post_json_for_host(
+    host: Option<&dyn SpokeHost>,
+    url: &str,
+    api_key: &str,
+    body: &Value,
+) -> Result<(u16, String), String> {
+    http_post_json_with_timeout_for_host(host, url, api_key, body, HTTP_TIMEOUT)
+}
+
+#[cfg(test)]
+fn http_post_json_with_timeout(
+    url: &str,
+    api_key: &str,
+    body: &Value,
+    timeout: Duration,
+) -> Result<(u16, String), String> {
+    http_post_json_with_timeout_for_host(None, url, api_key, body, timeout)
+}
+
+fn http_post_json_with_timeout_for_host(
+    host: Option<&dyn SpokeHost>,
+    url: &str,
+    api_key: &str,
+    body: &Value,
+    timeout: Duration,
+) -> Result<(u16, String), String> {
+    let client = resolve_http_client(host, url)?;
+    let url = url.to_owned();
+    let auth = format!("Bearer {api_key}");
+    let payload_bytes = serde_json::to_vec(body).map_err(|e| e.to_string())?;
+    run_http_future(host, async move {
         let resp = client
-            .post(url)
-            .header(reqwest::header::AUTHORIZATION, format!("Bearer {api_key}"))
+            .post(&url)
+            .timeout(timeout)
+            .header(reqwest::header::AUTHORIZATION, auth)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(payload_bytes)
             .send()
@@ -2696,5 +2754,357 @@ mod tests {
             chatgpt_status(&host, &profile.0).unwrap()["connected"],
             false
         );
+    }
+
+    #[test]
+    fn shared_http_runtime_and_client_reuse_timeout_and_no_redirect() {
+        let rt1 = shared_http_runtime().expect("shared runtime");
+        let rt2 = shared_http_runtime().expect("shared runtime");
+        assert!(
+            std::ptr::eq(rt1, rt2),
+            "Tokio runtime must be reused via OnceLock"
+        );
+
+        let c1 = shared_http_client().expect("shared client");
+        let c2 = shared_http_client().expect("shared client");
+        assert!(
+            std::ptr::eq(c1, c2),
+            "reqwest Client must be reused via OnceLock"
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let srv = thread::spawn(move || {
+            while !stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                if first_line.contains("/slow") {
+                    thread::sleep(Duration::from_millis(350));
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
+                    );
+                } else if first_line.contains("/redir") {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/never\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                } else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
+                    );
+                }
+            }
+        });
+
+        let base = format!("http://127.0.0.1:{port}");
+        let (get_status, get_val) =
+            http_get_json_with_timeout(&format!("{base}/ok"), "k", Duration::from_secs(2)).unwrap();
+        assert_eq!(get_status, 200);
+        assert_eq!(get_val["ok"], true);
+
+        let (post_status, post_body) = http_post_json_with_timeout(
+            &format!("{base}/ok"),
+            "k",
+            &json!({"ping": 1}),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(post_status, 200);
+        assert_eq!(post_body, "{\"ok\":true}");
+
+        let (redir_status, _) =
+            http_get_json_with_timeout(&format!("{base}/redir"), "k", Duration::from_secs(2))
+                .unwrap();
+        assert_eq!(
+            redir_status, 302,
+            "redirect Policy::none() must be preserved on shared client"
+        );
+
+        let slow_err =
+            http_get_json_with_timeout(&format!("{base}/slow"), "k", Duration::from_millis(120))
+                .expect_err("per-request timeout must abort slow response");
+        assert!(!slow_err.is_empty());
+
+        let (after_status, after_val) =
+            http_get_json_with_timeout(&format!("{base}/ok"), "k", Duration::from_secs(2)).unwrap();
+        assert_eq!(after_status, 200);
+        assert_eq!(after_val["ok"], true);
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn resolve_http_client_uses_https_only_host_pool_only_for_https_and_allows_local_http() {
+        use morrow_ipc_dispatcher::runtime_seam::{HttpClientHandle, RuntimeHandle};
+        use std::sync::atomic::AtomicUsize;
+
+        let (handle_tx, handle_rx) = mpsc::sync_channel(1);
+        let (rt_stop_tx, rt_stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let rt_thread = thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let _ = handle_tx.send(rt.handle().clone());
+            let _ = rt.block_on(rt_stop_rx);
+        });
+        let host_handle = handle_rx.recv().unwrap();
+        let https_only_client = Arc::new(
+            reqwest::Client::builder()
+                .https_only(true)
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap(),
+        );
+        let http_handle_calls = Arc::new(AtomicUsize::new(0));
+
+        struct HttpsOnlyMockHost {
+            rt_handle: Arc<tokio::runtime::Handle>,
+            https_client: Arc<reqwest::Client>,
+            http_handle_calls: Arc<AtomicUsize>,
+        }
+        impl SpokeHost for HttpsOnlyMockHost {
+            fn profile_dir(&self) -> Option<&Path> {
+                None
+            }
+            fn window(&self) -> morrow_ipc_dispatcher::Window {
+                morrow_ipc_dispatcher::Window::Main
+            }
+            fn reader_seed(&self) -> Option<&Value> {
+                None
+            }
+            fn emit_event(&mut self, _channel: &str, _payload: Value) {}
+            fn read_secret(&self, _account: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn write_secret(&mut self, _account: &str, _secret_json: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn delete_secret(&mut self, _account: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
+            fn runtime_handle(&self) -> Option<RuntimeHandle> {
+                Some(RuntimeHandle::new(Arc::clone(&self.rt_handle)))
+            }
+            fn http_client_handle(&self, profile: HttpProfile) -> Option<HttpClientHandle> {
+                if profile == HttpProfile::StandardNoRedirect {
+                    self.http_handle_calls.fetch_add(1, Ordering::SeqCst);
+                    return Some(HttpClientHandle::new(
+                        profile,
+                        Arc::clone(&self.https_client),
+                    ));
+                }
+                None
+            }
+        }
+
+        let host = HttpsOnlyMockHost {
+            rt_handle: Arc::new(host_handle),
+            https_client: https_only_client,
+            http_handle_calls: Arc::clone(&http_handle_calls),
+        };
+
+        assert!(resolve_http_client(Some(&host), "https://api.example.invalid/v1/models").is_ok());
+        assert_eq!(http_handle_calls.load(Ordering::SeqCst), 1);
+        assert!(resolve_http_client(Some(&host), "HTTPS://api.example.invalid/v1/models").is_ok());
+        assert_eq!(http_handle_calls.load(Ordering::SeqCst), 2);
+        assert!(resolve_http_client(Some(&host), "http://127.0.0.1:11434/v1/models").is_ok());
+        assert_eq!(
+            http_handle_calls.load(Ordering::SeqCst),
+            2,
+            "http:// target must not use https_only StandardNoRedirect pool"
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let srv = thread::spawn(move || {
+            while !stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                if first_line.contains("/redir") {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/never\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                } else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
+                    );
+                }
+            }
+        });
+
+        let base = format!("http://127.0.0.1:{port}");
+        let (get_status, get_val) = http_get_json_with_timeout_for_host(
+            Some(&host),
+            &format!("{base}/ok"),
+            "k",
+            Duration::from_secs(2),
+        )
+        .expect("local http GET must succeed even when host StandardNoRedirect is https_only");
+        assert_eq!(get_status, 200);
+        assert_eq!(get_val["ok"], true);
+
+        let (post_status, post_body) = http_post_json_with_timeout_for_host(
+            Some(&host),
+            &format!("{base}/ok"),
+            "k",
+            &json!({"ping": 1}),
+            Duration::from_secs(2),
+        )
+        .expect("local http POST must succeed even when host StandardNoRedirect is https_only");
+        assert_eq!(post_status, 200);
+        assert_eq!(post_body, "{\"ok\":true}");
+
+        let (redir_status, _) = http_get_json_with_timeout_for_host(
+            Some(&host),
+            &format!("{base}/redir"),
+            "k",
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(redir_status, 302);
+        assert_eq!(
+            http_handle_calls.load(Ordering::SeqCst),
+            2,
+            "local http requests must stay on Policy::none fallback client"
+        );
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = srv.join();
+        let _ = rt_stop_tx.send(());
+        let _ = rt_thread.join();
+    }
+
+    #[test]
+    fn with_runtime_caches_canonical_key_and_preserves_symlink_retargeting() {
+        let profile_a = TempProfile::new("canon-cache-a");
+        let canonical_a = fs::canonicalize(&profile_a.0).unwrap();
+
+        let nonce_first = with_runtime(&profile_a.0, |rt| rt.nonce.clone()).unwrap();
+        let calls_for = |p: &Path| {
+            RUNTIMES
+                .get_or_init(|| Mutex::new(RuntimeStore::new()))
+                .lock()
+                .unwrap()
+                .canonicalize_calls_by_dir
+                .get(p)
+                .copied()
+                .unwrap_or(0)
+        };
+        assert_eq!(calls_for(&profile_a.0), 1);
+
+        // Repeated calls with either the original path or its canonical path must reuse the cache.
+        for _ in 0..5 {
+            assert_eq!(
+                with_runtime(&profile_a.0, |rt| rt.nonce.clone()).unwrap(),
+                nonce_first
+            );
+            assert_eq!(
+                with_runtime(&canonical_a, |rt| rt.nonce.clone()).unwrap(),
+                nonce_first
+            );
+        }
+        assert_eq!(
+            calls_for(&profile_a.0),
+            1,
+            "repeated with_runtime calls on regular profile dirs must not re-run fs::canonicalize"
+        );
+        if canonical_a != profile_a.0 {
+            assert_eq!(
+                calls_for(&canonical_a),
+                0,
+                "already-canonical profile key must hit runtimes map directly without fs::canonicalize"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let profile_b = TempProfile::new("canon-cache-b");
+            let nonce_b = with_runtime(&profile_b.0, |rt| rt.nonce.clone()).unwrap();
+            assert_ne!(nonce_first, nonce_b);
+
+            let sym_root = TempProfile::new("canon-cache-sym");
+            let sym_path = sym_root.0.join("profile-link");
+            symlink(&profile_a.0, &sym_path).unwrap();
+            assert_eq!(
+                with_runtime(&sym_path, |rt| rt.nonce.clone()).unwrap(),
+                nonce_first
+            );
+
+            // Retargeting the symlink must immediately resolve to profile_b without stale cache hits.
+            fs::remove_file(&sym_path).unwrap();
+            symlink(&profile_b.0, &sym_path).unwrap();
+            assert_eq!(
+                with_runtime(&sym_path, |rt| rt.nonce.clone()).unwrap(),
+                nonce_b
+            );
+        }
+    }
+
+    #[test]
+    fn callback_listener_expires_without_locking_global_runtimes() {
+        let profile = TempProfile::new("listener-no-global-lock");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let listener_stop = Arc::new(AtomicBool::new(false));
+
+        // Hold the global RUNTIMES mutex while the listener polls until expiry.
+        // If the listener tried to lock RUNTIMES to check expiry, joining would time out.
+        let lock = RUNTIMES.get_or_init(|| Mutex::new(RuntimeStore::new()));
+        let _guard = lock.lock().unwrap();
+        let handle = spawn_chatgpt_callback_listener(
+            listener,
+            profile.0.clone(),
+            addr.to_string(),
+            now_ms().saturating_add(45),
+            cancel_flag,
+            listener_stop,
+        )
+        .expect("listener thread should spawn");
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let joiner = thread::spawn(move || {
+            handle.join().unwrap();
+            let _ = done_tx.send(());
+        });
+
+        assert!(
+            done_rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "callback listener must exit on local now_ms() expiry without acquiring RUNTIMES"
+        );
+        drop(_guard);
+        joiner.join().unwrap();
     }
 }
