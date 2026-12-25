@@ -6,6 +6,11 @@
   "use strict";
 
   const MAX_FILTER_SELECTION = 2000;
+  const ENABLE_PUSH_DELTA = true;
+  const PUSH_DELTA_MAX_UPSERTED = 64;
+  const PUSH_DELTA_MAX_FLAGS = 256;
+  const PUSH_DELTA_MAX_REMOVED = 256;
+  const PUSH_DELTA_MIN_VISIBLE_ROWS = 150;
 
   class BoundedSelectionMap extends Map {
     constructor(limit = MAX_FILTER_SELECTION, entries = undefined) {
@@ -333,16 +338,45 @@
       return emailsByThread.get(`${accountId}\0${String(threadId)}`) || [];
     }
 
-    return {
+    const lastSeqByAccount = new Map();
+
+    function resetPushDeltaSeq(accountId) {
+      if (accountId === undefined || accountId === null || accountId === "") {
+        lastSeqByAccount.clear();
+        return;
+      }
+      lastSeqByAccount.delete(String(accountId));
+    }
+
+    function applyPushDeltaOnEngine(delta, ctx) {
+      const mergedCtx = ctx && typeof ctx === "object"
+        ? {
+          ...ctx,
+          lastSeqByAccount: ctx.lastSeqByAccount instanceof Map ? ctx.lastSeqByAccount : lastSeqByAccount,
+          engine: ctx.engine || engineApi,
+        }
+        : { lastSeqByAccount, engine: engineApi };
+      return applyPushDelta(delta, mergedCtx);
+    }
+
+    const engineApi = {
       MAX_FILTER_SELECTION,
+      ENABLE_PUSH_DELTA,
+      PUSH_DELTA_MAX_UPSERTED,
+      PUSH_DELTA_MAX_FLAGS,
+      PUSH_DELTA_MAX_REMOVED,
+      PUSH_DELTA_MIN_VISIBLE_ROWS,
       emailsById,
       emailsByScopedKey,
+      lastSeqByAccount,
       syncEmails,
       ensureSynced,
       invalidate,
       upsertEmail,
       byId,
       byThread,
+      resetPushDeltaSeq,
+      applyPushDelta: applyPushDeltaOnEngine,
       rowKey,
       rowRenderStamp,
       patchRowStampUnread,
@@ -352,10 +386,617 @@
       createFilterSelection,
       createMailListEngine,
     };
+
+    return engineApi;
+  }
+
+  function parseTimestampMs(value) {
+    if (typeof value === "number" && Number.isFinite(value)) return value;
+    if (typeof value === "string" && value) {
+      const parsed = Date.parse(value);
+      if (Number.isFinite(parsed)) return parsed;
+    }
+    return 0;
+  }
+
+  function isInboxMessage(email) {
+    if (!email || typeof email !== "object") return false;
+    if (email.isInbox === true) return true;
+    if (typeof email.wellKnownName === "string" && email.wellKnownName.toLowerCase() === "inbox") return true;
+    if (typeof email.folderId === "string" && email.folderId.toUpperCase() === "INBOX") return true;
+    return false;
+  }
+
+  function resolveLocalActionGen(ctx, accountId, id) {
+    if (!ctx || typeof ctx !== "object") return 0;
+    if (typeof ctx.getLocalActionGen === "function") {
+      const val = ctx.getLocalActionGen(accountId, id);
+      return Number.isFinite(val) ? val : 0;
+    }
+    const pending = ctx.pendingOptimisticByMessage;
+    if (pending instanceof Map) {
+      const scoped = accountId ? pending.get(rowKey(accountId, id)) : undefined;
+      const entry = scoped !== undefined ? scoped : pending.get(String(id));
+      if (typeof entry === "number" && Number.isFinite(entry)) return entry;
+      if (entry && typeof entry === "object") {
+        if (Number.isFinite(entry.localActionGen)) return entry.localActionGen;
+        if (Number.isFinite(entry.actionGen)) return entry.actionGen;
+        if (Number.isFinite(entry.generation)) return entry.generation;
+      }
+    }
+    return 0;
+  }
+
+  function removeEmailFromView(emails, state, engine, messageRows, visibleMessageRows, accountId, id, onRemoveRow) {
+    const idKey = String(id);
+    let idx = -1;
+    for (let i = 0; i < emails.length; i += 1) {
+      const item = emails[i];
+      if (!item || String(item.id) !== idKey) continue;
+      if (accountId && item.accountId && item.accountId !== accountId) continue;
+      idx = i;
+      break;
+    }
+    let removedEmail = null;
+    if (idx >= 0) {
+      removedEmail = emails.splice(idx, 1)[0];
+      if (state && typeof state.listTotal === "number") {
+        state.listTotal = Math.max(0, state.listTotal - 1);
+      }
+    }
+    const effectiveAccount = accountId || removedEmail?.accountId || "";
+    const key = rowKey(effectiveAccount, idKey);
+    const visibleCached = visibleMessageRows?.get?.(idKey) || null;
+    const visibleMatches = Boolean(
+      visibleCached && (!effectiveAccount || visibleCached?.row?.mailMessage?.accountId === effectiveAccount),
+    );
+    const cached = (key && messageRows?.get?.(key)) || (visibleMatches ? visibleCached : null);
+    if (key && messageRows?.delete) messageRows.delete(key);
+    if (visibleMatches && visibleMessageRows?.delete) {
+      visibleMessageRows.delete(idKey);
+    }
+    if (cached && cached.row) {
+      if (typeof onRemoveRow === "function") onRemoveRow(cached.row, removedEmail || cached.row.mailMessage || null, key);
+      else if (typeof cached.row.remove === "function") cached.row.remove();
+    }
+    if (engine && typeof engine.invalidate === "function") engine.invalidate();
+    return Boolean(removedEmail || cached);
+  }
+
+  function applyPushDelta(rawDelta, ctx) {
+    const options = ctx && typeof ctx === "object" ? ctx : {};
+    const enabled = options.enabled !== undefined ? Boolean(options.enabled) : ENABLE_PUSH_DELTA;
+    if (!enabled) {
+      return {
+        applied: false,
+        action: "invalidate",
+        reason: "disabled",
+        seq: null,
+        accountId: "",
+        patchedCount: 0,
+        removedCount: 0,
+        filterRemovedCount: 0,
+        upsertedCount: 0,
+        skippedOptimistic: 0,
+        needsBackfill: false,
+        folderCounts: null,
+      };
+    }
+
+    let delta = rawDelta;
+    let envelopeAccountId = "";
+    if (delta && typeof delta === "object" && delta.delta && typeof delta.delta === "object" && !("kind" in delta)) {
+      envelopeAccountId = typeof delta.accountId === "string" ? delta.accountId : "";
+      delta = delta.delta;
+    }
+    if (!delta || typeof delta !== "object") {
+      return {
+        applied: false,
+        action: "invalidate",
+        reason: "invalid_delta",
+        seq: null,
+        accountId: envelopeAccountId || String(options.accountId || ""),
+        patchedCount: 0,
+        removedCount: 0,
+        filterRemovedCount: 0,
+        upsertedCount: 0,
+        skippedOptimistic: 0,
+        needsBackfill: false,
+        folderCounts: null,
+      };
+    }
+
+    const accountId = String(delta.accountId || envelopeAccountId || options.accountId || "");
+    const folderCounts = delta.folderCounts && typeof delta.folderCounts === "object" ? delta.folderCounts : null;
+
+    if (delta.v !== undefined && delta.v !== 1) {
+      return {
+        applied: false,
+        action: "invalidate",
+        reason: "unsupported_version",
+        seq: Number.isSafeInteger(delta.seq) ? delta.seq : null,
+        accountId,
+        patchedCount: 0,
+        removedCount: 0,
+        filterRemovedCount: 0,
+        upsertedCount: 0,
+        skippedOptimistic: 0,
+        needsBackfill: false,
+        folderCounts,
+      };
+    }
+
+    const seq = delta.seq;
+    if (!Number.isSafeInteger(seq) || seq < 1) {
+      return {
+        applied: false,
+        action: "invalidate",
+        reason: "invalid_seq",
+        seq: null,
+        accountId,
+        patchedCount: 0,
+        removedCount: 0,
+        filterRemovedCount: 0,
+        upsertedCount: 0,
+        skippedOptimistic: 0,
+        needsBackfill: false,
+        folderCounts,
+      };
+    }
+
+    const seqKey = accountId || "__default__";
+    const seqMap = options.lastSeqByAccount instanceof Map ? options.lastSeqByAccount : null;
+    const prevSeq = seqMap && seqMap.has(seqKey)
+      ? seqMap.get(seqKey)
+      : (Number.isSafeInteger(options.lastSeq) && options.lastSeq >= 1 ? options.lastSeq : undefined);
+
+    if (prevSeq !== undefined && seq !== prevSeq + 1) {
+      if (seq > prevSeq) {
+        if (seqMap) seqMap.set(seqKey, seq);
+        if (folderCounts && typeof options.onFolderCounts === "function") {
+          options.onFolderCounts(folderCounts, accountId);
+        }
+      }
+      return {
+        applied: false,
+        action: "invalidate",
+        reason: seq > prevSeq + 1 ? "seq_gap" : "seq_out_of_order",
+        expectedSeq: prevSeq + 1,
+        receivedSeq: seq,
+        seq,
+        accountId,
+        patchedCount: 0,
+        removedCount: 0,
+        filterRemovedCount: 0,
+        upsertedCount: 0,
+        skippedOptimistic: 0,
+        needsBackfill: false,
+        folderCounts: seq > prevSeq ? folderCounts : null,
+      };
+    }
+    if (seqMap) seqMap.set(seqKey, seq);
+
+    if (delta.kind === "invalidate") {
+      if (folderCounts && typeof options.onFolderCounts === "function") {
+        options.onFolderCounts(folderCounts, accountId);
+      }
+      return {
+        applied: false,
+        action: "invalidate",
+        reason: "server_invalidate",
+        seq,
+        accountId,
+        patchedCount: 0,
+        removedCount: 0,
+        filterRemovedCount: 0,
+        upsertedCount: 0,
+        skippedOptimistic: 0,
+        needsBackfill: false,
+        folderCounts,
+      };
+    }
+
+    if (delta.kind !== "patch") {
+      return {
+        applied: false,
+        action: "invalidate",
+        reason: "unknown_kind",
+        seq,
+        accountId,
+        patchedCount: 0,
+        removedCount: 0,
+        filterRemovedCount: 0,
+        upsertedCount: 0,
+        skippedOptimistic: 0,
+        needsBackfill: false,
+        folderCounts,
+      };
+    }
+
+    const upserted = Array.isArray(delta.upserted) ? delta.upserted : [];
+    const flags = Array.isArray(delta.flags) ? delta.flags : [];
+    const removedIds = Array.isArray(delta.removedIds) ? delta.removedIds : [];
+
+    const maxUpserted = Number.isInteger(options.maxUpserted) && options.maxUpserted > 0
+      ? options.maxUpserted
+      : PUSH_DELTA_MAX_UPSERTED;
+    const maxFlags = Number.isInteger(options.maxFlags) && options.maxFlags > 0
+      ? options.maxFlags
+      : PUSH_DELTA_MAX_FLAGS;
+    const maxRemoved = Number.isInteger(options.maxRemoved) && options.maxRemoved > 0
+      ? options.maxRemoved
+      : PUSH_DELTA_MAX_REMOVED;
+
+    if (upserted.length > maxUpserted || flags.length > maxFlags || removedIds.length > maxRemoved) {
+      if (folderCounts && typeof options.onFolderCounts === "function") {
+        options.onFolderCounts(folderCounts, accountId);
+      }
+      return {
+        applied: false,
+        action: "invalidate",
+        reason: "batch_overflow",
+        seq,
+        accountId,
+        patchedCount: 0,
+        removedCount: 0,
+        filterRemovedCount: 0,
+        upsertedCount: 0,
+        skippedOptimistic: 0,
+        needsBackfill: false,
+        folderCounts,
+      };
+    }
+
+    const state = options.state && typeof options.state === "object" ? options.state : {};
+    const emails = Array.isArray(options.emails)
+      ? options.emails
+      : (Array.isArray(state.emails) ? state.emails : []);
+    const engine = options.engine || null;
+    if (engine && typeof engine.ensureSynced === "function") engine.ensureSynced(emails);
+
+    const messageRows = options.messageRows || null;
+    const visibleMessageRows = options.visibleMessageRows || null;
+    const listOffset = Number.isInteger(options.listOffset)
+      ? options.listOffset
+      : (Number.isInteger(state.listOffset) ? state.listOffset : 0);
+    const sort = String(options.sort ?? state.sort ?? "date").toLowerCase();
+    const sortDir = String(options.sortDir ?? state.sortDir ?? "desc").toLowerCase();
+    const query = String(options.query ?? state.query ?? "").trim();
+    const listFilter = String(options.listFilter ?? state.listFilter ?? "").trim().toLowerCase();
+    const exactRecipient = String(options.exactRecipient ?? state.exactRecipient ?? "").trim();
+    const unreadOnly = Boolean(options.unreadOnly ?? state.unreadOnly ?? (listFilter === "unread"));
+    const starredOnly = Boolean(options.starredOnly ?? state.starredOnly ?? (listFilter === "starred"));
+    const allInbox = Boolean(options.allInbox ?? state.allInbox);
+    const currentFolderId = String(options.folderId ?? state.folderId ?? "");
+    const currentAccountId = String(options.currentAccountId ?? state.accountId ?? "");
+    const hasMoreInCache = Boolean(options.hasMoreInCache ?? state.hasMoreInCache);
+    const pageSize = Number.isInteger(options.pageSize) && options.pageSize > 0
+      ? options.pageSize
+      : (Number.isInteger(state.pageSize) && state.pageSize > 0 ? state.pageSize : 0);
+    const minVisibleRows = Number.isInteger(options.minVisibleRows) && options.minVisibleRows > 0
+      ? options.minVisibleRows
+      : PUSH_DELTA_MIN_VISIBLE_ROWS;
+    const deltaActionGen = Number.isFinite(delta.actionGen) ? delta.actionGen : 0;
+
+    // Pre-check upserted exact-match eligibility BEFORE mutating state so
+    // any complex-view upsert cleanly degrades to invalidate without half-applying.
+    const isExactMatchHomeView = listOffset === 0
+      && (sort === "date" || sort === "")
+      && (sortDir === "desc" || sortDir === "")
+      && !query
+      && !listFilter
+      && !exactRecipient
+      && !unreadOnly
+      && !starredOnly;
+
+    const matchesCurrentFolder = (email) => {
+      if (!email || typeof email !== "object") return false;
+      if (typeof options.isFolderMatch === "function") return Boolean(options.isFolderMatch(email, options));
+      const itemAcct = String(email.accountId || accountId || "");
+      if (!allInbox && currentAccountId && itemAcct && itemAcct !== currentAccountId) return false;
+      if (allInbox) return isInboxMessage(email);
+      if (!currentFolderId) return true;
+      return String(email.folderId || "") === currentFolderId;
+    };
+
+    const relevantUpserts = [];
+    for (let i = 0; i < upserted.length; i += 1) {
+      const item = upserted[i];
+      if (!item || item.id === undefined || item.id === null || item.id === "") continue;
+      const itemAcct = String(item.accountId || accountId || "");
+      const existing = engine
+        ? (engine.byId(item.id, itemAcct) || (!itemAcct ? engine.byId(item.id) : null))
+        : emails.find((e) => e && String(e.id) === String(item.id) && (!itemAcct || !e.accountId || e.accountId === itemAcct));
+      if (matchesCurrentFolder(item) || existing) {
+        relevantUpserts.push(item);
+      }
+    }
+
+    if (relevantUpserts.length > 0 && !isExactMatchHomeView) {
+      if (folderCounts && typeof options.onFolderCounts === "function") {
+        options.onFolderCounts(folderCounts, accountId);
+      }
+      return {
+        applied: false,
+        action: "invalidate",
+        reason: "complex_view_upsert",
+        seq,
+        accountId,
+        patchedCount: 0,
+        removedCount: 0,
+        filterRemovedCount: 0,
+        upsertedCount: 0,
+        skippedOptimistic: 0,
+        needsBackfill: false,
+        folderCounts,
+      };
+    }
+
+    // Pre-check unreadOnly / starredOnly flag promotions for messages not in the current list
+    // BEFORE mutating state so newly-matching items degrade cleanly to invalidate.
+    if (unreadOnly || starredOnly) {
+      for (let i = 0; i < flags.length; i += 1) {
+        const item = flags[i];
+        if (!item || item.id === undefined || item.id === null || item.id === "") continue;
+        const itemAcct = String(item.accountId || accountId || "");
+        if (!allInbox && currentAccountId && itemAcct && itemAcct !== currentAccountId) continue;
+
+        const hasFolderHint = (item.folderId !== undefined && item.folderId !== null && String(item.folderId) !== "")
+          || item.isInbox !== undefined
+          || (typeof item.wellKnownName === "string" && item.wellKnownName !== "");
+        if (hasFolderHint) {
+          if (typeof options.isFolderMatch === "function") {
+            if (!options.isFolderMatch(item, options)) continue;
+          } else if (allInbox) {
+            if (!isInboxMessage(item)) continue;
+          } else if (currentFolderId && item.folderId !== undefined && item.folderId !== null && String(item.folderId) !== "") {
+            if (String(item.folderId) !== currentFolderId) continue;
+          }
+        }
+
+        const itemActionGen = Number.isFinite(item.actionGen) ? item.actionGen : deltaActionGen;
+        const localActionGen = resolveLocalActionGen(options, itemAcct, item.id);
+        if (localActionGen > itemActionGen) continue;
+
+        const existing = engine
+          ? (engine.byId(item.id, itemAcct) || (!itemAcct ? engine.byId(item.id) : null))
+          : emails.find((e) => e && String(e.id) === String(item.id) && (!itemAcct || !e.accountId || e.accountId === itemAcct));
+        if (existing) continue;
+
+        const hasUnread = "unread" in item || "isRead" in item;
+        const nextUnread = "unread" in item ? !!item.unread : ("isRead" in item ? !item.isRead : false);
+        const hasStarred = "isStarred" in item;
+        const nextStarred = hasStarred ? !!item.isStarred : false;
+
+        if ((unreadOnly && hasUnread && nextUnread) || (starredOnly && hasStarred && nextStarred)) {
+          if (folderCounts && typeof options.onFolderCounts === "function") {
+            options.onFolderCounts(folderCounts, accountId);
+          }
+          return {
+            applied: false,
+            action: "invalidate",
+            reason: "filtered_view_flag_insert",
+            seq,
+            accountId,
+            patchedCount: 0,
+            removedCount: 0,
+            filterRemovedCount: 0,
+            upsertedCount: 0,
+            skippedOptimistic: 0,
+            needsBackfill: false,
+            folderCounts,
+          };
+        }
+      }
+    }
+
+    let patchedCount = 0;
+    let removedCount = 0;
+    let filterRemovedCount = 0;
+    let upsertedCount = 0;
+    let skippedOptimistic = 0;
+
+    // 1. Apply removedIds in place
+    for (let i = 0; i < removedIds.length; i += 1) {
+      const entry = removedIds[i];
+      const id = entry && typeof entry === "object" ? entry.id : entry;
+      if (id === undefined || id === null || id === "") continue;
+      const itemAcct = (entry && typeof entry === "object" && entry.accountId)
+        ? String(entry.accountId)
+        : accountId;
+      const itemActionGen = (entry && typeof entry === "object" && Number.isFinite(entry.actionGen))
+        ? entry.actionGen
+        : deltaActionGen;
+      const localActionGen = resolveLocalActionGen(options, itemAcct, id);
+      if (localActionGen > itemActionGen) {
+        skippedOptimistic += 1;
+        continue;
+      }
+      if (removeEmailFromView(emails, state, engine, messageRows, visibleMessageRows, itemAcct, id, options.onRemoveRow)) {
+        removedCount += 1;
+      }
+    }
+
+    if (removedCount > 0 && engine && typeof engine.syncEmails === "function") {
+      engine.syncEmails(emails);
+    }
+
+    // 2. Apply O(1) flags updates (with optimistic guard and Unread/Starred smooth removal)
+    for (let i = 0; i < flags.length; i += 1) {
+      const item = flags[i];
+      if (!item || item.id === undefined || item.id === null || item.id === "") continue;
+      const itemAcct = String(item.accountId || accountId || "");
+      const itemActionGen = Number.isFinite(item.actionGen) ? item.actionGen : deltaActionGen;
+      const localActionGen = resolveLocalActionGen(options, itemAcct, item.id);
+      if (localActionGen > itemActionGen) {
+        skippedOptimistic += 1;
+        continue;
+      }
+
+      const existing = engine
+        ? (engine.byId(item.id, itemAcct) || (!itemAcct ? engine.byId(item.id) : null))
+        : emails.find((e) => e && String(e.id) === String(item.id) && (!itemAcct || !e.accountId || e.accountId === itemAcct));
+      const key = rowKey(itemAcct, item.id);
+      const visibleCached = visibleMessageRows?.get?.(String(item.id)) || null;
+      const hasVisibleRow = Boolean(
+        visibleCached && (!itemAcct || visibleCached?.row?.mailMessage?.accountId === itemAcct),
+      );
+      const hasCachedRow = Boolean((key && messageRows?.has?.(key)) || hasVisibleRow);
+      if (!existing && !hasCachedRow) continue;
+
+      const hasUnread = "unread" in item || "isRead" in item;
+      const nextUnread = "unread" in item
+        ? !!item.unread
+        : ("isRead" in item ? !item.isRead : Boolean(existing?.unread));
+      const hasStarred = "isStarred" in item;
+      const nextStarred = hasStarred ? !!item.isStarred : Boolean(existing?.isStarred);
+
+      if ((unreadOnly && hasUnread && !nextUnread) || (starredOnly && hasStarred && !nextStarred)) {
+        if (removeEmailFromView(emails, state, engine, messageRows, visibleMessageRows, itemAcct, item.id, options.onRemoveRow)) {
+          filterRemovedCount += 1;
+        }
+        continue;
+      }
+
+      if (existing) {
+        if (hasUnread) {
+          existing.unread = nextUnread;
+          existing.isRead = !nextUnread;
+        }
+        if (hasStarred) existing.isStarred = nextStarred;
+        if ("replied" in item) existing.replied = item.replied;
+        if ("forwarded" in item) existing.forwarded = item.forwarded;
+      }
+
+      if (hasCachedRow) {
+        patchMessageRow({
+          accountId: itemAcct,
+          id: item.id,
+          patch: item,
+          messageRows,
+          visibleMessageRows,
+          unreadOnly: false,
+          starredOnly: false,
+          doc: options.doc,
+          rowIcon: options.rowIcon,
+          paintRowStar: options.paintRowStar,
+          mailReplyForwardCell: options.mailReplyForwardCell,
+        });
+      }
+      patchedCount += 1;
+    }
+
+    if (filterRemovedCount > 0 && engine && typeof engine.syncEmails === "function") {
+      engine.syncEmails(emails);
+    }
+
+    // 3. Apply upserted items on exact-match home date-desc view
+    for (let i = 0; i < relevantUpserts.length; i += 1) {
+      const rawItem = relevantUpserts[i];
+      const itemAcct = String(rawItem.accountId || accountId || "");
+      const itemActionGen = Number.isFinite(rawItem.actionGen) ? rawItem.actionGen : deltaActionGen;
+      const localActionGen = resolveLocalActionGen(options, itemAcct, rawItem.id);
+      if (localActionGen > itemActionGen) {
+        skippedOptimistic += 1;
+        continue;
+      }
+
+      const item = itemAcct && !rawItem.accountId ? { ...rawItem, accountId: itemAcct } : rawItem;
+      const idKey = String(item.id);
+      const existingIdx = emails.findIndex(
+        (e) => e && String(e.id) === idKey && (!itemAcct || !e.accountId || e.accountId === itemAcct),
+      );
+
+      if (!matchesCurrentFolder(item)) {
+        if (existingIdx >= 0) {
+          if (removeEmailFromView(emails, state, engine, messageRows, visibleMessageRows, itemAcct, item.id, options.onRemoveRow)) {
+            removedCount += 1;
+          }
+        }
+        continue;
+      }
+
+      if (existingIdx >= 0) {
+        const merged = { ...emails[existingIdx], ...item };
+        emails[existingIdx] = merged;
+        if (typeof options.onUpsertRow === "function") {
+          options.onUpsertRow(merged, existingIdx, false);
+        }
+      } else {
+        const itemMs = parseTimestampMs(item.date);
+        let insertIdx = 0;
+        while (insertIdx < emails.length && parseTimestampMs(emails[insertIdx]?.date) > itemMs) {
+          insertIdx += 1;
+        }
+        emails.splice(insertIdx, 0, item);
+        if (state && typeof state.listTotal === "number") {
+          state.listTotal += 1;
+        }
+        let evictedSelf = false;
+        if (pageSize > 0 && emails.length > pageSize) {
+          const evicted = emails.pop();
+          if (state) state.hasMoreInCache = true;
+          if (evicted === item) {
+            evictedSelf = true;
+          } else if (evicted) {
+            const evAcct = String(evicted.accountId || itemAcct || "");
+            const evIdKey = String(evicted.id);
+            const evKey = rowKey(evAcct, evIdKey);
+            const evVis = visibleMessageRows?.get?.(evIdKey) || null;
+            const evVisMatches = Boolean(
+              evVis && (!evAcct || evVis?.row?.mailMessage?.accountId === evAcct),
+            );
+            const evCached = (evKey && messageRows?.get?.(evKey)) || (evVisMatches ? evVis : null);
+            if (evKey && messageRows?.delete) messageRows.delete(evKey);
+            if (evVisMatches && visibleMessageRows?.delete) visibleMessageRows.delete(evIdKey);
+            if (evCached?.row && typeof evCached.row.remove === "function") evCached.row.remove();
+          }
+        }
+        if (evictedSelf) continue;
+        if (typeof options.onUpsertRow === "function") {
+          options.onUpsertRow(item, insertIdx, true);
+        }
+      }
+      upsertedCount += 1;
+    }
+
+    if (upsertedCount > 0 && engine && typeof engine.syncEmails === "function") {
+      engine.syncEmails(emails);
+    }
+
+    if (folderCounts && typeof options.onFolderCounts === "function") {
+      options.onFolderCounts(folderCounts, accountId);
+    }
+
+    const needsBackfill = Boolean(
+      (hasMoreInCache || state.hasMoreInCache)
+      && (removedCount > 0 || filterRemovedCount > 0)
+      && emails.length < minVisibleRows,
+    );
+
+    return {
+      applied: true,
+      action: "patch",
+      reason: null,
+      seq,
+      accountId,
+      patchedCount,
+      removedCount,
+      filterRemovedCount,
+      upsertedCount,
+      skippedOptimistic,
+      needsBackfill,
+      folderCounts,
+    };
   }
 
   return {
     MAX_FILTER_SELECTION,
+    ENABLE_PUSH_DELTA,
+    PUSH_DELTA_MAX_UPSERTED,
+    PUSH_DELTA_MAX_FLAGS,
+    PUSH_DELTA_MAX_REMOVED,
+    PUSH_DELTA_MIN_VISIBLE_ROWS,
     BoundedSelectionMap,
     createFilterSelection,
     rowKey,
@@ -364,6 +1005,7 @@
     paintMessageRowSelection,
     patchMessageRow,
     reconcileMessageRow,
+    applyPushDelta,
     createMailListEngine,
   };
 });
