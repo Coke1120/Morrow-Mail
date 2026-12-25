@@ -71,10 +71,20 @@ function mountPdfPreviewControls({ stage, total, entries, getEntry, readText, qu
   toolbar.className = "pdf-preview-controls";
   toolbar.setAttribute("role", "group");
   toolbar.addEventListener("keydown", event => {
-    if (event.key !== "Escape") return;
+    if (event.key !== "Escape" || event.isComposing || event.defaultPrevented) return;
     const dialog = stage.closest("dialog");
     if (!dialog) return;
     event.preventDefault();
+    const closeButton = typeof dialog.querySelector === "function" ? dialog.querySelector("#attachment-preview-close") : null;
+    if (closeButton && !closeButton.disabled) {
+      closeButton.click();
+      return;
+    }
+    if (typeof Event === "function" && typeof dialog.dispatchEvent === "function") {
+      const cancelEvent = new Event("cancel", { bubbles: false, cancelable: true });
+      if (dialog.dispatchEvent(cancelEvent)) dialog.close();
+      return;
+    }
     dialog.close();
   });
   const navigation = control("form");

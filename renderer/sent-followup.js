@@ -203,6 +203,7 @@
     const expanded = new Set();
 
     let subpage = "";
+    let originalReturnFocusId = "";
     function show(title, next) {
       const wasOpen = dialog.open && dialog.dataset.closing !== "1";
       const switched = wasOpen && subpage !== next;
@@ -228,9 +229,15 @@
     }
     dialog.addEventListener("cancel", event => {
       event.preventDefault();
+      if (page === "original") {
+        const returnFocusId = originalReturnFocusId;
+        originalReturnFocusId = "";
+        showList(returnFocusId);
+        return;
+      }
       void close();
     });
-    dialog.addEventListener("close", () => { if (!dialog.open) { ++revision; page = ""; subpage = ""; } });
+    dialog.addEventListener("close", () => { if (!dialog.open) { ++revision; page = ""; subpage = ""; originalReturnFocusId = ""; } });
     function fail(error) { status.textContent = error?.message || "The reminder could not be checked."; }
     function target(row) {
       return { accountId: row.accountId, messageId: row.messageId, expectedDueAt: row.dueAt };
@@ -292,6 +299,7 @@
 
     async function openOriginal(action, fields) {
       const viewing = revision;
+      const openerId = content.contains(document.activeElement) ? document.activeElement.id : "";
       try {
         let data = await request(action, fields);
         if (viewing !== revision) return;
@@ -302,10 +310,18 @@
         const email = data?.email;
         if (!email) throw new Error("The original message could not be loaded.");
         show(email.subject || "(No subject)", "original");
+        originalReturnFocusId = openerId;
         content.append(make("p", `From ${email.from || ""}`, "meta"), make("p", `To ${(email.to || []).join(", ")}`, "meta"));
         paintOriginal(content, email);
-        content.append(button("Back to follow-ups", showList), button("Close", close));
+        const back = button("Back to follow-ups", () => {
+          const returnFocusId = originalReturnFocusId;
+          originalReturnFocusId = "";
+          showList(returnFocusId);
+        });
+        back.id = "sent-followups-back";
+        content.append(back, button("Close", close));
         if (typeof window !== "undefined") window.morrowMotion?.swapContent?.(content);
+        back.focus();
       } catch (error) { if (viewing === revision) fail(error); }
     }
 
@@ -567,11 +583,14 @@
       scheduleRefresh({ source: "sync", checkSemantic: false });
     }
 
-    function showList() {
+    function showList(restoreFocusId = "") {
       const switched = show("Follow-up reminders", "list");
       listSignature = undefined;
       expanded.clear();
       paintList();
+      if (typeof restoreFocusId === "string" && restoreFocusId) {
+        (document.getElementById(restoreFocusId) || document.getElementById("sent-followups-close"))?.focus();
+      }
       if (switched && typeof window !== "undefined") window.morrowMotion?.swapContent?.(content);
       void runRefresh(true);
     }
