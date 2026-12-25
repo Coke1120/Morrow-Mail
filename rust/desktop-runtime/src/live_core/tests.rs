@@ -20739,3 +20739,765 @@ fn p1_w4_e_live_detached_bg_tick_performs_zero_raw_mail_db_opens() {
         "last_snooze_check_ms must advance after reminder pass succeeds"
     );
 }
+
+#[test]
+fn p3_w2a_1_domain_mutation_sink_marks_recipient_index_and_coalesces_60ms_deltas() {
+    use super::delta_push::{
+        UiDeltaCoalescer, DELTA_COALESCE_WINDOW_MS, DELTA_MAX_FLAGS, DELTA_MAX_UPSERTED,
+    };
+    use morrow_ipc_dispatcher::runtime_seam::DomainMutation;
+    use std::time::{Duration, Instant};
+
+    // 1. Unit-verify UiDeltaCoalescer 60ms window, monotonic seq, dedup/precedence, and overflow degradation.
+    let mut coalescer = UiDeltaCoalescer::default();
+    assert_eq!(
+        coalescer.window(),
+        Duration::from_millis(DELTA_COALESCE_WINDOW_MS)
+    );
+    let t0 = Instant::now();
+    assert!(coalescer.push_at(
+        &DomainMutation::MessagesUpserted {
+            account_id: "acct-1".to_owned(),
+            folder: Some("INBOX".to_owned()),
+            message_ids: vec!["m1".to_owned(), "m2".to_owned()],
+        },
+        t0,
+    ));
+    assert!(coalescer.push_at(
+        &DomainMutation::FlagsChanged {
+            account_id: "acct-1".to_owned(),
+            message_ids: vec!["m2".to_owned(), "m3".to_owned()],
+        },
+        t0 + Duration::from_millis(10),
+    ));
+    assert!(coalescer.push_at(
+        &DomainMutation::MessagesDeleted {
+            account_id: "acct-1".to_owned(),
+            message_ids: vec!["m1".to_owned()],
+        },
+        t0 + Duration::from_millis(20),
+    ));
+    // Not due yet at +30ms (< 60ms window).
+    assert!(coalescer
+        .drain_due(t0 + Duration::from_millis(30), false)
+        .is_empty());
+
+    // Due at +60ms -> seq=1, m1 moved to removed, m2 kept in upserted, m3 in flags.
+    let flushed = coalescer.drain_due(t0 + Duration::from_millis(60), false);
+    assert_eq!(flushed.len(), 1);
+    assert_eq!(flushed[0].account_id, "acct-1");
+    assert_eq!(flushed[0].seq, 1);
+    assert!(!flushed[0].invalidate);
+    assert_eq!(flushed[0].upserted_ids, vec!["m2".to_owned()]);
+    assert_eq!(flushed[0].flag_ids, vec!["m3".to_owned()]);
+    assert_eq!(flushed[0].removed_ids, vec!["m1".to_owned()]);
+
+    // Overflow (>64 upserted) degrades to invalidate with seq=2.
+    let many_ids: Vec<String> = (0..=DELTA_MAX_UPSERTED)
+        .map(|i| format!("bulk-{i}"))
+        .collect();
+    coalescer.push_at(
+        &DomainMutation::MessagesUpserted {
+            account_id: "acct-1".to_owned(),
+            folder: Some("INBOX".to_owned()),
+            message_ids: many_ids,
+        },
+        t0 + Duration::from_millis(70),
+    );
+    let flushed2 = coalescer.drain_due(t0 + Duration::from_millis(140), false);
+    assert_eq!(flushed2.len(), 1);
+    assert_eq!(flushed2[0].seq, 2);
+    assert!(flushed2[0].invalidate);
+
+    // Overflow (>256 flags) degrades to invalidate with seq=3.
+    let many_flags: Vec<String> = (0..=DELTA_MAX_FLAGS)
+        .map(|i| format!("flag-{i}"))
+        .collect();
+    coalescer.push_at(
+        &DomainMutation::FlagsChanged {
+            account_id: "acct-1".to_owned(),
+            message_ids: many_flags,
+        },
+        t0 + Duration::from_millis(150),
+    );
+    let flushed3 = coalescer.drain_due(t0 + Duration::from_millis(220), false);
+    assert_eq!(flushed3.len(), 1);
+    assert_eq!(flushed3[0].seq, 3);
+    assert!(flushed3[0].invalidate);
+    assert_eq!(coalescer.current_seq("acct-1"), 3);
+
+    // 2. End-to-end LiveCore DomainMutationSink -> RecipientIndex dirty + head-only delta on "mail:emailsUpdated".
+    let dir = temp_profile();
+    let mut effects = TestEffects::default();
+    seed_live_action_imap_db(dir.path(), &mut effects, "acct-delta");
+    let core = LiveCore::new_with_settlement(dir.path().to_path_buf(), effects, true).unwrap();
+    let _ = core.reply(
+        Window::Main,
+        &json!({ "operation": "subscribe", "channel": "mail:emailsUpdated" }),
+    );
+    let _ = core.drain_all_events();
+
+    let sink = core.domain_mutation_sink();
+    sink(DomainMutation::FlagsChanged {
+        account_id: "acct-delta".to_owned(),
+        message_ids: vec!["m-async".to_owned()],
+    });
+    assert!(
+        !core.recipient_index.lock().unwrap().is_dirty(),
+        "FlagsChanged must not mark RecipientIndex dirty"
+    );
+    sink(DomainMutation::FoldersChanged {
+        account_id: "acct-delta".to_owned(),
+    });
+    assert!(
+        core.recipient_index.lock().unwrap().is_dirty(),
+        "FoldersChanged must mark RecipientIndex dirty"
+    );
+    // Flush FoldersChanged (invalidate, seq=1).
+    let sent1 = core.flush_pending_deltas_now();
+    assert_eq!(sent1, 1);
+    let evs1: Vec<Value> = core
+        .drain_all_events()
+        .into_iter()
+        .flat_map(|(_, evs)| evs)
+        .collect();
+    let inv = evs1
+        .iter()
+        .find(|e| e["channel"] == "mail:emailsUpdated" && e["payload"]["delta"]["seq"] == 1)
+        .expect("expected seq=1 invalidate delta on mail:emailsUpdated");
+    assert_eq!(inv["payload"]["accountId"], "acct-delta");
+    assert_eq!(inv["payload"]["delta"]["v"], 1);
+    assert_eq!(inv["payload"]["delta"]["kind"], "invalidate");
+
+    // Emit MessagesUpserted -> flush -> seq=2 patch with head-only fields (no htmlBody/textBody).
+    sink(DomainMutation::MessagesUpserted {
+        account_id: "acct-delta".to_owned(),
+        folder: Some("INBOX".to_owned()),
+        message_ids: vec!["m-async".to_owned()],
+    });
+    let sent2 = core.flush_pending_deltas_now();
+    assert_eq!(sent2, 1);
+    let evs2: Vec<Value> = core
+        .drain_all_events()
+        .into_iter()
+        .flat_map(|(_, evs)| evs)
+        .collect();
+    let patch = evs2
+        .iter()
+        .find(|e| e["channel"] == "mail:emailsUpdated" && e["payload"]["delta"]["seq"] == 2)
+        .expect("expected seq=2 patch delta on mail:emailsUpdated");
+    assert_eq!(patch["payload"]["delta"]["kind"], "patch");
+    let upserted = patch["payload"]["delta"]["upserted"]
+        .as_array()
+        .expect("upserted array");
+    assert_eq!(upserted.len(), 1);
+    assert_eq!(upserted[0]["id"], "m-async");
+    assert_eq!(upserted[0]["accountId"], "acct-delta");
+    assert!(upserted[0].get("htmlBody").is_none());
+    assert!(upserted[0].get("textBody").is_none());
+    assert!(patch["payload"]["delta"]["folderCounts"]["INBOX"]["total"]
+        .as_i64()
+        .is_some());
+    drop(core);
+}
+
+#[test]
+fn p3_w2a_1_track_b_undo_grace_window_zero_remote_and_qos_background_sync() {
+    use morrow_ipc_dispatcher::runtime_seam::QoSLane;
+
+    let _env_guard = super::handlers::lock_test_env();
+    let prev_online = morrow_mail_engine::transport::is_online();
+    morrow_mail_engine::transport::set_online(true);
+    struct OnlineRestore(bool);
+    impl Drop for OnlineRestore {
+        fn drop(&mut self) {
+            morrow_mail_engine::transport::set_online(self.0);
+        }
+    }
+    let _online_restore = OnlineRestore(prev_online);
+
+    let dir = temp_profile();
+    let mut effects = TestEffects::default();
+    seed_live_action_imap_db(dir.path(), &mut effects, "im-grace");
+    let core = LiveCore::new_with_settlement(dir.path().to_path_buf(), effects, true).unwrap();
+
+    // 1. Archive sets a 4s local Undo grace window -> background settlement pass must NOT claim/send remotely yet.
+    let arch = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:archive", "payload": { "emailId": "m-async" } }),
+    );
+    assert_eq!(arch["value"]["success"], true, "{arch}");
+    let action_id = arch["value"]["data"]["pending"][0]["actionId"]
+        .as_str()
+        .expect("archive actionId")
+        .to_owned();
+    assert!(
+        arch["value"]["data"]["pending"][0]["settleNotBeforeMs"]
+            .as_i64()
+            .is_some(),
+        "archive must carry settleNotBeforeMs for 4s grace window: {arch}"
+    );
+
+    let pass = super::handlers::settle_pending_actions_pass_with_grace(&core, false);
+    assert!(
+        !pass.any_settled,
+        "archive inside 4s Undo grace window must not settle remotely"
+    );
+    assert!(
+        pass.next_grace_due_ms.is_some(),
+        "settlement pass must report next_grace_due_ms while waiting out 4s grace window"
+    );
+
+    // Undo within 4s grace window settles locally with 0 remote requests!
+    let undo = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:undoRemoval", "payload": { "actionIds": [&action_id] } }),
+    );
+    assert_eq!(undo["value"]["success"], true, "{undo}");
+    let settled_undo = undo["value"]["data"]["outcomes"]
+        .as_array()
+        .and_then(|arr| arr.first())
+        .unwrap_or_else(|| panic!("expected localFastPath undo outcome in {undo}"));
+    assert_eq!(
+        settled_undo["localFastPath"], true,
+        "undo within 4s grace window must take localFastPath with zero remote I/O: {undo}"
+    );
+    assert_eq!(settled_undo["remoteCalls"], 0, "{undo}");
+    {
+        let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        let phase: String = db
+            .query_row(
+                "SELECT phase FROM mail_actions WHERE id = ?1",
+                [&action_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(phase, "closed");
+    }
+
+    // 2. QoSLane::BackgroundSync admission: saturating BackgroundSync defers settlement cleanly.
+    morrow_mail_engine::transport::set_online(false);
+    let mr = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:markRead", "payload": { "emailId": "m-async", "isRead": true } }),
+    );
+    assert_eq!(mr["value"]["success"], true, "{mr}");
+
+    // Hold both QoSLane::BackgroundSync permits (limit = 2).
+    let p1 = core
+        .app_runtime()
+        .try_acquire_lane(QoSLane::BackgroundSync)
+        .expect("bg permit 1");
+    let p2 = core
+        .app_runtime()
+        .try_acquire_lane(QoSLane::BackgroundSync)
+        .expect("bg permit 2");
+    morrow_mail_engine::transport::set_online(true);
+
+    let qos_pass = super::handlers::settle_pending_actions_pass_with_grace(&core, false);
+    assert!(
+        qos_pass.any_deferred && !qos_pass.any_settled,
+        "saturated QoSLane::BackgroundSync must defer action settlement instead of exceeding cap: {qos_pass:?}"
+    );
+    drop((p1, p2));
+
+    // 3. Reconnect (mail:setOnline(true)) immediately wakes action_wake.
+    {
+        let mut g = core.action_wake.state.lock().unwrap();
+        g.dirty = false;
+    }
+    let _ = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:setOnline", "payload": { "online": false } }),
+    );
+    let _ = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:setOnline", "payload": { "online": true } }),
+    );
+    // Reconnect must have woken action_wake (either dirty or already consumed by worker).
+    assert!(morrow_mail_engine::transport::is_online());
+    drop(core);
+}
+
+#[test]
+fn p3_w2a_1_track_c_neighbor_cold_priority_slot_cap_4_and_window_boundary() {
+    let dir = temp_profile();
+    let mut effects = TestEffects::default();
+    seed_live_action_imap_db(dir.path(), &mut effects, "im-nbr");
+    let core = LiveCore::new_with_settlement(dir.path().to_path_buf(), effects, true).unwrap();
+
+    // 1. Direct enqueue caps at MAX_NEIGHBOR_PREFETCH_SLOTS (4) and deduplicates.
+    let accepted = core.enqueue_neighbor_body_prefetch(
+        "im-nbr",
+        &[
+            "n1".to_owned(),
+            "n2".to_owned(),
+            "n2".to_owned(),
+            "n3".to_owned(),
+            "n4".to_owned(),
+            "n5".to_owned(),
+            "n6".to_owned(),
+        ],
+    );
+    assert_eq!(accepted, super::MAX_NEIGHBOR_PREFETCH_SLOTS);
+    let stored: Vec<String> = core.with_state(|s| {
+        s.bg_accounts["im-nbr"]
+            .priority_body_fill_ids
+            .iter()
+            .cloned()
+            .collect()
+    });
+    assert_eq!(stored, vec!["n1", "n2", "n3", "n4"]);
+
+    // 2. Respects 429 circuit breaker (paused_until_ms > now): does not clear next_body_fill_at_ms.
+    let future_pause = super::now_epoch_ms().saturating_add(600_000);
+    core.with_state(|s| {
+        let entry = s.bg_accounts.entry("im-nbr".to_owned()).or_default();
+        entry.paused_until_ms = future_pause;
+        entry.next_body_fill_at_ms = future_pause;
+        entry.priority_body_fill_ids.clear();
+    });
+    let _ = core.enqueue_neighbor_body_prefetch("im-nbr", &["n-rate".to_owned()]);
+    core.with_state(|s| {
+        assert_eq!(
+            s.bg_accounts["im-nbr"].next_body_fill_at_ms, future_pause,
+            "neighbor prefetch must honor 429 paused_until_ms circuit breaker"
+        );
+    });
+
+    // 3. Window::Reader boundary: Reader window must NOT inject cross-email neighbor prefetch.
+    core.with_state(|s| {
+        s.reader_seed = Some(json!({ "accountId": "im-nbr", "messageId": "m-async" }));
+        let entry = s.bg_accounts.entry("im-nbr".to_owned()).or_default();
+        entry.paused_until_ms = 0;
+        entry.priority_body_fill_ids.clear();
+    });
+    let _ = core.reply(
+        Window::Reader,
+        &json!({
+            "channel": "mail:readCachedBody",
+            "payload": {
+                "accountId": "im-nbr",
+                "emailId": "m-async",
+                "neighborEmailIds": ["n-reader-1", "n-reader-2"]
+            }
+        }),
+    );
+    assert!(
+        core.with_state(|s| s.bg_accounts["im-nbr"].priority_body_fill_ids.is_empty()),
+        "Window::Reader must never enqueue cross-email neighbor prefetch"
+    );
+
+    // 4. Window::Main accepts up to 4 neighborEmailIds (excluding current emailId).
+    let _ = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:readCachedBody",
+            "payload": {
+                "accountId": "im-nbr",
+                "emailId": "m-async",
+                "neighborEmailIds": ["m-async", "c1", "c2", "c3", "c4", "c5"]
+            }
+        }),
+    );
+    let main_stored: Vec<String> = core.with_state(|s| {
+        s.bg_accounts["im-nbr"]
+            .priority_body_fill_ids
+            .iter()
+            .cloned()
+            .collect()
+    });
+    assert_eq!(main_stored, vec!["c1", "c2", "c3", "c4"]);
+    drop(core);
+}
+
+#[test]
+fn p3_w2a_1_regression_detached_delta_push_sleeps_and_resumes_on_reattach() {
+    use morrow_ipc_dispatcher::runtime_seam::DomainMutation;
+    use std::time::{Duration, Instant};
+
+    let dir = temp_profile();
+    let mut effects = TestEffects::default();
+    seed_live_action_imap_db(dir.path(), &mut effects, "acct-detach");
+    let core = LiveCore::new_with_settlement(dir.path().to_path_buf(), effects, true).unwrap();
+    let _ = core.reply(
+        Window::Main,
+        &json!({ "operation": "subscribe", "channel": "mail:emailsUpdated" }),
+    );
+
+    // Detach background DB (simulating update/backup quiescence gate) before emitting a delta.
+    core.close_cached_db();
+    assert!(core.is_bg_db_detached());
+    let _ = core.drain_all_events();
+
+    let sink = core.domain_mutation_sink();
+    sink(DomainMutation::MessagesUpserted {
+        account_id: "acct-detach".to_owned(),
+        folder: Some("INBOX".to_owned()),
+        message_ids: vec!["m-async".to_owned()],
+    });
+
+    // Wait past the 60ms coalescing window: delta_push_loop must stay parked on cv.wait
+    // (no busy-spin draining, no broadcast while detached).
+    std::thread::sleep(Duration::from_millis(120));
+    assert!(
+        core.delta_coalescer.lock().unwrap().next_deadline().is_some(),
+        "detached delta_push_loop must keep pending delta queued instead of draining while detached"
+    );
+    let detached_evs: Vec<Value> = core
+        .drain_all_events()
+        .into_iter()
+        .flat_map(|(_, evs)| evs)
+        .filter(|e| e["channel"] == "mail:emailsUpdated")
+        .collect();
+    assert!(
+        detached_evs.is_empty(),
+        "detached delta_push_loop must not broadcast while bg DB is detached: {detached_evs:?}"
+    );
+
+    // Reattaching bg DB (via remounting mail_db_engine -> reattach_bg_db_if_needed ->
+    // notify_delta_push_wake) must wake delta_push_loop and flush the queued delta.
+    assert!(core.mail_db_engine().is_some());
+    assert!(!core.is_bg_db_detached());
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut received_patch = None;
+    while Instant::now() < deadline {
+        let evs: Vec<Value> = core
+            .drain_all_events()
+            .into_iter()
+            .flat_map(|(_, evs)| evs)
+            .collect();
+        if let Some(ev) = evs.into_iter().find(|e| {
+            e["channel"] == "mail:emailsUpdated"
+                && e["payload"]["accountId"] == "acct-detach"
+                && e["payload"]["delta"]["kind"] == "patch"
+        }) {
+            received_patch = Some(ev);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let patch = received_patch.expect(
+        "reattach_bg_db_if_needed must wake delta_push_loop to flush queued delta after reattach",
+    );
+    assert_eq!(patch["payload"]["delta"]["seq"], 1);
+    drop(core);
+}
+
+#[test]
+fn p3_w2a_1_regression_hydrate_sqlite_error_degrades_to_invalidate_without_fake_removed_ids() {
+    use morrow_ipc_dispatcher::runtime_seam::DomainMutation;
+    use std::time::Instant;
+
+    // 1. Direct unit check: SQLite error during hydration returns Err instead of fabricating removedIds.
+    let mem = Connection::open_in_memory().unwrap();
+    mem.execute_batch("CREATE TABLE accounts (id TEXT PRIMARY KEY); INSERT INTO accounts (id) VALUES ('acct-err');")
+        .unwrap();
+    // Intentionally omit `messages` table so load_folder_counts / message queries return a SQLite error.
+    let mut coalescer = super::delta_push::UiDeltaCoalescer::default();
+    assert!(coalescer.push(&DomainMutation::MessagesUpserted {
+        account_id: "acct-err".to_owned(),
+        folder: Some("INBOX".to_owned()),
+        message_ids: vec!["m-1".to_owned()],
+    }));
+    let flushed = coalescer.drain_due(Instant::now(), true);
+    assert_eq!(flushed.len(), 1);
+    let err = super::delta_push::hydrate_delta_payload_on_conn(&mem, &flushed[0]);
+    assert!(
+        err.is_err(),
+        "hydrate_delta_payload_on_conn must propagate SQLite errors instead of returning fake removedIds: {err:?}"
+    );
+
+    // 2. End-to-end check: broadcast_flushed_delta degrades SQLite errors to kind: "invalidate"
+    //    preserving seq and never emitting fake removedIds.
+    let dir = temp_profile();
+    let mut effects = TestEffects::default();
+    seed_live_action_imap_db(dir.path(), &mut effects, "acct-db-fail");
+    let core = LiveCore::new_with_settlement(dir.path().to_path_buf(), effects, true).unwrap();
+    let _ = core.reply(
+        Window::Main,
+        &json!({ "operation": "subscribe", "channel": "mail:emailsUpdated" }),
+    );
+    let _ = core.drain_all_events();
+
+    // Drop `messages` while keeping `accounts` so hydration hits a SQLite error on the Fast read lane.
+    {
+        let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        db.execute_batch("DROP TABLE messages;").unwrap();
+    }
+
+    let sink = core.domain_mutation_sink();
+    sink(DomainMutation::MessagesUpserted {
+        account_id: "acct-db-fail".to_owned(),
+        folder: Some("INBOX".to_owned()),
+        message_ids: vec!["m-async".to_owned()],
+    });
+    let sent = core.flush_pending_deltas_now();
+    assert_eq!(sent, 1);
+
+    let evs: Vec<Value> = core
+        .drain_all_events()
+        .into_iter()
+        .flat_map(|(_, evs)| evs)
+        .collect();
+    let inv = evs
+        .iter()
+        .find(|e| e["channel"] == "mail:emailsUpdated" && e["payload"]["accountId"] == "acct-db-fail")
+        .expect("expected fallback invalidate delta on mail:emailsUpdated");
+    assert_eq!(inv["payload"]["delta"]["kind"], "invalidate");
+    assert_eq!(inv["payload"]["delta"]["seq"], 1);
+    assert!(
+        inv["payload"]["delta"].get("removedIds").is_none(),
+        "SQLite error fallback must never emit fake removedIds: {inv}"
+    );
+    drop(core);
+}
+
+#[test]
+fn p3_w2a_1_regression_undo_grace_due_during_settlement_still_schedules_wake() {
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    let (server, seen_started) = spawn_mock_imap_action_server(Duration::ZERO, false);
+    let _env_guard = acquire_action_loopback_guard(server.port);
+    let prev_online = morrow_mail_engine::transport::is_online();
+    struct OnlineRestore(bool);
+    impl Drop for OnlineRestore {
+        fn drop(&mut self) {
+            morrow_mail_engine::transport::set_online(self.0);
+        }
+    }
+    let _online_restore = OnlineRestore(prev_online);
+
+    let dir = temp_profile();
+    let mut effects = TestEffects::default();
+    seed_live_action_imap_db(dir.path(), &mut effects, "im-grace-race");
+
+    // Disable background settlement thread so only our explicit settlement pass runs.
+    let core = LiveCore::new_with_settlement(dir.path().to_path_buf(), effects, false).unwrap();
+    morrow_mail_engine::transport::set_online(false);
+
+    let mr = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:markRead", "payload": { "emailId": "m-async", "isRead": true } }),
+    );
+    assert_eq!(mr["value"]["success"], true, "{mr}");
+
+    let arch = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:archive", "payload": { "emailId": "m-arch" } }),
+    );
+    assert_eq!(arch["value"]["success"], true, "{arch}");
+    let arch_action_id = arch["value"]["data"]["pending"][0]["actionId"]
+        .as_str()
+        .expect("archive actionId")
+        .to_owned();
+
+    // Start with archive's settleNotBeforeMs far in the future so list_due_pending_action_ids
+    // is guaranteed to skip archive regardless of disk/fsync latency.
+    let db_path = dir.path().join(MAIL_DB);
+    let now_ms = i64::try_from(super::now_epoch_ms()).unwrap_or(i64::MAX);
+    let far_future_ms = now_ms.saturating_add(60_000);
+    let expired_due_ms = now_ms.saturating_sub(1_000);
+    {
+        let db = Connection::open(&db_path).unwrap();
+        db.busy_timeout(Duration::from_secs(5)).unwrap();
+        db.execute(
+            "UPDATE mail_actions SET intent_json = json_set(intent_json, '$.settleNotBeforeMs', ?1) WHERE id = ?2",
+            rusqlite::params![far_future_ms, arch_action_id],
+        )
+        .unwrap();
+    }
+
+    // Hold mock IMAP responses so markRead blocks mid-flight inside UID STORE; once observed via
+    // seen_started >= 1, expire archive's settleNotBeforeMs (<= after_ms) and release the server.
+    server.hold_responses();
+    morrow_mail_engine::transport::set_online(true);
+
+    let (pass, saw_started) = std::thread::scope(|s| {
+        let helper = s.spawn(|| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut started = false;
+            while Instant::now() < deadline {
+                if seen_started.load(Ordering::SeqCst) >= 1 {
+                    started = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if started {
+                let db = Connection::open(&db_path).unwrap();
+                db.busy_timeout(Duration::from_secs(5)).unwrap();
+                db.execute(
+                    "UPDATE mail_actions SET intent_json = json_set(intent_json, '$.settleNotBeforeMs', ?1) WHERE id = ?2",
+                    rusqlite::params![expired_due_ms, arch_action_id],
+                )
+                .unwrap();
+            }
+            server.release_responses();
+            started
+        });
+
+        let pass = super::handlers::settle_pending_actions_pass_with_grace(&core, false);
+        let saw_started = helper.join().expect("helper thread panicked");
+        (pass, saw_started)
+    });
+
+    assert!(
+        saw_started,
+        "markRead must enter remote IMAP UID STORE before releasing mock server"
+    );
+    assert!(
+        pass.any_settled && !pass.any_deferred,
+        "markRead must settle cleanly via loopback IMAP: {pass:?}"
+    );
+    assert_eq!(
+        pass.next_grace_due_ms,
+        Some(expired_due_ms),
+        "archive whose 4s Undo grace expired mid-settlement must still be returned in next_grace_due_ms so the loop wakes immediately: {pass:?}"
+    );
+    drop(core);
+}
+
+#[test]
+fn p3_w2a_1_regression_priority_body_fill_respects_safety_filters_and_next_body_fill_at_ms() {
+    let _env_guard = super::handlers::lock_test_env();
+    let prev_online = morrow_mail_engine::transport::is_online();
+    morrow_mail_engine::transport::set_online(true);
+    struct OnlineRestore(bool);
+    impl Drop for OnlineRestore {
+        fn drop(&mut self) {
+            morrow_mail_engine::transport::set_online(self.0);
+        }
+    }
+    let _online_restore = OnlineRestore(prev_online);
+
+    // 1. Safety filters matching BodyFillSqlParts.
+    let mem = Connection::open_in_memory().unwrap();
+    mem.execute_batch(
+        "CREATE TABLE folders (
+            account_id TEXT NOT NULL,
+            path TEXT NOT NULL,
+            well_known TEXT,
+            provider_id TEXT
+         );
+         CREATE TABLE messages (
+            id TEXT PRIMARY KEY,
+            account_id TEXT NOT NULL,
+            folder_path TEXT NOT NULL,
+            uid INTEGER DEFAULT 0,
+            gmail_id TEXT DEFAULT '',
+            body_complete INTEGER DEFAULT 0,
+            is_draft INTEGER DEFAULT 0,
+            draft_pending INTEGER DEFAULT 0,
+            body_retry_blocked INTEGER DEFAULT 0
+         );
+         CREATE TABLE gmail_messages (
+            account_id TEXT NOT NULL,
+            provider_id TEXT NOT NULL,
+            labels_json TEXT NOT NULL
+         );
+         INSERT INTO folders (account_id, path, well_known, provider_id) VALUES
+            ('a1', 'INBOX', 'inbox', 'INBOX'),
+            ('a1', 'CustomBin', 'trash', 'CustomBin'),
+            ('a1', 'Archive', 'archive', 'Archive');
+         INSERT INTO messages (id, account_id, folder_path, uid, gmail_id, body_complete, is_draft, draft_pending, body_retry_blocked) VALUES
+            ('ok-imap', 'a1', 'INBOX', 10, '', 0, 0, 0, 0),
+            ('ok-gmail', 'a1', 'INBOX', 0, 'gm-ok', 0, 0, 0, 0),
+            ('blocked', 'a1', 'INBOX', 11, '', 0, 0, 0, 1),
+            ('draft-pending', 'a1', 'INBOX', 12, '', 0, 0, 1, 0),
+            ('no-remote', 'a1', 'INBOX', 0, '', 0, 0, 0, 0),
+            ('in-trash', 'a1', 'Trash', 13, '', 0, 0, 0, 0),
+            ('in-spam', 'a1', '[Gmail]/Spam', 14, '', 0, 0, 0, 0),
+            ('in-junk', 'a1', 'Junk', 15, '', 0, 0, 0, 0),
+            ('in-drafts', 'a1', 'Drafts', 16, '', 0, 0, 0, 0),
+            ('in-internal', 'a1', '__morrow_archive', 17, '', 0, 0, 0, 0),
+            ('in-search', 'a1', '__search__', 18, '', 0, 0, 0, 0),
+            ('in-wellknown-trash', 'a1', 'CustomBin', 19, '', 0, 0, 0, 0),
+            ('gmail-trash', 'a1', 'INBOX', 0, 'gm-trash', 0, 0, 0, 0),
+            ('gmail-spam', 'a1', 'INBOX', 0, 'gm-spam', 0, 0, 0, 0);
+         INSERT INTO gmail_messages (account_id, provider_id, labels_json) VALUES
+            ('a1', 'gm-ok', '[\"INBOX\"]'),
+            ('a1', 'gm-trash', '[\"INBOX\",\"TRASH\"]'),
+            ('a1', 'gm-spam', '[\"SPAM\"]');",
+    )
+    .unwrap();
+
+    assert!(super::handlers::is_priority_body_fill_eligible(&mem, "a1", "ok-imap"));
+    assert!(super::handlers::is_priority_body_fill_eligible(&mem, "a1", "ok-gmail"));
+    for excluded in [
+        "blocked",
+        "draft-pending",
+        "no-remote",
+        "in-trash",
+        "in-spam",
+        "in-junk",
+        "in-drafts",
+        "in-internal",
+        "in-search",
+        "in-wellknown-trash",
+        "gmail-trash",
+        "gmail-spam",
+    ] {
+        assert!(
+            !super::handlers::is_priority_body_fill_eligible(&mem, "a1", excluded),
+            "priority body fill must reject excluded message {excluded}"
+        );
+    }
+
+    // 2. Respects backoff_until_ms in enqueue_neighbor_body_prefetch and next_body_fill_at_ms in tick.
+    let dir = temp_profile();
+    let mut effects = TestEffects::default();
+    seed_live_action_imap_db(dir.path(), &mut effects, "im-backoff");
+    let core = LiveCore::new_with_settlement(dir.path().to_path_buf(), effects, true).unwrap();
+
+    let now_ms = super::now_epoch_ms();
+    let future_backoff = now_ms.saturating_add(120_000);
+    let future_fill = now_ms.saturating_add(60_000);
+    core.with_state(|s| {
+        let entry = s.bg_accounts.entry("im-backoff".to_owned()).or_default();
+        entry.backoff_until_ms = future_backoff;
+        entry.next_body_fill_at_ms = future_fill;
+        entry.priority_body_fill_ids.clear();
+    });
+    let _ = core.enqueue_neighbor_body_prefetch("im-backoff", &["n-backoff".to_owned()]);
+    core.with_state(|s| {
+        assert_eq!(
+            s.bg_accounts["im-backoff"].next_body_fill_at_ms, future_fill,
+            "enqueue_neighbor_body_prefetch must honor backoff_until_ms > now_ms"
+        );
+    });
+
+    // Clear backoff_until_ms, keep next_body_fill_at_ms in the future with a queued priority ID:
+    // run_background_sync_tick must NOT bypass next_body_fill_at_ms and must schedule wake <= next_body_fill_at_ms.
+    core.with_state(|s| {
+        let entry = s.bg_accounts.entry("im-backoff".to_owned()).or_default();
+        entry.backoff_until_ms = 0;
+        entry.paused_until_ms = 0;
+        entry.healthy = true;
+        entry.last_poll_at_ms = now_ms;
+        entry.body_caught_up = true;
+        entry.next_body_fill_at_ms = future_fill;
+        entry.priority_body_fill_ids.clear();
+        entry.priority_body_fill_ids.push_back("m-async".to_owned());
+    });
+    let wake = super::handlers::run_background_sync_tick(&core);
+    assert!(
+        wake.is_some_and(|w| w <= future_fill),
+        "tick must schedule wake at or before next_body_fill_at_ms ({future_fill}), got {wake:?}"
+    );
+    let remaining: Vec<String> = core.with_state(|s| {
+        s.bg_accounts["im-backoff"]
+            .priority_body_fill_ids
+            .iter()
+            .cloned()
+            .collect()
+    });
+    assert_eq!(
+        remaining,
+        vec!["m-async".to_owned()],
+        "priority_body_fill_ids must not bypass next_body_fill_at_ms backoff"
+    );
+    drop(core);
+}

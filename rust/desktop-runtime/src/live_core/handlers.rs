@@ -2544,6 +2544,30 @@ fn run_async_foreground_open_upgrade<E: PlatformEffects>(
     }
 }
 
+fn extract_neighbor_email_ids(payload: &Value, exclude_email_id: &str) -> Vec<String> {
+    let Some(arr) = payload.get("neighborEmailIds").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(super::MAX_NEIGHBOR_PREFETCH_SLOTS);
+    for item in arr {
+        let Some(raw) = item.as_str() else {
+            continue;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed == exclude_email_id
+            || out.iter().any(|existing| existing == trimmed)
+        {
+            continue;
+        }
+        out.push(trimmed.to_owned());
+        if out.len() >= super::MAX_NEIGHBOR_PREFETCH_SLOTS {
+            break;
+        }
+    }
+    out
+}
+
 fn handle_open_email_live<E: PlatformEffects>(
     core: &LiveCore<E>,
     window_key: WindowKey,
@@ -2595,6 +2619,12 @@ fn handle_open_email_live<E: PlatformEffects>(
         .as_str()
         .unwrap_or("")
         .to_owned();
+    if window == Window::Main && !acct_id.is_empty() {
+        let neighbor_ids = extract_neighbor_email_ids(payload, &email_id);
+        if !neighbor_ids.is_empty() {
+            let _ = core.enqueue_neighbor_body_prefetch(&acct_id, &neighbor_ids);
+        }
+    }
     let want_reply_headers = full;
     let needs_reply_headers =
         if want_reply_headers && !cache_only && body_complete && !retry && !draft_pending {
@@ -3663,6 +3693,15 @@ fn handle_read_cached_body_live<E: PlatformEffects>(
     window_key: WindowKey,
     payload: &Value,
 ) -> Value {
+    if window_key.window() == Window::Main {
+        if let Some(acct_id) = payload["accountId"].as_str() {
+            let exclude_id = payload["emailId"].as_str().unwrap_or("");
+            let neighbor_ids = extract_neighbor_email_ids(payload, exclude_id);
+            if !neighbor_ids.is_empty() {
+                let _ = core.enqueue_neighbor_body_prefetch(acct_id, &neighbor_ids);
+            }
+        }
+    }
     let res = if payload["accountId"].as_str() == Some(LOCAL_ACCOUNT_ID) {
         core.with_effects(|effects| {
             local_archive_read::handle_local_read_cached_body(effects, &core.directory, payload)
@@ -4749,23 +4788,49 @@ pub(crate) fn list_pending_action_accounts<E: PlatformEffects>(
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ActionSettlementPassResult {
+    pub(crate) any_deferred: bool,
+    pub(crate) any_settled: bool,
+    pub(crate) next_grace_due_ms: Option<i64>,
+}
+
+#[cfg(test)]
 pub(crate) fn settle_pending_actions_pass<E: PlatformEffects>(
     core: &LiveCore<E>,
 ) -> (bool, bool) {
+    let res = settle_pending_actions_pass_with_grace(core, false);
+    (res.any_deferred, res.any_settled)
+}
+
+pub(crate) fn settle_pending_actions_pass_with_grace<E: PlatformEffects>(
+    core: &LiveCore<E>,
+    ignore_grace: bool,
+) -> ActionSettlementPassResult {
+    let empty = ActionSettlementPassResult {
+        any_deferred: false,
+        any_settled: false,
+        next_grace_due_ms: None,
+    };
     if !morrow_mail_engine::transport::is_online() {
-        return (false, false);
+        return empty;
     }
     if core.admit_unless_quiescent().is_err() {
-        return (false, false);
+        return empty;
     }
     let Ok(pending_accounts) = list_pending_action_accounts(core) else {
-        return (true, false);
+        return ActionSettlementPassResult {
+            any_deferred: true,
+            any_settled: false,
+            next_grace_due_ms: None,
+        };
     };
     if pending_accounts.is_empty() {
-        return (false, false);
+        return empty;
     }
     let mut any_deferred = false;
     let mut any_settled = false;
+    let mut next_grace_due_ms: Option<i64> = None;
     for account_id in pending_accounts {
         let stopped = core
             .action_wake
@@ -4796,23 +4861,49 @@ pub(crate) fn settle_pending_actions_pass<E: PlatformEffects>(
             any_deferred = true;
             continue;
         }
+        let now_ms = i64::try_from(now_epoch_ms()).unwrap_or(i64::MAX);
         let Ok(pending_ids) =
-            morrow_mailbox_state::actions::list_pending_action_ids_for_account_with_engine(
+            morrow_mailbox_state::actions::list_due_pending_action_ids_for_account_with_engine(
                 &profile_dir,
                 engine.as_deref(),
                 &account_id,
+                now_ms,
+                ignore_grace,
             )
         else {
             any_deferred = true;
             continue;
         };
         if pending_ids.is_empty() {
+            if !ignore_grace {
+                if let Ok(Some(due_ms)) =
+                    morrow_mailbox_state::actions::next_pending_action_due_ms_with_engine(
+                        &profile_dir,
+                        engine.as_deref(),
+                        &account_id,
+                    )
+                {
+                    next_grace_due_ms = Some(match next_grace_due_ms {
+                        Some(prev) => prev.min(due_ms),
+                        None => due_ms,
+                    });
+                }
+            }
             continue;
         }
+        if !ignore_grace && core.foreground_mail_activity.load(Ordering::SeqCst) > 0 {
+            any_deferred = true;
+            continue;
+        }
+        let Ok(_qos_permit) = core.app_runtime.try_acquire_lane(QoSLane::BackgroundSync) else {
+            any_deferred = true;
+            continue;
+        };
         core.release_cached_db_for_in_place_write();
         let mut host = CoreSpokeHost::new(core, WindowKey::Main);
         let outcome = settle_pending_action_ids(&mut host, &pending_ids);
         core.release_cached_db_for_in_place_write();
+        drop(_qos_permit);
         if !outcome.settled_outcomes.is_empty() {
             let restored_ids: Vec<String> = outcome
                 .settled_outcomes
@@ -4838,8 +4929,34 @@ pub(crate) fn settle_pending_actions_pass<E: PlatformEffects>(
         if !outcome.retry_deferred_ids.is_empty() {
             any_deferred = true;
         }
+        if !ignore_grace {
+            if let Ok(Some(due_ms)) =
+                morrow_mailbox_state::actions::next_pending_action_due_ms_with_engine(
+                    &profile_dir,
+                    engine.as_deref(),
+                    &account_id,
+                )
+            {
+                let include_due = if outcome.retry_deferred_ids.is_empty() {
+                    true
+                } else {
+                    let after_ms = i64::try_from(now_epoch_ms()).unwrap_or(i64::MAX);
+                    due_ms > after_ms
+                };
+                if include_due {
+                    next_grace_due_ms = Some(match next_grace_due_ms {
+                        Some(prev) => prev.min(due_ms),
+                        None => due_ms,
+                    });
+                }
+            }
+        }
     }
-    (any_deferred, any_settled)
+    ActionSettlementPassResult {
+        any_deferred,
+        any_settled,
+        next_grace_due_ms,
+    }
 }
 
 pub(crate) fn background_action_settlement_loop<E: PlatformEffects>(core: LiveCore<E>) {
@@ -4859,11 +4976,17 @@ pub(crate) fn background_action_settlement_loop<E: PlatformEffects>(core: LiveCo
             backoff_failures = 0;
         }
 
-        let (any_deferred, any_settled) = if let Some(_bg_tick) = core.enter_bg_db_tick() {
-            settle_pending_actions_pass(&core)
+        let pass = if let Some(_bg_tick) = core.enter_bg_db_tick() {
+            settle_pending_actions_pass_with_grace(&core, false)
         } else {
-            (false, false)
+            ActionSettlementPassResult {
+                any_deferred: false,
+                any_settled: false,
+                next_grace_due_ms: None,
+            }
         };
+        let any_deferred = pass.any_deferred;
+        let any_settled = pass.any_settled;
         if any_settled && !any_deferred {
             backoff_failures = 0;
         }
@@ -4879,21 +5002,50 @@ pub(crate) fn background_action_settlement_loop<E: PlatformEffects>(core: LiveCo
             continue;
         }
         let gate_closed = core.admit_unless_quiescent().is_err() || core.is_bg_db_detached();
-        if !any_deferred || gate_closed || !morrow_mail_engine::transport::is_online() {
+        if gate_closed || !morrow_mail_engine::transport::is_online() {
             backoff_failures = 0;
             guard = match core.action_wake.cv.wait(guard) {
                 Ok(g) => g,
                 Err(p) => p.into_inner(),
             };
             let _ = guard.stop;
+        } else if !any_deferred {
+            backoff_failures = 0;
+            if let Some(due_ms) = pass.next_grace_due_ms {
+                let now_ms = i64::try_from(now_epoch_ms()).unwrap_or(i64::MAX);
+                let wait_ms = due_ms
+                    .saturating_sub(now_ms)
+                    .clamp(1, morrow_mailbox_state::actions::LOCAL_UNDO_GRACE_MS)
+                    as u64;
+                let (next_guard, _) = match core
+                    .action_wake
+                    .cv
+                    .wait_timeout(guard, Duration::from_millis(wait_ms))
+                {
+                    Ok(res) => res,
+                    Err(p) => p.into_inner(),
+                };
+                let _ = next_guard.stop;
+            } else {
+                guard = match core.action_wake.cv.wait(guard) {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                let _ = guard.stop;
+            }
         } else {
             if any_settled {
                 backoff_failures = 1;
             } else {
                 backoff_failures = backoff_failures.saturating_add(1).min(8);
             }
-            let wait_ms = morrow_mail_engine::idle::transient_backoff_ms(backoff_failures)
+            let mut wait_ms = morrow_mail_engine::idle::transient_backoff_ms(backoff_failures)
                 .min(ACTION_RETRY_MAX_MS);
+            if let Some(due_ms) = pass.next_grace_due_ms {
+                let now_ms = i64::try_from(now_epoch_ms()).unwrap_or(i64::MAX);
+                let grace_wait_ms = due_ms.saturating_sub(now_ms).max(1) as u64;
+                wait_ms = wait_ms.min(grace_wait_ms);
+            }
             let (next_guard, _) = match core
                 .action_wake
                 .cv
@@ -4917,11 +5069,14 @@ fn flush_pending_mail_actions_for_account<E: PlatformEffects>(
     if host.core.live_sqlite && engine.is_none() {
         return;
     }
+    let now_ms = i64::try_from(now_epoch_ms()).unwrap_or(i64::MAX);
     let Ok(pending_ids) =
-        morrow_mailbox_state::actions::list_pending_action_ids_for_account_with_engine(
+        morrow_mailbox_state::actions::list_due_pending_action_ids_for_account_with_engine(
             &profile_dir,
             engine.as_deref(),
             account_id,
+            now_ms,
+            true,
         )
     else {
         return;
@@ -8286,6 +8441,146 @@ fn earliest_active_body_cooldown_ms(map: &HashMap<String, u64>, now_ms: u64) -> 
     map.values().copied().filter(|&ts| ts > now_ms).min()
 }
 
+fn priority_body_sql_exclude_folder_segments(col_expr: &str) -> String {
+    const NAMES: &[&str] = &[
+        "trash",
+        "deleted items",
+        "deleted messages",
+        "spam",
+        "junk",
+        "junk email",
+        "junk e-mail",
+        "draft",
+        "drafts",
+    ];
+    let mut parts = Vec::with_capacity(NAMES.len());
+    for name in NAMES {
+        parts.push(format!(
+            "(lower(trim({col_expr})) != '{name}' \
+              AND lower(trim({col_expr})) NOT LIKE '%/{name}' \
+              AND lower(trim({col_expr})) NOT LIKE '%.{name}' \
+              AND lower(trim({col_expr})) NOT LIKE '%\\{name}')"
+        ));
+    }
+    parts.join(" AND ")
+}
+
+pub(crate) fn is_priority_body_fill_eligible(
+    conn: &rusqlite::Connection,
+    account_id: &str,
+    message_id: &str,
+) -> bool {
+    let table_exists = |name: &str| -> bool {
+        conn.query_row(
+            "SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
+            [name],
+            |_| Ok(()),
+        )
+        .is_ok()
+    };
+    let table_cols = |table: &str| -> std::collections::HashSet<String> {
+        let mut set = std::collections::HashSet::new();
+        if let Ok(mut stmt) = conn.prepare(&format!("PRAGMA main.table_info({table})")) {
+            if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(1)) {
+                for col in rows.flatten() {
+                    set.insert(col);
+                }
+            }
+        }
+        set
+    };
+    if !table_exists("messages") {
+        return false;
+    }
+    let msg_cols = table_cols("messages");
+    if !msg_cols.contains("body_complete") {
+        return false;
+    }
+    let has_folder_path = msg_cols.contains("folder_path");
+    let has_is_draft = msg_cols.contains("is_draft");
+    let has_draft_pending = msg_cols.contains("draft_pending");
+    let has_retry_blocked = msg_cols.contains("body_retry_blocked");
+    let has_uid = msg_cols.contains("uid");
+    let has_gmail_id = msg_cols.contains("gmail_id");
+
+    let has_folders = has_folder_path && table_exists("folders");
+    let folder_cols = if has_folders {
+        table_cols("folders")
+    } else {
+        std::collections::HashSet::new()
+    };
+    let has_folder_well_known = has_folders && folder_cols.contains("well_known");
+    let has_folder_provider_id = has_folders && folder_cols.contains("provider_id");
+    let has_gmail_messages = has_gmail_id && table_exists("gmail_messages");
+
+    let mut conds = vec![
+        "m.account_id = ?1".to_owned(),
+        "m.id = ?2".to_owned(),
+        "COALESCE(m.body_complete, 0) = 0".to_owned(),
+    ];
+    if has_is_draft {
+        conds.push("COALESCE(m.is_draft, 0) = 0".to_owned());
+    }
+    if has_draft_pending {
+        conds.push("COALESCE(m.draft_pending, 0) = 0".to_owned());
+    }
+    if has_retry_blocked {
+        conds.push("COALESCE(m.body_retry_blocked, 0) = 0".to_owned());
+    }
+    match (has_uid, has_gmail_id) {
+        (true, true) => conds.push(
+            "(COALESCE(m.uid, 0) > 0 OR COALESCE(trim(m.gmail_id), '') != '')".to_owned(),
+        ),
+        (true, false) => conds.push("COALESCE(m.uid, 0) > 0".to_owned()),
+        (false, true) => conds.push("COALESCE(trim(m.gmail_id), '') != ''".to_owned()),
+        (false, false) => return false,
+    }
+    if has_folder_path {
+        conds.push("m.folder_path NOT LIKE '__morrow_%'".to_owned());
+        conds.push("m.folder_path COLLATE BINARY != '__search__'".to_owned());
+        conds.push(priority_body_sql_exclude_folder_segments("m.folder_path"));
+    }
+    if has_folder_well_known {
+        conds.push(
+            "lower(replace(replace(replace(COALESCE(f.well_known, ''), '-', ''), '_', ''), ' ', '')) \
+             NOT IN ('trash', 'deleteditems', 'junk', 'junkemail', 'spam', 'draft', 'drafts')"
+                .to_owned(),
+        );
+    }
+    if has_folder_provider_id {
+        conds.push(priority_body_sql_exclude_folder_segments(
+            "COALESCE(f.provider_id, '')",
+        ));
+    }
+    if has_gmail_messages {
+        conds.push(
+            "(CASE WHEN m.gmail_id IS NOT NULL AND m.gmail_id != '' THEN NOT EXISTS (\
+                SELECT 1 FROM main.gmail_messages gm \
+                WHERE gm.account_id COLLATE BINARY = m.account_id \
+                  AND gm.provider_id COLLATE BINARY = m.gmail_id \
+                  AND json_valid(gm.labels_json) \
+                  AND json_type(gm.labels_json) = 'array' \
+                  AND ((instr(gm.labels_json, 'TRASH') > 0 \
+                     OR instr(gm.labels_json, 'SPAM') > 0 \
+                     OR instr(gm.labels_json, char(92)) > 0) \
+                    AND EXISTS (SELECT 1 FROM json_each(gm.labels_json) jl WHERE jl.value IN ('TRASH', 'SPAM')))\
+             ) ELSE 1 END)"
+                .to_owned(),
+        );
+    }
+    let join_sql = if has_folders {
+        "LEFT JOIN main.folders f ON f.account_id COLLATE BINARY = m.account_id AND f.path COLLATE BINARY = m.folder_path"
+    } else {
+        ""
+    };
+    let sql = format!(
+        "SELECT 1 FROM main.messages m {join_sql} WHERE {} LIMIT 1",
+        conds.join(" AND ")
+    );
+    conn.query_row(&sql, [account_id, message_id], |_| Ok(()))
+        .is_ok()
+}
+
 fn run_background_body_fill_batch<E: PlatformEffects, F: Fn() -> bool>(
     core: &LiveCore<E>,
     account_id: &str,
@@ -8321,33 +8616,71 @@ fn run_background_body_fill_batch<E: PlatformEffects, F: Fn() -> bool>(
         .now_ms
         .unwrap_or_else(|| i64::try_from(now_body_ms).unwrap_or(i64::MAX));
 
-    let cooldown_map = core.with_state(|state| {
+    let (cooldown_map, priority_candidates) = core.with_state(|state| {
         let Some(entry) = state.bg_accounts.get_mut(account_id) else {
-            return HashMap::new();
+            return (HashMap::new(), Vec::new());
         };
         entry
             .transient_body_failures
             .retain(|_, ts| *ts > now_body_ms);
-        entry.transient_body_failures.clone()
+        let priority: Vec<String> = entry
+            .priority_body_fill_ids
+            .iter()
+            .take(super::MAX_NEIGHBOR_PREFETCH_SLOTS)
+            .cloned()
+            .collect();
+        (entry.transient_body_failures.clone(), priority)
     });
 
-    let (account_exists, selection) = core.with_slow_optional_mail_db(|cached_opt| {
-        cached_opt.map_or_else(
-            || {
-                (
-                    false,
-                    db::BackgroundBodyCandidateSelection {
-                        candidates: Vec::new(),
-                        has_more_eligible: false,
-                        earliest_cooldown_until_ms: None,
-                    },
-                )
-            },
-            |c| {
-                let exists =
-                    morrow_mail_engine::storage::account_by_id(&c.conn, account_id).is_some();
-                let sel = if exists {
-                    db::select_background_body_candidates(
+    let (account_exists, mut selection, stale_priority_ids, matched_priority_ids) =
+        core.with_slow_optional_mail_db(|cached_opt| {
+            cached_opt.map_or_else(
+                || {
+                    (
+                        false,
+                        db::BackgroundBodyCandidateSelection {
+                            candidates: Vec::new(),
+                            has_more_eligible: false,
+                            earliest_cooldown_until_ms: None,
+                        },
+                        Vec::new(),
+                        Vec::new(),
+                    )
+                },
+                |c| {
+                    let exists =
+                        morrow_mail_engine::storage::account_by_id(&c.conn, account_id).is_some();
+                    if !exists {
+                        return (
+                            false,
+                            db::BackgroundBodyCandidateSelection {
+                                candidates: Vec::new(),
+                                has_more_eligible: false,
+                                earliest_cooldown_until_ms: None,
+                            },
+                            Vec::new(),
+                            Vec::new(),
+                        );
+                    }
+                    let mut validated_priority =
+                        Vec::with_capacity(super::MAX_NEIGHBOR_PREFETCH_SLOTS);
+                    let mut stale_priority = Vec::new();
+                    for id in &priority_candidates {
+                        if cooldown_map.get(id).is_some_and(|&ts| ts > now_body_ms) {
+                            continue;
+                        }
+                        let eligible = is_priority_body_fill_eligible(&c.conn, account_id, id);
+                        if eligible {
+                            if !validated_priority.contains(id)
+                                && validated_priority.len() < super::MAX_NEIGHBOR_PREFETCH_SLOTS
+                            {
+                                validated_priority.push(id.clone());
+                            }
+                        } else {
+                            stale_priority.push(id.clone());
+                        }
+                    }
+                    let mut sel = db::select_background_body_candidates(
                         &c.conn,
                         &db::BackgroundBodyCandidateQuery {
                             account_id,
@@ -8358,18 +8691,38 @@ fn run_background_body_fill_batch<E: PlatformEffects, F: Fn() -> bool>(
                             cooldown_map: &cooldown_map,
                             max_batch,
                         },
-                    )
-                } else {
-                    db::BackgroundBodyCandidateSelection {
-                        candidates: Vec::new(),
-                        has_more_eligible: false,
-                        earliest_cooldown_until_ms: None,
+                    );
+                    if !validated_priority.is_empty() {
+                        let effective_cap = max_batch.max(validated_priority.len());
+                        let mut merged = Vec::with_capacity(effective_cap);
+                        for id in &validated_priority {
+                            merged.push(id.clone());
+                        }
+                        for id in sel.candidates {
+                            if merged.len() >= effective_cap {
+                                sel.has_more_eligible = true;
+                                break;
+                            }
+                            if !merged.contains(&id) {
+                                merged.push(id);
+                            }
+                        }
+                        sel.candidates = merged;
                     }
-                };
-                (exists, sel)
-            },
-        )
-    });
+                    (true, sel, stale_priority, validated_priority)
+                },
+            )
+        });
+
+    if !stale_priority_ids.is_empty() {
+        core.with_state(|state| {
+            if let Some(entry) = state.bg_accounts.get_mut(account_id) {
+                entry
+                    .priority_body_fill_ids
+                    .retain(|id| !stale_priority_ids.contains(id));
+            }
+        });
+    }
 
     if !account_exists || is_cancelled() {
         return;
@@ -8408,6 +8761,30 @@ fn run_background_body_fill_batch<E: PlatformEffects, F: Fn() -> bool>(
         });
         return;
     }
+
+    let Ok(_qos_permit) = core.app_runtime.try_acquire_lane(QoSLane::BackgroundSync) else {
+        core.with_state(|state| {
+            if is_cancelled() {
+                state.bg_accounts.remove(account_id);
+                return;
+            }
+            let entry = state.bg_accounts.entry(account_id.to_owned()).or_default();
+            entry.body_caught_up = false;
+            entry.next_body_fill_at_ms = now_body_ms.saturating_add(batch_delay_ms);
+        });
+        return;
+    };
+
+    if !matched_priority_ids.is_empty() {
+        core.with_state(|state| {
+            if let Some(entry) = state.bg_accounts.get_mut(account_id) {
+                entry
+                    .priority_body_fill_ids
+                    .retain(|id| !matched_priority_ids.contains(id));
+            }
+        });
+    }
+    let _ = &mut selection;
 
     let token = core.with_state(|state| {
         state
@@ -8926,8 +9303,8 @@ fn run_bg_body_fill_if_due<E: PlatformEffects>(
         !entry.needs_auth
             && entry.paused_until_ms <= body_check_ms
             && entry.backoff_until_ms <= body_check_ms
-            && !entry.body_caught_up
             && body_check_ms >= entry.next_body_fill_at_ms
+            && (!entry.priority_body_fill_ids.is_empty() || !entry.body_caught_up)
     });
     if can_run_body_fill && !should_yield() {
         run_background_body_fill_batch(
@@ -9018,12 +9395,13 @@ pub(crate) fn run_background_sync_tick<E: PlatformEffects>(core: &LiveCore<E>) -
                 now_ms,
                 morrow_mail_engine::idle::SAFETY_POLL_MS,
             );
-        let body_due = !bg.body_caught_up && now_ms >= bg.next_body_fill_at_ms;
+        let body_due = now_ms >= bg.next_body_fill_at_ms
+            && (!bg.priority_body_fill_ids.is_empty() || !bg.body_caught_up);
         if !folder_due && !body_due {
             let poll_at = bg
                 .last_poll_at_ms
                 .saturating_add(morrow_mail_engine::idle::SAFETY_POLL_MS);
-            let wake_at = if !bg.body_caught_up {
+            let wake_at = if !bg.body_caught_up || !bg.priority_body_fill_ids.is_empty() {
                 poll_at.min(bg.next_body_fill_at_ms)
             } else {
                 poll_at
