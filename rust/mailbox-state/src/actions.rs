@@ -13,10 +13,17 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use morrow_fs_guard::sqlite::{
+    open_sqlite_guarded, SqliteOpenOptions, SqliteSidecarMode, DEFAULT_DELETE_PENDING_RETRY_BUDGET,
+};
+use morrow_ipc_dispatcher::cancel::CancelToken;
+use morrow_storage_core::{MailDbEngine, ReadLane, StorageError, WritePriority};
 use rusqlite::{params, Connection, ErrorCode, OpenFlags, OptionalExtension};
 use serde_json::{json, Value};
 
 const SNOOZE_MAX_MS: i64 = 365 * 24 * 60 * 60 * 1000;
+/// Local 0ms Undo grace window (ms) for destructive/move actions before background remote settlement.
+pub const LOCAL_UNDO_GRACE_MS: i64 = 4_000;
 const RO_BUSY_TIMEOUT_MS: u64 = 5_000;
 const RW_DEFAULT_BUSY_TIMEOUT_MS: u64 = 5_000;
 const RW_RETRY_STEP_BUSY_TIMEOUT_MS: u64 = 1_300;
@@ -54,7 +61,9 @@ CREATE TABLE IF NOT EXISTS mail_actions (
 CREATE INDEX IF NOT EXISTS idx_mail_actions_message_generation
     ON mail_actions(message_id, generation DESC);
 CREATE INDEX IF NOT EXISTS idx_mail_actions_message_open_phase
-    ON mail_actions(message_id, phase) WHERE phase <> 'closed';";
+    ON mail_actions(message_id, phase) WHERE phase <> 'closed';
+CREATE INDEX IF NOT EXISTS idx_mail_actions_open_phase_account
+    ON mail_actions(phase, account_id, created_at ASC, generation ASC) WHERE phase <> 'closed';";
 
 #[derive(Debug, Clone)]
 pub struct StateError {
@@ -530,21 +539,75 @@ fn validate_and_identify_mail_db(profile_dir: &Path) -> Result<DbFileIdentity, S
     Ok(DbFileIdentity::from_path_and_meta(path, &db_meta))
 }
 
+fn map_storage_error(err: StorageError) -> StateError {
+    match err.code {
+        "mail_cancelled" => StateError::new("cancelled", "Request was cancelled."),
+        "mail_not_ready" | "mail_shutdown" | "mail_closed" => StateError::new(
+            "mail_not_ready",
+            "Local mail is still opening. Try again when the mailbox is ready.",
+        ),
+        _ => StateError::new("mail_db", "Synthetic database is unavailable."),
+    }
+}
+
 fn open_mail_db_raw(
     profile_dir: &Path,
     flags: OpenFlags,
     busy_timeout_ms: u64,
 ) -> Result<(Connection, DbFileIdentity), StateError> {
     let identity = validate_and_identify_mail_db(profile_dir)?;
-    let conn =
-        Connection::open_with_flags(&identity.path, flags | OpenFlags::SQLITE_OPEN_NOFOLLOW)
-            .map_err(|_| StateError::new("mail_db", "Synthetic database could not be opened."))?;
-    conn.busy_timeout(Duration::from_millis(busy_timeout_ms))
-        .map_err(|_| StateError::new("mail_db", "Synthetic database configuration failed."))?;
-    conn.pragma_update(None, "trusted_schema", false)
-        .map_err(|_| StateError::new("mail_db", "Synthetic database configuration failed."))?;
+    let parent_dir = identity
+        .path
+        .parent()
+        .ok_or_else(|| StateError::new("mail_db", "Synthetic database is unavailable."))?;
+    let opts = SqliteOpenOptions {
+        mode: SqliteSidecarMode::LiveSqlite,
+        flags: flags | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        busy_timeout_ms,
+        cache_size_kib: None,
+        delete_pending_retry_budget: DEFAULT_DELETE_PENDING_RETRY_BUDGET,
+    };
+    let conn = open_sqlite_guarded(parent_dir, "mail.sqlite", &opts)
+        .map_err(|_| StateError::new("mail_db", "Synthetic database could not be opened."))?;
     conn.set_prepared_statement_cache_capacity(64);
     Ok((conn, identity))
+}
+
+fn ensure_mailbox_state_schema(conn: &Connection) -> Result<(), StateError> {
+    if has_required_mailbox_state_schema(conn) {
+        return Ok(());
+    }
+    execute_batch_with_busy_retry(conn, SCHEMA_INIT_SQL).map_err(|err| {
+        StateError::new(
+            "mail_db",
+            format!(
+                "Mailbox state schema initialization failed. ({})",
+                sanitized_sqlite_error_tag(&err)
+            ),
+        )
+    })?;
+    if !column_exists(conn, "mail_actions", "reconciled_at") {
+        if let Err(err) = execute_batch_with_busy_retry(
+            conn,
+            "ALTER TABLE mail_actions ADD COLUMN reconciled_at INTEGER;",
+        ) {
+            let is_duplicate = !is_sqlite_busy_or_locked(&err)
+                && err
+                    .to_string()
+                    .to_ascii_lowercase()
+                    .contains("duplicate column name");
+            if !is_duplicate {
+                return Err(StateError::new(
+                    "mail_db",
+                    format!(
+                        "Mailbox state schema migration failed. ({})",
+                        sanitized_sqlite_error_tag(&err)
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn index_exists(conn: &Connection, index: &str) -> bool {
@@ -582,10 +645,6 @@ fn open_ro_mail_db_with_caps(
     Ok((conn, caps))
 }
 
-fn open_ro_mail_db(profile_dir: &Path) -> Result<Connection, StateError> {
-    open_ro_mail_db_with_caps(profile_dir).map(|(conn, _)| conn)
-}
-
 fn open_rw_mail_db_locked(
     profile_dir: &Path,
     foreground: bool,
@@ -605,72 +664,7 @@ fn open_rw_mail_db_locked(
             return Ok((conn, entry.caps, gate));
         }
     }
-    let schema_complete = has_required_mailbox_state_schema(&conn);
-    if !schema_complete {
-        let current_mode: String = conn
-            .pragma_query_value(None, "journal_mode", |r| r.get(0))
-            .unwrap_or_default();
-        if !current_mode.eq_ignore_ascii_case("delete") {
-            execute_batch_with_busy_retry(&conn, "PRAGMA journal_mode = DELETE;").map_err(
-                |err| {
-                    StateError::new(
-                        "mail_db",
-                        format!(
-                            "Synthetic database configuration failed. ({})",
-                            sanitized_sqlite_error_tag(&err)
-                        ),
-                    )
-                },
-            )?;
-        }
-        execute_batch_with_busy_retry(&conn, SCHEMA_INIT_SQL).map_err(|err| {
-            StateError::new(
-                "mail_db",
-                format!(
-                    "Mailbox state schema initialization failed. ({})",
-                    sanitized_sqlite_error_tag(&err)
-                ),
-            )
-        })?;
-        if !column_exists(&conn, "mail_actions", "reconciled_at") {
-            if let Err(err) = execute_batch_with_busy_retry(
-                &conn,
-                "ALTER TABLE mail_actions ADD COLUMN reconciled_at INTEGER;",
-            ) {
-                let is_duplicate = !is_sqlite_busy_or_locked(&err)
-                    && err
-                        .to_string()
-                        .to_ascii_lowercase()
-                        .contains("duplicate column name");
-                if !is_duplicate {
-                    return Err(StateError::new(
-                        "mail_db",
-                        format!(
-                            "Mailbox state schema migration failed. ({})",
-                            sanitized_sqlite_error_tag(&err)
-                        ),
-                    ));
-                }
-            }
-        }
-    } else if cached_entry.is_none() {
-        let current_mode: String = conn
-            .pragma_query_value(None, "journal_mode", |r| r.get(0))
-            .unwrap_or_default();
-        if !current_mode.eq_ignore_ascii_case("delete") {
-            execute_batch_with_busy_retry(&conn, "PRAGMA journal_mode = DELETE;").map_err(
-                |err| {
-                    StateError::new(
-                        "mail_db",
-                        format!(
-                            "Synthetic database configuration failed. ({})",
-                            sanitized_sqlite_error_tag(&err)
-                        ),
-                    )
-                },
-            )?;
-        }
-    }
+    ensure_mailbox_state_schema(&conn)?;
     let caps = TableSchemaCaps::probe(&conn);
     if let Some(final_sv) = read_schema_version(&conn) {
         record_initialized_db(
@@ -687,6 +681,57 @@ fn open_rw_mail_db_locked(
 #[cfg(test)]
 fn open_rw_mail_db(profile_dir: &Path) -> Result<Connection, StateError> {
     open_rw_mail_db_locked(profile_dir, true).map(|(conn, _, _)| conn)
+}
+
+fn with_optional_engine_read<T, F>(
+    profile_dir: &Path,
+    engine: Option<&MailDbEngine>,
+    lane: ReadLane,
+    f: F,
+) -> Result<T, StateError>
+where
+    F: FnOnce(&Connection, TableSchemaCaps) -> Result<T, StateError>,
+{
+    if let Some(eng) = engine {
+        return eng
+            .read(lane, None, |conn| {
+                let caps = TableSchemaCaps::probe(conn);
+                Ok(f(conn, caps))
+            })
+            .map_err(map_storage_error)?;
+    }
+    let (conn, caps) = open_ro_mail_db_with_caps(profile_dir)?;
+    f(&conn, caps)
+}
+
+fn with_optional_engine_write<T, F>(
+    profile_dir: &Path,
+    engine: Option<&MailDbEngine>,
+    priority: WritePriority,
+    f: F,
+) -> Result<T, StateError>
+where
+    T: Send + 'static,
+    F: FnOnce(&Connection, TableSchemaCaps) -> Result<T, StateError> + Send + 'static,
+{
+    if let Some(eng) = engine {
+        return eng
+            .write_raw(priority, move |conn| {
+                let inner = (|| -> Result<T, StateError> {
+                    ensure_mailbox_state_schema(conn)?;
+                    let caps = TableSchemaCaps::probe(conn);
+                    f(conn, caps)
+                })();
+                Ok(inner)
+            })
+            .map_err(map_storage_error)?;
+    }
+    let foreground = matches!(priority, WritePriority::Foreground);
+    let (conn, caps, gate) = open_rw_mail_db_locked(profile_dir, foreground)?;
+    let res = f(&conn, caps);
+    drop(conn);
+    drop(gate);
+    res
 }
 
 fn column_exists(conn: &Connection, table: &str, col: &str) -> bool {
@@ -780,6 +825,13 @@ fn load_message_with_caps(
     .map_err(|_| StateError::new("mail_db", "Message lookup failed."))
 }
 
+fn is_outlook_graph_transport(transport: &str) -> bool {
+    matches!(
+        transport.to_ascii_lowercase().as_str(),
+        "graph" | "ms_graph" | "microsoft_graph" | "outlook"
+    )
+}
+
 fn folder_by_path(conn: &Connection, account_id: &str, path: &str) -> Option<(String, String)> {
     let mut stmt = conn
         .prepare_cached(
@@ -788,6 +840,62 @@ fn folder_by_path(conn: &Connection, account_id: &str, path: &str) -> Option<(St
         .ok()?;
     stmt.query_row(params![account_id, path], |r| Ok((r.get(0)?, r.get(1)?)))
         .ok()
+}
+
+fn folder_by_path_with_provider(
+    conn: &Connection,
+    caps: &TableSchemaCaps,
+    account_id: &str,
+    path: &str,
+) -> Option<(String, String, String)> {
+    let sql = if caps.folders_provider_id {
+        "SELECT path, COALESCE(well_known, ''), COALESCE(NULLIF(TRIM(provider_id), ''), '') FROM folders WHERE account_id = ?1 AND path = ?2"
+    } else {
+        "SELECT path, COALESCE(well_known, ''), '' FROM folders WHERE account_id = ?1 AND path = ?2"
+    };
+    let mut stmt = conn.prepare_cached(sql).ok()?;
+    stmt.query_row(params![account_id, path], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+    })
+    .ok()
+}
+
+fn folder_by_provider_id(
+    conn: &Connection,
+    caps: &TableSchemaCaps,
+    account_id: &str,
+    provider_id: &str,
+) -> Option<(String, String, String)> {
+    if provider_id.is_empty() || !caps.folders_provider_id {
+        return None;
+    }
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT path, COALESCE(well_known, ''), COALESCE(NULLIF(TRIM(provider_id), ''), '')
+             FROM folders WHERE account_id = ?1 AND provider_id = ?2 LIMIT 1",
+        )
+        .ok()?;
+    stmt.query_row(params![account_id, provider_id], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+    })
+    .ok()
+}
+
+fn folder_by_well_known_with_provider(
+    conn: &Connection,
+    caps: &TableSchemaCaps,
+    account_id: &str,
+    well_known: &str,
+) -> Option<(String, String, String)> {
+    let (path, wk) = folder_by_well_known(conn, account_id, well_known)?;
+    let pid = if caps.folders_provider_id {
+        folder_by_path_with_provider(conn, caps, account_id, &path)
+            .map(|(_, _, p)| p)
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    Some((path, wk, pid))
 }
 
 fn folder_by_well_known(
@@ -924,7 +1032,9 @@ fn intent_matches_prior(prior: &Value, intent: &Value) -> bool {
             prior.get("unread").and_then(Value::as_i64)
                 == intent.get("unread").and_then(Value::as_i64)
         }
-        Some("remove") if intent.get("permanent").and_then(Value::as_bool) != Some(true) => {
+        Some("remove" | "move_provider")
+            if intent.get("permanent").and_then(Value::as_bool) != Some(true) =>
+        {
             prior.get("folderPath").and_then(Value::as_str)
                 == intent.get("destPath").and_then(Value::as_str)
         }
@@ -966,7 +1076,7 @@ fn assert_identity_ready_with_caps(
     let check_actions = |actions: &[ActionRow]| -> Result<(), String> {
         for action in actions {
             let kind = action.intent.get("kind").and_then(Value::as_str);
-            if matches!(kind, Some("remove" | "undo"))
+            if matches!(kind, Some("remove" | "move_provider" | "undo"))
                 && matches!(action.phase.as_str(), "accepted" | "publishing")
             {
                 return Err(
@@ -980,7 +1090,7 @@ fn assert_identity_ready_with_caps(
             .filter(|a| {
                 matches!(
                     a.intent.get("kind").and_then(Value::as_str),
-                    Some("remove" | "undo")
+                    Some("remove" | "move_provider" | "undo")
                 ) && a.phase == "closed"
                     && a.receipt.as_deref() == Some("completed")
             })
@@ -988,7 +1098,7 @@ fn assert_identity_ready_with_caps(
             .max();
         for action in actions {
             let kind = action.intent.get("kind").and_then(Value::as_str);
-            if matches!(kind, Some("remove" | "undo"))
+            if matches!(kind, Some("remove" | "move_provider" | "undo"))
                 && matches!(action.receipt.as_deref(), Some("unknown" | "superseded"))
             {
                 if action.phase == "closed" && action.reconciled_at.is_some_and(|ts| ts > 0) {
@@ -1087,6 +1197,26 @@ fn try_sync_gmail_labels_on_move(
     src_path: &str,
     dest_path: &str,
 ) -> rusqlite::Result<()> {
+    try_sync_gmail_labels_on_move_with_dest_label(
+        conn,
+        caps,
+        account_cache,
+        msg,
+        src_path,
+        dest_path,
+        None,
+    )
+}
+
+fn try_sync_gmail_labels_on_move_with_dest_label(
+    conn: &Connection,
+    caps: &TableSchemaCaps,
+    account_cache: &mut HashMap<String, Option<String>>,
+    msg: &MessageRow,
+    src_path: &str,
+    dest_path: &str,
+    explicit_dest_label: Option<&str>,
+) -> rusqlite::Result<()> {
     if src_path == dest_path
         || msg.gmail_id.is_empty()
         || !caps.gmail_messages_exists
@@ -1114,7 +1244,12 @@ fn try_sync_gmail_labels_on_move(
     };
 
     let (src_label, src_well) = gmail_label_for_folder(conn, caps, &msg.account_id, src_path);
-    let (dest_label, _) = gmail_label_for_folder(conn, caps, &msg.account_id, dest_path);
+    let (resolved_dest_label, _) = gmail_label_for_folder(conn, caps, &msg.account_id, dest_path);
+    let dest_label = explicit_dest_label
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or(resolved_dest_label);
 
     if !src_label.is_empty() && src_label != "__gmail_all__" && src_label != dest_label {
         labels.retain(|l| l != &src_label);
@@ -1240,7 +1375,7 @@ fn projected_message_after_intent(current: &MessageRow, intent: &Value) -> Optio
             Some(next)
         }
         "remove" if intent.get("permanent").and_then(Value::as_bool) == Some(true) => None,
-        "remove" => {
+        "remove" | "move_provider" => {
             next.folder_path = intent
                 .get("destPath")
                 .and_then(Value::as_str)
@@ -1297,7 +1432,9 @@ fn projected_message_after_prior(current: &MessageRow, action: &ActionRow) -> Op
                 .unwrap_or(0);
             Some(next)
         }
-        "remove" if action.intent.get("permanent").and_then(Value::as_bool) != Some(true) => {
+        "remove" | "move_provider"
+            if action.intent.get("permanent").and_then(Value::as_bool) != Some(true) =>
+        {
             next.folder_path = action
                 .prior
                 .get("folderPath")
@@ -1379,8 +1516,12 @@ fn try_project_intent_with_caps(
                 }
             }
         }
-        "remove" => {
+        "remove" | "move_provider" => {
             let dest_path = intent.get("destPath").and_then(Value::as_str).unwrap_or("");
+            let explicit_dest_provider_id = intent
+                .get("destination_provider_id")
+                .or_else(|| intent.get("destinationProviderId"))
+                .and_then(Value::as_str);
             let is_draft = if intent.get("destWell").and_then(Value::as_str) == Some("drafts") {
                 1
             } else {
@@ -1391,13 +1532,14 @@ fn try_project_intent_with_caps(
             )?;
             stmt.execute(params![dest_path, is_draft, message_id])?;
             if let Some(p) = prev {
-                try_sync_gmail_labels_on_move(
+                try_sync_gmail_labels_on_move_with_dest_label(
                     conn,
                     caps,
                     account_cache,
                     p,
                     &p.folder_path,
                     dest_path,
+                    explicit_dest_provider_id,
                 )?;
                 if dirty_folders.is_some() {
                     mark_dirty_folder(&mut dirty_folders, &p.account_id, &p.folder_path);
@@ -1519,7 +1661,11 @@ fn decode_hex_bytes(hex: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn try_restore_message_row(conn: &Connection, row_val: &Value) -> rusqlite::Result<()> {
+fn try_restore_message_row_with_conflict(
+    conn: &Connection,
+    row_val: &Value,
+    replace: bool,
+) -> rusqlite::Result<()> {
     let Some(obj) = row_val.as_object() else {
         return Ok(());
     };
@@ -1566,13 +1712,26 @@ fn try_restore_message_row(conn: &Connection, row_val: &Value) -> rusqlite::Resu
         return Ok(());
     }
     let placeholders: Vec<String> = (1..=cols.len()).map(|i| format!("?{i}")).collect();
+    let verb = if replace {
+        "INSERT OR REPLACE"
+    } else {
+        "INSERT OR IGNORE"
+    };
     let sql = format!(
-        "INSERT OR IGNORE INTO messages ({}) VALUES ({})",
+        "{verb} INTO messages ({}) VALUES ({})",
         cols.join(", "),
         placeholders.join(", ")
     );
     conn.execute(&sql, rusqlite::params_from_iter(vals))?;
     Ok(())
+}
+
+fn try_restore_message_row(conn: &Connection, row_val: &Value) -> rusqlite::Result<()> {
+    try_restore_message_row_with_conflict(conn, row_val, false)
+}
+
+fn try_restore_message_row_replace(conn: &Connection, row_val: &Value) -> rusqlite::Result<()> {
+    try_restore_message_row_with_conflict(conn, row_val, true)
 }
 
 fn try_write_prior_with_caps(
@@ -1865,6 +2024,7 @@ fn ids_from(
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_remove_command(
     conn: &Connection,
     caps: &TableSchemaCaps,
@@ -1872,6 +2032,8 @@ fn build_remove_command(
     message_id: &str,
     mut well: Option<&str>,
     target_path: Option<&str>,
+    dest_provider_id: Option<&str>,
+    force_move_provider: bool,
     mut permanent: bool,
 ) -> Command {
     let Ok(Some(row)) = load_message_with_caps(conn, caps, message_id) else {
@@ -1932,12 +2094,18 @@ fn build_remove_command(
             stop_batch: true,
         };
     }
+    let clean_dest_provider_id = dest_provider_id.map(str::trim).filter(|s| !s.is_empty());
     let folder = if let Some(tp) = target_path {
-        folder_by_path(conn, &row.account_id, tp)
+        folder_by_path_with_provider(conn, caps, &row.account_id, tp)
+            .or_else(|| folder_by_provider_id(conn, caps, &row.account_id, tp))
+    } else if let Some(dpid) = clean_dest_provider_id {
+        folder_by_provider_id(conn, caps, &row.account_id, dpid)
+            .or_else(|| folder_by_well_known_with_provider(conn, caps, &row.account_id, dpid))
+            .or_else(|| folder_by_path_with_provider(conn, caps, &row.account_id, dpid))
     } else if let Some(wk) = well {
-        folder_by_well_known(conn, &row.account_id, wk).or_else(|| {
+        folder_by_well_known_with_provider(conn, caps, &row.account_id, wk).or_else(|| {
             if wk == "archive" && is_gmail {
-                folder_by_well_known(conn, &row.account_id, "all")
+                folder_by_well_known_with_provider(conn, caps, &row.account_id, "all")
             } else {
                 None
             }
@@ -1945,7 +2113,7 @@ fn build_remove_command(
     } else {
         None
     };
-    let Some((dest_path, dest_well)) = folder else {
+    let Some((dest_path, dest_well, folder_provider_id)) = folder else {
         return Command {
             message_id: message_id.to_string(),
             op_id: None,
@@ -1955,17 +2123,27 @@ fn build_remove_command(
             stop_batch: true,
         };
     };
+    let resolved_provider_id = clean_dest_provider_id
+        .map(ToOwned::to_owned)
+        .filter(|s| !s.is_empty())
+        .or_else(|| (!folder_provider_id.is_empty()).then_some(folder_provider_id))
+        .unwrap_or_default();
+    let use_move_provider = force_move_provider || clean_dest_provider_id.is_some();
+    let mut intent = json!({
+        "kind": if use_move_provider { "move_provider" } else { "remove" },
+        "permanent": false,
+        "destPath": dest_path,
+        "destWell": dest_well,
+        "well": well,
+    });
+    if !resolved_provider_id.is_empty() {
+        intent["destination_provider_id"] = json!(resolved_provider_id);
+    }
     Command {
         message_id: message_id.to_string(),
         op_id: None,
         error: None,
-        intent: json!({
-            "kind": "remove",
-            "permanent": false,
-            "destPath": dest_path,
-            "destWell": dest_well,
-            "well": well,
-        }),
+        intent,
         source: None,
         stop_batch: true,
     }
@@ -2159,21 +2337,47 @@ fn find_open_action_in_family(actions: Vec<ActionRow>, kind: &str) -> Option<Act
     })
 }
 
-fn accept_all(
-    profile_dir: &Path,
-    ro_conn: Connection,
+#[allow(clippy::large_enum_variant)]
+enum AcceptDbMode<'a> {
+    Direct {
+        profile_dir: &'a Path,
+        ro_conn: Option<Connection>,
+        rw_conn: Option<Connection>,
+        rw_gate: Option<MailDbWriteGuard>,
+    },
+    EngineWriter {
+        conn: &'a Connection,
+    },
+}
+
+impl AcceptDbMode<'_> {
+    fn current_conn(&self) -> Option<&Connection> {
+        match self {
+            Self::Direct {
+                ro_conn, rw_conn, ..
+            } => rw_conn.as_ref().or(ro_conn.as_ref()),
+            Self::EngineWriter { conn } => Some(*conn),
+        }
+    }
+
+    fn writer_conn(&self) -> Option<&Connection> {
+        match self {
+            Self::Direct { rw_conn, .. } => rw_conn.as_ref(),
+            Self::EngineWriter { conn } => Some(*conn),
+        }
+    }
+}
+
+fn accept_all_core(
+    mut db_mode: AcceptDbMode<'_>,
     ro_caps: TableSchemaCaps,
     commands: Vec<Command>,
-    emit: &mut dyn FnMut(&str, Value),
-) -> Result<Value, StateError> {
+) -> Result<(Value, Vec<(String, Value)>), StateError> {
     let batch_id = next_id("batch");
     let mut pending = Vec::new();
     let mut outcomes = Vec::new();
     let mut stopped = false;
     let mut gmail_seen = HashSet::new();
-    let mut ro_conn = Some(ro_conn);
-    let mut rw_conn: Option<Connection> = None;
-    let mut rw_gate: Option<MailDbWriteGuard> = None;
     let mut caps = ro_caps;
     let mut started_tx = false;
     let mut account_cache: HashMap<String, Option<String>> = HashMap::new();
@@ -2183,19 +2387,281 @@ fn accept_all(
     let mut did_mutate = false;
 
     let run_commands = || -> Result<(), StateError> {
-        for cmd in commands {
+        let mut queue: std::collections::VecDeque<Command> = commands.into_iter().collect();
+        while let Some(cmd) = queue.pop_front() {
             let kind = cmd.intent.get("kind").and_then(Value::as_str).unwrap_or("");
-            let pre_row = if let Some(conn) = rw_conn.as_ref().or(ro_conn.as_ref()) {
+            if kind == "undo_accepted" {
+                let target_action_id = cmd
+                    .intent
+                    .get("actionId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                match &mut db_mode {
+                    AcceptDbMode::Direct {
+                        profile_dir,
+                        ro_conn,
+                        rw_conn,
+                        rw_gate,
+                    } => {
+                        if rw_conn.is_none() {
+                            drop(ro_conn.take());
+                            match open_rw_mail_db_locked(profile_dir, true) {
+                                Ok((opened, rw_caps, gate)) => {
+                                    if opened.is_autocommit() {
+                                        execute_batch_with_busy_retry(&opened, "BEGIN IMMEDIATE")
+                                            .map_err(|err| {
+                                                StateError::new(
+                                                    "mail_db",
+                                                    format!(
+                                                        "Could not start mailbox state transaction. ({})",
+                                                        sanitized_sqlite_error_tag(&err)
+                                                    ),
+                                                )
+                                            })?;
+                                        started_tx = true;
+                                    }
+                                    caps = rw_caps;
+                                    *rw_conn = Some(opened);
+                                    *rw_gate = Some(gate);
+                                }
+                                Err(err) => {
+                                    outcomes.push(json!({
+                                        "id": target_action_id,
+                                        "actionId": target_action_id,
+                                        "status": "failed",
+                                        "error": err.message,
+                                        "kind": "undo",
+                                    }));
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    AcceptDbMode::EngineWriter { conn } => {
+                        if !started_tx && conn.is_autocommit() {
+                            execute_batch_with_busy_retry(conn, "BEGIN IMMEDIATE").map_err(
+                                |err| {
+                                    StateError::new(
+                                        "mail_db",
+                                        format!(
+                                            "Could not start mailbox state transaction. ({})",
+                                            sanitized_sqlite_error_tag(&err)
+                                        ),
+                                    )
+                                },
+                            )?;
+                            started_tx = true;
+                        }
+                    }
+                }
+                let conn = db_mode.writer_conn().expect("rw_conn opened");
+                let action_row: Option<(ActionRow, Option<String>)> = conn
+                    .query_row(
+                        "SELECT id, batch_id, message_id, account_id, generation, intent_json, prior_json, prior_row_json, phase, receipt, undo_op_id
+                         FROM mail_actions WHERE id = ?1",
+                        [&target_action_id],
+                        |r| {
+                            Ok((
+                                ActionRow {
+                                    id: r.get(0)?,
+                                    batch_id: r.get(1)?,
+                                    message_id: r.get(2)?,
+                                    account_id: r.get(3)?,
+                                    generation: r.get(4)?,
+                                    intent: serde_json::from_str(&r.get::<_, String>(5)?)
+                                        .unwrap_or(Value::Null),
+                                    prior: serde_json::from_str(&r.get::<_, String>(6)?)
+                                        .unwrap_or(Value::Null),
+                                    prior_row: r
+                                        .get::<_, Option<String>>(7)?
+                                        .and_then(|s| serde_json::from_str(&s).ok()),
+                                    phase: r.get(8)?,
+                                    receipt: r.get(9)?,
+                                    reconciled_at: None,
+                                },
+                                r.get::<_, Option<String>>(10)?,
+                            ))
+                        },
+                    )
+                    .optional()
+                    .map_err(|_| StateError::new("mail_db", "Could not inspect mail action."))?;
+
+                let Some((action, saved_undo_op_id)) = action_row else {
+                    outcomes.push(json!({
+                        "id": target_action_id,
+                        "actionId": target_action_id,
+                        "status": "failed",
+                        "error": "This Undo is no longer available.",
+                        "kind": "undo",
+                    }));
+                    continue;
+                };
+
+                let action_kind = action
+                    .intent
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if action.phase == "accepted" {
+                    if !matches!(action_kind, "remove" | "move_provider" | "read" | "star") {
+                        outcomes.push(json!({
+                            "id": action.message_id,
+                            "actionId": action.id,
+                            "generation": action.generation,
+                            "status": "failed",
+                            "error": "This Undo is no longer available.",
+                            "kind": "undo",
+                        }));
+                        continue;
+                    }
+                    if has_newer_pending_in_family(
+                        conn,
+                        &action.message_id,
+                        action.generation,
+                        action_kind,
+                    ) {
+                        outcomes.push(json!({
+                            "id": action.message_id,
+                            "actionId": action.id,
+                            "generation": action.generation,
+                            "status": "failed",
+                            "error": "Message changed since this operation. Refresh before acting again.",
+                            "kind": "undo",
+                        }));
+                        continue;
+                    }
+                    let closed = conn
+                        .execute(
+                            "UPDATE mail_actions SET phase = 'closed', receipt = 'completed', prior_row_json = NULL WHERE id = ?1 AND phase = 'accepted'",
+                            [&action.id],
+                        )
+                        .map_err(|_| StateError::new("mail_db", "Could not close mail action."))?;
+                    if closed == 0 {
+                        outcomes.push(json!({
+                            "id": action.message_id,
+                            "actionId": action.id,
+                            "generation": action.generation,
+                            "status": "failed",
+                            "error": "This message is moving or being deleted. Wait for server confirmation, then try again.",
+                            "kind": "undo",
+                        }));
+                        continue;
+                    }
+                    let current_before = load_message_with_caps(conn, &caps, &action.message_id)
+                        .ok()
+                        .flatten();
+                    if let Some(ref cur) = current_before {
+                        dirty_folders.insert((cur.account_id.clone(), cur.folder_path.clone()));
+                    }
+                    let is_permanent_remove = action_kind == "remove"
+                        && action.intent.get("permanent").and_then(Value::as_bool) == Some(true);
+                    if let (true, Some(prior_row)) = (
+                        is_permanent_remove || current_before.is_none(),
+                        action.prior_row.as_ref(),
+                    ) {
+                        try_restore_message_row_replace(conn, prior_row).map_err(|_| {
+                            StateError::new("mail_db", "Could not restore mail state.")
+                        })?;
+                        if let Some(gmail_snap) = action.prior.get("gmailLabels") {
+                            let gmail_id = current_before
+                                .as_ref()
+                                .map(|m| m.gmail_id.as_str())
+                                .or_else(|| prior_row.get("gmail_id").and_then(Value::as_str))
+                                .unwrap_or("");
+                            try_restore_gmail_labels_snapshot(
+                                conn,
+                                &caps,
+                                &action.account_id,
+                                gmail_id,
+                                gmail_snap,
+                            )
+                            .map_err(|_| {
+                                StateError::new("mail_db", "Could not restore Gmail labels.")
+                            })?;
+                        }
+                        if let Some(prior_fp) = action
+                            .prior
+                            .get("folderPath")
+                            .and_then(Value::as_str)
+                            .or_else(|| prior_row.get("folder_path").and_then(Value::as_str))
+                            .filter(|s| !s.is_empty())
+                        {
+                            dirty_folders.insert((action.account_id.clone(), prior_fp.to_owned()));
+                        }
+                    } else {
+                        try_write_prior_with_caps(
+                            conn,
+                            &caps,
+                            &mut account_cache,
+                            &action,
+                            current_before.as_ref(),
+                            Some(&mut dirty_folders),
+                        )
+                        .map_err(|_| {
+                            StateError::new("mail_db", "Could not restore mail state.")
+                        })?;
+                    }
+                    if let Some(ref op_id) = saved_undo_op_id {
+                        let _ = conn.execute(
+                            "INSERT OR REPLACE INTO ops (id, payload_json) VALUES (?1, '{\"moves\":[]}')",
+                            [op_id],
+                        );
+                    }
+                    did_mutate = true;
+                    touched_accounts.insert(action.account_id.clone());
+                    reasons.insert("undo");
+                    let restored_row = load_message_with_caps(conn, &caps, &action.message_id)
+                        .ok()
+                        .flatten();
+                    outcomes.push(json!({
+                        "id": action.message_id,
+                        "actionId": action.id,
+                        "generation": action.generation,
+                        "status": "completed",
+                        "kind": "undo",
+                        "localFastPath": true,
+                        "remoteCalls": 0,
+                        "projection": display_of(restored_row.as_ref()),
+                    }));
+                    continue;
+                }
+
+                if action.phase == "closed" && action.receipt.as_deref() == Some("completed") {
+                    if let Some(op_id) = saved_undo_op_id.filter(|s| !s.is_empty()) {
+                        let fallback_cmds = undo_commands(conn, &caps, &[op_id]);
+                        for fc in fallback_cmds.into_iter().rev() {
+                            queue.push_front(fc);
+                        }
+                        continue;
+                    }
+                }
+
+                let err_msg = if action.phase == "publishing" {
+                    "This message is moving or being deleted. Wait for server confirmation, then try again."
+                } else {
+                    "This Undo is no longer available."
+                };
+                outcomes.push(json!({
+                    "id": action.message_id,
+                    "actionId": action.id,
+                    "generation": action.generation,
+                    "status": "failed",
+                    "error": err_msg,
+                    "kind": "undo",
+                }));
+                continue;
+            }
+            let pre_row = if let Some(conn) = db_mode.current_conn() {
                 load_message_with_caps(conn, &caps, &cmd.message_id)
                     .ok()
                     .flatten()
             } else {
                 None
             };
-            if let (Some(conn), Some(row)) = (rw_conn.as_ref().or(ro_conn.as_ref()), pre_row.as_ref())
-            {
+            if let (Some(conn), Some(row)) = (db_mode.current_conn(), pre_row.as_ref()) {
                 if cmd.error.is_none()
-                    && matches!(kind, "remove" | "undo")
+                    && matches!(kind, "remove" | "move_provider" | "undo")
                     && account_exists_cached(conn, &caps, &mut account_cache, &row.account_id)
                         .ok()
                         .flatten()
@@ -2237,12 +2703,10 @@ fn accept_all(
                 }));
                 continue;
             }
-            let conn = rw_conn
-                .as_ref()
-                .or(ro_conn.as_ref())
-                .expect("either rw_conn or ro_conn is open");
-            let row = pre_row;
-            if row.is_none() && kind != "undo" {
+            let conn = db_mode
+                .current_conn()
+                .expect("either rw_conn, ro_conn, or engine writer conn is open");
+            let Some(current) = pre_row else {
                 if cmd.stop_batch {
                     stopped = true;
                 }
@@ -2253,20 +2717,20 @@ fn accept_all(
                     "kind": kind,
                 }));
                 continue;
-            }
+            };
             let actions = match assert_identity_ready_with_caps(
                 conn,
                 &caps,
                 &mut account_cache,
                 &cmd.message_id,
-                row.as_ref(),
+                Some(&current),
             ) {
                 Ok(actions) => actions,
                 Err(err_msg) => {
                     if cmd.stop_batch {
                         stopped = true;
                     }
-                    let proj = display_of(row.as_ref());
+                    let proj = display_of(Some(&current));
                     outcomes.push(json!({
                         "id": cmd.message_id,
                         "status": "failed",
@@ -2278,8 +2742,6 @@ fn accept_all(
                     continue;
                 }
             };
-
-            let current = row.unwrap();
             let transport =
                 account_exists_cached(conn, &caps, &mut account_cache, &current.account_id)
                     .ok()
@@ -2327,42 +2789,64 @@ fn accept_all(
             let open = find_open_action_in_family(actions, kind);
 
             let mut just_opened_rw = false;
-            if rw_conn.is_none() {
-                drop(ro_conn.take());
-                match open_rw_mail_db_locked(profile_dir, true) {
-                    Ok((opened, rw_caps, gate)) => {
-                        if opened.is_autocommit() {
-                            execute_batch_with_busy_retry(&opened, "BEGIN IMMEDIATE").map_err(
-                                |err| {
-                                    StateError::new(
-                                        "mail_db",
-                                        format!(
-                                            "Could not start mailbox state transaction. ({})",
-                                            sanitized_sqlite_error_tag(&err)
-                                        ),
-                                    )
-                                },
-                            )?;
-                            started_tx = true;
+            match &mut db_mode {
+                AcceptDbMode::Direct {
+                    profile_dir,
+                    ro_conn,
+                    rw_conn,
+                    rw_gate,
+                } => {
+                    if rw_conn.is_none() {
+                        drop(ro_conn.take());
+                        match open_rw_mail_db_locked(profile_dir, true) {
+                            Ok((opened, rw_caps, gate)) => {
+                                if opened.is_autocommit() {
+                                    execute_batch_with_busy_retry(&opened, "BEGIN IMMEDIATE")
+                                        .map_err(|err| {
+                                            StateError::new(
+                                                "mail_db",
+                                                format!(
+                                                    "Could not start mailbox state transaction. ({})",
+                                                    sanitized_sqlite_error_tag(&err)
+                                                ),
+                                            )
+                                        })?;
+                                    started_tx = true;
+                                }
+                                caps = rw_caps;
+                                *rw_conn = Some(opened);
+                                *rw_gate = Some(gate);
+                                just_opened_rw = true;
+                            }
+                            Err(err) => {
+                                stopped = true;
+                                outcomes.push(json!({
+                                    "id": cmd.message_id,
+                                    "status": "failed",
+                                    "error": err.message,
+                                    "kind": kind,
+                                }));
+                                continue;
+                            }
                         }
-                        caps = rw_caps;
-                        rw_conn = Some(opened);
-                        rw_gate = Some(gate);
-                        just_opened_rw = true;
                     }
-                    Err(err) => {
-                        stopped = true;
-                        outcomes.push(json!({
-                            "id": cmd.message_id,
-                            "status": "failed",
-                            "error": err.message,
-                            "kind": kind,
-                        }));
-                        continue;
+                }
+                AcceptDbMode::EngineWriter { conn } => {
+                    if !started_tx && conn.is_autocommit() {
+                        execute_batch_with_busy_retry(conn, "BEGIN IMMEDIATE").map_err(|err| {
+                            StateError::new(
+                                "mail_db",
+                                format!(
+                                    "Could not start mailbox state transaction. ({})",
+                                    sanitized_sqlite_error_tag(&err)
+                                ),
+                            )
+                        })?;
+                        started_tx = true;
                     }
                 }
             }
-            let conn = rw_conn.as_ref().expect("rw_conn opened");
+            let conn = db_mode.writer_conn().expect("rw_conn opened");
             let (current, transport, gmail_archive, open) = if just_opened_rw {
                 let Some(fresh_row) =
                     load_message_with_caps(conn, &caps, &cmd.message_id).ok().flatten()
@@ -2471,7 +2955,7 @@ fn accept_all(
                         {
                             let mut stmt = conn
                                 .prepare_cached(
-                                    "UPDATE mail_actions SET phase = 'closed', receipt = 'completed' WHERE id = ?1",
+                                    "UPDATE mail_actions SET phase = 'closed', receipt = 'completed', prior_row_json = NULL WHERE id = ?1",
                                 )
                                 .map_err(|_| {
                                     StateError::new("mail_db", "Could not close mail action.")
@@ -2530,12 +3014,28 @@ fn accept_all(
             let created_at = next_clock();
             let source_uid = source.get("uid").and_then(Value::as_i64).unwrap_or(0);
             let has_account = transport.is_some();
+            let is_remote_outlook_move = kind == "move_provider"
+                && transport
+                    .as_deref()
+                    .is_some_and(is_outlook_graph_transport)
+                && !current.gmail_id.is_empty();
 
-            let settle_local =
-                !has_account || (source_uid == 0 && (kind != "undo" || restore_uid == 0));
+            let settle_local = !has_account
+                || (!is_remote_outlook_move
+                    && source_uid == 0
+                    && (kind != "undo" || restore_uid == 0));
             let is_permanent_remove =
                 kind == "remove" && cmd.intent.get("permanent").and_then(Value::as_bool) == Some(true);
-            let prior_row_json = if is_permanent_remove && !settle_local {
+            let mut intent_to_store = cmd.intent.clone();
+            if !settle_local
+                && matches!(kind, "remove" | "move_provider")
+                && !is_permanent_remove
+                && intent_to_store.get("settleNotBeforeMs").is_none()
+            {
+                intent_to_store["settleNotBeforeMs"] =
+                    json!(now_millis().saturating_add(LOCAL_UNDO_GRACE_MS));
+            }
+            let prior_row_json = if !settle_local && matches!(kind, "remove" | "move_provider") {
                 snapshot_message_row(conn, &cmd.message_id).map(|v| v.to_string())
             } else {
                 None
@@ -2548,7 +3048,7 @@ fn accept_all(
                     &mut account_cache,
                     &cmd.message_id,
                     Some(&current),
-                    &cmd.intent,
+                    &intent_to_store,
                     Some(&mut dirty_folders),
                 )
                 .map_err(|_| StateError::new("mail_db", "Could not update mail state."))?;
@@ -2557,7 +3057,7 @@ fn accept_all(
             let mut undo_op_id: Option<String> = None;
             if settle_local {
                 if kind == "undo" {
-                    if let Some(op_id) = cmd.intent.get("opId").and_then(Value::as_str) {
+                    if let Some(op_id) = intent_to_store.get("opId").and_then(Value::as_str) {
                         let mut stmt = conn
                             .prepare_cached(
                                 "INSERT OR REPLACE INTO ops (id, payload_json) VALUES (?1, '{\"moves\":[]}')",
@@ -2569,11 +3069,10 @@ fn accept_all(
                             StateError::new("mail_db", "Could not record undo operation.")
                         })?;
                     }
-                } else if kind == "remove"
-                    && cmd.intent.get("permanent").and_then(Value::as_bool) != Some(true)
+                } else if matches!(kind, "remove" | "move_provider")
+                    && intent_to_store.get("permanent").and_then(Value::as_bool) != Some(true)
                 {
-                    let dest_path = cmd
-                        .intent
+                    let dest_path = intent_to_store
                         .get("destPath")
                         .and_then(Value::as_str)
                         .unwrap_or("");
@@ -2623,7 +3122,7 @@ fn accept_all(
                     cmd.message_id,
                     current.account_id,
                     generation,
-                    cmd.intent.to_string(),
+                    intent_to_store.to_string(),
                     prior.to_string(),
                     prior_row_json,
                     source.to_string(),
@@ -2639,7 +3138,7 @@ fn accept_all(
             reasons.insert(reason_label);
 
             let projected = if applied_projection {
-                projected_message_after_intent(&current, &cmd.intent)
+                projected_message_after_intent(&current, &intent_to_store)
             } else {
                 Some(current)
             };
@@ -2650,7 +3149,7 @@ fn accept_all(
                     "generation": generation,
                     "status": "completed",
                     "kind": kind,
-                    "readUndoable": if kind == "read" { Value::Bool(changes_unread_to_read(&prior, &cmd.intent)) } else { Value::Null },
+                    "readUndoable": if kind == "read" { Value::Bool(changes_unread_to_read(&prior, &intent_to_store)) } else { Value::Null },
                     "opId": undo_op_id,
                     "projection": display_of(projected.as_ref()),
                 }));
@@ -2661,7 +3160,13 @@ fn accept_all(
                     "generation": generation,
                     "projection": display_of(projected.as_ref()),
                 });
-                if changes_unread_to_read(&prior, &cmd.intent) {
+                if let Some(not_before) = intent_to_store
+                    .get("settleNotBeforeMs")
+                    .and_then(Value::as_i64)
+                {
+                    p["settleNotBeforeMs"] = json!(not_before);
+                }
+                if changes_unread_to_read(&prior, &intent_to_store) {
                     p["readUndoable"] = json!(true);
                 }
                 pending.push(p);
@@ -2674,7 +3179,7 @@ fn accept_all(
     };
 
     let mut res = run_commands();
-    if let Some(conn) = rw_conn.as_ref() {
+    if let Some(conn) = db_mode.writer_conn() {
         if res.is_ok() && !dirty_folders.is_empty() {
             if let Err(err) = flush_dirty_folder_counts(conn, &caps, &dirty_folders) {
                 res = Err(StateError::new(
@@ -2693,8 +3198,7 @@ fn accept_all(
                         if !conn.is_autocommit() {
                             let _ = conn.execute_batch("ROLLBACK");
                         }
-                        drop(rw_conn);
-                        drop(rw_gate);
+                        drop(db_mode);
                         return Err(StateError::new(
                             "mail_db",
                             format!(
@@ -2709,8 +3213,7 @@ fn accept_all(
                 if started_tx && !conn.is_autocommit() {
                     let _ = conn.execute_batch("ROLLBACK");
                 }
-                drop(rw_conn);
-                drop(rw_gate);
+                drop(db_mode);
                 return Err(err);
             }
         }
@@ -2718,15 +3221,14 @@ fn accept_all(
         res?;
     }
 
-    drop(ro_conn);
-    drop(rw_conn);
-    drop(rw_gate);
+    drop(db_mode);
 
     let op_ids: Vec<String> = outcomes
         .iter()
         .filter(|o| o["status"] == "completed")
         .filter_map(|o| o["opId"].as_str().map(String::from))
         .collect();
+    let mut events = Vec::new();
     if did_mutate || !pending.is_empty() {
         let mut acct_payload = json!({
             "source": "local",
@@ -2739,19 +3241,66 @@ fn accept_all(
         } else if !reasons.is_empty() {
             acct_payload["reason"] = json!("mixed");
         }
-        emit("mail:accountsUpdated", acct_payload);
+        events.push(("mail:accountsUpdated".to_owned(), acct_payload));
     }
     if !outcomes.is_empty() {
-        emit(
-            "mail:actionsSettled",
+        events.push((
+            "mail:actionsSettled".to_owned(),
             json!({ "outcomes": outcomes, "opIds": op_ids }),
-        );
+        ));
     }
-    Ok(json!({
-        "pending": pending,
-        "outcomes": outcomes,
-        "opIds": op_ids,
-    }))
+    Ok((
+        json!({
+            "pending": pending,
+            "outcomes": outcomes,
+            "opIds": op_ids,
+        }),
+        events,
+    ))
+}
+
+fn accept_all(
+    profile_dir: &Path,
+    ro_conn: Connection,
+    ro_caps: TableSchemaCaps,
+    commands: Vec<Command>,
+    emit: &mut dyn FnMut(&str, Value),
+) -> Result<Value, StateError> {
+    let (data, events) = accept_all_core(
+        AcceptDbMode::Direct {
+            profile_dir,
+            ro_conn: Some(ro_conn),
+            rw_conn: None,
+            rw_gate: None,
+        },
+        ro_caps,
+        commands,
+    )?;
+    for (ch, pl) in events {
+        emit(&ch, pl);
+    }
+    Ok(data)
+}
+
+fn accept_all_on_engine(
+    engine: &MailDbEngine,
+    commands: Vec<Command>,
+    emit: &mut dyn FnMut(&str, Value),
+) -> Result<Value, StateError> {
+    let (data, events) = engine
+        .write_raw(WritePriority::Foreground, move |conn| {
+            let inner = (|| -> Result<(Value, Vec<(String, Value)>), StateError> {
+                ensure_mailbox_state_schema(conn)?;
+                let caps = TableSchemaCaps::probe(conn);
+                accept_all_core(AcceptDbMode::EngineWriter { conn }, caps, commands)
+            })();
+            Ok(inner)
+        })
+        .map_err(map_storage_error)??;
+    for (ch, pl) in events {
+        emit(&ch, pl);
+    }
+    Ok(data)
 }
 
 pub fn handle_action(
@@ -2760,19 +3309,57 @@ pub fn handle_action(
     payload: &Value,
     emit: &mut dyn FnMut(&str, Value),
 ) -> Result<Value, StateError> {
-    let (conn, caps) = open_ro_mail_db_with_caps(profile_dir)?;
-    let single = !channel.ends_with("Batch") && !channel.starts_with("mail:thread");
-    let _ = single;
+    handle_action_with_engine(profile_dir, None, None, channel, payload, emit)
+}
 
+pub fn handle_action_with_engine(
+    profile_dir: &Path,
+    engine: Option<Arc<MailDbEngine>>,
+    cancel: Option<CancelToken>,
+    channel: &str,
+    payload: &Value,
+    emit: &mut dyn FnMut(&str, Value),
+) -> Result<Value, StateError> {
     match channel {
         "mail:snoozeThread" => {
-            drop(conn);
-            handle_snooze(profile_dir, payload, emit)
+            return handle_snooze_with_engine(profile_dir, engine.as_deref(), payload, emit);
         }
         "mail:unsnoozeThread" => {
-            drop(conn);
-            handle_unsnooze(profile_dir, payload, emit)
+            return handle_unsnooze_with_engine(profile_dir, engine.as_deref(), payload, emit);
         }
+        _ => {}
+    }
+
+    if let Some(eng) = engine.as_deref() {
+        let (commands, toggle_star) = eng
+            .read(ReadLane::Fast, cancel.as_ref(), |conn| {
+                let caps = TableSchemaCaps::probe(conn);
+                Ok(prepare_action_commands(conn, &caps, channel, payload))
+            })
+            .map_err(map_storage_error)??;
+        let mut data = accept_all_on_engine(eng, commands, emit)?;
+        if let Some(starred) = toggle_star {
+            data["isStarred"] = json!(starred);
+        }
+        return Ok(data);
+    }
+
+    let (conn, caps) = open_ro_mail_db_with_caps(profile_dir)?;
+    let (commands, toggle_star) = prepare_action_commands(&conn, &caps, channel, payload)?;
+    let mut data = accept_all(profile_dir, conn, caps, commands, emit)?;
+    if let Some(starred) = toggle_star {
+        data["isStarred"] = json!(starred);
+    }
+    Ok(data)
+}
+
+fn prepare_action_commands(
+    conn: &Connection,
+    caps: &TableSchemaCaps,
+    channel: &str,
+    payload: &Value,
+) -> Result<(Vec<Command>, Option<bool>), StateError> {
+    match channel {
         "mail:markRead" | "mail:markReadBatch" => {
             if channel == "mail:markReadBatch"
                 && payload.get("restoreRead").and_then(Value::as_bool) == Some(true)
@@ -2790,7 +3377,7 @@ pub fn handle_action(
                     else {
                         continue;
                     };
-                    let Ok(Some(row)) = load_message_with_caps(&conn, &caps, id) else {
+                    let Ok(Some(row)) = load_message_with_caps(conn, caps, id) else {
                         continue;
                     };
                     if let Some(acc_val) = item
@@ -2805,7 +3392,7 @@ pub fn handle_action(
                     let Some(gen) = item.get("generation").and_then(Value::as_i64) else {
                         continue;
                     };
-                    if !can_restore_read(&conn, &caps, &row, gen) {
+                    if !can_restore_read(conn, caps, &row, gen) {
                         continue;
                     }
                     commands.push(Command {
@@ -2817,7 +3404,7 @@ pub fn handle_action(
                         stop_batch: true,
                     });
                 }
-                return accept_all(profile_dir, conn, caps, commands, emit);
+                return Ok((commands, None));
             }
             if channel == "mail:markRead" {
                 let Some(id) = payload
@@ -2836,7 +3423,7 @@ pub fn handle_action(
                         "Read state needs a true or false value.",
                     ));
                 }
-                if load_message_with_caps(&conn, &caps, id)?.is_none() {
+                if load_message_with_caps(conn, caps, id)?.is_none() {
                     return Err(StateError::new(
                         "email-gone",
                         "That message is no longer in the mailbox.",
@@ -2851,8 +3438,8 @@ pub fn handle_action(
                     .and_then(Value::as_bool)
                     .unwrap_or(true)
             };
-            verify_payload_account_targets(&conn, &caps, channel, payload)?;
-            let ids = ids_from(&conn, &caps, channel, payload);
+            verify_payload_account_targets(conn, caps, channel, payload)?;
+            let ids = ids_from(conn, caps, channel, payload);
             if ids.is_empty() {
                 return Err(StateError::new("invalid", "Select at least one message."));
             }
@@ -2868,7 +3455,7 @@ pub fn handle_action(
                     stop_batch: true,
                 })
                 .collect();
-            accept_all(profile_dir, conn, caps, commands, emit)
+            Ok((commands, None))
         }
         "mail:toggleStar" | "mail:toggleStarBatch" => {
             if channel == "mail:toggleStar" {
@@ -2882,7 +3469,7 @@ pub fn handle_action(
                         "That message is no longer in the mailbox.",
                     ));
                 };
-                if load_message_with_caps(&conn, &caps, id)?.is_none() {
+                if load_message_with_caps(conn, caps, id)?.is_none() {
                     return Err(StateError::new(
                         "email-gone",
                         "That message is no longer in the mailbox.",
@@ -2893,8 +3480,8 @@ pub fn handle_action(
                 .get("isStarred")
                 .and_then(Value::as_bool)
                 .ok_or_else(|| StateError::new("flags", "Star needs a true or false value."))?;
-            verify_payload_account_targets(&conn, &caps, channel, payload)?;
-            let ids = ids_from(&conn, &caps, channel, payload);
+            verify_payload_account_targets(conn, caps, channel, payload)?;
+            let ids = ids_from(conn, caps, channel, payload);
             if ids.is_empty() {
                 return Err(StateError::new("invalid", "Select at least one message."));
             }
@@ -2909,11 +3496,14 @@ pub fn handle_action(
                     stop_batch: true,
                 })
                 .collect();
-            let mut data = accept_all(profile_dir, conn, caps, commands, emit)?;
-            if channel == "mail:toggleStar" {
-                data["isStarred"] = json!(starred);
-            }
-            Ok(data)
+            Ok((
+                commands,
+                if channel == "mail:toggleStar" {
+                    Some(starred)
+                } else {
+                    None
+                },
+            ))
         }
         "mail:undoRemoval" => {
             let op_ids: Vec<String> = payload
@@ -2927,11 +3517,47 @@ pub fn handle_action(
                         .collect()
                 })
                 .unwrap_or_default();
-            if op_ids.is_empty() {
+            let mut action_ids: Vec<String> = payload
+                .get("actionIds")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Some(single_aid) = payload
+                .get("actionId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                if !action_ids.iter().any(|existing| existing == single_aid) {
+                    action_ids.push(single_aid.to_owned());
+                }
+            }
+            if op_ids.is_empty() && action_ids.is_empty() {
                 return Err(StateError::new("invalid", "No operation to undo."));
             }
-            let commands = undo_commands(&conn, &caps, &op_ids);
-            accept_all(profile_dir, conn, caps, commands, emit)
+            let mut commands: Vec<Command> = action_ids
+                .into_iter()
+                .map(|action_id| Command {
+                    message_id: String::new(),
+                    op_id: None,
+                    error: None,
+                    intent: json!({
+                        "kind": "undo_accepted",
+                        "actionId": action_id,
+                    }),
+                    source: None,
+                    stop_batch: false,
+                })
+                .collect();
+            if !op_ids.is_empty() {
+                commands.extend(undo_commands(conn, caps, &op_ids));
+            }
+            Ok((commands, None))
         }
         "mail:archive" | "mail:archiveBatch" | "mail:threadArchive" | "mail:delete"
         | "mail:deleteBatch" | "mail:threadTrash" | "mail:moveToFolder" => {
@@ -2971,35 +3597,53 @@ pub fn handle_action(
                 target_well_raw.to_ascii_lowercase().as_str(),
                 "junkemail" | "spam" | "junk"
             );
+            let dest_provider_id = if channel == "mail:moveToFolder" {
+                payload
+                    .get("destinationProviderId")
+                    .or_else(|| payload.get("destination_provider_id"))
+                    .or_else(|| payload.get("destinationId"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            } else {
+                None
+            };
+            let force_move_provider = channel == "mail:moveToFolder"
+                && payload
+                    .get("intentKind")
+                    .and_then(Value::as_str)
+                    .is_some_and(|k| k == "move_provider");
             if channel == "mail:moveToFolder" {
                 let target = payload
                     .get("targetFolderId")
                     .or_else(|| payload.get("destination"))
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                if matches!(
-                    target,
-                    crate::virtual_folders::STARRED_ID
-                        | crate::virtual_folders::UNREAD_ID
-                        | "__morrow_all__"
-                        | "__morrow_attention__"
-                        | "__morrow_snoozed__"
-                        | "__morrow_recent__"
-                ) || target.starts_with("__morrow_")
-                {
+                let is_virtual = |candidate: &str| {
+                    matches!(
+                        candidate,
+                        crate::virtual_folders::STARRED_ID
+                            | crate::virtual_folders::UNREAD_ID
+                            | "__morrow_all__"
+                            | "__morrow_attention__"
+                            | "__morrow_snoozed__"
+                            | "__morrow_recent__"
+                    ) || candidate.starts_with("__morrow_")
+                };
+                if is_virtual(target) || dest_provider_id.is_some_and(is_virtual) {
                     return Err(StateError::new(
                         "move",
                         "Choose a real folder. Filtered views cannot receive moved messages.",
                     ));
                 }
-                if target.is_empty() && !wants_junk_well {
+                if target.is_empty() && dest_provider_id.is_none() && !wants_junk_well {
                     return Err(StateError::new("move", "Choose a folder."));
                 }
             }
 
-            verify_payload_account_targets(&conn, &caps, channel, payload)?;
+            verify_payload_account_targets(conn, caps, channel, payload)?;
 
-            let ids = ids_from(&conn, &caps, channel, payload);
+            let ids = ids_from(conn, caps, channel, payload);
             if ids.is_empty() {
                 return Err(StateError::new("invalid", "Select at least one message."));
             }
@@ -3015,8 +3659,8 @@ pub fn handle_action(
                     ));
                 }
                 for id in &ids {
-                    if let Some(row) = load_message_with_caps(&conn, &caps, id)? {
-                        if is_trash_folder(&conn, &row.account_id, &row.folder_path) {
+                    if let Some(row) = load_message_with_caps(conn, caps, id)? {
+                        if is_trash_folder(conn, &row.account_id, &row.folder_path) {
                             return Err(StateError::new(
                                 "already-trash",
                                 "A selected message is already in Trash. Refresh and use Move to folder to restore it. No message was deleted.",
@@ -3069,20 +3713,20 @@ pub fn handle_action(
                     });
                 if is_junk_alias {
                     for id in &ids {
-                        if let Some(row) = load_message_with_caps(&conn, &caps, id)? {
+                        if let Some(row) = load_message_with_caps(conn, caps, id)? {
                             let is_imap = account_exists_cached(
-                                &conn,
-                                &caps,
+                                conn,
+                                caps,
                                 &mut account_cache,
                                 &row.account_id,
                             )?
                             .as_deref()
                                 != Some("gmail_api");
                             let has_target = target_path
-                                .and_then(|tp| folder_by_path(&conn, &row.account_id, tp))
+                                .and_then(|tp| folder_by_path(conn, &row.account_id, tp))
                                 .is_some();
                             let has_junk =
-                                folder_by_well_known(&conn, &row.account_id, "junkemail").is_some();
+                                folder_by_well_known(conn, &row.account_id, "junkemail").is_some();
                             if is_imap && !has_target && !has_junk {
                                 return Err(StateError::new(
                                     "no_junk_folder",
@@ -3098,24 +3742,72 @@ pub fn handle_action(
                 .into_iter()
                 .map(|id| {
                     build_remove_command(
-                        &conn,
-                        &caps,
+                        conn,
+                        caps,
                         &mut account_cache,
                         &id,
                         well,
                         target_path,
+                        dest_provider_id,
+                        force_move_provider,
                         permanent,
                     )
                 })
                 .collect();
-            accept_all(profile_dir, conn, caps, commands, emit)
+            Ok((commands, None))
         }
         _ => Err(StateError::new("unsupported", "Unsupported channel.")),
     }
 }
 
-fn handle_snooze(
+fn run_snooze_write(
+    conn: &Connection,
+    account_id: &str,
+    thread_id: &str,
+    iso: &str,
+) -> Result<(), StateError> {
+    execute_batch_with_busy_retry(conn, "BEGIN IMMEDIATE").map_err(|err| {
+        StateError::new(
+            "mail_db",
+            format!(
+                "Snooze update failed. ({})",
+                sanitized_sqlite_error_tag(&err)
+            ),
+        )
+    })?;
+    if let Err(err) = conn.execute(
+        "INSERT OR REPLACE INTO snooze (account_id, thread_id, until_iso) VALUES (?1, ?2, ?3)",
+        params![account_id, thread_id, iso],
+    ) {
+        if !conn.is_autocommit() {
+            let _ = conn.execute_batch("ROLLBACK");
+        }
+        return Err(StateError::new(
+            "mail_db",
+            format!(
+                "Snooze update failed. ({})",
+                sanitized_sqlite_error_tag(&err)
+            ),
+        ));
+    }
+    if let Err(err) = execute_batch_with_busy_retry(conn, "COMMIT") {
+        if !conn.is_autocommit() {
+            let _ = conn.execute_batch("ROLLBACK");
+        }
+        return Err(StateError::new(
+            "mail_db",
+            format!(
+                "Snooze update failed. ({})",
+                sanitized_sqlite_error_tag(&err)
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn handle_snooze_with_engine(
     profile_dir: &Path,
+    engine: Option<&MailDbEngine>,
     payload: &Value,
     emit: &mut dyn FnMut(&str, Value),
 ) -> Result<Value, StateError> {
@@ -3153,45 +3845,24 @@ fn handle_snooze(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| StateError::new("invalid", "Missing thread."))?;
     let iso = format_iso8601_millis(when);
-    let (conn, _caps, _gate) = open_rw_mail_db_locked(profile_dir, true)?;
-    execute_batch_with_busy_retry(&conn, "BEGIN IMMEDIATE").map_err(|err| {
-        StateError::new(
-            "mail_db",
-            format!(
-                "Snooze update failed. ({})",
-                sanitized_sqlite_error_tag(&err)
-            ),
-        )
-    })?;
-    if let Err(err) = conn.execute(
-        "INSERT OR REPLACE INTO snooze (account_id, thread_id, until_iso) VALUES (?1, ?2, ?3)",
-        params![account_id, thread_id, iso],
-    ) {
-        if !conn.is_autocommit() {
-            let _ = conn.execute_batch("ROLLBACK");
-        }
-        return Err(StateError::new(
-            "mail_db",
-            format!(
-                "Snooze update failed. ({})",
-                sanitized_sqlite_error_tag(&err)
-            ),
-        ));
+    if let Some(eng) = engine {
+        let acc = account_id.to_owned();
+        let tid = thread_id.to_owned();
+        let iso_owned = iso.clone();
+        eng.write_raw(WritePriority::Foreground, move |conn| {
+            let res = (|| -> Result<(), StateError> {
+                ensure_mailbox_state_schema(conn)?;
+                run_snooze_write(conn, &acc, &tid, &iso_owned)
+            })();
+            Ok(res)
+        })
+        .map_err(map_storage_error)??;
+    } else {
+        let (conn, _caps, _gate) = open_rw_mail_db_locked(profile_dir, true)?;
+        run_snooze_write(&conn, account_id, thread_id, &iso)?;
+        drop(conn);
+        drop(_gate);
     }
-    if let Err(err) = execute_batch_with_busy_retry(&conn, "COMMIT") {
-        if !conn.is_autocommit() {
-            let _ = conn.execute_batch("ROLLBACK");
-        }
-        return Err(StateError::new(
-            "mail_db",
-            format!(
-                "Snooze update failed. ({})",
-                sanitized_sqlite_error_tag(&err)
-            ),
-        ));
-    }
-    drop(conn);
-    drop(_gate);
     emit(
         "mail:accountsUpdated",
         json!({ "source": "local", "reason": "snooze", "accountIds": [account_id] }),
@@ -3199,23 +3870,12 @@ fn handle_snooze(
     Ok(json!({ "snoozedUntil": iso }))
 }
 
-fn handle_unsnooze(
-    profile_dir: &Path,
-    payload: &Value,
-    emit: &mut dyn FnMut(&str, Value),
-) -> Result<Value, StateError> {
-    let account_id = payload
-        .get("accountId")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| StateError::new("invalid", "Missing thread."))?;
-    let thread_id = payload
-        .get("threadId")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| StateError::new("invalid", "Missing thread."))?;
-    let (conn, _caps, _gate) = open_rw_mail_db_locked(profile_dir, true)?;
-    execute_batch_with_busy_retry(&conn, "BEGIN IMMEDIATE").map_err(|err| {
+fn run_unsnooze_write(
+    conn: &Connection,
+    account_id: &str,
+    thread_id: &str,
+) -> Result<(), StateError> {
+    execute_batch_with_busy_retry(conn, "BEGIN IMMEDIATE").map_err(|err| {
         StateError::new(
             "mail_db",
             format!(
@@ -3239,7 +3899,7 @@ fn handle_unsnooze(
             ),
         ));
     }
-    if let Err(err) = execute_batch_with_busy_retry(&conn, "COMMIT") {
+    if let Err(err) = execute_batch_with_busy_retry(conn, "COMMIT") {
         if !conn.is_autocommit() {
             let _ = conn.execute_batch("ROLLBACK");
         }
@@ -3251,8 +3911,42 @@ fn handle_unsnooze(
             ),
         ));
     }
-    drop(conn);
-    drop(_gate);
+    Ok(())
+}
+
+fn handle_unsnooze_with_engine(
+    profile_dir: &Path,
+    engine: Option<&MailDbEngine>,
+    payload: &Value,
+    emit: &mut dyn FnMut(&str, Value),
+) -> Result<Value, StateError> {
+    let account_id = payload
+        .get("accountId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| StateError::new("invalid", "Missing thread."))?;
+    let thread_id = payload
+        .get("threadId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| StateError::new("invalid", "Missing thread."))?;
+    if let Some(eng) = engine {
+        let acc = account_id.to_owned();
+        let tid = thread_id.to_owned();
+        eng.write_raw(WritePriority::Foreground, move |conn| {
+            let res = (|| -> Result<(), StateError> {
+                ensure_mailbox_state_schema(conn)?;
+                run_unsnooze_write(conn, &acc, &tid)
+            })();
+            Ok(res)
+        })
+        .map_err(map_storage_error)??;
+    } else {
+        let (conn, _caps, _gate) = open_rw_mail_db_locked(profile_dir, true)?;
+        run_unsnooze_write(&conn, account_id, thread_id)?;
+        drop(conn);
+        drop(_gate);
+    }
     emit(
         "mail:accountsUpdated",
         json!({ "source": "local", "reason": "snooze", "accountIds": [account_id] }),
@@ -3399,6 +4093,8 @@ pub struct PendingMailAction {
     pub src_label_id: String,
     pub dest_label_id: String,
     pub src_well: String,
+    pub destination_provider_id: String,
+    pub settle_not_before_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -3427,7 +4123,7 @@ pub enum MailActionSettlementKind {
 
 fn intent_family(kind: &str) -> &str {
     match kind {
-        "remove" | "undo" => "move",
+        "remove" | "move_provider" | "undo" => "move",
         other => other,
     }
 }
@@ -3544,23 +4240,120 @@ pub fn list_pending_action_ids_for_account(
     profile_dir: &Path,
     account_id: &str,
 ) -> Result<Vec<String>, StateError> {
-    let conn = open_ro_mail_db(profile_dir)?;
-    if !table_exists(&conn, "mail_actions") {
-        return Ok(Vec::new());
-    }
-    let mut stmt = conn
-        .prepare(
-            "SELECT id FROM mail_actions
-             WHERE account_id = ?1 AND phase = 'accepted'
-             ORDER BY created_at ASC, generation ASC",
-        )
-        .map_err(|_| StateError::new("mail_db", "Could not query pending mail actions."))?;
-    let ids = stmt
-        .query_map([account_id], |r| r.get::<_, String>(0))
-        .map_err(|_| StateError::new("mail_db", "Could not query pending mail actions."))?
-        .filter_map(Result::ok)
-        .collect();
-    Ok(ids)
+    list_pending_action_ids_for_account_with_engine(profile_dir, None, account_id)
+}
+
+pub fn list_pending_action_ids_for_account_with_engine(
+    profile_dir: &Path,
+    engine: Option<&MailDbEngine>,
+    account_id: &str,
+) -> Result<Vec<String>, StateError> {
+    with_optional_engine_read(profile_dir, engine, ReadLane::Pooled, |conn, _caps| {
+        if !table_exists(conn, "mail_actions") {
+            return Ok(Vec::new());
+        }
+        let mut stmt = conn
+            .prepare(
+                "SELECT id FROM mail_actions
+                 WHERE account_id = ?1 AND phase = 'accepted' AND phase <> 'closed'
+                 ORDER BY created_at ASC, generation ASC",
+            )
+            .map_err(|_| StateError::new("mail_db", "Could not query pending mail actions."))?;
+        let ids = stmt
+            .query_map([account_id], |r| r.get::<_, String>(0))
+            .map_err(|_| StateError::new("mail_db", "Could not query pending mail actions."))?
+            .filter_map(Result::ok)
+            .collect();
+        Ok(ids)
+    })
+}
+
+pub fn list_due_pending_action_ids_for_account(
+    profile_dir: &Path,
+    account_id: &str,
+    now_ms: i64,
+    ignore_grace: bool,
+) -> Result<Vec<String>, StateError> {
+    list_due_pending_action_ids_for_account_with_engine(
+        profile_dir,
+        None,
+        account_id,
+        now_ms,
+        ignore_grace,
+    )
+}
+
+pub fn list_due_pending_action_ids_for_account_with_engine(
+    profile_dir: &Path,
+    engine: Option<&MailDbEngine>,
+    account_id: &str,
+    now_ms: i64,
+    ignore_grace: bool,
+) -> Result<Vec<String>, StateError> {
+    with_optional_engine_read(profile_dir, engine, ReadLane::Pooled, |conn, _caps| {
+        if !table_exists(conn, "mail_actions") {
+            return Ok(Vec::new());
+        }
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, intent_json FROM mail_actions
+                 WHERE account_id = ?1 AND phase = 'accepted' AND phase <> 'closed'
+                 ORDER BY created_at ASC, generation ASC",
+            )
+            .map_err(|_| StateError::new("mail_db", "Could not query pending mail actions."))?;
+        let ids = stmt
+            .query_map([account_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(|_| StateError::new("mail_db", "Could not query pending mail actions."))?
+            .filter_map(Result::ok)
+            .filter(|(_, intent_raw)| {
+                if ignore_grace {
+                    return true;
+                }
+                let not_before = serde_json::from_str::<Value>(intent_raw)
+                    .ok()
+                    .and_then(|v| v.get("settleNotBeforeMs").and_then(Value::as_i64))
+                    .unwrap_or(0);
+                not_before <= now_ms
+            })
+            .map(|(id, _)| id)
+            .collect();
+        Ok(ids)
+    })
+}
+
+pub fn next_pending_action_due_ms_with_engine(
+    profile_dir: &Path,
+    engine: Option<&MailDbEngine>,
+    account_id: &str,
+) -> Result<Option<i64>, StateError> {
+    with_optional_engine_read(profile_dir, engine, ReadLane::Pooled, |conn, _caps| {
+        if !table_exists(conn, "mail_actions") {
+            return Ok(None);
+        }
+        let mut stmt = conn
+            .prepare(
+                "SELECT intent_json FROM mail_actions
+                 WHERE account_id = ?1 AND phase = 'accepted' AND phase <> 'closed'",
+            )
+            .map_err(|_| StateError::new("mail_db", "Could not query pending mail actions."))?;
+        let mut earliest: Option<i64> = None;
+        let rows = stmt
+            .query_map([account_id], |r| r.get::<_, String>(0))
+            .map_err(|_| StateError::new("mail_db", "Could not query pending mail actions."))?;
+        for raw in rows.flatten() {
+            let not_before = serde_json::from_str::<Value>(&raw)
+                .ok()
+                .and_then(|v| v.get("settleNotBeforeMs").and_then(Value::as_i64))
+                .unwrap_or(0);
+            earliest = Some(match earliest {
+                Some(prev) => prev.min(not_before),
+                None => not_before,
+            });
+        }
+        Ok(earliest)
+    })
 }
 
 pub fn claim_pending_action(
@@ -3568,264 +4361,322 @@ pub fn claim_pending_action(
     action_id: &str,
     emit: &mut dyn FnMut(&str, Value),
 ) -> Result<ClaimActionOutcome, StateError> {
-    let (conn, caps, gate) = open_rw_mail_db_locked(profile_dir, false)?;
-    if !table_exists(&conn, "mail_actions") {
-        return Ok(ClaimActionOutcome::NotFound);
-    }
-    execute_batch_with_busy_retry(&conn, "BEGIN IMMEDIATE").map_err(|err| {
-        StateError::new(
-            "mail_db",
-            format!(
-                "Could not start claim mail action transaction. ({})",
-                sanitized_sqlite_error_tag(&err)
-            ),
-        )
-    })?;
-    let row = match conn
-        .query_row(
-            "SELECT message_id, account_id, generation, intent_json, source_json, phase
-             FROM mail_actions WHERE id = ?1",
-            [action_id],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, String>(5)?,
-                ))
-            },
-        )
-        .optional()
-    {
-        Ok(row) => row,
-        Err(_) => {
-            if !conn.is_autocommit() {
-                let _ = conn.execute_batch("ROLLBACK");
-            }
-            return Err(StateError::new(
-                "mail_db",
-                "Could not inspect pending mail action.",
-            ));
-        }
-    };
-    let Some((message_id, account_id, generation, intent_raw, source_raw, phase)) = row else {
-        if !conn.is_autocommit() {
-            let _ = conn.execute_batch("ROLLBACK");
-        }
-        return Ok(ClaimActionOutcome::NotFound);
-    };
-    if phase != "accepted" {
-        if !conn.is_autocommit() {
-            let _ = conn.execute_batch("ROLLBACK");
-        }
-        return Ok(ClaimActionOutcome::NotAccepted);
-    }
-    let intent: Value = serde_json::from_str(&intent_raw).unwrap_or(Value::Null);
-    let source: Value = serde_json::from_str(&source_raw).unwrap_or(Value::Null);
-    let kind = intent
-        .get("kind")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
+    claim_pending_action_with_engine(profile_dir, None, action_id, emit)
+}
 
-    if has_newer_pending_in_family(&conn, &message_id, generation, &kind) {
-        if let Err(err) = conn.execute(
-            "UPDATE mail_actions SET phase = 'closed', receipt = 'superseded' WHERE id = ?1 AND phase = 'accepted'",
-            [action_id],
-        ) {
-            if !conn.is_autocommit() {
-                let _ = conn.execute_batch("ROLLBACK");
+pub fn claim_pending_action_with_engine(
+    profile_dir: &Path,
+    engine: Option<&MailDbEngine>,
+    action_id: &str,
+    emit: &mut dyn FnMut(&str, Value),
+) -> Result<ClaimActionOutcome, StateError> {
+    let action_id_owned = action_id.to_owned();
+    let (outcome, superseded_event) = with_optional_engine_write(
+        profile_dir,
+        engine,
+        WritePriority::Background,
+        move |conn, caps| {
+            let action_id = action_id_owned.as_str();
+            if !table_exists(conn, "mail_actions") {
+                return Ok((ClaimActionOutcome::NotFound, None));
             }
-            return Err(StateError::new(
-                "mail_db",
-                format!(
-                    "Could not supersede stale mail action. ({})",
-                    sanitized_sqlite_error_tag(&err)
-                ),
-            ));
-        }
-        let fresh_row = load_message_with_caps(&conn, &caps, &message_id).ok().flatten();
-        if let Err(err) = execute_batch_with_busy_retry(&conn, "COMMIT") {
-            if !conn.is_autocommit() {
-                let _ = conn.execute_batch("ROLLBACK");
+            execute_batch_with_busy_retry(conn, "BEGIN IMMEDIATE").map_err(|err| {
+                StateError::new(
+                    "mail_db",
+                    format!(
+                        "Could not start claim mail action transaction. ({})",
+                        sanitized_sqlite_error_tag(&err)
+                    ),
+                )
+            })?;
+            let row = match conn
+                .query_row(
+                    "SELECT message_id, account_id, generation, intent_json, source_json, phase
+                     FROM mail_actions WHERE id = ?1",
+                    [action_id],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, i64>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, String>(5)?,
+                        ))
+                    },
+                )
+                .optional()
+            {
+                Ok(row) => row,
+                Err(_) => {
+                    if !conn.is_autocommit() {
+                        let _ = conn.execute_batch("ROLLBACK");
+                    }
+                    return Err(StateError::new(
+                        "mail_db",
+                        "Could not inspect pending mail action.",
+                    ));
+                }
+            };
+            let Some((message_id, account_id, generation, intent_raw, source_raw, phase)) = row
+            else {
+                if !conn.is_autocommit() {
+                    let _ = conn.execute_batch("ROLLBACK");
+                }
+                return Ok((ClaimActionOutcome::NotFound, None));
+            };
+            if phase != "accepted" {
+                if !conn.is_autocommit() {
+                    let _ = conn.execute_batch("ROLLBACK");
+                }
+                return Ok((ClaimActionOutcome::NotAccepted, None));
             }
-            return Err(StateError::new(
-                "mail_db",
-                format!(
-                    "Could not commit superseded mail action. ({})",
-                    sanitized_sqlite_error_tag(&err)
-                ),
-            ));
-        }
-        let outcome_val = json!({
-            "id": message_id,
-            "actionId": action_id,
-            "generation": generation,
-            "status": "superseded",
-            "kind": kind,
-            "projection": display_of(fresh_row.as_ref()),
-        });
-        drop(conn);
-        drop(gate);
-        emit(
-            "mail:actionsSettled",
-            json!({ "outcomes": [outcome_val.clone()], "opIds": [] }),
-        );
-        return Ok(ClaimActionOutcome::Superseded(outcome_val));
+            let intent: Value = serde_json::from_str(&intent_raw).unwrap_or(Value::Null);
+            let source: Value = serde_json::from_str(&source_raw).unwrap_or(Value::Null);
+            let kind = intent
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+
+            if has_newer_pending_in_family(conn, &message_id, generation, &kind) {
+                if let Err(err) = conn.execute(
+                    "UPDATE mail_actions SET phase = 'closed', receipt = 'superseded', prior_row_json = NULL WHERE id = ?1 AND phase = 'accepted'",
+                    [action_id],
+                ) {
+                    if !conn.is_autocommit() {
+                        let _ = conn.execute_batch("ROLLBACK");
+                    }
+                    return Err(StateError::new(
+                        "mail_db",
+                        format!(
+                            "Could not supersede stale mail action. ({})",
+                            sanitized_sqlite_error_tag(&err)
+                        ),
+                    ));
+                }
+                let fresh_row = load_message_with_caps(conn, &caps, &message_id)
+                    .ok()
+                    .flatten();
+                if let Err(err) = execute_batch_with_busy_retry(conn, "COMMIT") {
+                    if !conn.is_autocommit() {
+                        let _ = conn.execute_batch("ROLLBACK");
+                    }
+                    return Err(StateError::new(
+                        "mail_db",
+                        format!(
+                            "Could not commit superseded mail action. ({})",
+                            sanitized_sqlite_error_tag(&err)
+                        ),
+                    ));
+                }
+                let outcome_val = json!({
+                    "id": message_id,
+                    "actionId": action_id,
+                    "generation": generation,
+                    "status": "superseded",
+                    "kind": kind,
+                    "projection": display_of(fresh_row.as_ref()),
+                });
+                let event = json!({ "outcomes": [outcome_val.clone()], "opIds": [] });
+                return Ok((ClaimActionOutcome::Superseded(outcome_val), Some(event)));
+            }
+
+            let claimed = match conn.execute(
+                "UPDATE mail_actions SET phase = 'publishing' WHERE id = ?1 AND phase = 'accepted'",
+                [action_id],
+            ) {
+                Ok(n) => n,
+                Err(err) => {
+                    if !conn.is_autocommit() {
+                        let _ = conn.execute_batch("ROLLBACK");
+                    }
+                    return Err(StateError::new(
+                        "mail_db",
+                        format!(
+                            "Could not claim pending mail action. ({})",
+                            sanitized_sqlite_error_tag(&err)
+                        ),
+                    ));
+                }
+            };
+            if claimed == 0 {
+                if !conn.is_autocommit() {
+                    let _ = conn.execute_batch("ROLLBACK");
+                }
+                return Ok((ClaimActionOutcome::NotAccepted, None));
+            }
+
+            let mail_transport = match account_exists_with_caps(conn, &caps, &account_id) {
+                Ok(found) => found.unwrap_or_else(|| "imap".to_owned()),
+                Err(err) => {
+                    if !conn.is_autocommit() {
+                        let _ = conn.execute_batch("ROLLBACK");
+                    }
+                    return Err(err);
+                }
+            };
+            let msg_row = load_message_with_caps(conn, &caps, &message_id)
+                .ok()
+                .flatten();
+            let gmail_id = msg_row
+                .as_ref()
+                .map(|m| m.gmail_id.clone())
+                .unwrap_or_default();
+            let uid = source.get("uid").and_then(Value::as_i64).unwrap_or(0);
+            let uid_validity = source
+                .get("uidValidity")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let src_folder = source
+                .get("folderPath")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let dest_folder = if kind == "undo" {
+                intent
+                    .get("restore")
+                    .and_then(|r| r.get("folderPath"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned()
+            } else {
+                intent
+                    .get("destPath")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned()
+            };
+            let (src_label_id, src_well) =
+                gmail_label_for_folder(conn, &caps, &account_id, &src_folder);
+            let (dest_label_id, _) =
+                gmail_label_for_folder(conn, &caps, &account_id, &dest_folder);
+            let destination_provider_id = intent
+                .get("destination_provider_id")
+                .or_else(|| intent.get("destinationProviderId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .or_else(|| {
+                    folder_by_path_with_provider(conn, &caps, &account_id, &dest_folder)
+                        .map(|(_, _, pid)| pid)
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or_default();
+            let settle_not_before_ms = intent.get("settleNotBeforeMs").and_then(Value::as_i64);
+
+            if let Err(err) = execute_batch_with_busy_retry(conn, "COMMIT") {
+                if !conn.is_autocommit() {
+                    let _ = conn.execute_batch("ROLLBACK");
+                }
+                return Err(StateError::new(
+                    "mail_db",
+                    format!(
+                        "Could not commit claimed mail action. ({})",
+                        sanitized_sqlite_error_tag(&err)
+                    ),
+                ));
+            }
+
+            Ok((
+                ClaimActionOutcome::Claimed(Box::new(PendingMailAction {
+                    action_id: action_id.to_owned(),
+                    account_id,
+                    mail_transport,
+                    message_id,
+                    generation,
+                    kind,
+                    unread: intent.get("unread").and_then(Value::as_i64),
+                    starred: intent.get("starred").and_then(Value::as_i64),
+                    permanent: intent.get("permanent").and_then(Value::as_bool) == Some(true),
+                    well: intent
+                        .get("well")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned),
+                    dest_well: intent
+                        .get("destWell")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned),
+                    src_folder,
+                    dest_folder,
+                    uid,
+                    uid_validity,
+                    gmail_id,
+                    src_label_id,
+                    dest_label_id,
+                    src_well,
+                    destination_provider_id,
+                    settle_not_before_ms,
+                })),
+                None,
+            ))
+        },
+    )?;
+    if let Some(event) = superseded_event {
+        emit("mail:actionsSettled", event);
     }
-
-    let claimed = match conn.execute(
-        "UPDATE mail_actions SET phase = 'publishing' WHERE id = ?1 AND phase = 'accepted'",
-        [action_id],
-    ) {
-        Ok(n) => n,
-        Err(err) => {
-            if !conn.is_autocommit() {
-                let _ = conn.execute_batch("ROLLBACK");
-            }
-            return Err(StateError::new(
-                "mail_db",
-                format!(
-                    "Could not claim pending mail action. ({})",
-                    sanitized_sqlite_error_tag(&err)
-                ),
-            ));
-        }
-    };
-    if claimed == 0 {
-        if !conn.is_autocommit() {
-            let _ = conn.execute_batch("ROLLBACK");
-        }
-        return Ok(ClaimActionOutcome::NotAccepted);
-    }
-
-    let mail_transport = match account_exists_with_caps(&conn, &caps, &account_id) {
-        Ok(found) => found.unwrap_or_else(|| "imap".to_owned()),
-        Err(err) => {
-            if !conn.is_autocommit() {
-                let _ = conn.execute_batch("ROLLBACK");
-            }
-            return Err(err);
-        }
-    };
-    let msg_row = load_message_with_caps(&conn, &caps, &message_id).ok().flatten();
-    let gmail_id = msg_row
-        .as_ref()
-        .map(|m| m.gmail_id.clone())
-        .unwrap_or_default();
-    let uid = source.get("uid").and_then(Value::as_i64).unwrap_or(0);
-    let uid_validity = source
-        .get("uidValidity")
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
-    let src_folder = source
-        .get("folderPath")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
-    let dest_folder = if kind == "undo" {
-        intent
-            .get("restore")
-            .and_then(|r| r.get("folderPath"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned()
-    } else {
-        intent
-            .get("destPath")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned()
-    };
-    let (src_label_id, src_well) = gmail_label_for_folder(&conn, &caps, &account_id, &src_folder);
-    let (dest_label_id, _) = gmail_label_for_folder(&conn, &caps, &account_id, &dest_folder);
-
-    if let Err(err) = execute_batch_with_busy_retry(&conn, "COMMIT") {
-        if !conn.is_autocommit() {
-            let _ = conn.execute_batch("ROLLBACK");
-        }
-        return Err(StateError::new(
-            "mail_db",
-            format!(
-                "Could not commit claimed mail action. ({})",
-                sanitized_sqlite_error_tag(&err)
-            ),
-        ));
-    }
-
-    Ok(ClaimActionOutcome::Claimed(Box::new(PendingMailAction {
-        action_id: action_id.to_owned(),
-        account_id,
-        mail_transport,
-        message_id,
-        generation,
-        kind,
-        unread: intent.get("unread").and_then(Value::as_i64),
-        starred: intent.get("starred").and_then(Value::as_i64),
-        permanent: intent.get("permanent").and_then(Value::as_bool) == Some(true),
-        well: intent
-            .get("well")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned),
-        dest_well: intent
-            .get("destWell")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned),
-        src_folder,
-        dest_folder,
-        uid,
-        uid_validity,
-        gmail_id,
-        src_label_id,
-        dest_label_id,
-        src_well,
-    })))
+    Ok(outcome)
 }
 
 pub fn release_claimed_action(profile_dir: &Path, action_id: &str) -> Result<(), StateError> {
-    let (conn, _caps, _gate) = open_rw_mail_db_locked(profile_dir, false)?;
-    if !table_exists(&conn, "mail_actions") {
-        return Ok(());
-    }
-    execute_batch_with_busy_retry(&conn, "BEGIN IMMEDIATE").map_err(|err| {
-        StateError::new(
-            "mail_db",
-            format!(
-                "Could not release claimed mail action. ({})",
-                sanitized_sqlite_error_tag(&err)
-            ),
-        )
-    })?;
-    if let Err(err) = conn.execute(
-        "UPDATE mail_actions SET phase = 'accepted' WHERE id = ?1 AND phase = 'publishing'",
-        [action_id],
-    ) {
-        if !conn.is_autocommit() {
-            let _ = conn.execute_batch("ROLLBACK");
-        }
-        return Err(StateError::new(
-            "mail_db",
-            format!(
-                "Could not release claimed mail action. ({})",
-                sanitized_sqlite_error_tag(&err)
-            ),
-        ));
-    }
-    if let Err(err) = execute_batch_with_busy_retry(&conn, "COMMIT") {
-        if !conn.is_autocommit() {
-            let _ = conn.execute_batch("ROLLBACK");
-        }
-        return Err(StateError::new(
-            "mail_db",
-            format!(
-                "Could not release claimed mail action. ({})",
-                sanitized_sqlite_error_tag(&err)
-            ),
-        ));
-    }
-    Ok(())
+    release_claimed_action_with_engine(profile_dir, None, action_id)
+}
+
+pub fn release_claimed_action_with_engine(
+    profile_dir: &Path,
+    engine: Option<&MailDbEngine>,
+    action_id: &str,
+) -> Result<(), StateError> {
+    let action_id_owned = action_id.to_owned();
+    with_optional_engine_write(
+        profile_dir,
+        engine,
+        WritePriority::Background,
+        move |conn, _caps| {
+            let action_id = action_id_owned.as_str();
+            if !table_exists(conn, "mail_actions") {
+                return Ok(());
+            }
+            execute_batch_with_busy_retry(conn, "BEGIN IMMEDIATE").map_err(|err| {
+                StateError::new(
+                    "mail_db",
+                    format!(
+                        "Could not release claimed mail action. ({})",
+                        sanitized_sqlite_error_tag(&err)
+                    ),
+                )
+            })?;
+            if let Err(err) = conn.execute(
+                "UPDATE mail_actions SET phase = 'accepted' WHERE id = ?1 AND phase = 'publishing'",
+                [action_id],
+            ) {
+                if !conn.is_autocommit() {
+                    let _ = conn.execute_batch("ROLLBACK");
+                }
+                return Err(StateError::new(
+                    "mail_db",
+                    format!(
+                        "Could not release claimed mail action. ({})",
+                        sanitized_sqlite_error_tag(&err)
+                    ),
+                ));
+            }
+            if let Err(err) = execute_batch_with_busy_retry(conn, "COMMIT") {
+                if !conn.is_autocommit() {
+                    let _ = conn.execute_batch("ROLLBACK");
+                }
+                return Err(StateError::new(
+                    "mail_db",
+                    format!(
+                        "Could not release claimed mail action. ({})",
+                        sanitized_sqlite_error_tag(&err)
+                    ),
+                ));
+            }
+            Ok(())
+        },
+    )
 }
 
 pub fn inspect_post_publish_state(
@@ -3835,24 +4686,43 @@ pub fn inspect_post_publish_state(
     generation: i64,
     kind: &str,
 ) -> Result<(bool, bool), StateError> {
-    let conn = open_ro_mail_db(profile_dir)?;
-    if !table_exists(&conn, "mail_actions") {
-        return Ok((false, false));
-    }
-    let exists: bool = conn
-        .query_row(
-            "SELECT 1 FROM mail_actions WHERE id = ?1 LIMIT 1",
-            [action_id],
-            |_| Ok(true),
-        )
-        .optional()
-        .map_err(|_| StateError::new("mail_db", "Could not inspect post-publish mail action."))?
-        .unwrap_or(false);
-    if !exists {
-        return Ok((false, false));
-    }
-    let newer = has_newer_pending_in_family(&conn, message_id, generation, kind);
-    Ok((true, newer))
+    inspect_post_publish_state_with_engine(
+        profile_dir,
+        None,
+        action_id,
+        message_id,
+        generation,
+        kind,
+    )
+}
+
+pub fn inspect_post_publish_state_with_engine(
+    profile_dir: &Path,
+    engine: Option<&MailDbEngine>,
+    action_id: &str,
+    message_id: &str,
+    generation: i64,
+    kind: &str,
+) -> Result<(bool, bool), StateError> {
+    with_optional_engine_read(profile_dir, engine, ReadLane::Pooled, |conn, _caps| {
+        if !table_exists(conn, "mail_actions") {
+            return Ok((false, false));
+        }
+        let exists: bool = conn
+            .query_row(
+                "SELECT 1 FROM mail_actions WHERE id = ?1 LIMIT 1",
+                [action_id],
+                |_| Ok(true),
+            )
+            .optional()
+            .map_err(|_| StateError::new("mail_db", "Could not inspect post-publish mail action."))?
+            .unwrap_or(false);
+        if !exists {
+            return Ok((false, false));
+        }
+        let newer = has_newer_pending_in_family(conn, message_id, generation, kind);
+        Ok((true, newer))
+    })
 }
 
 fn resolved_move_uid_uv(
@@ -3864,7 +4734,8 @@ fn resolved_move_uid_uv(
     new_uid: Option<i64>,
     new_uid_validity: Option<i64>,
 ) -> (i64, i64) {
-    if transport != "gmail_api" && src_folder != dest_path {
+    let is_provider_api = transport == "gmail_api" || is_outlook_graph_transport(transport);
+    if !is_provider_api && src_folder != dest_path {
         match new_uid {
             Some(u) if u > 0 => (u, new_uid_validity.filter(|&uv| uv > 0).unwrap_or(0)),
             _ => (0, 0),
@@ -3908,7 +4779,7 @@ fn settle_action_on_conn(
     let settled_outcome = match outcome {
         MailActionSettlementKind::Superseded => {
             conn.execute(
-                "UPDATE mail_actions SET phase = 'closed', receipt = 'superseded' WHERE id = ?1 AND phase IN ('accepted', 'publishing')",
+                "UPDATE mail_actions SET phase = 'closed', receipt = 'superseded', prior_row_json = NULL WHERE id = ?1 AND phase IN ('accepted', 'publishing')",
                 [&action.id],
             )
             .map_err(|_| StateError::new("mail_db", "Could not supersede mail action."))?;
@@ -3960,7 +4831,7 @@ fn settle_action_on_conn(
                     }
                 }
                 conn.execute(
-                    "UPDATE mail_actions SET phase = 'closed', receipt = 'completed' WHERE id = ?1 AND phase IN ('accepted', 'publishing')",
+                    "UPDATE mail_actions SET phase = 'closed', receipt = 'completed', prior_row_json = NULL WHERE id = ?1 AND phase IN ('accepted', 'publishing')",
                     [&action.id],
                 )
                 .map_err(|_| StateError::new("mail_db", "Could not close mail action."))?;
@@ -4059,7 +4930,7 @@ fn settle_action_on_conn(
                     );
                 }
                 conn.execute(
-                    "UPDATE mail_actions SET phase = 'closed', receipt = 'completed', undo_op_id = ?1 WHERE id = ?2 AND phase IN ('accepted', 'publishing')",
+                    "UPDATE mail_actions SET phase = 'closed', receipt = 'completed', undo_op_id = ?1, prior_row_json = NULL WHERE id = ?2 AND phase IN ('accepted', 'publishing')",
                     params![undo_op_id, action.id],
                 )
                 .map_err(|_| StateError::new("mail_db", "Could not close mail action."))?;
@@ -4111,8 +4982,10 @@ fn settle_action_on_conn(
                 }
                 if let Some(msg) = load_message_with_caps(conn, caps, &action.message_id)? {
                     let same_gmail = transport == "gmail_api" && src_folder == dest_path;
+                    let is_provider_api =
+                        transport == "gmail_api" || is_outlook_graph_transport(&transport);
                     let missing_remote_move_uid =
-                        transport != "gmail_api" && src_folder != dest_path && final_uid <= 0;
+                        !is_provider_api && src_folder != dest_path && final_uid <= 0;
                     if !same_gmail && !missing_remote_move_uid {
                         undo_op_id = remember_move_op_with_dest(
                             conn,
@@ -4146,7 +5019,7 @@ fn settle_action_on_conn(
                     );
                 }
                 conn.execute(
-                    "UPDATE mail_actions SET phase = 'closed', receipt = 'completed', undo_op_id = ?1 WHERE id = ?2 AND phase IN ('accepted', 'publishing')",
+                    "UPDATE mail_actions SET phase = 'closed', receipt = 'completed', undo_op_id = ?1, prior_row_json = NULL WHERE id = ?2 AND phase IN ('accepted', 'publishing')",
                     params![undo_op_id, action.id],
                 )
                 .map_err(|_| StateError::new("mail_db", "Could not close mail action."))?;
@@ -4213,111 +5086,133 @@ fn settle_action_on_conn(
 }
 
 pub fn recover_interrupted_actions(profile_dir: &Path) -> Result<Vec<String>, StateError> {
-    let (conn, caps, _gate) = open_rw_mail_db_locked(profile_dir, false)?;
-    if !table_exists(&conn, "mail_actions") {
-        return Ok(Vec::new());
-    }
-    execute_batch_with_busy_retry(&conn, "BEGIN IMMEDIATE").map_err(|err| {
-        StateError::new(
-            "mail_db",
-            format!(
-                "Could not start interrupted mail action recovery transaction. ({})",
-                sanitized_sqlite_error_tag(&err)
-            ),
-        )
-    })?;
-    let query_res: Result<Vec<(ActionRow, Value)>, ()> = (|| {
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, batch_id, message_id, account_id, generation, intent_json, prior_json, prior_row_json, source_json, phase, receipt
-                 FROM mail_actions
-                 WHERE phase = 'publishing'
-                 ORDER BY created_at ASC, generation ASC",
-            )
-            .map_err(|_| ())?;
-        let iter = stmt
-            .query_map([], |r| {
-                Ok((
-                    ActionRow {
-                        id: r.get(0)?,
-                        batch_id: r.get(1)?,
-                        message_id: r.get(2)?,
-                        account_id: r.get(3)?,
-                        generation: r.get(4)?,
-                        intent: serde_json::from_str(&r.get::<_, String>(5)?).unwrap_or(Value::Null),
-                        prior: serde_json::from_str(&r.get::<_, String>(6)?).unwrap_or(Value::Null),
-                        prior_row: r
-                            .get::<_, Option<String>>(7)?
-                            .and_then(|s| serde_json::from_str(&s).ok()),
-                        phase: r.get(9)?,
-                        receipt: r.get(10)?,
-                        reconciled_at: None,
-                    },
-                    serde_json::from_str::<Value>(&r.get::<_, String>(8)?).unwrap_or(Value::Null),
-                ))
-            })
-            .map_err(|_| ())?;
-        Ok(iter.filter_map(Result::ok).collect())
-    })();
-    let rows = match query_res {
-        Ok(rows) => rows,
-        Err(()) => {
-            if !conn.is_autocommit() {
-                let _ = conn.execute_batch("ROLLBACK");
+    recover_interrupted_actions_with_engine(profile_dir, None)
+}
+
+pub fn recover_interrupted_actions_with_engine(
+    profile_dir: &Path,
+    engine: Option<&MailDbEngine>,
+) -> Result<Vec<String>, StateError> {
+    with_optional_engine_write(
+        profile_dir,
+        engine,
+        WritePriority::Background,
+        move |conn, caps| {
+            if !table_exists(conn, "mail_actions") {
+                return Ok(Vec::new());
             }
-            return Err(StateError::new(
-                "mail_db",
-                "Could not query interrupted mail actions.",
-            ));
-        }
-    };
-
-    if rows.is_empty() {
-        if !conn.is_autocommit() {
-            let _ = conn.execute_batch("ROLLBACK");
-        }
-        return Ok(Vec::new());
-    }
-
-    let mut restored_remove_ids = Vec::new();
-    for (action, source) in rows {
-        let kind = action
-            .intent
-            .get("kind")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        let outcome =
-            if has_newer_pending_in_family(&conn, &action.message_id, action.generation, &kind) {
-                MailActionSettlementKind::Superseded
-            } else {
-                if kind == "remove" && !restored_remove_ids.contains(&action.message_id) {
-                    restored_remove_ids.push(action.message_id.clone());
-                }
-                MailActionSettlementKind::Unknown {
-                    error: "Action was interrupted before server confirmation.".to_owned(),
+            execute_batch_with_busy_retry(conn, "BEGIN IMMEDIATE").map_err(|err| {
+                StateError::new(
+                    "mail_db",
+                    format!(
+                        "Could not start interrupted mail action recovery transaction. ({})",
+                        sanitized_sqlite_error_tag(&err)
+                    ),
+                )
+            })?;
+            let query_res: Result<Vec<(ActionRow, Value)>, ()> = (|| {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT id, batch_id, message_id, account_id, generation, intent_json, prior_json, prior_row_json, source_json, phase, receipt
+                         FROM mail_actions
+                         WHERE phase = 'publishing' AND phase <> 'closed'
+                         ORDER BY created_at ASC, generation ASC",
+                    )
+                    .map_err(|_| ())?;
+                let iter = stmt
+                    .query_map([], |r| {
+                        Ok((
+                            ActionRow {
+                                id: r.get(0)?,
+                                batch_id: r.get(1)?,
+                                message_id: r.get(2)?,
+                                account_id: r.get(3)?,
+                                generation: r.get(4)?,
+                                intent: serde_json::from_str(&r.get::<_, String>(5)?)
+                                    .unwrap_or(Value::Null),
+                                prior: serde_json::from_str(&r.get::<_, String>(6)?)
+                                    .unwrap_or(Value::Null),
+                                prior_row: r
+                                    .get::<_, Option<String>>(7)?
+                                    .and_then(|s| serde_json::from_str(&s).ok()),
+                                phase: r.get(9)?,
+                                receipt: r.get(10)?,
+                                reconciled_at: None,
+                            },
+                            serde_json::from_str::<Value>(&r.get::<_, String>(8)?)
+                                .unwrap_or(Value::Null),
+                        ))
+                    })
+                    .map_err(|_| ())?;
+                Ok(iter.filter_map(Result::ok).collect())
+            })();
+            let rows = match query_res {
+                Ok(rows) => rows,
+                Err(()) => {
+                    if !conn.is_autocommit() {
+                        let _ = conn.execute_batch("ROLLBACK");
+                    }
+                    return Err(StateError::new(
+                        "mail_db",
+                        "Could not query interrupted mail actions.",
+                    ));
                 }
             };
-        if let Err(err) = settle_action_on_conn(&conn, &caps, &action, &source, outcome) {
-            if !conn.is_autocommit() {
-                let _ = conn.execute_batch("ROLLBACK");
+
+            if rows.is_empty() {
+                if !conn.is_autocommit() {
+                    let _ = conn.execute_batch("ROLLBACK");
+                }
+                return Ok(Vec::new());
             }
-            return Err(err);
-        }
-    }
-    if let Err(err) = execute_batch_with_busy_retry(&conn, "COMMIT") {
-        if !conn.is_autocommit() {
-            let _ = conn.execute_batch("ROLLBACK");
-        }
-        return Err(StateError::new(
-            "mail_db",
-            format!(
-                "Could not commit interrupted mail action recovery. ({})",
-                sanitized_sqlite_error_tag(&err)
-            ),
-        ));
-    }
-    Ok(restored_remove_ids)
+
+            let mut restored_remove_ids = Vec::new();
+            for (action, source) in rows {
+                let kind = action
+                    .intent
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let outcome = if has_newer_pending_in_family(
+                    conn,
+                    &action.message_id,
+                    action.generation,
+                    &kind,
+                ) {
+                    MailActionSettlementKind::Superseded
+                } else {
+                    if matches!(kind.as_str(), "remove" | "move_provider")
+                        && !restored_remove_ids.contains(&action.message_id)
+                    {
+                        restored_remove_ids.push(action.message_id.clone());
+                    }
+                    MailActionSettlementKind::Unknown {
+                        error: "Action was interrupted before server confirmation.".to_owned(),
+                    }
+                };
+                if let Err(err) = settle_action_on_conn(conn, &caps, &action, &source, outcome) {
+                    if !conn.is_autocommit() {
+                        let _ = conn.execute_batch("ROLLBACK");
+                    }
+                    return Err(err);
+                }
+            }
+            if let Err(err) = execute_batch_with_busy_retry(conn, "COMMIT") {
+                if !conn.is_autocommit() {
+                    let _ = conn.execute_batch("ROLLBACK");
+                }
+                return Err(StateError::new(
+                    "mail_db",
+                    format!(
+                        "Could not commit interrupted mail action recovery. ({})",
+                        sanitized_sqlite_error_tag(&err)
+                    ),
+                ));
+            }
+            Ok(restored_remove_ids)
+        },
+    )
 }
 
 pub fn settle_claimed_action(
@@ -4326,103 +5221,128 @@ pub fn settle_claimed_action(
     outcome: MailActionSettlementKind,
     emit: &mut dyn FnMut(&str, Value),
 ) -> Result<Option<Value>, StateError> {
-    let (conn, caps, gate) = open_rw_mail_db_locked(profile_dir, false)?;
-    if !table_exists(&conn, "mail_actions") {
-        return Ok(None);
-    }
-    execute_batch_with_busy_retry(&conn, "BEGIN IMMEDIATE").map_err(|err| {
-        StateError::new(
-            "mail_db",
-            format!(
-                "Could not start mail action settlement transaction. ({})",
-                sanitized_sqlite_error_tag(&err)
-            ),
-        )
-    })?;
-    let row = match conn
-        .query_row(
-            "SELECT id, batch_id, message_id, account_id, generation, intent_json, prior_json, prior_row_json, source_json, phase, receipt
-             FROM mail_actions WHERE id = ?1",
-            [action_id],
-            |r| {
-                Ok((
-                    ActionRow {
-                        id: r.get(0)?,
-                        batch_id: r.get(1)?,
-                        message_id: r.get(2)?,
-                        account_id: r.get(3)?,
-                        generation: r.get(4)?,
-                        intent: serde_json::from_str(&r.get::<_, String>(5)?).unwrap_or(Value::Null),
-                        prior: serde_json::from_str(&r.get::<_, String>(6)?).unwrap_or(Value::Null),
-                        prior_row: r
-                            .get::<_, Option<String>>(7)?
-                            .and_then(|s| serde_json::from_str(&s).ok()),
-                        phase: r.get(9)?,
-                        receipt: r.get(10)?,
-                        reconciled_at: None,
+    settle_claimed_action_with_engine(profile_dir, None, action_id, outcome, emit)
+}
+
+pub fn settle_claimed_action_with_engine(
+    profile_dir: &Path,
+    engine: Option<&MailDbEngine>,
+    action_id: &str,
+    outcome: MailActionSettlementKind,
+    emit: &mut dyn FnMut(&str, Value),
+) -> Result<Option<Value>, StateError> {
+    let action_id_owned = action_id.to_owned();
+    let settled = with_optional_engine_write(
+        profile_dir,
+        engine,
+        WritePriority::Background,
+        move |conn, caps| {
+            let action_id = action_id_owned.as_str();
+            if !table_exists(conn, "mail_actions") {
+                return Ok(None);
+            }
+            execute_batch_with_busy_retry(conn, "BEGIN IMMEDIATE").map_err(|err| {
+                StateError::new(
+                    "mail_db",
+                    format!(
+                        "Could not start mail action settlement transaction. ({})",
+                        sanitized_sqlite_error_tag(&err)
+                    ),
+                )
+            })?;
+            let row = match conn
+                .query_row(
+                    "SELECT id, batch_id, message_id, account_id, generation, intent_json, prior_json, prior_row_json, source_json, phase, receipt
+                     FROM mail_actions WHERE id = ?1",
+                    [action_id],
+                    |r| {
+                        Ok((
+                            ActionRow {
+                                id: r.get(0)?,
+                                batch_id: r.get(1)?,
+                                message_id: r.get(2)?,
+                                account_id: r.get(3)?,
+                                generation: r.get(4)?,
+                                intent: serde_json::from_str(&r.get::<_, String>(5)?)
+                                    .unwrap_or(Value::Null),
+                                prior: serde_json::from_str(&r.get::<_, String>(6)?)
+                                    .unwrap_or(Value::Null),
+                                prior_row: r
+                                    .get::<_, Option<String>>(7)?
+                                    .and_then(|s| serde_json::from_str(&s).ok()),
+                                phase: r.get(9)?,
+                                receipt: r.get(10)?,
+                                reconciled_at: None,
+                            },
+                            serde_json::from_str::<Value>(&r.get::<_, String>(8)?)
+                                .unwrap_or(Value::Null),
+                        ))
                     },
-                    serde_json::from_str::<Value>(&r.get::<_, String>(8)?).unwrap_or(Value::Null),
-                ))
-            },
-        )
-        .optional()
-    {
-        Ok(row) => row,
-        Err(_) => {
-            if !conn.is_autocommit() {
-                let _ = conn.execute_batch("ROLLBACK");
-            }
-            return Err(StateError::new(
-                "mail_db",
-                "Could not read pending mail action.",
-            ));
-        }
-    };
+                )
+                .optional()
+            {
+                Ok(row) => row,
+                Err(_) => {
+                    if !conn.is_autocommit() {
+                        let _ = conn.execute_batch("ROLLBACK");
+                    }
+                    return Err(StateError::new(
+                        "mail_db",
+                        "Could not read pending mail action.",
+                    ));
+                }
+            };
 
-    let Some((action, source)) = row else {
-        if !conn.is_autocommit() {
-            let _ = conn.execute_batch("ROLLBACK");
-        }
+            let Some((action, source)) = row else {
+                if !conn.is_autocommit() {
+                    let _ = conn.execute_batch("ROLLBACK");
+                }
+                return Ok(None);
+            };
+            if !matches!(action.phase.as_str(), "accepted" | "publishing") {
+                if !conn.is_autocommit() {
+                    let _ = conn.execute_batch("ROLLBACK");
+                }
+                return Err(StateError::new("conflict", "Mail action already settled."));
+            }
+
+            let settled_outcome =
+                match settle_action_on_conn(conn, &caps, &action, &source, outcome) {
+                    Ok(val) => val,
+                    Err(err) => {
+                        if !conn.is_autocommit() {
+                            let _ = conn.execute_batch("ROLLBACK");
+                        }
+                        return Err(err);
+                    }
+                };
+            if let Err(err) = execute_batch_with_busy_retry(conn, "COMMIT") {
+                if !conn.is_autocommit() {
+                    let _ = conn.execute_batch("ROLLBACK");
+                }
+                return Err(StateError::new(
+                    "mail_db",
+                    format!(
+                        "Could not commit mail action settlement. ({})",
+                        sanitized_sqlite_error_tag(&err)
+                    ),
+                ));
+            }
+
+            let account_id = action.account_id;
+            let reason = action
+                .intent
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("remove")
+                .to_owned();
+            Ok(Some((settled_outcome, account_id, reason)))
+        },
+    )?;
+
+    let Some((settled_outcome, account_id, reason)) = settled else {
         return Ok(None);
     };
-    if !matches!(action.phase.as_str(), "accepted" | "publishing") {
-        if !conn.is_autocommit() {
-            let _ = conn.execute_batch("ROLLBACK");
-        }
-        return Err(StateError::new("conflict", "Mail action already settled."));
-    }
-
-    let settled_outcome = match settle_action_on_conn(&conn, &caps, &action, &source, outcome) {
-        Ok(val) => val,
-        Err(err) => {
-            if !conn.is_autocommit() {
-                let _ = conn.execute_batch("ROLLBACK");
-            }
-            return Err(err);
-        }
-    };
-    if let Err(err) = execute_batch_with_busy_retry(&conn, "COMMIT") {
-        if !conn.is_autocommit() {
-            let _ = conn.execute_batch("ROLLBACK");
-        }
-        return Err(StateError::new(
-            "mail_db",
-            format!(
-                "Could not commit mail action settlement. ({})",
-                sanitized_sqlite_error_tag(&err)
-            ),
-        ));
-    }
-
-    let account_id = action.account_id;
-    let reason = action
-        .intent
-        .get("kind")
-        .and_then(Value::as_str)
-        .unwrap_or("remove")
-        .to_owned();
-    drop(conn);
-    drop(gate);
 
     let op_ids: Vec<String> = settled_outcome
         .get("opId")
@@ -4445,93 +5365,112 @@ pub fn read_accepted_imap_move_info(
     profile_dir: &Path,
     action_id: &str,
 ) -> Result<Option<AcceptedImapMoveInfo>, StateError> {
-    let (conn, caps) = open_ro_mail_db_with_caps(profile_dir)?;
-    if !table_exists(&conn, "mail_actions") {
-        return Ok(None);
-    }
-    let row = conn
-        .query_row(
-            "SELECT message_id, account_id, intent_json, source_json, phase
-             FROM mail_actions WHERE id = ?1",
-            [action_id],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                ))
-            },
-        )
-        .optional()
-        .map_err(|_| StateError::new("mail_db", "Could not inspect pending mail action."))?;
-    let Some((message_id, account_id, intent_raw, source_raw, phase)) = row else {
-        return Ok(None);
-    };
-    if phase != "accepted" {
-        return Ok(None);
-    }
-    if account_exists_with_caps(&conn, &caps, &account_id)?.as_deref() != Some("imap") {
-        return Ok(None);
-    }
-    let intent: Value = serde_json::from_str(&intent_raw).unwrap_or(Value::Null);
-    let source: Value = serde_json::from_str(&source_raw).unwrap_or(Value::Null);
-    let kind = intent
-        .get("kind")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
-    if !matches!(kind.as_str(), "remove" | "undo") {
-        return Ok(None);
-    }
-    if kind == "remove" && intent.get("permanent").and_then(Value::as_bool) == Some(true) {
-        return Ok(None);
-    }
-    let uid = source.get("uid").and_then(Value::as_i64).unwrap_or(0);
-    if uid <= 0 {
-        return Ok(None);
-    }
-    let uid_validity = source
-        .get("uidValidity")
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
-    let src_folder = source
-        .get("folderPath")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
-    let dest_folder = if kind == "undo" {
-        intent
-            .get("restore")
-            .and_then(|r| r.get("folderPath"))
+    read_accepted_imap_move_info_with_engine(profile_dir, None, action_id)
+}
+
+pub fn read_accepted_imap_move_info_with_engine(
+    profile_dir: &Path,
+    engine: Option<&MailDbEngine>,
+    action_id: &str,
+) -> Result<Option<AcceptedImapMoveInfo>, StateError> {
+    with_optional_engine_read(profile_dir, engine, ReadLane::Pooled, |conn, caps| {
+        if !table_exists(conn, "mail_actions") {
+            return Ok(None);
+        }
+        let row = conn
+            .query_row(
+                "SELECT message_id, account_id, intent_json, source_json, phase
+                 FROM mail_actions WHERE id = ?1",
+                [action_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|_| StateError::new("mail_db", "Could not inspect pending mail action."))?;
+        let Some((message_id, account_id, intent_raw, source_raw, phase)) = row else {
+            return Ok(None);
+        };
+        if phase != "accepted" {
+            return Ok(None);
+        }
+        if account_exists_with_caps(conn, &caps, &account_id)?.as_deref() != Some("imap") {
+            return Ok(None);
+        }
+        let intent: Value = serde_json::from_str(&intent_raw).unwrap_or(Value::Null);
+        let source: Value = serde_json::from_str(&source_raw).unwrap_or(Value::Null);
+        let kind = intent
+            .get("kind")
             .and_then(Value::as_str)
             .unwrap_or("")
-            .to_owned()
-    } else {
-        intent
-            .get("destPath")
+            .to_owned();
+        if !matches!(kind.as_str(), "remove" | "move_provider" | "undo") {
+            return Ok(None);
+        }
+        if kind == "remove" && intent.get("permanent").and_then(Value::as_bool) == Some(true) {
+            return Ok(None);
+        }
+        let uid = source.get("uid").and_then(Value::as_i64).unwrap_or(0);
+        if uid <= 0 {
+            return Ok(None);
+        }
+        let uid_validity = source
+            .get("uidValidity")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let src_folder = source
+            .get("folderPath")
             .and_then(Value::as_str)
             .unwrap_or("")
-            .to_owned()
-    };
-    if src_folder.is_empty() || dest_folder.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(AcceptedImapMoveInfo {
-        action_id: action_id.to_owned(),
-        account_id,
-        message_id,
-        kind,
-        src_folder,
-        dest_folder,
-        uid,
-        uid_validity,
-    }))
+            .to_owned();
+        let dest_folder = if kind == "undo" {
+            intent
+                .get("restore")
+                .and_then(|r| r.get("folderPath"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned()
+        } else {
+            intent
+                .get("destPath")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned()
+        };
+        if src_folder.is_empty() || dest_folder.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(AcceptedImapMoveInfo {
+            action_id: action_id.to_owned(),
+            account_id,
+            message_id,
+            kind,
+            src_folder,
+            dest_folder,
+            uid,
+            uid_validity,
+        }))
+    })
 }
 
 pub fn settle_imap_move_action(
     profile_dir: &Path,
+    action_id: &str,
+    outcome: ImapMoveSettlementKind,
+    emit: &mut dyn FnMut(&str, Value),
+) -> Result<Value, StateError> {
+    settle_imap_move_action_with_engine(profile_dir, None, action_id, outcome, emit)
+}
+
+pub fn settle_imap_move_action_with_engine(
+    profile_dir: &Path,
+    engine: Option<&MailDbEngine>,
     action_id: &str,
     outcome: ImapMoveSettlementKind,
     emit: &mut dyn FnMut(&str, Value),
@@ -4548,7 +5487,7 @@ pub fn settle_imap_move_action(
         ImapMoveSettlementKind::Failed { error } => MailActionSettlementKind::Failed { error },
         ImapMoveSettlementKind::Unknown { error } => MailActionSettlementKind::Unknown { error },
     };
-    settle_claimed_action(profile_dir, action_id, mapped, emit)?
+    settle_claimed_action_with_engine(profile_dir, engine, action_id, mapped, emit)?
         .ok_or_else(|| StateError::new("not-found", "Mail action is no longer pending."))
 }
 
@@ -6017,6 +6956,1098 @@ mod tests {
 
         let _ = blocker.execute_batch("ROLLBACK");
         drop(blocker);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w9_rust_2_accept_all_undo_missing_message_fails_without_panic() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "morrow-w9-rust-2-undo-missing-{}-{unique}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        {
+            let conn = init_r17_actions_db(&dir);
+            conn.execute_batch("INSERT INTO accounts VALUES ('im1', 'imap');")
+                .unwrap();
+        }
+
+        let (ro_conn, ro_caps) = open_ro_mail_db_with_caps(&dir).unwrap();
+        let commands = vec![Command {
+            message_id: "deleted-before-accept".to_string(),
+            op_id: Some("op-missing".to_string()),
+            error: None,
+            intent: json!({
+                "kind": "undo",
+                "opId": "op-missing",
+                "restore": {
+                    "folderPath": "INBOX",
+                    "uid": 101,
+                    "uidValidity": 10,
+                    "isDraft": 0,
+                },
+                "providerUndo": Value::Null,
+            }),
+            source: Some(json!({
+                "folderPath": "Trash",
+                "uid": 501,
+                "uidValidity": 20,
+            })),
+            stop_batch: false,
+        }];
+
+        let res = accept_all(&dir, ro_conn, ro_caps, commands, &mut |_, _| {}).unwrap();
+        assert!(res["pending"].as_array().unwrap().is_empty(), "{res}");
+        let outcomes = res["outcomes"].as_array().unwrap();
+        assert_eq!(outcomes.len(), 1, "{res}");
+        assert_eq!(outcomes[0]["id"], "deleted-before-accept");
+        assert_eq!(outcomes[0]["status"], "failed");
+        assert_eq!(outcomes[0]["kind"], "undo");
+        assert_eq!(
+            outcomes[0]["error"],
+            "Message or account is no longer available."
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w9_rust_2_accept_all_undo_batch_second_message_deleted_before_rw() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "morrow-w9-rust-2-undo-batch-race-{}-{unique}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        {
+            let conn = init_r17_actions_db(&dir);
+            conn.execute_batch(
+                "CREATE TABLE ops (id TEXT PRIMARY KEY, payload_json TEXT NOT NULL);
+                 INSERT INTO accounts VALUES ('im1', 'imap');
+                 INSERT INTO folders (account_id, path, well_known, unread, total) VALUES
+                   ('im1', 'INBOX', 'inbox', 0, 0),
+                   ('im1', 'Trash', 'deleteditems', 0, 2);
+                 INSERT INTO messages (id, account_id, folder_path, uid, uid_validity) VALUES
+                   ('m1', 'im1', 'Trash', 501, 20),
+                   ('m2', 'im1', 'Trash', 502, 20);",
+            )
+            .unwrap();
+            let op_payload = json!({
+                "moves": [
+                    {
+                        "id": "m1",
+                        "accountId": "im1",
+                        "folderPath": "INBOX",
+                        "uid": 101,
+                        "uidValidity": 10,
+                        "isDraft": 0,
+                        "destination": { "folderPath": "Trash", "uid": 501, "uidValidity": 20 }
+                    },
+                    {
+                        "id": "m2",
+                        "accountId": "im1",
+                        "folderPath": "INBOX",
+                        "uid": 102,
+                        "uidValidity": 10,
+                        "isDraft": 0,
+                        "destination": { "folderPath": "Trash", "uid": 502, "uidValidity": 20 }
+                    }
+                ]
+            })
+            .to_string();
+            conn.execute(
+                "INSERT INTO ops (id, payload_json) VALUES ('op-batch', ?1)",
+                [op_payload],
+            )
+            .unwrap();
+        }
+
+        // Build undo commands on ro_conn while both rows exist, then simulate sync deleting m2
+        // before accept_all upgrades to rw_conn and processes the second item in the batch.
+        let (ro_conn, ro_caps) = open_ro_mail_db_with_caps(&dir).unwrap();
+        let commands = undo_commands(&ro_conn, &ro_caps, &["op-batch".to_string()]);
+        assert_eq!(commands.len(), 2);
+        assert!(commands.iter().all(|c| c.error.is_none()));
+
+        {
+            let sync_conn = Connection::open(dir.join("mail.sqlite")).unwrap();
+            sync_conn
+                .execute("DELETE FROM messages WHERE id = 'm2'", [])
+                .unwrap();
+        }
+
+        let res = accept_all(&dir, ro_conn, ro_caps, commands, &mut |_, _| {}).unwrap();
+        let pending = res["pending"].as_array().unwrap();
+        assert_eq!(pending.len(), 1, "{res}");
+        assert_eq!(pending[0]["id"], "m1");
+        let outcomes = res["outcomes"].as_array().unwrap();
+        assert_eq!(outcomes.len(), 1, "{res}");
+        assert_eq!(outcomes[0]["id"], "m2");
+        assert_eq!(outcomes[0]["status"], "failed");
+        assert_eq!(outcomes[0]["kind"], "undo");
+        assert_eq!(
+            outcomes[0]["error"],
+            "Message or account is no longer available."
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p1_w4_d_background_action_lifecycle_routes_through_mail_db_engine() {
+        use morrow_storage_core::{JournalPolicy, MailDbConfig};
+
+        let dir = std::env::temp_dir().join(format!(
+            "morrow-p1-w4-d-actions-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        {
+            let conn = init_r17_actions_db(&dir);
+            conn.execute_batch(
+                "INSERT INTO accounts VALUES ('im1', 'imap');
+                 INSERT INTO folders (account_id, path, well_known, unread, total) VALUES
+                   ('im1', 'INBOX', 'inbox', 2, 2),
+                   ('im1', 'Trash', 'deleteditems', 0, 0);
+                 INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, unread) VALUES
+                   ('m1', 'im1', 'INBOX', 101, 10, 1),
+                   ('m2', 'im1', 'INBOX', 102, 10, 1);",
+            )
+            .unwrap();
+        }
+
+        let engine = Arc::new(
+            MailDbEngine::open(
+                MailDbConfig::new(&dir, "mail.sqlite").with_policy(JournalPolicy::LiveWal),
+            )
+            .expect("open MailDbEngine"),
+        );
+
+        // 1. Accept a delete (move to Trash) via MailDbEngine (foreground write).
+        let del1 = handle_action_with_engine(
+            &dir,
+            Some(Arc::clone(&engine)),
+            None,
+            "mail:delete",
+            &json!({ "accountId": "im1", "emailId": "m1", "permanent": false }),
+            &mut |_, _| {},
+        )
+        .expect("accept delete m1");
+        let act1 = del1["pending"][0]["actionId"]
+            .as_str()
+            .expect("actionId m1")
+            .to_owned();
+
+        // 2. Pooled reads: list_pending_action_ids_for_account + read_accepted_imap_move_info.
+        let pending_ids =
+            list_pending_action_ids_for_account_with_engine(&dir, Some(&engine), "im1")
+                .expect("list pending");
+        assert_eq!(pending_ids, vec![act1.clone()]);
+        let move_info = read_accepted_imap_move_info_with_engine(&dir, Some(&engine), &act1)
+            .expect("read imap move info")
+            .expect("expected Some(AcceptedImapMoveInfo)");
+        assert_eq!(move_info.src_folder, "INBOX");
+        assert_eq!(move_info.dest_folder, "Trash");
+
+        // 3. Background writes: claim -> release -> re-claim -> recover_interrupted_actions.
+        let claimed = claim_pending_action_with_engine(&dir, Some(&engine), &act1, &mut |_, _| {})
+            .expect("claim m1");
+        assert!(matches!(claimed, ClaimActionOutcome::Claimed(_)));
+        release_claimed_action_with_engine(&dir, Some(&engine), &act1).expect("release m1");
+        let reclaimed =
+            claim_pending_action_with_engine(&dir, Some(&engine), &act1, &mut |_, _| {})
+                .expect("reclaim m1");
+        assert!(matches!(reclaimed, ClaimActionOutcome::Claimed(_)));
+        let restored = recover_interrupted_actions_with_engine(&dir, Some(&engine))
+            .expect("recover interrupted");
+        assert_eq!(restored, vec!["m1".to_owned()]);
+
+        // 4. Accept second action, claim, inspect_post_publish_state, settle_claimed_action.
+        let del2 = handle_action_with_engine(
+            &dir,
+            Some(Arc::clone(&engine)),
+            None,
+            "mail:markRead",
+            &json!({ "accountId": "im1", "emailId": "m2", "isRead": true }),
+            &mut |_, _| {},
+        )
+        .expect("accept markRead m2");
+        let act2 = del2["pending"][0]["actionId"]
+            .as_str()
+            .expect("actionId m2")
+            .to_owned();
+        let claimed2 =
+            claim_pending_action_with_engine(&dir, Some(&engine), &act2, &mut |_, _| {})
+                .expect("claim m2");
+        assert!(matches!(claimed2, ClaimActionOutcome::Claimed(_)));
+        let (exists, newer) =
+            inspect_post_publish_state_with_engine(&dir, Some(&engine), &act2, "m2", 1, "read")
+                .expect("inspect post publish");
+        assert!(exists);
+        assert!(!newer);
+        let mut emitted = Vec::new();
+        let settled = settle_claimed_action_with_engine(
+            &dir,
+            Some(&engine),
+            &act2,
+            MailActionSettlementKind::Completed {
+                new_uid: None,
+                new_uid_validity: None,
+                gmail_labels: None,
+            },
+            &mut |ch, _| emitted.push(ch.to_owned()),
+        )
+        .expect("settle m2");
+        assert!(settled.is_some());
+        assert!(emitted.iter().any(|c| c == "mail:actionsSettled"));
+
+        let pre_stats = engine.stats();
+        assert!(
+            pre_stats.readers.pooled_idle >= 1,
+            "expected pooled reader opened via MailDbEngine, got {:?}",
+            pre_stats.readers
+        );
+
+        // Shutdown first so writer stats are settled without race, then verify MailDbEngine stats.
+        engine.shutdown().expect("shutdown MailDbEngine");
+        let stats = engine.stats();
+        assert!(
+            stats.writer.background_completed >= 5,
+            "expected >=5 background writes via MailDbEngine, got {:?}",
+            stats.writer
+        );
+        assert!(
+            stats.writer.foreground_completed >= 2,
+            "expected >=2 foreground writes via MailDbEngine, got {:?}",
+            stats.writer
+        );
+
+        // Post-shutdown calls must map StorageError::mail_shutdown/mail_closed to mail_not_ready.
+        let err = claim_pending_action_with_engine(&dir, Some(&engine), &act2, &mut |_, _| {})
+            .expect_err("post-shutdown claim must fail");
+        assert_eq!(err.code, "mail_not_ready");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p3_w1b_local_undo_fast_path_within_4s_grace_restores_prior_row_and_closes_without_remote() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("morrow-p3-w1b-local-undo-{unique}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        {
+            let conn = Connection::open(dir.join("mail.sqlite")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE accounts (id TEXT PRIMARY KEY, mail_transport TEXT DEFAULT 'imap');
+                 CREATE TABLE folders (
+                     account_id TEXT, path TEXT, well_known TEXT DEFAULT '',
+                     provider_id TEXT DEFAULT '', unread INTEGER DEFAULT 0, total INTEGER DEFAULT 0
+                 );
+                 CREATE TABLE messages (
+                     id TEXT PRIMARY KEY, account_id TEXT, folder_path TEXT, uid INTEGER,
+                     uid_validity INTEGER, thread_id TEXT, rfc_message_id TEXT DEFAULT '',
+                     gmail_id TEXT DEFAULT '', unread INTEGER, starred INTEGER, is_draft INTEGER,
+                     subject TEXT DEFAULT ''
+                 );
+                 INSERT INTO accounts (id, mail_transport) VALUES ('im1', 'imap');
+                 INSERT INTO folders VALUES
+                     ('im1', 'INBOX', 'inbox', '', 1, 1),
+                     ('im1', 'Archive', 'archive', '', 0, 0);
+                 INSERT INTO messages VALUES
+                     ('m42', 'im1', 'INBOX', 42, 7, 't42', '<42@x>', '', 1, 1, 0, 'Quarterly Invoice');",
+            )
+            .unwrap();
+        }
+
+        let engine = Arc::new(
+            MailDbEngine::open(
+                morrow_storage_core::MailDbConfig::new(&dir, "mail.sqlite")
+                    .with_policy(morrow_storage_core::JournalPolicy::LiveWal),
+            )
+            .expect("open MailDbEngine"),
+        );
+
+        let before_ms = now_millis();
+        let archived = handle_action_with_engine(
+            &dir,
+            Some(Arc::clone(&engine)),
+            None,
+            "mail:archive",
+            &json!({ "accountId": "im1", "emailId": "m42" }),
+            &mut |_, _| {},
+        )
+        .expect("archive m42");
+        let act_id = archived["pending"][0]["actionId"]
+            .as_str()
+            .expect("actionId")
+            .to_owned();
+        let not_before = archived["pending"][0]["settleNotBeforeMs"]
+            .as_i64()
+            .expect("settleNotBeforeMs");
+        assert!(
+            not_before >= before_ms + LOCAL_UNDO_GRACE_MS - 50,
+            "expected ~4s grace window, got not_before={not_before}, before_ms={before_ms}"
+        );
+
+        // Within grace window: not due yet unless ignore_grace=true (Sync/shutdown drain).
+        let due_now = list_due_pending_action_ids_for_account_with_engine(
+            &dir,
+            Some(&engine),
+            "im1",
+            before_ms,
+            false,
+        )
+        .unwrap();
+        assert!(due_now.is_empty(), "expected 0 due actions inside 4s grace");
+        let due_flush = list_due_pending_action_ids_for_account_with_engine(
+            &dir,
+            Some(&engine),
+            "im1",
+            before_ms,
+            true,
+        )
+        .unwrap();
+        assert_eq!(due_flush, vec![act_id.clone()]);
+        let due_after_grace = list_due_pending_action_ids_for_account_with_engine(
+            &dir,
+            Some(&engine),
+            "im1",
+            not_before,
+            false,
+        )
+        .unwrap();
+        assert_eq!(due_after_grace, vec![act_id.clone()]);
+        assert_eq!(
+            next_pending_action_due_ms_with_engine(&dir, Some(&engine), "im1").unwrap(),
+            Some(not_before)
+        );
+
+        // Verify prior_row_json is stored while phase='accepted'.
+        let has_prior_row: bool = engine
+            .read(ReadLane::Fast, None, |conn| {
+                conn.query_row(
+                    "SELECT prior_row_json IS NOT NULL FROM mail_actions WHERE id = ?1",
+                    [&act_id],
+                    |r| r.get(0),
+                )
+                .map_err(|e| StorageError::new("mail_db", e.to_string()))
+            })
+            .unwrap();
+        assert!(has_prior_row, "prior_row_json must be captured for accepted move");
+
+        // 0ms local Undo fast-path while still phase='accepted'.
+        let mut events = Vec::new();
+        let undone = handle_action_with_engine(
+            &dir,
+            Some(Arc::clone(&engine)),
+            None,
+            "mail:undoRemoval",
+            &json!({ "actionIds": [&act_id] }),
+            &mut |ch, pl| events.push((ch.to_owned(), pl)),
+        )
+        .expect("local undo");
+        assert!(
+            undone["pending"].as_array().unwrap().is_empty(),
+            "local undo fast-path must enqueue 0 remote actions"
+        );
+        assert_eq!(undone["outcomes"][0]["status"], "completed");
+        assert_eq!(undone["outcomes"][0]["localFastPath"], true);
+        assert_eq!(undone["outcomes"][0]["remoteCalls"], 0);
+        assert_eq!(undone["outcomes"][0]["projection"]["folderId"], "INBOX");
+
+        // Verify messages row restored from prior_row_json, folder counts restored, and action closed.
+        let (fp, uid, unread, starred, subj): (String, i64, i64, i64, String) = engine
+            .read(ReadLane::Fast, None, |conn| {
+                conn.query_row(
+                    "SELECT folder_path, uid, unread, starred, subject FROM messages WHERE id = 'm42'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .map_err(|e| StorageError::new("mail_db", e.to_string()))
+            })
+            .unwrap();
+        assert_eq!(
+            (fp.as_str(), uid, unread, starred, subj.as_str()),
+            ("INBOX", 42, 1, 1, "Quarterly Invoice")
+        );
+
+        let (phase, receipt, prior_cleared): (String, Option<String>, bool) = engine
+            .read(ReadLane::Fast, None, |conn| {
+                conn.query_row(
+                    "SELECT phase, receipt, prior_row_json IS NULL FROM mail_actions WHERE id = ?1",
+                    [&act_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .map_err(|e| StorageError::new("mail_db", e.to_string()))
+            })
+            .unwrap();
+        assert_eq!(phase, "closed");
+        assert_eq!(receipt.as_deref(), Some("completed"));
+        assert!(prior_cleared);
+
+        let pending_after =
+            list_pending_action_ids_for_account_with_engine(&dir, Some(&engine), "im1").unwrap();
+        assert!(pending_after.is_empty(), "0 pending actions after local undo");
+
+        let (inbox_counts, arch_counts): ((i64, i64), (i64, i64)) = engine
+            .read(ReadLane::Fast, None, |conn| {
+                let i = conn
+                    .query_row(
+                        "SELECT unread, total FROM folders WHERE account_id = 'im1' AND path = 'INBOX'",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .map_err(|e| StorageError::new("mail_db", e.to_string()))?;
+                let a = conn
+                    .query_row(
+                        "SELECT unread, total FROM folders WHERE account_id = 'im1' AND path = 'Archive'",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .map_err(|e| StorageError::new("mail_db", e.to_string()))?;
+                Ok((i, a))
+            })
+            .unwrap();
+        assert_eq!(inbox_counts, (1, 1));
+        assert_eq!(arch_counts, (0, 0));
+
+        engine.shutdown().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p3_w1b_undo_after_grace_window_settled_creates_generation_plus_one_reverse_action() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("morrow-p3-w1b-post-grace-undo-{unique}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        {
+            let conn = Connection::open(dir.join("mail.sqlite")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE accounts (id TEXT PRIMARY KEY, mail_transport TEXT DEFAULT 'imap');
+                 CREATE TABLE folders (
+                     account_id TEXT, path TEXT, well_known TEXT DEFAULT '',
+                     unread INTEGER DEFAULT 0, total INTEGER DEFAULT 0
+                 );
+                 CREATE TABLE messages (
+                     id TEXT PRIMARY KEY, account_id TEXT, folder_path TEXT, uid INTEGER,
+                     uid_validity INTEGER, thread_id TEXT, rfc_message_id TEXT DEFAULT '',
+                     gmail_id TEXT DEFAULT '', unread INTEGER, starred INTEGER, is_draft INTEGER
+                 );
+                 INSERT INTO accounts (id, mail_transport) VALUES ('im1', 'imap');
+                 INSERT INTO folders VALUES ('im1', 'INBOX', 'inbox', 1, 1), ('im1', 'Archive', 'archive', 0, 0);
+                 INSERT INTO messages VALUES ('m55', 'im1', 'INBOX', 55, 7, 't55', '<55@x>', '', 1, 0, 0);",
+            )
+            .unwrap();
+        }
+
+        let moved = handle_action(
+            &dir,
+            "mail:archive",
+            &json!({ "accountId": "im1", "emailId": "m55" }),
+            &mut |_, _| {},
+        )
+        .unwrap();
+        let act1 = moved["pending"][0]["actionId"].as_str().unwrap().to_owned();
+        let gen1 = moved["pending"][0]["generation"].as_i64().unwrap();
+        assert_eq!(gen1, 1);
+
+        // Simulate grace expiry: claim and settle remotely.
+        let claimed = claim_pending_action(&dir, &act1, &mut |_, _| {}).unwrap();
+        assert!(matches!(claimed, ClaimActionOutcome::Claimed(_)));
+        let settled = settle_claimed_action(
+            &dir,
+            &act1,
+            MailActionSettlementKind::Completed {
+                new_uid: Some(901),
+                new_uid_validity: Some(7),
+                gmail_labels: None,
+            },
+            &mut |_, _| {},
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(settled["status"], "completed");
+
+        // Undo via actionIds after remote settlement must fall back to generation + 1 reverse undo.
+        let undo_res = handle_action(
+            &dir,
+            "mail:undoRemoval",
+            &json!({ "actionIds": [&act1] }),
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(undo_res["pending"].as_array().unwrap().len(), 1);
+        let gen2 = undo_res["pending"][0]["generation"].as_i64().unwrap();
+        let act2 = undo_res["pending"][0]["actionId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(gen2, gen1 + 1);
+        assert_ne!(act2, act1);
+
+        let claimed_undo = match claim_pending_action(&dir, &act2, &mut |_, _| {}).unwrap() {
+            ClaimActionOutcome::Claimed(act) => *act,
+            other => panic!("expected Claimed reverse undo, got {other:?}"),
+        };
+        assert_eq!(claimed_undo.kind, "undo");
+        assert_eq!(claimed_undo.src_folder, "Archive");
+        assert_eq!(claimed_undo.dest_folder, "INBOX");
+        assert_eq!(claimed_undo.uid, 901);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p3_w1b_move_provider_outlook_destination_provider_id_and_gmail_label_swap_with_local_undo() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("morrow-p3-w1b-move-provider-{unique}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        {
+            let conn = Connection::open(dir.join("mail.sqlite")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE accounts (id TEXT PRIMARY KEY, mail_transport TEXT DEFAULT 'imap');
+                 CREATE TABLE folders (
+                     account_id TEXT, path TEXT, well_known TEXT DEFAULT '',
+                     provider_id TEXT DEFAULT '', unread INTEGER DEFAULT 0, total INTEGER DEFAULT 0
+                 );
+                 CREATE TABLE gmail_messages (
+                     account_id TEXT, provider_id TEXT, labels_json TEXT,
+                     PRIMARY KEY (account_id, provider_id)
+                 );
+                 CREATE TABLE messages (
+                     id TEXT PRIMARY KEY, account_id TEXT, folder_path TEXT, uid INTEGER,
+                     uid_validity INTEGER, thread_id TEXT, rfc_message_id TEXT DEFAULT '',
+                     gmail_id TEXT DEFAULT '', unread INTEGER, starred INTEGER, is_draft INTEGER
+                 );
+                 INSERT INTO accounts (id, mail_transport) VALUES
+                     ('o1', 'graph'),
+                     ('g1', 'gmail_api');
+                 INSERT INTO folders VALUES
+                     ('o1', 'INBOX', 'inbox', 'AAMk_Inbox', 2, 2),
+                     ('o1', 'Projects', '', 'AAMk_Projects', 0, 0),
+                     ('g1', 'INBOX', 'inbox', 'INBOX', 1, 1),
+                     ('g1', 'Work', '', 'Label_Work', 0, 0);
+                 INSERT INTO messages VALUES
+                     ('om1', 'o1', 'INBOX', 0, 0, 'to1', '<om1@x>', 'graph_msg_1', 1, 0, 0),
+                     ('om2', 'o1', 'INBOX', 0, 0, 'to2', '<om2@x>', 'graph_msg_2', 1, 0, 0),
+                     ('gm1', 'g1', 'INBOX', 88, 1, 'tg1', '<gm1@x>', 'g_msg_88', 1, 0, 0);
+                 INSERT INTO gmail_messages VALUES
+                     ('g1', 'g_msg_88', '[\"INBOX\",\"UNREAD\"]');",
+            )
+            .unwrap();
+        }
+
+        // 1. Outlook Graph cross-folder move by destinationProviderId -> 0ms local projection + move_provider intent.
+        let om1_move = handle_action(
+            &dir,
+            "mail:moveToFolder",
+            &json!({
+                "accountId": "o1",
+                "emailId": "om1",
+                "destinationProviderId": "AAMk_Projects"
+            }),
+            &mut |_, _| {},
+        )
+        .expect("outlook move om1");
+        let om1_act = om1_move["pending"][0]["actionId"]
+            .as_str()
+            .expect("outlook actionId")
+            .to_owned();
+        assert_eq!(om1_move["pending"][0]["projection"]["folderId"], "Projects");
+
+        let claimed_om1 = match claim_pending_action(&dir, &om1_act, &mut |_, _| {}).unwrap() {
+            ClaimActionOutcome::Claimed(act) => *act,
+            other => panic!("expected Claimed Outlook move_provider, got {other:?}"),
+        };
+        assert_eq!(claimed_om1.kind, "move_provider");
+        assert_eq!(claimed_om1.dest_folder, "Projects");
+        assert_eq!(claimed_om1.destination_provider_id, "AAMk_Projects");
+        assert!(claimed_om1.settle_not_before_ms.is_some());
+
+        // 2. Outlook Graph 0ms local Undo within grace window restores INBOX with 0 remote calls.
+        let om2_move = handle_action(
+            &dir,
+            "mail:moveToFolder",
+            &json!({
+                "accountId": "o1",
+                "emailId": "om2",
+                "destinationId": "AAMk_Projects"
+            }),
+            &mut |_, _| {},
+        )
+        .expect("outlook move om2");
+        let om2_act = om2_move["pending"][0]["actionId"]
+            .as_str()
+            .expect("om2 actionId")
+            .to_owned();
+        let om2_undo = handle_action(
+            &dir,
+            "mail:undoRemoval",
+            &json!({ "actionIds": [&om2_act] }),
+            &mut |_, _| {},
+        )
+        .expect("outlook local undo om2");
+        assert_eq!(om2_undo["outcomes"][0]["localFastPath"], true);
+        assert_eq!(om2_undo["outcomes"][0]["remoteCalls"], 0);
+        assert_eq!(om2_undo["outcomes"][0]["projection"]["folderId"], "INBOX");
+
+        // 3. Gmail move_provider swaps labels_json locally and 0ms Undo restores INBOX + labels_json.
+        let gm_move = handle_action(
+            &dir,
+            "mail:moveToFolder",
+            &json!({
+                "accountId": "g1",
+                "emailId": "gm1",
+                "targetFolderId": "Work",
+                "destinationProviderId": "Label_Work"
+            }),
+            &mut |_, _| {},
+        )
+        .expect("gmail move_provider gm1");
+        let gm_act = gm_move["pending"][0]["actionId"]
+            .as_str()
+            .expect("gm actionId")
+            .to_owned();
+        {
+            let conn = Connection::open(dir.join("mail.sqlite")).unwrap();
+            let (fp, labels_raw): (String, String) = conn
+                .query_row(
+                    "SELECT m.folder_path, gm.labels_json FROM messages m
+                     JOIN gmail_messages gm ON gm.account_id = m.account_id AND gm.provider_id = m.gmail_id
+                     WHERE m.id = 'gm1'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(fp, "Work");
+            let labels: Vec<String> = serde_json::from_str(&labels_raw).unwrap();
+            assert!(!labels.contains(&"INBOX".to_owned()));
+            assert!(labels.contains(&"Label_Work".to_owned()));
+            assert!(labels.contains(&"UNREAD".to_owned()));
+        }
+
+        let gm_undo = handle_action(
+            &dir,
+            "mail:undoRemoval",
+            &json!({ "actionIds": [&gm_act] }),
+            &mut |_, _| {},
+        )
+        .expect("gmail local undo gm1");
+        assert_eq!(gm_undo["outcomes"][0]["localFastPath"], true);
+        assert_eq!(gm_undo["outcomes"][0]["remoteCalls"], 0);
+        {
+            let conn = Connection::open(dir.join("mail.sqlite")).unwrap();
+            let (fp, labels_raw, phase): (String, String, String) = conn
+                .query_row(
+                    "SELECT m.folder_path, gm.labels_json, a.phase
+                     FROM messages m
+                     JOIN gmail_messages gm ON gm.account_id = m.account_id AND gm.provider_id = m.gmail_id
+                     JOIN mail_actions a ON a.id = ?1
+                     WHERE m.id = 'gm1'",
+                    [&gm_act],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(fp, "INBOX");
+            assert_eq!(phase, "closed");
+            let labels: Vec<String> = serde_json::from_str(&labels_raw).unwrap();
+            assert!(labels.contains(&"INBOX".to_owned()));
+            assert!(!labels.contains(&"Label_Work".to_owned()));
+            assert!(labels.contains(&"UNREAD".to_owned()));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p3_w1b_local_undo_preserves_concurrent_read_and_star_flags() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("morrow-p3-w1b-undo-flags-{unique}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        {
+            let conn = Connection::open(dir.join("mail.sqlite")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE accounts (id TEXT PRIMARY KEY, mail_transport TEXT DEFAULT 'imap');
+                 CREATE TABLE folders (
+                     account_id TEXT, path TEXT, well_known TEXT DEFAULT '',
+                     provider_id TEXT DEFAULT '', unread INTEGER DEFAULT 0, total INTEGER DEFAULT 0
+                 );
+                 CREATE TABLE messages (
+                     id TEXT PRIMARY KEY, account_id TEXT, folder_path TEXT, uid INTEGER,
+                     uid_validity INTEGER, thread_id TEXT, rfc_message_id TEXT DEFAULT '',
+                     gmail_id TEXT DEFAULT '', unread INTEGER, starred INTEGER, is_draft INTEGER,
+                     subject TEXT DEFAULT ''
+                 );
+                 INSERT INTO accounts (id, mail_transport) VALUES ('im1', 'imap');
+                 INSERT INTO folders VALUES
+                     ('im1', 'INBOX', 'inbox', '', 1, 1),
+                     ('im1', 'Archive', 'archive', '', 0, 0);
+                 INSERT INTO messages VALUES
+                     ('m99', 'im1', 'INBOX', 99, 7, 't99', '<99@x>', '', 1, 0, 0, 'Original Subject');",
+            )
+            .unwrap();
+        }
+
+        let archived = handle_action(
+            &dir,
+            "mail:archive",
+            &json!({ "accountId": "im1", "emailId": "m99" }),
+            &mut |_, _| {},
+        )
+        .expect("archive m99");
+        let act_archive = archived["pending"][0]["actionId"]
+            .as_str()
+            .expect("archive actionId")
+            .to_owned();
+
+        // Simulate concurrent read/star/body update arriving during the 4s grace window.
+        {
+            let conn = Connection::open(dir.join("mail.sqlite")).unwrap();
+            conn.execute(
+                "UPDATE messages SET unread = 0, starred = 1, subject = 'Updated Subject' WHERE id = 'm99'",
+                [],
+            )
+            .unwrap();
+        }
+
+        // 0ms local Undo must restore folder/uid without clobbering concurrent unread/starred/body updates.
+        let undone = handle_action(
+            &dir,
+            "mail:undoRemoval",
+            &json!({ "actionIds": [&act_archive] }),
+            &mut |_, _| {},
+        )
+        .expect("local undo m99");
+        assert_eq!(undone["outcomes"][0]["status"], "completed");
+        assert_eq!(undone["outcomes"][0]["localFastPath"], true);
+        assert_eq!(undone["outcomes"][0]["remoteCalls"], 0);
+
+        let conn = Connection::open(dir.join("mail.sqlite")).unwrap();
+        let (fp, uid, unread, starred, subj): (String, i64, i64, i64, String) = conn
+            .query_row(
+                "SELECT folder_path, uid, unread, starred, subject FROM messages WHERE id = 'm99'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (fp.as_str(), uid, unread, starred, subj.as_str()),
+            ("INBOX", 99, 0, 1, "Updated Subject")
+        );
+
+        let (phase, receipt, prior_cleared): (String, Option<String>, bool) = conn
+            .query_row(
+                "SELECT phase, receipt, prior_row_json IS NULL FROM mail_actions WHERE id = ?1",
+                [&act_archive],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(phase, "closed");
+        assert_eq!(receipt.as_deref(), Some("completed"));
+        assert!(prior_cleared);
+
+        let (inbox_unread, inbox_total): (i64, i64) = conn
+            .query_row(
+                "SELECT unread, total FROM folders WHERE account_id = 'im1' AND path = 'INBOX'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((inbox_unread, inbox_total), (0, 1));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p3_w1b_local_undo_rejects_accepted_undo_action_id() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("morrow-p3-w1b-reject-undo-kind-{unique}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        {
+            let conn = Connection::open(dir.join("mail.sqlite")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE accounts (id TEXT PRIMARY KEY, mail_transport TEXT DEFAULT 'imap');
+                 CREATE TABLE folders (
+                     account_id TEXT, path TEXT, well_known TEXT DEFAULT '',
+                     unread INTEGER DEFAULT 0, total INTEGER DEFAULT 0
+                 );
+                 CREATE TABLE messages (
+                     id TEXT PRIMARY KEY, account_id TEXT, folder_path TEXT, uid INTEGER,
+                     uid_validity INTEGER, thread_id TEXT, rfc_message_id TEXT DEFAULT '',
+                     gmail_id TEXT DEFAULT '', unread INTEGER, starred INTEGER, is_draft INTEGER
+                 );
+                 INSERT INTO accounts (id, mail_transport) VALUES ('im1', 'imap');
+                 INSERT INTO folders VALUES ('im1', 'INBOX', 'inbox', 1, 1), ('im1', 'Archive', 'archive', 0, 0);
+                 INSERT INTO messages VALUES ('m66', 'im1', 'INBOX', 66, 7, 't66', '<66@x>', '', 1, 0, 0);",
+            )
+            .unwrap();
+        }
+
+        let moved = handle_action(
+            &dir,
+            "mail:archive",
+            &json!({ "accountId": "im1", "emailId": "m66" }),
+            &mut |_, _| {},
+        )
+        .unwrap();
+        let act1 = moved["pending"][0]["actionId"].as_str().unwrap().to_owned();
+        let claimed = claim_pending_action(&dir, &act1, &mut |_, _| {}).unwrap();
+        assert!(matches!(claimed, ClaimActionOutcome::Claimed(_)));
+        settle_claimed_action(
+            &dir,
+            &act1,
+            MailActionSettlementKind::Completed {
+                new_uid: Some(966),
+                new_uid_validity: Some(7),
+                gmail_labels: None,
+            },
+            &mut |_, _| {},
+        )
+        .unwrap();
+
+        // Post-settlement undo enqueues a pending kind == "undo" action in phase == "accepted".
+        let undo_res = handle_action(
+            &dir,
+            "mail:undoRemoval",
+            &json!({ "actionIds": [&act1] }),
+            &mut |_, _| {},
+        )
+        .unwrap();
+        let act_undo = undo_res["pending"][0]["actionId"]
+            .as_str()
+            .expect("reverse undo actionId")
+            .to_owned();
+
+        // Passing a kind == "undo" actionId must NOT take local fast-path or fake completed.
+        let nested_undo = handle_action(
+            &dir,
+            "mail:undoRemoval",
+            &json!({ "actionIds": [&act_undo] }),
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert!(nested_undo["pending"].as_array().unwrap().is_empty());
+        assert_eq!(nested_undo["outcomes"][0]["status"], "failed");
+        assert!(nested_undo["outcomes"][0].get("localFastPath").is_none());
+
+        let conn = Connection::open(dir.join("mail.sqlite")).unwrap();
+        let (phase, receipt): (String, Option<String>) = conn
+            .query_row(
+                "SELECT phase, receipt FROM mail_actions WHERE id = ?1",
+                [&act_undo],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(phase, "accepted");
+        assert_eq!(receipt, None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p3_w1b_outlook_legacy_target_folder_id_move_stays_backward_compatible() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("morrow-p3-w1b-outlook-legacy-{unique}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        {
+            let conn = Connection::open(dir.join("mail.sqlite")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE accounts (id TEXT PRIMARY KEY, mail_transport TEXT DEFAULT 'imap');
+                 CREATE TABLE folders (
+                     account_id TEXT, path TEXT, well_known TEXT DEFAULT '',
+                     provider_id TEXT DEFAULT '', unread INTEGER DEFAULT 0, total INTEGER DEFAULT 0
+                 );
+                 CREATE TABLE messages (
+                     id TEXT PRIMARY KEY, account_id TEXT, folder_path TEXT, uid INTEGER,
+                     uid_validity INTEGER, thread_id TEXT, rfc_message_id TEXT DEFAULT '',
+                     gmail_id TEXT DEFAULT '', unread INTEGER, starred INTEGER, is_draft INTEGER
+                 );
+                 INSERT INTO accounts (id, mail_transport) VALUES ('o1', 'graph');
+                 INSERT INTO folders VALUES
+                     ('o1', 'INBOX', 'inbox', 'AAMk_Inbox', 1, 1),
+                     ('o1', 'Projects', '', 'AAMk_Projects', 0, 0);
+                 INSERT INTO messages VALUES
+                     ('om_legacy', 'o1', 'INBOX', 0, 0, 'to_leg', '<om_leg@x>', 'graph_msg_legacy', 1, 0, 0);",
+            )
+            .unwrap();
+        }
+
+        // Legacy Outlook moveToFolder with only targetFolderId (no destinationProviderId / moveProvider)
+        // must keep kind == "remove" instead of prematurely emitting "move_provider".
+        let legacy_move = handle_action(
+            &dir,
+            "mail:moveToFolder",
+            &json!({
+                "accountId": "o1",
+                "emailId": "om_legacy",
+                "targetFolderId": "Projects"
+            }),
+            &mut |_, _| {},
+        )
+        .expect("legacy outlook move");
+        assert!(
+            legacy_move["pending"].as_array().unwrap().is_empty(),
+            "legacy targetFolderId-only Outlook move must not enqueue move_provider pending action"
+        );
+        assert_eq!(legacy_move["outcomes"][0]["status"], "completed");
+
+        let conn = Connection::open(dir.join("mail.sqlite")).unwrap();
+        let (intent_raw, fp): (String, String) = conn
+            .query_row(
+                "SELECT a.intent_json, m.folder_path
+                 FROM mail_actions a
+                 JOIN messages m ON m.id = a.message_id
+                 WHERE a.message_id = 'om_legacy'
+                 ORDER BY a.generation DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let intent: Value = serde_json::from_str(&intent_raw).unwrap();
+        assert_eq!(intent["kind"], "remove");
+        assert_eq!(fp, "Projects");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave_a_mail_actions_clears_prior_row_json_on_superseded_and_uses_open_phase_index() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("morrow-wave-a-prior-row-{unique}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        {
+            let conn = Connection::open(dir.join("mail.sqlite")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE accounts (id TEXT PRIMARY KEY, mail_transport TEXT DEFAULT 'imap');
+                 CREATE TABLE folders (
+                     account_id TEXT, path TEXT, well_known TEXT DEFAULT '',
+                     provider_id TEXT DEFAULT '', unread INTEGER DEFAULT 0, total INTEGER DEFAULT 0
+                 );
+                 CREATE TABLE messages (
+                     id TEXT PRIMARY KEY, account_id TEXT, folder_path TEXT, uid INTEGER,
+                     uid_validity INTEGER, thread_id TEXT, rfc_message_id TEXT DEFAULT '',
+                     gmail_id TEXT DEFAULT '', unread INTEGER, starred INTEGER, is_draft INTEGER,
+                     text_body TEXT DEFAULT ''
+                 );
+                 INSERT INTO accounts (id, mail_transport) VALUES ('a1', 'imap');
+                 INSERT INTO folders VALUES
+                     ('a1', 'INBOX', 'inbox', '', 1, 1),
+                     ('a1', 'Archive', 'archive', '', 0, 0),
+                     ('a1', 'Trash', 'trash', '', 0, 0);
+                 INSERT INTO messages VALUES
+                     ('m1', 'a1', 'INBOX', 42, 7, 't1', '<m1@x>', '', 1, 0, 0, 'large-body-payload');",
+            )
+            .unwrap();
+        }
+
+        // Enqueue an accepted remove action (captures prior_row_json).
+        let arch = handle_action(
+            &dir,
+            "mail:archive",
+            &json!({ "accountId": "a1", "emailId": "m1" }),
+            &mut |_, _| {},
+        )
+        .expect("archive");
+        let first_action_id = arch["pending"][0]["actionId"]
+            .as_str()
+            .expect("first action id")
+            .to_owned();
+
+        // Verify prior_row_json is populated while accepted, then supersede it.
+        {
+            let conn = Connection::open(dir.join("mail.sqlite")).unwrap();
+            let has_snap: bool = conn
+                .query_row(
+                    "SELECT prior_row_json IS NOT NULL FROM mail_actions WHERE id = ?1",
+                    [&first_action_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(has_snap, "accepted archive action must capture prior_row_json");
+        }
+
+        let settled = settle_claimed_action(
+            &dir,
+            &first_action_id,
+            MailActionSettlementKind::Superseded,
+            &mut |_, _| {},
+        )
+        .expect("supersede settle")
+        .expect("settled outcome");
+        assert_eq!(settled["status"], "superseded");
+
+        let conn = Connection::open(dir.join("mail.sqlite")).unwrap();
+        let (phase, receipt, snap_cleared): (String, String, bool) = conn
+            .query_row(
+                "SELECT phase, receipt, prior_row_json IS NULL FROM mail_actions WHERE id = ?1",
+                [&first_action_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(phase, "closed");
+        assert_eq!(receipt, "superseded");
+        assert!(
+            snap_cleared,
+            "superseded closed mail_actions row must clear prior_row_json to NULL"
+        );
+
+        let mut stmt = conn
+            .prepare(
+                "EXPLAIN QUERY PLAN SELECT id FROM mail_actions WHERE account_id = 'a1' AND phase = 'accepted' AND phase <> 'closed' ORDER BY created_at ASC, generation ASC",
+            )
+            .unwrap();
+        let plan: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert!(
+            plan.iter()
+                .any(|l| l.contains("idx_mail_actions_open_phase_account")),
+            "expected idx_mail_actions_open_phase_account in plan: {plan:?}"
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

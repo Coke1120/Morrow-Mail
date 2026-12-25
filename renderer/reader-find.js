@@ -96,6 +96,7 @@
   }
 
   function rangeAt(index, start, length) {
+    if (start < 0 || length <= 0) return null;
     function partAt(position) {
       let lo = 0;
       let hi = index.parts.length;
@@ -110,11 +111,20 @@
     const stop = start + length - 1;
     const first = partAt(start);
     const last = partAt(stop);
-    if (first.separator || last.separator) return null;
+    if (!first || !last || first.separator || last.separator) return null;
     const range = index.doc.createRange();
     range.setStart(first.node, first.offset + start - first.start);
     range.setEnd(last.node, last.offset + stop - last.start + 1);
     return range;
+  }
+
+  function isRelevantMutation(record) {
+    if (record.type !== "attributes") return true;
+    const target = record.target;
+    if (!target || target.nodeType !== 1) return true;
+    if (SKIP.has(target.tagName)) return false;
+    if (target.tagName === "IMG" && record.attributeName === "style") return false;
+    return true;
   }
 
   function matchPage(index, input, from, countAll) {
@@ -236,7 +246,9 @@
         flushSearch();
       });
     }
-    const observer = new win.MutationObserver(() => scheduleSearch(false, true));
+    const observer = new win.MutationObserver(records => {
+      if (records.some(isRelevantMutation)) scheduleSearch(false, true);
+    });
     function paint(show) {
       highlights.delete(ACTIVE_MARK);
       previous.disabled = next.disabled = total === 0;
@@ -248,11 +260,15 @@
         const previousPage = index.page;
         if (paintedFrom !== previousPage) offsets = matchPage(index, input.value, paintedFrom, false).offsets;
         index.page = paintedFrom;
-        for (const match of offsets) group.add(rangeAt(index, match.start, match.length));
+        for (const match of offsets) {
+          const r = rangeAt(index, match.start, match.length);
+          if (r) group.add(r);
+        }
         highlights.set(ALL_MARKS, group);
       }
       const match = offsets[selected - paintedFrom];
-      const range = rangeAt(index, match.start, match.length);
+      const range = match ? rangeAt(index, match.start, match.length) : null;
+      if (!range) return;
       highlights.set(ACTIVE_MARK, new win.Highlight(range));
       if (show) reveal(root, range);
     }
@@ -320,7 +336,7 @@
       step(1);
     });
     panel.addEventListener("keydown", event => {
-      if (event.isComposing) return;
+      if (event.isComposing || event.keyCode === 229) return;
       if (event.key === "Escape") {
         event.stopPropagation();
         event.preventDefault();
@@ -410,7 +426,7 @@
       try { return !!doc.querySelector(".compact-menu:popover-open"); } catch { return false; }
     }
     function shortcut(event) {
-      if (event.defaultPrevented || event.isComposing) return;
+      if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
       if (event.key === "Escape" && !event.altKey && !event.metaKey && !event.ctrlKey && !event.shiftKey && search?.isOpen?.()) {
         const organizeMenu = doc.getElementById("organize-menu");
         const viewMenu = doc.getElementById("mail-view-menu");

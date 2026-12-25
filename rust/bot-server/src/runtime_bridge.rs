@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -1614,7 +1614,12 @@ impl AuditWriter {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = handle.set_permissions(fs::Permissions::from_mode(0o600));
+            if handle
+                .set_permissions(fs::Permissions::from_mode(0o600))
+                .is_err()
+            {
+                return;
+            }
         }
         if writeln!(handle, "{line}").is_err() || handle.flush().is_err() {
             return;
@@ -1641,18 +1646,45 @@ fn sanitize_audit_field(raw: &str) -> String {
     }
 }
 
+const MAX_AUDIT_COMPACT_READ_BYTES: u64 = (manage::MAX_AUDIT_BYTES as u64) * 2;
+
+fn select_audit_tail_lines(kept: &[String], max_bytes: usize) -> String {
+    let half_start = kept.len() / 2;
+    let slice = &kept[half_start..];
+    let mut total_bytes = 0usize;
+    let mut keep_from = slice.len();
+    for (idx, line) in slice.iter().enumerate().rev() {
+        let line_bytes = line.len().saturating_add(1);
+        if total_bytes.saturating_add(line_bytes) >= max_bytes {
+            break;
+        }
+        total_bytes += line_bytes;
+        keep_from = idx;
+    }
+    let mut out = String::with_capacity(total_bytes);
+    for line in &slice[keep_from..] {
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
 fn compact_audit_log(file: &Path) -> Result<(), String> {
-    let meta = fs::symlink_metadata(file).map_err(|e| e.to_string())?;
-    manage::check_regular_single_link(&meta)?;
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    manage::apply_nofollow_flags(&mut opts);
-    let handle = opts.open(file).map_err(|e| e.to_string())?;
-    let fmeta = handle.metadata().map_err(|e| e.to_string())?;
-    manage::check_regular_single_link(&fmeta)?;
+    let (mut handle, fmeta_id) =
+        morrow_fs_guard::open_regular_file_nofollow(file).map_err(|e| e.message)?;
+    let seeked = fmeta_id.size > MAX_AUDIT_COMPACT_READ_BYTES;
+    if seeked {
+        handle
+            .seek(SeekFrom::Start(fmeta_id.size - MAX_AUDIT_COMPACT_READ_BYTES))
+            .map_err(|e| e.to_string())?;
+    }
     let cutoff = manage::now_secs() - manage::AUDIT_MAX_AGE_SECS;
     let mut kept = Vec::new();
-    let reader = BufReader::new(handle);
+    let mut reader = BufReader::new(handle.take(MAX_AUDIT_COMPACT_READ_BYTES));
+    if seeked {
+        let mut discard = Vec::new();
+        let _ = reader.read_until(b'\n', &mut discard);
+    }
     for line in reader.lines().map_while(Result::ok) {
         if line.is_empty() || contains_secret_marker(&line) {
             continue;
@@ -1670,19 +1702,55 @@ fn compact_audit_log(file: &Path) -> Result<(), String> {
             kept.push(line);
         }
     }
-    let start = kept.len() / 2;
-    let mut out = kept[start..].join("\n");
-    if !out.is_empty() {
-        out.push('\n');
-    }
-    while out.len() >= manage::MAX_AUDIT_BYTES {
-        if let Some(idx) = out.find('\n') {
-            out.drain(..=idx);
-        } else {
-            out.clear();
-        }
-    }
+    let out = select_audit_tail_lines(&kept, manage::MAX_AUDIT_BYTES);
     manage::write_private_atomic(file, &out)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StoreFileStamp {
+    identity: morrow_fs_guard::FileIdentity,
+    #[cfg(unix)]
+    uid: u32,
+    #[cfg(unix)]
+    mode: u32,
+}
+
+#[derive(Clone)]
+struct CachedBotStore {
+    stamp: StoreFileStamp,
+    store: Arc<Value>,
+}
+
+fn stat_store_stamp(profile_dir: &Path) -> Option<StoreFileStamp> {
+    manage::check_dir_no_symlink(profile_dir).ok()?;
+    let path = profile_dir.join("bot-access.json");
+    let identity = morrow_fs_guard::stat_regular_nofollow(&path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::symlink_metadata(&path).ok()?;
+        if meta.file_type().is_symlink()
+            || !meta.is_file()
+            || meta.nlink() != 1
+            || meta.dev() != identity.entry.dev
+            || meta.ino() != identity.entry.ino
+        {
+            return None;
+        }
+        let mode = meta.mode();
+        if (mode & 0o077) != 0 {
+            return None;
+        }
+        Some(StoreFileStamp {
+            identity,
+            uid: meta.uid(),
+            mode,
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Some(StoreFileStamp { identity })
+    }
 }
 
 pub struct LiveBackend {
@@ -1691,6 +1759,9 @@ pub struct LiveBackend {
     budget: Arc<BudgetTracker>,
     receipts: Arc<ReceiptLedger>,
     audit: Arc<AuditWriter>,
+    store_cache: Arc<Mutex<Option<CachedBotStore>>>,
+    #[cfg(test)]
+    store_load_count: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl LiveBackend {
@@ -1701,15 +1772,56 @@ impl LiveBackend {
             budget: Arc::new(BudgetTracker::new(BudgetLimits::default())),
             receipts: Arc::new(ReceiptLedger::new()),
             audit: Arc::new(AuditWriter::new()),
+            store_cache: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            store_load_count: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
 
-    fn load_grant_record(&self, key_id: &str) -> Option<(Grant, Value, u64)> {
+    fn invalidate_store_cache(&self) {
+        let mut guard = self.store_cache.lock().unwrap_or_else(|p| p.into_inner());
+        *guard = None;
+    }
+
+    fn load_cached_store(&self) -> Option<Arc<Value>> {
+        let pre_stamp = stat_store_stamp(&self.profile_dir);
+        if let Some(ref stamp) = pre_stamp {
+            let guard = self.store_cache.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(cached) = guard.as_ref() {
+                if cached.stamp == *stamp {
+                    return Some(Arc::clone(&cached.store));
+                }
+            }
+        }
+        #[cfg(test)]
+        self.store_load_count.fetch_add(1, Ordering::Relaxed);
         let loaded = manage::load_store(&self.profile_dir);
         if !loaded.ok {
+            self.invalidate_store_cache();
             return None;
         }
-        let store = loaded.store?;
+        let Some(store) = loaded.store else {
+            self.invalidate_store_cache();
+            return None;
+        };
+        let store = Arc::new(store);
+        let post_stamp = stat_store_stamp(&self.profile_dir);
+        let mut guard = self.store_cache.lock().unwrap_or_else(|p| p.into_inner());
+        if pre_stamp.is_some() && pre_stamp == post_stamp {
+            if let Some(stamp) = post_stamp {
+                *guard = Some(CachedBotStore {
+                    stamp,
+                    store: Arc::clone(&store),
+                });
+            }
+        } else {
+            *guard = None;
+        }
+        Some(store)
+    }
+
+    fn load_grant_record(&self, key_id: &str) -> Option<(Grant, Value, u64)> {
+        let store = self.load_cached_store()?;
         if store["enabled"] != true {
             return None;
         }
@@ -1763,8 +1875,7 @@ impl LiveBackend {
     }
 
     fn bytes_today_for_client(&self, client_id: &str) -> u64 {
-        let loaded = manage::load_store(&self.profile_dir);
-        let Some(store) = loaded.store else {
+        let Some(store) = self.load_cached_store() else {
             return 0;
         };
         let today = manage::today_utc();
@@ -1895,6 +2006,7 @@ impl Backend for LiveBackend {
                 self.budget
                     .commit_bytes(&grant.client_id, reply_bytes, unix_ms_u64());
                 manage::record_grant_usage(&self.profile_dir, &grant.client_id, reply_bytes);
+                self.invalidate_store_cache();
                 self.audit.record(
                     &self.profile_dir,
                     &AuditEntry {
@@ -3300,6 +3412,8 @@ struct RunningListener {
     profile_dir: PathBuf,
     shutdown_tx: Option<oneshot::Sender<()>>,
     thread: Option<JoinHandle<()>>,
+    task: Option<tokio::task::JoinHandle<()>>,
+    task_done_rx: Option<mpsc::Receiver<()>>,
 }
 
 /// On-demand loopback listener controller.
@@ -3335,6 +3449,15 @@ impl ListenerController {
     }
 
     pub fn sync_state(&self, profile_dir: &Path, ops: Arc<dyn HostMailOps>) -> ListenStatus {
+        self.sync_state_with_runtime(profile_dir, ops, None)
+    }
+
+    pub fn sync_state_with_runtime(
+        &self,
+        profile_dir: &Path,
+        ops: Arc<dyn HostMailOps>,
+        runtime_handle: Option<tokio::runtime::Handle>,
+    ) -> ListenStatus {
         #[cfg(test)]
         self.sync_state_count
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3351,7 +3474,11 @@ impl ListenerController {
             let alive = running
                 .thread
                 .as_ref()
-                .is_some_and(|handle| !handle.is_finished());
+                .is_some_and(|handle| !handle.is_finished())
+                || running
+                    .task
+                    .as_ref()
+                    .is_some_and(|handle| !handle.is_finished());
             if same_dir && alive && self.status().listening {
                 return self.status();
             }
@@ -3362,6 +3489,72 @@ impl ListenerController {
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         let status_ref = Arc::clone(&self.status);
         let dir_owned = profile_dir.to_path_buf();
+
+        if let Some(rt_handle) = runtime_handle {
+            let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
+            let task = rt_handle.spawn(async move {
+                let listener = match crate::bind(PORT).await {
+                    Ok(listener) => listener,
+                    Err(err) => {
+                        let code = if err.kind() == io::ErrorKind::AddrInUse {
+                            "port_in_use"
+                        } else {
+                            "listen_failed"
+                        };
+                        let failed = ListenStatus {
+                            listening: false,
+                            error: Some(code.to_owned()),
+                            port: PORT,
+                        };
+                        *status_ref.lock().unwrap_or_else(|p| p.into_inner()) = failed.clone();
+                        let _ = startup_tx.send(failed);
+                        let _ = done_tx.send(());
+                        return;
+                    }
+                };
+                let bound_port = listener.local_addr().map_or(PORT, |addr| addr.port());
+                let ready = ListenStatus {
+                    listening: true,
+                    error: None,
+                    port: bound_port,
+                };
+                *status_ref.lock().unwrap_or_else(|p| p.into_inner()) = ready.clone();
+                let _ = startup_tx.send(ready);
+
+                let backend = LiveBackend::new(dir_owned, ops);
+                let serve_res = crate::serve(listener, backend, async {
+                    let _ = shutdown_rx.await;
+                })
+                .await;
+                let final_status = ListenStatus {
+                    listening: false,
+                    error: serve_res.err().map(|_| "listen_failed".to_owned()),
+                    port: PORT,
+                };
+                *status_ref.lock().unwrap_or_else(|p| p.into_inner()) = final_status;
+                let _ = done_tx.send(());
+            });
+
+            let startup_status = startup_rx.recv().unwrap_or_else(|_| ListenStatus {
+                listening: false,
+                error: Some("listen_failed".to_owned()),
+                port: PORT,
+            });
+            if startup_status.listening {
+                *guard = Some(RunningListener {
+                    profile_dir: profile_dir.to_path_buf(),
+                    shutdown_tx: Some(shutdown_tx),
+                    thread: None,
+                    task: Some(task),
+                    task_done_rx: Some(done_rx),
+                });
+            } else {
+                task.abort();
+                let _ = done_rx.recv_timeout(std::time::Duration::from_secs(2));
+                *self.status.lock().unwrap_or_else(|p| p.into_inner()) = startup_status.clone();
+            }
+            return startup_status;
+        }
 
         let spawned = thread::Builder::new()
             .name("morrow-bot-loopback".to_owned())
@@ -3444,6 +3637,8 @@ impl ListenerController {
                 profile_dir: profile_dir.to_path_buf(),
                 shutdown_tx: Some(shutdown_tx),
                 thread: Some(handle),
+                task: None,
+                task_done_rx: None,
             });
         } else {
             let _ = handle.join();
@@ -3490,6 +3685,14 @@ fn stop_running_locked(
         if let Some(handle) = running.thread.take() {
             let _ = handle.join();
         }
+        if let Some(done_rx) = running.task_done_rx.take() {
+            let _ = done_rx.recv_timeout(std::time::Duration::from_secs(2));
+        }
+        if let Some(task) = running.task.take() {
+            if !task.is_finished() {
+                task.abort();
+            }
+        }
     }
     *status.lock().unwrap_or_else(|p| p.into_inner()) = ListenStatus::default();
 }
@@ -3514,7 +3717,6 @@ mod tests {
     };
     use rusqlite::Connection;
     use std::collections::BTreeMap;
-    use std::io::Read as _;
     use std::net::TcpStream;
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
     use std::time::Duration;
@@ -4785,7 +4987,7 @@ mod tests {
         let initial_bytes = format!("{}\n", json!({ "version": 1, "proposals": rows }));
         assert!(initial_bytes.len() <= manage::DRAFT_STORE_CAP);
         assert!(initial_bytes.len() + MAX_BODY_BYTES > manage::DRAFT_STORE_CAP);
-        fs::write(&store_path, &initial_bytes).unwrap();
+        manage::write_private_atomic(&store_path, &initial_bytes).unwrap();
 
         // list_draft_proposals with no state transitions must not rewrite disk.
         let listed_before = list_draft_proposals(&dir.0, &grant, "acct-1", 20).unwrap();
@@ -5307,6 +5509,106 @@ mod tests {
                 .err()
                 .expect("subject with control chars must be rejected");
             assert_eq!(err.code, "INVALID_REQUEST", "subject={bad_subject:?}");
+        }
+    }
+
+    #[test]
+    fn compact_audit_log_bounds_read_and_preserves_newest_lines_under_limit() {
+        // Unit-check O(n) tail slicer edge cases.
+        assert_eq!(select_audit_tail_lines(&[], 100), "");
+        assert_eq!(
+            select_audit_tail_lines(&["a".repeat(100)], 100),
+            ""
+        );
+        let small: Vec<String> = (0..6).map(|i| format!("line-{i}")).collect();
+        // half_start = 3 -> ["line-3", "line-4", "line-5"], each 7 bytes incl. '\n' (21 total)
+        assert_eq!(select_audit_tail_lines(&small, 15), "line-4\nline-5\n");
+
+        let dir = TempDir::new("compact-audit-bounds");
+        let file = dir.0.join("bot-audit.log");
+        let now = manage::now_iso();
+        {
+            let mut f = fs::File::create(&file).unwrap();
+            writeln!(
+                f,
+                r#"{{"at":"{now}","clientId":"c","op":"mail.list","req":"early-prefix-marker"}}"#
+            )
+            .unwrap();
+            // Write > 2 * MAX_AUDIT_BYTES (~9 MiB) of valid recent lines.
+            let pad = "p".repeat(120);
+            for i in 0..46_000usize {
+                writeln!(
+                    f,
+                    r#"{{"at":"{now}","clientId":"c","op":"mail.list","req":"r-{i}","pad":"{pad}"}}"#
+                )
+                .unwrap();
+            }
+            writeln!(
+                f,
+                r#"{{"at":"{now}","clientId":"c","op":"mail.list","req":"tail-marker-latest"}}"#
+            )
+            .unwrap();
+        }
+        assert!(fs::metadata(&file).unwrap().len() > MAX_AUDIT_COMPACT_READ_BYTES);
+
+        compact_audit_log(&file).unwrap();
+
+        let compacted = fs::read_to_string(&file).unwrap();
+        assert!(compacted.len() < manage::MAX_AUDIT_BYTES);
+        assert!(compacted.contains("tail-marker-latest"));
+        assert!(!compacted.contains("early-prefix-marker"));
+    }
+
+    #[test]
+    fn live_backend_caches_bot_access_store_and_invalidates_on_change() {
+        let dir = TempDir::new("store-cache");
+        let host = SmokeHost::new(&dir.0);
+        let minted = manage::mint_grant(
+            &host,
+            &dir.0,
+            &json!({
+                "label": "CacheTest",
+                "platform": "mcp_agent",
+                "accountIds": ["acct-1"],
+                "capabilities": ["mail.headers.read"],
+            }),
+        )
+        .unwrap();
+        let client_id = minted["grant"]["clientId"].as_str().unwrap().to_owned();
+        let mut store = manage::load_store(&dir.0).store.unwrap();
+        store["enabled"] = json!(true);
+        let key_id = store["grants"][0]["keyId"].as_str().unwrap().to_owned();
+        manage::save_store(&dir.0, &store).unwrap();
+
+        let ops: Arc<dyn HostMailOps> = Arc::new(MockMailOps::default());
+        let backend = LiveBackend::new(dir.0.clone(), ops);
+
+        assert!(backend.grant(&key_id).is_some());
+        assert_eq!(backend.store_load_count.load(Ordering::Relaxed), 1);
+
+        // Repeated grant and bytes_today reads must hit the cache without re-reading disk.
+        assert_eq!(backend.bytes_today_for_client(&client_id), 0);
+        assert!(backend.grant(&key_id).is_some());
+        assert_eq!(backend.store_load_count.load(Ordering::Relaxed), 1);
+
+        // Updating bot-access.json must invalidate the cache automatically.
+        manage::record_grant_usage(&dir.0, &client_id, 4096);
+        assert_eq!(backend.bytes_today_for_client(&client_id), 4096);
+        assert_eq!(backend.store_load_count.load(Ordering::Relaxed), 2);
+        assert!(backend.grant(&key_id).is_some());
+        assert_eq!(backend.store_load_count.load(Ordering::Relaxed), 2);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let store_path = dir.0.join("bot-access.json");
+            fs::set_permissions(&store_path, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(backend.grant(&key_id).is_none());
+            assert_eq!(backend.store_load_count.load(Ordering::Relaxed), 3);
+
+            fs::set_permissions(&store_path, fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(backend.grant(&key_id).is_some());
+            assert_eq!(backend.store_load_count.load(Ordering::Relaxed), 4);
         }
     }
 }

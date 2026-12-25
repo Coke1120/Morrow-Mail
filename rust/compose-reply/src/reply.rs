@@ -8,9 +8,11 @@ use std::sync::LazyLock;
 fn last_angled(text: &str) -> Option<&str> {
     let mut last = None;
     let mut angle_start: Option<usize> = None;
+    let mut unclosed_quote_from: Option<usize> = None;
+    let mut unclosed_comment_from: Option<usize> = None;
     let mut chars = text.char_indices();
     while let Some((i, ch)) = chars.next() {
-        if ch == '"' && angle_start.is_none() {
+        if ch == '"' && angle_start.is_none() && unclosed_quote_from.is_none_or(|pos| i < pos) {
             let mut snapshot = chars.clone();
             let mut closed = false;
             while let Some((_, qch)) = snapshot.next() {
@@ -27,6 +29,30 @@ fn last_angled(text: &str) -> Option<&str> {
                 chars = snapshot;
                 continue;
             }
+            unclosed_quote_from = Some(i);
+        }
+        if ch == '(' && angle_start.is_none() && unclosed_comment_from.is_none_or(|pos| i < pos) {
+            let mut snapshot = chars.clone();
+            let mut depth = 1usize;
+            while let Some((_, cch)) = snapshot.next() {
+                if cch == '\\' {
+                    snapshot.next();
+                    continue;
+                }
+                if cch == '(' {
+                    depth += 1;
+                } else if cch == ')' {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+            }
+            if depth == 0 {
+                chars = snapshot;
+                continue;
+            }
+            unclosed_comment_from = Some(i);
         }
         match ch {
             '<' => angle_start = Some(i + 1),
@@ -45,9 +71,12 @@ fn split_address_list(text: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut start = 0usize;
     let mut angle_depth = 0usize;
+    let mut piece_has_at = false;
+    let mut unclosed_quote_from: Option<usize> = None;
+    let mut unclosed_comment_from: Option<usize> = None;
     let mut chars = text.char_indices();
     while let Some((i, ch)) = chars.next() {
-        if ch == '"' && angle_depth == 0 {
+        if ch == '"' && angle_depth == 0 && unclosed_quote_from.is_none_or(|pos| i < pos) {
             let mut snapshot = chars.clone();
             let mut closed = false;
             while let Some((_, qch)) = snapshot.next() {
@@ -64,16 +93,42 @@ fn split_address_list(text: &str) -> Vec<&str> {
                 chars = snapshot;
                 continue;
             }
+            unclosed_quote_from = Some(i);
+        }
+        if ch == '(' && angle_depth == 0 && unclosed_comment_from.is_none_or(|pos| i < pos) {
+            let mut snapshot = chars.clone();
+            let mut depth = 1usize;
+            while let Some((_, cch)) = snapshot.next() {
+                if cch == '\\' {
+                    snapshot.next();
+                    continue;
+                }
+                if cch == '(' {
+                    depth += 1;
+                } else if cch == ')' {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+            }
+            if depth == 0 {
+                chars = snapshot;
+                continue;
+            }
+            unclosed_comment_from = Some(i);
         }
         match ch {
             '<' => angle_depth += 1,
             '>' => angle_depth = angle_depth.saturating_sub(1),
-            ',' if angle_depth == 0 && text[start..i].contains('@') => {
+            '@' => piece_has_at = true,
+            ',' if angle_depth == 0 && piece_has_at => {
                 let piece = trim(&text[start..i]);
                 if !piece.is_empty() {
                     parts.push(piece);
                 }
                 start = i + ch.len_utf8();
+                piece_has_at = false;
             }
             _ => {}
         }
@@ -133,8 +188,15 @@ fn address_rows(value: &Value) -> Vec<(String, String)> {
         let structured = string(&item["address"]);
         if structured.is_empty() {
             for part in split_address_list(trim(string(item))) {
-                let address = last_angled(part).unwrap_or(part);
-                if address.contains(['\r', '\n', '\0']) {
+                let stripped;
+                let address = match last_angled(part) {
+                    Some(a) => a,
+                    None => {
+                        stripped = crate::strip_comments(part);
+                        &stripped
+                    }
+                };
+                if address.contains(['\r', '\n', '\0']) || part.contains('\0') {
                     continue;
                 }
                 let clean_part = fold_header_breaks(part);
@@ -659,5 +721,105 @@ mod tests {
             "inReplyTo": true
         }));
         assert!(bool_irt.get("inReplyTo").is_none());
+    }
+
+    #[test]
+    fn w7_rust3_unclosed_quote_avoids_quadratic_scan_and_preserves_parsing() {
+        // Normal quoted display names with escaped quotes still work identically.
+        assert_eq!(
+            last_angled("\"A \\\"<ignored@x.test>\\\" B\" <real@x.test>"),
+            Some("real@x.test")
+        );
+        assert_eq!(
+            split_address_list("\"Doe, \\\"J\\\"\" <jane@x.test>, bob@x.test"),
+            vec!["\"Doe, \\\"J\\\"\" <jane@x.test>", "bob@x.test"]
+        );
+
+        // Adversarial unclosed quote followed by many escaped quotes: O(n^2) takes seconds,
+        // O(n) finishes in a few milliseconds.
+        let adversarial = format!("\"{} <real@x.test>, bob@x.test", "\\\"".repeat(12_000));
+        let started = std::time::Instant::now();
+        let angled = last_angled(&adversarial);
+        let split = split_address_list(&adversarial);
+        let elapsed = started.elapsed();
+        assert_eq!(angled, Some("real@x.test"));
+        assert_eq!(split.len(), 2);
+        assert_eq!(split[1], "bob@x.test");
+        assert!(
+            elapsed < std::time::Duration::from_millis(250),
+            "unclosed quote scan took {:?}, expected linear time",
+            elapsed
+        );
+    }
+
+    #[test]
+    fn w17_rust2_rfc5322_comments_reply_all_self_exclusion_splitting_and_linear_bounds() {
+        let own = json!(["me@example.test"]);
+
+        // 1. Bare address with trailing comment must still self-exclude and deduplicate.
+        let msg_self_comment = json!({
+            "id": "m-self-comment",
+            "from": "Sender <sender@example.test>",
+            "replyTo": [],
+            "to": ["me@example.test (Work)", "bob@example.test (Team)"],
+            "cc": ["BOB@EXAMPLE.TEST", "carol@example.test"],
+            "subject": "Comments"
+        });
+        let all_self = seed(&msg_self_comment, "all", &own);
+        assert_eq!(all_self["to"], "Sender <sender@example.test>");
+        assert_eq!(
+            all_self["cc"],
+            "bob@example.test (Team), carol@example.test"
+        );
+
+        // 2. Commas and '@' inside balanced comments must not split recipients.
+        assert_eq!(
+            split_address_list("alice@example.test (Doe, Jane), bob@example.test"),
+            vec!["alice@example.test (Doe, Jane)", "bob@example.test"]
+        );
+        assert_eq!(
+            split_address_list("(Team @ HQ, Ops) <ops@example.test>, bob@example.test"),
+            vec!["(Team @ HQ, Ops) <ops@example.test>", "bob@example.test"]
+        );
+        assert_eq!(
+            split_address_list("alice@example.test (Team (A\\), B), HQ), bob@example.test"),
+            vec!["alice@example.test (Team (A\\), B), HQ)", "bob@example.test"]
+        );
+
+        // 3. Angle brackets inside comments must not hijack last_angled or drop the sender.
+        assert_eq!(
+            last_angled("Alice <alice@example.test> (Team <Ops>)"),
+            Some("alice@example.test")
+        );
+        assert_eq!(
+            last_angled("Alice <alice@example.test> (Team (\\) <Ops>))"),
+            Some("alice@example.test")
+        );
+        let msg_comment_angle = json!({
+            "id": "m-comment-angle",
+            "from": "Alice <alice@example.test> (Team <Ops>)",
+            "replyTo": [],
+            "to": ["alice@example.test (Doe, Jane), bob@example.test"],
+            "cc": [],
+            "subject": "Angle in comment"
+        });
+        let all_angle = seed(&msg_comment_angle, "all", &own);
+        assert_eq!(all_angle["to"], "Alice <alice@example.test> (Team <Ops>)");
+        assert_eq!(all_angle["cc"], "bob@example.test");
+
+        // 4. Adversarial unclosed comments stay strictly O(n).
+        let adversarial = format!("{} <real@x.test>, bob@x.test", "(".repeat(20_000));
+        let started = std::time::Instant::now();
+        let angled = last_angled(&adversarial);
+        let split = split_address_list(&adversarial);
+        let elapsed = started.elapsed();
+        assert_eq!(angled, Some("real@x.test"));
+        assert_eq!(split.len(), 2);
+        assert_eq!(split[1], "bob@x.test");
+        assert!(
+            elapsed < std::time::Duration::from_millis(250),
+            "unclosed comment scan took {:?}, expected linear time",
+            elapsed
+        );
     }
 }

@@ -32,6 +32,7 @@ pub struct PublishOutcome {
 }
 
 struct DocumentState {
+    window: Window,
     surface: Surface,
     generation: u64,
     subscriptions: Vec<(SubscriptionId, EventChannel)>,
@@ -66,6 +67,7 @@ impl EventBus {
         self.documents.insert(
             id,
             DocumentState {
+                window,
                 surface,
                 generation: 0,
                 subscriptions: Vec::new(),
@@ -116,6 +118,9 @@ impl EventBus {
             .surface
             .subscribe(channel)
             .map_err(|_| Rejection::UnsupportedChannel)?;
+        if !crate::subscribe_allowed(state.window, event) {
+            return Err(Rejection::UnsupportedChannel);
+        }
         let sub_id = SubscriptionId(self.next_sub);
         self.next_sub = self.next_sub.saturating_add(1);
         state.subscriptions.push((sub_id, event));
@@ -274,5 +279,118 @@ mod tests {
             0,
             "disposed documents must be removed from EventBus map"
         );
+    }
+
+    #[test]
+    fn event_bus_enforces_translate_subscribe_whitelist_and_preserves_other_windows() {
+        let mut bus = EventBus::default();
+        let translate = bus.bind_document(Window::Translate);
+        let main = bus.bind_document(Window::Main);
+        let reader = bus.bind_document(Window::Reader);
+        let compose = bus.bind_document(Window::Compose);
+
+        let sub_update = bus
+            .subscribe(translate, "translate:update")
+            .expect("Translate must allow translate:update");
+        let sub_stream = bus
+            .subscribe(translate, "mail:translate:event")
+            .expect("Translate must allow mail:translate:event");
+        assert_eq!(bus.subscription_count(translate), 2);
+
+        for blocked in [
+            "mail:bodyUpdated",
+            "mail:emailsUpdated",
+            "aiDraftWrite:event",
+            "emailBrain:updated",
+            "host:updateState",
+        ] {
+            assert_eq!(
+                bus.subscribe(translate, blocked),
+                Err(Rejection::UnsupportedChannel),
+                "Translate must reject EventBus subscribe for {blocked}"
+            );
+        }
+        assert_eq!(bus.subscription_count(translate), 2);
+
+        for ch in [
+            "translate:update",
+            "mail:translate:event",
+            "mail:bodyUpdated",
+            "mail:emailsUpdated",
+            "aiDraftWrite:event",
+            "emailBrain:updated",
+        ] {
+            assert!(
+                bus.subscribe(main, ch).is_ok(),
+                "Main must preserve EventBus subscribe permission for {ch}"
+            );
+        }
+        for allowed in [
+            "mail:translate:event",
+            "mail:bodyUpdated",
+            "mail:emailsUpdated",
+            "mail:actionsSettled",
+            "mail:accountsUpdated",
+            "mail:localFoldersUpdated",
+            "mail:attachmentProgress",
+            "timeline:progress",
+        ] {
+            assert!(
+                bus.subscribe(reader, allowed).is_ok(),
+                "Reader must allow EventBus subscribe for {allowed}"
+            );
+        }
+        for blocked in [
+            "translate:update",
+            "aiDraftWrite:event",
+            "emailBrain:updated",
+            "host:updateState",
+            "compose:requestClose",
+        ] {
+            assert_eq!(
+                bus.subscribe(reader, blocked),
+                Err(Rejection::UnsupportedChannel),
+                "Reader must reject EventBus subscribe for {blocked}"
+            );
+        }
+        for allowed in [
+            "compose:requestClose",
+            "aiDraftWrite:event",
+            "mail:accountsUpdated",
+            "mail:attachmentProgress",
+        ] {
+            assert!(
+                bus.subscribe(compose, allowed).is_ok(),
+                "Compose must allow EventBus subscribe for {allowed}"
+            );
+        }
+        for blocked in [
+            "translate:update",
+            "mail:translate:event",
+            "mail:bodyUpdated",
+            "mail:emailsUpdated",
+            "emailBrain:updated",
+            "host:updateState",
+        ] {
+            assert_eq!(
+                bus.subscribe(compose, blocked),
+                Err(Rejection::UnsupportedChannel),
+                "Compose must reject EventBus subscribe for {blocked}"
+            );
+        }
+
+        bus.broadcast("translate:update", json!({ "text": "ok" }))
+            .unwrap();
+        bus.broadcast("mail:translate:event", json!({ "chunk": "hi" }))
+            .unwrap();
+        bus.broadcast("mail:emailsUpdated", json!({ "count": 3 }))
+            .unwrap();
+
+        let drained = bus.drain(translate);
+        assert_eq!(drained.len(), 2);
+        assert_eq!(drained[0].subscription_id, sub_update);
+        assert_eq!(drained[0].channel, "translate:update");
+        assert_eq!(drained[1].subscription_id, sub_stream);
+        assert_eq!(drained[1].channel, "mail:translate:event");
     }
 }

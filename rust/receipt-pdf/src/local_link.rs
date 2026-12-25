@@ -8,7 +8,7 @@ use std::{
     fmt,
     fs::{self, File},
     io::{self, Read, Write},
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     sync::LazyLock,
 };
 use zeroize::Zeroizing;
@@ -114,46 +114,8 @@ pub struct Target {
     pub message_id: String,
 }
 
-#[cfg(windows)]
-fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
-    use std::ffi::OsString;
-    let text = path.as_os_str().to_string_lossy();
-    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
-        return PathBuf::from(OsString::from(format!(r"\\{rest}")));
-    }
-    if let Some(rest) = text.strip_prefix(r"\\?\") {
-        return PathBuf::from(OsString::from(rest));
-    }
-    path
-}
-
-#[cfg(not(windows))]
-fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
-    path
-}
-
 fn validate_profile_dir(profile_dir: &Path) -> Result<PathBuf, LinkError> {
-    if profile_dir.as_os_str().is_empty()
-        || profile_dir
-            .components()
-            .any(|component| matches!(component, Component::ParentDir))
-    {
-        return Err(LinkError::InvalidProfileDir);
-    }
-    let meta = fs::symlink_metadata(profile_dir).map_err(|_| LinkError::InvalidProfileDir)?;
-    if !meta.is_dir() || meta.file_type().is_symlink() {
-        return Err(LinkError::InvalidProfileDir);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt as _;
-        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(LinkError::InvalidProfileDir);
-        }
-    }
-    let canonical = fs::canonicalize(profile_dir).map_err(|_| LinkError::InvalidProfileDir)?;
-    Ok(strip_windows_verbatim(canonical))
+    morrow_fs_guard::ensure_clean_dir_chain(profile_dir).map_err(|_| LinkError::InvalidProfileDir)
 }
 
 fn aad_context(canonical_profile: &Path) -> Result<String, LinkError> {
@@ -163,110 +125,19 @@ fn aad_context(canonical_profile: &Path) -> Result<String, LinkError> {
     Ok(format!("{PREFIX}{dir_str}"))
 }
 
-#[cfg(unix)]
 fn open_key_for_read(profile_dir: &Path) -> Result<File, LinkError> {
-    use rustix::{
-        fs::{open, openat, Mode, OFlags},
-        io::Errno,
-        process::getuid,
-    };
-    use std::os::unix::fs::MetadataExt as _;
-
     let key_path = profile_dir.join(KEY_FILE);
-    let link_meta = match fs::symlink_metadata(&key_path) {
-        Ok(meta) => meta,
+    match fs::symlink_metadata(&key_path) {
+        Ok(_) => {}
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Err(LinkError::KeyNotFound),
         Err(_) => return Err(LinkError::InvalidKey),
-    };
-    if link_meta.file_type().is_symlink() || !link_meta.file_type().is_file() {
-        return Err(LinkError::InvalidKey);
     }
-
-    let dir_flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::DIRECTORY;
-    let dir_fd = open(profile_dir, dir_flags, Mode::empty()).map_err(|err| match err {
-        Errno::NOENT => LinkError::KeyNotFound,
-        _ => LinkError::InvalidProfileDir,
-    })?;
-    let file_flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
-    let owned = openat(&dir_fd, KEY_FILE, file_flags, Mode::empty()).map_err(|err| match err {
-        Errno::NOENT => LinkError::KeyNotFound,
-        _ => LinkError::InvalidKey,
-    })?;
-    let file = File::from(owned);
-    let meta = file.metadata().map_err(|_| LinkError::InvalidKey)?;
-    if !meta.is_file()
-        || meta.len() != KEY_BYTES as u64
-        || meta.nlink() != 1
-        || (meta.mode() & 0o077) != 0
-        || meta.uid() != getuid().as_raw()
-    {
+    let (file, identity) =
+        morrow_fs_guard::open_private_file_nofollow(&key_path).map_err(|_| LinkError::InvalidKey)?;
+    if identity.size != KEY_BYTES as u64 {
         return Err(LinkError::InvalidKey);
     }
     Ok(file)
-}
-
-#[cfg(windows)]
-fn open_key_for_read(profile_dir: &Path) -> Result<File, LinkError> {
-    use cap_fs_ext::{FollowSymlinks, MetadataExt as _, OpenOptionsFollowExt};
-    use cap_std::fs::{Dir, MetadataExt as _, OpenOptions as CapOpenOptions, OpenOptionsExt as _};
-    use std::fs::OpenOptions;
-    use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_SHARE_READ, FILE_SHARE_WRITE,
-    };
-
-    let key_path = profile_dir.join(KEY_FILE);
-    let link_meta = match fs::symlink_metadata(&key_path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Err(LinkError::KeyNotFound),
-        Err(_) => return Err(LinkError::InvalidKey),
-    };
-    if link_meta.file_type().is_symlink()
-        || !link_meta.file_type().is_file()
-        || link_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-    {
-        return Err(LinkError::InvalidKey);
-    }
-
-    let dir_file = OpenOptions::new()
-        .read(true)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(profile_dir)
-        .map_err(|_| LinkError::InvalidProfileDir)?;
-    let dir_meta = dir_file
-        .metadata()
-        .map_err(|_| LinkError::InvalidProfileDir)?;
-    if !dir_meta.is_dir() || dir_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(LinkError::InvalidProfileDir);
-    }
-    let dir = Dir::from_std_file(dir_file);
-    let file = dir
-        .open_with(
-            KEY_FILE,
-            CapOpenOptions::new()
-                .read(true)
-                .share_mode(FILE_SHARE_READ)
-                .follow(FollowSymlinks::No)
-                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT),
-        )
-        .map_err(|err| {
-            if err.kind() == io::ErrorKind::NotFound {
-                LinkError::KeyNotFound
-            } else {
-                LinkError::InvalidKey
-            }
-        })?;
-    let meta = file.metadata().map_err(|_| LinkError::InvalidKey)?;
-    if !meta.is_file()
-        || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-        || meta.len() != KEY_BYTES as u64
-        || meta.nlink() != 1
-    {
-        return Err(LinkError::InvalidKey);
-    }
-    Ok(file.into_std())
 }
 
 fn read_key(profile_dir: &Path) -> Result<KeyBytes, LinkError> {
@@ -286,66 +157,138 @@ fn read_key(profile_dir: &Path) -> Result<KeyBytes, LinkError> {
 }
 
 #[cfg(unix)]
-fn create_candidate_file(candidate: &Path) -> Result<File, LinkError> {
-    use rustix::fs::{open, Mode, OFlags};
+fn publish_key_in_dir(
+    profile_dir: &Path,
+    candidate_name: &str,
+    secret: &[u8; KEY_BYTES],
+) -> Result<(), LinkError> {
+    use rustix::{
+        fs::{fsync, linkat, open, openat, unlinkat, AtFlags, Mode, OFlags},
+        io::Errno,
+        process::getuid,
+    };
+    use std::os::unix::fs::MetadataExt as _;
 
-    let flags = OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let mode = Mode::from_raw_mode(0o600);
-    let fd = open(candidate, flags, mode).map_err(|_| LinkError::Storage)?;
-    Ok(File::from(fd))
-}
-
-#[cfg(windows)]
-fn create_candidate_file(candidate: &Path) -> Result<File, LinkError> {
-    use std::fs::OpenOptions;
-    use std::os::windows::fs::OpenOptionsExt as _;
-    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-
-    OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(candidate)
-        .map_err(|_| LinkError::Storage)
-}
-
-#[cfg(unix)]
-fn sync_profile_dir(profile_dir: &Path) -> Result<(), LinkError> {
-    use rustix::fs::{fsync, open, Mode, OFlags};
-
-    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::DIRECTORY;
-    let dir_fd = open(profile_dir, flags, Mode::empty()).map_err(|_| LinkError::Storage)?;
-    fsync(&dir_fd).map_err(|_| LinkError::Storage)
-}
-
-#[cfg(not(unix))]
-fn sync_profile_dir(_profile_dir: &Path) -> Result<(), LinkError> {
-    Ok(())
-}
-
-fn publish_key(profile_dir: &Path) -> Result<(), LinkError> {
-    let mut suffix_bytes = [0u8; 16];
-    getrandom::getrandom(&mut suffix_bytes).map_err(|_| LinkError::Storage)?;
-    let mut suffix = String::with_capacity(32);
-    for byte in suffix_bytes {
-        suffix.push_str(&format!("{byte:02x}"));
-    }
-
-    let candidate = profile_dir.join(format!("{KEY_FILE}.{suffix}.tmp"));
-    let key_path = profile_dir.join(KEY_FILE);
-    let mut secret = Zeroizing::new([0u8; KEY_BYTES]);
-    getrandom::getrandom(&mut *secret).map_err(|_| LinkError::Storage)?;
-
-    let mut file = create_candidate_file(&candidate)?;
-    let write_res = file.write_all(&*secret).and_then(|()| file.sync_all());
-    drop(file);
-    if write_res.is_err() {
-        let _ = fs::remove_file(&candidate);
+    let dir_flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::DIRECTORY;
+    let dir_fd = open(profile_dir, dir_flags, Mode::empty()).map_err(|_| LinkError::Storage)?;
+    let dir_file = File::from(dir_fd);
+    let dir_meta = dir_file.metadata().map_err(|_| LinkError::Storage)?;
+    if !dir_meta.is_dir() || dir_meta.uid() != getuid().as_raw() {
         return Err(LinkError::Storage);
     }
 
-    let link_res = fs::hard_link(&candidate, &key_path);
-    let _ = fs::remove_file(&candidate);
+    let cand_flags =
+        OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let owned = openat(
+        &dir_file,
+        candidate_name,
+        cand_flags,
+        Mode::from_raw_mode(0o600),
+    )
+    .map_err(|_| LinkError::Storage)?;
+    let mut file = File::from(owned);
+    let cmeta = match file.metadata() {
+        Ok(meta) => meta,
+        Err(_) => {
+            drop(file);
+            let _ = unlinkat(&dir_file, candidate_name, AtFlags::empty());
+            return Err(LinkError::Storage);
+        }
+    };
+    if !cmeta.is_file()
+        || cmeta.nlink() != 1
+        || (cmeta.mode() & 0o077) != 0
+        || cmeta.uid() != getuid().as_raw()
+    {
+        drop(file);
+        let _ = unlinkat(&dir_file, candidate_name, AtFlags::empty());
+        return Err(LinkError::Storage);
+    }
+
+    let write_res = file.write_all(secret).and_then(|()| file.sync_all());
+    drop(file);
+    if write_res.is_err() {
+        let _ = unlinkat(&dir_file, candidate_name, AtFlags::empty());
+        return Err(LinkError::Storage);
+    }
+
+    let link_res = linkat(
+        &dir_file,
+        candidate_name,
+        &dir_file,
+        KEY_FILE,
+        AtFlags::empty(),
+    );
+    let _ = unlinkat(&dir_file, candidate_name, AtFlags::empty());
+    match link_res {
+        Ok(()) | Err(Errno::EXIST) => fsync(&dir_file).map_err(|_| LinkError::Storage),
+        Err(_) => Err(LinkError::Storage),
+    }
+}
+
+#[cfg(windows)]
+fn publish_key_in_dir(
+    profile_dir: &Path,
+    candidate_name: &str,
+    secret: &[u8; KEY_BYTES],
+) -> Result<(), LinkError> {
+    use cap_fs_ext::{FollowSymlinks, MetadataExt as _, OpenOptionsFollowExt};
+    use cap_std::fs::{Dir, MetadataExt as _, OpenOptions as CapOpenOptions, OpenOptionsExt as _};
+    use std::fs::OpenOptions;
+    use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    let dir_file = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(profile_dir)
+        .map_err(|_| LinkError::Storage)?;
+    let dir_meta = dir_file.metadata().map_err(|_| LinkError::Storage)?;
+    if !dir_meta.is_dir() || dir_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(LinkError::Storage);
+    }
+    let dir = Dir::from_std_file(dir_file);
+    let cap_file = dir
+        .open_with(
+            candidate_name,
+            CapOpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .share_mode(0)
+                .follow(FollowSymlinks::No)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT),
+        )
+        .map_err(|_| LinkError::Storage)?;
+    let cmeta = match cap_file.metadata() {
+        Ok(meta) => meta,
+        Err(_) => {
+            drop(cap_file);
+            let _ = dir.remove_file(candidate_name);
+            return Err(LinkError::Storage);
+        }
+    };
+    if !cmeta.is_file()
+        || cmeta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || cmeta.nlink() != 1
+    {
+        drop(cap_file);
+        let _ = dir.remove_file(candidate_name);
+        return Err(LinkError::Storage);
+    }
+    let mut file = cap_file.into_std();
+    let write_res = file.write_all(secret).and_then(|()| file.sync_all());
+    drop(file);
+    if write_res.is_err() {
+        let _ = dir.remove_file(candidate_name);
+        return Err(LinkError::Storage);
+    }
+
+    let link_res = dir.hard_link(candidate_name, &dir, KEY_FILE);
+    let _ = dir.remove_file(candidate_name);
     match link_res {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(()),
@@ -353,17 +296,25 @@ fn publish_key(profile_dir: &Path) -> Result<(), LinkError> {
     }
 }
 
+fn publish_key(profile_dir: &Path) -> Result<(), LinkError> {
+    let suffix = morrow_fs_guard::random_hex_token(16).map_err(|_| LinkError::Storage)?;
+
+    let candidate_name = format!("{KEY_FILE}.{suffix}.tmp");
+    let mut secret = Zeroizing::new([0u8; KEY_BYTES]);
+    getrandom::getrandom(&mut *secret).map_err(|_| LinkError::Storage)?;
+
+    publish_key_in_dir(profile_dir, &candidate_name, &secret)
+}
+
 fn mint_key(profile_dir: &Path) -> Result<KeyBytes, LinkError> {
-    let key = match read_key(profile_dir) {
-        Ok(key) => key,
+    match read_key(profile_dir) {
+        Ok(key) => Ok(key),
         Err(LinkError::KeyNotFound) => {
             publish_key(profile_dir)?;
-            read_key(profile_dir)?
+            read_key(profile_dir)
         }
-        Err(err) => return Err(err),
-    };
-    sync_profile_dir(profile_dir)?;
-    Ok(key)
+        Err(err) => Err(err),
+    }
 }
 
 /// Seal a local message link using AES-256-GCM with profile-bound AAD, matching `host/local-message-link.js`.
@@ -632,5 +583,51 @@ mod tests {
         let secret_key = KeyBytes(Zeroizing::new([0x5a; KEY_BYTES]));
         let dbg = format!("{secret_key:?}");
         assert!(!dbg.contains("5a") && !dbg.contains("90"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_rejects_hard_linked_key_and_cleans_candidate_files() {
+        let dir = temp_profile("unix-hardlink");
+        let proof = "d4".repeat(32);
+        let link = seal(&dir, "acct", "msg", &proof, false).unwrap();
+
+        // No temporary candidate files left behind after publish_key
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec![KEY_FILE.to_string()]);
+
+        // Hard-linked key (nlink == 2) must be rejected
+        let alias = dir.join("alias.key");
+        fs::hard_link(dir.join(KEY_FILE), &alias).unwrap();
+        assert_eq!(
+            resolve_link(&dir, &link, |_, _, _| Some(proof.clone())),
+            Err(LinkError::InvalidKey)
+        );
+        fs::remove_file(&alias).unwrap();
+
+        // Removing the alias restores nlink == 1 and allows seal/resolve again
+        let link2 = seal(&dir, "acct", "msg-2", &proof, false).unwrap();
+        assert_eq!(
+            resolve_link(&dir, &link2, |_, _, _| Some(proof.clone())).unwrap(),
+            Target {
+                account_id: "acct".to_string(),
+                message_id: "msg-2".to_string(),
+            }
+        );
+
+        // Concurrent publish_key when key already exists preserves existing key and leaves no .tmp
+        let before_key = fs::read(dir.join(KEY_FILE)).unwrap();
+        publish_key(&dir).unwrap();
+        assert_eq!(fs::read(dir.join(KEY_FILE)).unwrap(), before_key);
+        let entries_after: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries_after, vec![KEY_FILE.to_string()]);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

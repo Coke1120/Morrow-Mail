@@ -157,6 +157,10 @@ window.morrowReaderTableColumns = (() => {
   }
 
   function mount(wrapper, html, parkStyles) {
+    // Fast-path: tables without any <th> cannot pass headersOf(). Short-circuit
+    // before scanning tables, running regexes over 1MB+ newsletter HTML, or
+    // setting up inert <template> parkStyles(html) source checks.
+    if (!wrapper || !wrapper.querySelector("table th")) return;
     const doc = wrapper.ownerDocument;
     const make = (tag, text) => {
       const node = doc.createElement(tag);

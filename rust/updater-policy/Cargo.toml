@@ -10,6 +10,7 @@ regex = "1"
 ring = "0.17"
 serde_json = { version = "1", features = ["raw_value"] }
 url = "2"
+morrow-fs-guard = { path = "../fs-guard" }
 
 [dev-dependencies]
 serde = { version = "1", features = ["derive"] }

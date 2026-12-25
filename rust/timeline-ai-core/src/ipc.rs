@@ -1,8 +1,11 @@
 use morrow_ipc_dispatcher::{domain::error_envelope, spoke::SpokeHost, Window};
+use morrow_storage_core::MailDbEngine;
 use serde_json::{json, Value};
 
+#[cfg(test)]
+use crate::db_store::open_timeline_db_readonly;
 use crate::db_store::{
-    messages_by_ids_batch, open_timeline_db_readonly, source_records, table_exists, CachedSchema,
+    messages_by_ids_batch, source_records, table_exists, with_timeline_db_read, CachedSchema,
 };
 use crate::extract::TimelineError;
 use crate::service;
@@ -82,6 +85,7 @@ fn token_matches_reader(
 }
 
 fn timeline_belongs_to_account(
+    host: &dyn SpokeHost,
     profile_dir: &Path,
     timeline_id: &str,
     seed_acc: &str,
@@ -89,23 +93,29 @@ fn timeline_belongs_to_account(
     if timeline_id.is_empty() || seed_acc.is_empty() {
         return Ok(false);
     }
-    let conn = open_timeline_db_readonly(profile_dir)?;
-    let has_sources: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = 'timeline_sources')",
-            [],
-            |r| r.get::<_, i64>(0),
-        )
-        .map(|v| v != 0)
-        .map_err(|_| TimelineError::new("timeline-failed", "Source lookup failed."))?;
-    if !has_sources {
-        return Ok(false);
-    }
-    let records = source_records(&conn, timeline_id)?;
-    Ok(!records.is_empty() && records.iter().all(|(_, acct_id, _, _)| acct_id == seed_acc))
+    let engine = host
+        .storage_handle()
+        .and_then(|h| MailDbEngine::from_storage_handle(&h));
+    let cancel = host.request_cancel_token();
+    with_timeline_db_read(engine.as_deref(), cancel.as_ref(), profile_dir, |conn| {
+        let has_sources: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = 'timeline_sources')",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|v| v != 0)
+            .map_err(|_| TimelineError::new("timeline-failed", "Source lookup failed."))?;
+        if !has_sources {
+            return Ok(false);
+        }
+        let records = source_records(conn, timeline_id)?;
+        Ok(!records.is_empty() && records.iter().all(|(_, acct_id, _, _)| acct_id == seed_acc))
+    })
 }
 
 fn reader_prepare_selection_matches(
+    host: &dyn SpokeHost,
     profile_dir: &Path,
     payload: &Value,
     seed_acc: &str,
@@ -139,10 +149,21 @@ fn reader_prepare_selection_matches(
         scoped = true;
     }
     if scoped && !msg_ids.is_empty() {
-        let conn = open_timeline_db_readonly(profile_dir)?;
-        let schema = CachedSchema::load(&conn);
-        let found = messages_by_ids_batch(&conn, &schema, &msg_ids)?;
-        if found.values().any(|row| row.account_id != seed_acc) {
+        let engine = host
+            .storage_handle()
+            .and_then(|h| MailDbEngine::from_storage_handle(&h));
+        let cancel = host.request_cancel_token();
+        let all_match = with_timeline_db_read(
+            engine.as_deref(),
+            cancel.as_ref(),
+            profile_dir,
+            |conn| {
+                let schema = CachedSchema::load(conn);
+                let found = messages_by_ids_batch(conn, &schema, &msg_ids)?;
+                Ok(!found.values().any(|row| row.account_id != seed_acc))
+            },
+        )?;
+        if !all_match {
             return Ok(false);
         }
     }
@@ -220,7 +241,7 @@ pub fn dispatch(host: &mut dyn SpokeHost, channel: &str, payload: &Value) -> Opt
                     None => true,
                 };
                 if prev_tok_ok {
-                    match reader_prepare_selection_matches(&profile_dir, payload, seed_acc) {
+                    match reader_prepare_selection_matches(host, &profile_dir, payload, seed_acc) {
                         Ok(ok) => ok,
                         Err(err) => return Some(timeline_error_reply(channel, err)),
                     }
@@ -254,7 +275,7 @@ pub fn dispatch(host: &mut dyn SpokeHost, channel: &str, payload: &Value) -> Opt
                     ));
                 }
                 let tid = payload.get("id").and_then(Value::as_str).unwrap_or("");
-                match timeline_belongs_to_account(&profile_dir, tid, seed_acc) {
+                match timeline_belongs_to_account(host, &profile_dir, tid, seed_acc) {
                     Ok(belongs) => belongs,
                     Err(err) => return Some(timeline_error_reply(channel, err)),
                 }
@@ -269,7 +290,7 @@ pub fn dispatch(host: &mut dyn SpokeHost, channel: &str, payload: &Value) -> Opt
                     )
                 } else {
                     let tid = payload.get("id").and_then(Value::as_str).unwrap_or("");
-                    match timeline_belongs_to_account(&profile_dir, tid, seed_acc) {
+                    match timeline_belongs_to_account(host, &profile_dir, tid, seed_acc) {
                         Ok(belongs) => belongs,
                         Err(err) => return Some(timeline_error_reply(channel, err)),
                     }
@@ -312,32 +333,40 @@ pub fn dispatch(host: &mut dyn SpokeHost, channel: &str, payload: &Value) -> Opt
                 }
             } else if channel == "timeline:list" {
                 if let Some(items) = data.as_array_mut() {
-                    let conn = open_timeline_db_readonly(&profile_dir);
-                    match conn {
-                        Ok(conn) if table_exists(&conn, "timeline_sources") => {
+                    let engine = host
+                        .storage_handle()
+                        .and_then(|h| MailDbEngine::from_storage_handle(&h));
+                    let cancel = host.request_cancel_token();
+                    let list_res = with_timeline_db_read(
+                        engine.as_deref(),
+                        cancel.as_ref(),
+                        &profile_dir,
+                        |conn| {
+                            if !table_exists(conn, "timeline_sources") {
+                                items.clear();
+                                return Ok(());
+                            }
                             let mut filtered = Vec::with_capacity(items.len());
                             for item in items.drain(..) {
                                 let tid = item.get("id").and_then(Value::as_str).unwrap_or("");
                                 if tid.is_empty() {
                                     continue;
                                 }
-                                match source_records(&conn, tid) {
-                                    Ok(records)
-                                        if !records.is_empty()
-                                            && records
-                                                .iter()
-                                                .all(|(_, acct_id, _, _)| acct_id == &seed_acc) =>
-                                    {
-                                        filtered.push(item);
-                                    }
-                                    Ok(_) => {}
-                                    Err(err) => return Some(timeline_error_reply(channel, err)),
+                                let records = source_records(conn, tid)?;
+                                if !records.is_empty()
+                                    && records
+                                        .iter()
+                                        .all(|(_, acct_id, _, _)| acct_id == &seed_acc)
+                                {
+                                    filtered.push(item);
                                 }
                             }
                             *items = filtered;
-                        }
-                        Ok(_) => items.clear(),
-                        Err(err) => return Some(timeline_error_reply(channel, err)),
+                            Ok(())
+                        },
+                    );
+                    if let Err(err) = list_res {
+                        return Some(timeline_error_reply(channel, err));
                     }
                 }
             }

@@ -1,8 +1,10 @@
 pub(crate) mod ai_draft_write;
 pub(crate) mod ai_summary_translate;
+pub mod app_runtime;
 pub mod async_ipc;
 pub(crate) mod bot_backend;
 pub mod db;
+pub mod delta_push;
 pub mod fts_sync;
 pub mod handlers;
 pub mod html;
@@ -12,10 +14,12 @@ pub mod recipient_index;
 pub(crate) mod skill_scheduler;
 pub mod updater;
 
+#[cfg(test)]
+use std::fs::OpenOptions;
 use std::{
     collections::{HashMap, VecDeque},
-    fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
+    fs::{self, File},
+    io::{self, Read},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -27,11 +31,14 @@ use std::{
 
 use morrow_attachment_store::body_progress::BodyProgress;
 use morrow_ipc_dispatcher::{
+    cancel::CancelToken,
     domain,
+    runtime_seam::{DomainMutation, DomainMutationSink, StorageHandle},
     session::{IpcSession, WindowKey},
     spoke::SpokeHost,
     Window,
 };
+use morrow_storage_core::{JournalPolicy, MailDbConfig, MailDbEngine};
 use morrow_mail_engine::transport::{IdleSignal, ImapIdleCancelHandle};
 use morrow_receipt_pdf::{document, local_link, preview};
 use morrow_secrets_store::{
@@ -64,8 +71,6 @@ pub const MAX_SETTINGS_BYTES: u64 = 64 * 1024;
 pub const MAX_STATE_BYTES: u64 = 16 * 1024;
 pub const MAX_CHECKLISTS_BYTES: u64 = 128 * 1024;
 pub const LOCAL_LINK_UNAVAILABLE: &str = "That local message link is unavailable.";
-
-static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub struct ClipboardOutputWrapper;
 
@@ -178,6 +183,10 @@ pub(crate) struct NotificationTarget {
     pub(crate) message_id: Option<String>,
 }
 
+/// Hard cap on neighbor cold `emailId` priority slots injected per account into
+/// `run_background_body_fill_batch` (`P3-W2A-1` Track C).
+pub(crate) const MAX_NEIGHBOR_PREFETCH_SLOTS: usize = 4;
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct BgAccountSyncState {
     pub(crate) last_poll_at_ms: u64,
@@ -191,6 +200,7 @@ pub(crate) struct BgAccountSyncState {
     pub(crate) body_caught_up: bool,
     pub(crate) next_body_fill_at_ms: u64,
     pub(crate) transient_body_failures: HashMap<String, u64>,
+    pub(crate) priority_body_fill_ids: VecDeque<String>,
 }
 
 /// RAII guard tracking active foreground mail operations so background full-body
@@ -1172,7 +1182,78 @@ impl Drop for ActiveQueryGuard<'_> {
 #[derive(Debug, PartialEq, Eq)]
 enum SettingsFileStamp {
     Missing,
-    Regular(morrow_attachment_store::saved_location::FileIdentity),
+    Regular(morrow_fs_guard::FileIdentity),
+}
+
+struct AppRuntimeCancelGuard(Arc<app_runtime::AppRuntime>);
+
+impl Drop for AppRuntimeCancelGuard {
+    fn drop(&mut self) {
+        self.0.cancel_tree().cancel_all();
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct BgDbGate {
+    pub(crate) detached: AtomicBool,
+    pub(crate) active_bg_ticks: AtomicUsize,
+    mu: Mutex<()>,
+    cv: Condvar,
+}
+
+impl Default for BgDbGate {
+    fn default() -> Self {
+        Self {
+            detached: AtomicBool::new(false),
+            active_bg_ticks: AtomicUsize::new(0),
+            mu: Mutex::new(()),
+            cv: Condvar::new(),
+        }
+    }
+}
+
+thread_local! {
+    static IN_BG_DB_TICK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static ACTIVE_REQUEST_CANCEL_TOKEN: std::cell::RefCell<Option<CancelToken>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) struct RequestCancelScope {
+    prev: Option<CancelToken>,
+}
+
+impl RequestCancelScope {
+    pub(crate) fn enter(token: Option<CancelToken>) -> Self {
+        let prev = ACTIVE_REQUEST_CANCEL_TOKEN.with(|cell| cell.replace(token));
+        Self { prev }
+    }
+}
+
+impl Drop for RequestCancelScope {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        ACTIVE_REQUEST_CANCEL_TOKEN.with(|cell| {
+            *cell.borrow_mut() = prev;
+        });
+    }
+}
+
+pub(crate) struct BgDbTickGuard {
+    gate: Arc<BgDbGate>,
+    prev_in_tick: bool,
+}
+
+impl Drop for BgDbTickGuard {
+    fn drop(&mut self) {
+        IN_BG_DB_TICK.with(|c| c.set(self.prev_in_tick));
+        if self.gate.active_bg_ticks.fetch_sub(1, Ordering::SeqCst) == 1 {
+            let _g = match self.gate.mu.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            self.gate.cv.notify_all();
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -1204,12 +1285,19 @@ pub struct LiveCore<E: PlatformEffects> {
     pub(crate) settings_lock: Arc<Mutex<Option<SettingsCacheEntry>>>,
     pub(crate) checklists_lock: Arc<Mutex<()>>,
     pub(crate) window_state_lock: Arc<Mutex<()>>,
+    /// Declared before worker thread guards so dropping the primary `LiveCore`
+    /// cancels the root `CancelTree` first, then joins worker threads, then
+    /// shuts down `mail_db_engine` and drains `app_runtime`.
+    cancel_on_drop: Arc<Option<AppRuntimeCancelGuard>>,
     scheduled_thread: Arc<Option<ScheduledThreadGuard>>,
     pub(crate) sync_coordinator: Arc<SyncCoordinator>,
     pub(crate) foreground_opens: Arc<ForegroundOpenTracker>,
     pub(crate) action_publish: Arc<ActionPublishCoordinator>,
     pub(crate) action_wake: Arc<ScheduledWake>,
     action_thread: Arc<Option<ScheduledThreadGuard>>,
+    pub(crate) delta_coalescer: Arc<Mutex<delta_push::UiDeltaCoalescer>>,
+    pub(crate) delta_push_wake: Arc<ScheduledWake>,
+    delta_push_thread: Arc<Option<ScheduledThreadGuard>>,
     pub(crate) bg_sync_wake: Arc<ScheduledWake>,
     pub(crate) idle_signal: IdleSignal,
     pub(crate) idle_cancel: ImapIdleCancelHandle,
@@ -1222,6 +1310,9 @@ pub struct LiveCore<E: PlatformEffects> {
     updater_thread: Arc<Mutex<Option<UpdaterThreadGuard>>>,
     pub(crate) ai_http_client: Arc<Mutex<Option<ai_draft_write::SharedAiHttp>>>,
     pub(crate) bot_controller: Option<Arc<morrow_bot_server::runtime_bridge::ListenerController>>,
+    pub(crate) bg_db_gate: Arc<BgDbGate>,
+    pub(crate) mail_db_engine: Arc<Mutex<Option<Arc<MailDbEngine>>>>,
+    pub(crate) app_runtime: Arc<app_runtime::AppRuntime>,
     pub(crate) sidecar_mode: db::SidecarMode,
     pub(crate) live_sqlite: bool,
     #[cfg(test)]
@@ -1253,12 +1344,16 @@ impl<E: PlatformEffects> Clone for LiveCore<E> {
             settings_lock: Arc::clone(&self.settings_lock),
             checklists_lock: Arc::clone(&self.checklists_lock),
             window_state_lock: Arc::clone(&self.window_state_lock),
+            cancel_on_drop: Arc::clone(&self.cancel_on_drop),
             scheduled_thread: Arc::clone(&self.scheduled_thread),
             sync_coordinator: Arc::clone(&self.sync_coordinator),
             foreground_opens: Arc::clone(&self.foreground_opens),
             action_publish: Arc::clone(&self.action_publish),
             action_wake: Arc::clone(&self.action_wake),
             action_thread: Arc::clone(&self.action_thread),
+            delta_coalescer: Arc::clone(&self.delta_coalescer),
+            delta_push_wake: Arc::clone(&self.delta_push_wake),
+            delta_push_thread: Arc::clone(&self.delta_push_thread),
             bg_sync_wake: Arc::clone(&self.bg_sync_wake),
             idle_signal: self.idle_signal.clone(),
             idle_cancel: self.idle_cancel.clone(),
@@ -1271,6 +1366,9 @@ impl<E: PlatformEffects> Clone for LiveCore<E> {
             updater_thread: Arc::clone(&self.updater_thread),
             ai_http_client: Arc::clone(&self.ai_http_client),
             bot_controller: self.bot_controller.clone(),
+            bg_db_gate: Arc::clone(&self.bg_db_gate),
+            mail_db_engine: Arc::clone(&self.mail_db_engine),
+            app_runtime: Arc::clone(&self.app_runtime),
             sidecar_mode: self.sidecar_mode,
             live_sqlite: self.live_sqlite,
             #[cfg(test)]
@@ -1351,6 +1449,40 @@ impl<E: PlatformEffects> LiveCore<E> {
         let body_session = morrow_mail_engine::storage::random_hex(16);
         let now_ms = now_epoch_ms();
         let body_started_at = i64::try_from(now_ms).unwrap_or(i64::MAX);
+        let app_runtime = Arc::new(app_runtime::AppRuntime::new()?);
+        let cancel_on_drop = Arc::new(Some(AppRuntimeCancelGuard(Arc::clone(&app_runtime))));
+        let db_cache_epoch = Arc::new(AtomicU64::new(0));
+        let recipient_index = Arc::new(Mutex::new(recipient_index::RecipientIndex::default()));
+        let fts_catch_up_clean = Arc::new(AtomicBool::new(false));
+        let fts_resync_needed = Arc::new(AtomicBool::new(false));
+        let fts_dirty_ids = Arc::new(Mutex::new(Vec::new()));
+        let bg_sync_wake = Arc::new(ScheduledWake::default());
+        let delta_coalescer = Arc::new(Mutex::new(delta_push::UiDeltaCoalescer::default()));
+        let delta_push_wake = Arc::new(ScheduledWake::default());
+        let (mail_db_engine, engine_note) = if live_sqlite {
+            let mutation_sink = Self::build_domain_mutation_sink(
+                Arc::clone(&db_cache_epoch),
+                Arc::clone(&recipient_index),
+                Arc::clone(&fts_catch_up_clean),
+                Arc::clone(&fts_resync_needed),
+                Arc::clone(&fts_dirty_ids),
+                Arc::clone(&bg_sync_wake),
+                Arc::clone(&delta_coalescer),
+                Arc::clone(&delta_push_wake),
+            );
+            let cfg = MailDbConfig::new(&directory, MAIL_DB)
+                .with_policy(JournalPolicy::LiveDeleteFallback)
+                .with_mutation_sink(mutation_sink);
+            match MailDbEngine::open(cfg) {
+                Ok(engine) => (Some(Arc::new(engine)), None),
+                Err(err) => (
+                    None,
+                    Some(format!("MailDbEngine open fallback ({}): {}", err.code, err.message)),
+                ),
+            }
+        } else {
+            (None, None)
+        };
         let bot_controller = (live_sqlite && !sandboxed)
             .then(|| Arc::new(morrow_bot_server::runtime_bridge::ListenerController::new()));
         let mut core = Self {
@@ -1390,28 +1522,32 @@ impl<E: PlatformEffects> LiveCore<E> {
             debug_lines: Arc::new(Mutex::new(Vec::new())),
             fast_db_cache: Arc::new(Mutex::new(fast_db_cache)),
             slow_db_pool: Arc::new(slow_db_pool),
-            db_cache_epoch: Arc::new(AtomicU64::new(0)),
-            recipient_index: Arc::new(Mutex::new(recipient_index::RecipientIndex::default())),
+            db_cache_epoch,
+            recipient_index,
             query_interrupts: Arc::new(QueryInterrupts::default()),
             active_spokes: Arc::new(AtomicUsize::new(0)),
             foreground_mail_activity: Arc::new(AtomicUsize::new(0)),
             event_wake: Arc::new(Mutex::new(None)),
             fts_sync_gate: Arc::new(Mutex::new(())),
-            fts_catch_up_clean: Arc::new(AtomicBool::new(false)),
-            fts_resync_needed: Arc::new(AtomicBool::new(false)),
-            fts_dirty_ids: Arc::new(Mutex::new(Vec::new())),
+            fts_catch_up_clean,
+            fts_resync_needed,
+            fts_dirty_ids,
             scheduled_wake: Arc::new(ScheduledWake::default()),
             scheduled_send_gate: Arc::new(Mutex::new(())),
             settings_lock: Arc::new(Mutex::new(None)),
             checklists_lock: Arc::new(Mutex::new(())),
             window_state_lock: Arc::new(Mutex::new(())),
+            cancel_on_drop,
             scheduled_thread: Arc::new(None),
             sync_coordinator: Arc::new(SyncCoordinator::default()),
             foreground_opens: Arc::new(ForegroundOpenTracker::default()),
             action_publish: Arc::new(ActionPublishCoordinator::default()),
             action_wake: Arc::new(ScheduledWake::default()),
             action_thread: Arc::new(None),
-            bg_sync_wake: Arc::new(ScheduledWake::default()),
+            delta_coalescer,
+            delta_push_wake,
+            delta_push_thread: Arc::new(None),
+            bg_sync_wake,
             idle_signal: IdleSignal::new(),
             idle_cancel: ImapIdleCancelHandle::default(),
             bg_sync_thread: Arc::new(None),
@@ -1423,11 +1559,17 @@ impl<E: PlatformEffects> LiveCore<E> {
             updater_thread: Arc::new(Mutex::new(None)),
             ai_http_client: Arc::new(Mutex::new(None)),
             bot_controller,
+            bg_db_gate: Arc::new(BgDbGate::default()),
+            mail_db_engine: Arc::new(Mutex::new(mail_db_engine)),
+            app_runtime,
             sidecar_mode,
             live_sqlite,
             #[cfg(test)]
             live_draft_worker_override: Arc::new(AtomicBool::new(false)),
         };
+        if let Some(note) = engine_note {
+            core.push_debug_line("storage.engine", &note);
+        }
         if let Some(note) = settlement_note {
             core.push_debug_line("storage.replay", &note);
         }
@@ -1500,6 +1642,18 @@ impl<E: PlatformEffects> LiveCore<E> {
                 }));
             }
 
+            let delta_core = core.clone_without_scheduler();
+            let delta_wake_ref = Arc::clone(&core.delta_push_wake);
+            if let Ok(handle) = thread::Builder::new()
+                .name("morrow-delta-push".to_owned())
+                .spawn(move || delta_push::delta_push_loop(delta_core))
+            {
+                core.delta_push_thread = Arc::new(Some(ScheduledThreadGuard {
+                    wake: delta_wake_ref,
+                    handle: Mutex::new(Some(handle)),
+                }));
+            }
+
             let bg_core = core.clone_without_scheduler();
             let bg_wake_ref = Arc::clone(&core.bg_sync_wake);
             if let Ok(handle) = thread::Builder::new()
@@ -1566,12 +1720,16 @@ impl<E: PlatformEffects> LiveCore<E> {
             settings_lock: Arc::clone(&self.settings_lock),
             checklists_lock: Arc::clone(&self.checklists_lock),
             window_state_lock: Arc::clone(&self.window_state_lock),
+            cancel_on_drop: Arc::new(None),
             scheduled_thread: Arc::new(None),
             sync_coordinator: Arc::clone(&self.sync_coordinator),
             foreground_opens: Arc::clone(&self.foreground_opens),
             action_publish: Arc::clone(&self.action_publish),
             action_wake: Arc::clone(&self.action_wake),
             action_thread: Arc::new(None),
+            delta_coalescer: Arc::clone(&self.delta_coalescer),
+            delta_push_wake: Arc::clone(&self.delta_push_wake),
+            delta_push_thread: Arc::new(None),
             bg_sync_wake: Arc::clone(&self.bg_sync_wake),
             idle_signal: self.idle_signal.clone(),
             idle_cancel: self.idle_cancel.clone(),
@@ -1584,11 +1742,335 @@ impl<E: PlatformEffects> LiveCore<E> {
             updater_thread: Arc::new(Mutex::new(None)),
             ai_http_client: Arc::clone(&self.ai_http_client),
             bot_controller: None,
+            bg_db_gate: Arc::clone(&self.bg_db_gate),
+            mail_db_engine: Arc::clone(&self.mail_db_engine),
+            app_runtime: Arc::clone(&self.app_runtime),
             sidecar_mode: self.sidecar_mode,
             live_sqlite: self.live_sqlite,
             #[cfg(test)]
             live_draft_worker_override: Arc::clone(&self.live_draft_worker_override),
         }
+    }
+
+    /// Returns the shared process-wide [`app_runtime::AppRuntime`].
+    pub fn app_runtime(&self) -> &Arc<app_runtime::AppRuntime> {
+        &self.app_runtime
+    }
+
+    /// Returns the root `AppRoot` [`CancelToken`].
+    pub fn root_cancel_token(&self) -> CancelToken {
+        self.app_runtime.root_cancel_token()
+    }
+
+    /// Cancels all in-flight tokens scoped to `key` (strictly isolated to that window's subtree).
+    pub fn cancel_window(&self, key: WindowKey) -> usize {
+        self.app_runtime.cancel_tree().cancel_window(key)
+    }
+
+    /// Cancels all in-flight tokens scoped to `account_id`.
+    pub fn cancel_account(&self, account_id: &str) -> bool {
+        self.app_runtime.cancel_tree().cancel_account(account_id)
+    }
+
+    pub(crate) fn current_request_cancel_token() -> Option<CancelToken> {
+        ACTIVE_REQUEST_CANCEL_TOKEN.with(|cell| cell.borrow().clone())
+    }
+
+    pub(crate) fn is_active_request_cancelled(&self) -> bool {
+        Self::current_request_cancel_token()
+            .as_ref()
+            .is_some_and(CancelToken::is_cancelled)
+    }
+
+    pub(crate) fn is_bg_db_detached(&self) -> bool {
+        self.bg_db_gate.detached.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn in_bg_db_tick() -> bool {
+        IN_BG_DB_TICK.with(std::cell::Cell::get)
+    }
+
+    pub(crate) fn enter_bg_db_tick(&self) -> Option<BgDbTickGuard> {
+        if self.bg_db_gate.detached.load(Ordering::SeqCst) || self.is_update_gate_closed() {
+            return None;
+        }
+        self.bg_db_gate.active_bg_ticks.fetch_add(1, Ordering::SeqCst);
+        if self.bg_db_gate.detached.load(Ordering::SeqCst) || self.is_update_gate_closed() {
+            if self.bg_db_gate.active_bg_ticks.fetch_sub(1, Ordering::SeqCst) == 1 {
+                let _g = match self.bg_db_gate.mu.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                self.bg_db_gate.cv.notify_all();
+            }
+            return None;
+        }
+        let prev_in_tick = IN_BG_DB_TICK.with(|c| c.replace(true));
+        Some(BgDbTickGuard {
+            gate: Arc::clone(&self.bg_db_gate),
+            prev_in_tick,
+        })
+    }
+
+    pub(crate) fn reattach_bg_db_if_needed(&self) {
+        if Self::in_bg_db_tick()
+            || self.is_update_gate_closed()
+            || !self.directory.join(MAIL_DB).exists()
+        {
+            return;
+        }
+        if self.bg_db_gate.detached.swap(false, Ordering::SeqCst) {
+            self.notify_scheduled_wake();
+            self.notify_action_wake();
+            self.notify_bg_sync_wake();
+            self.notify_idle_wake();
+            self.notify_skill_schedule_wake();
+            self.notify_delta_push_wake();
+        }
+    }
+
+    /// Returns the mounted [`MailDbEngine`] (present when `live_sqlite` is enabled).
+    /// Lazily remounts after `close_cached_db()` once `mail.db` exists and the update
+    /// quiescence gate is open.
+    pub fn mail_db_engine(&self) -> Option<Arc<MailDbEngine>> {
+        if !self.live_sqlite || self.is_update_gate_closed() {
+            return None;
+        }
+        if Self::in_bg_db_tick() && self.is_bg_db_detached() {
+            return None;
+        }
+        {
+            let guard = match self.mail_db_engine.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            if let Some(engine) = guard.as_ref() {
+                if Self::in_bg_db_tick() && self.is_bg_db_detached() {
+                    return None;
+                }
+                return Some(Arc::clone(engine));
+            }
+        }
+        if !self.directory.join(MAIL_DB).exists() {
+            return None;
+        }
+        if Self::in_bg_db_tick() && self.is_bg_db_detached() {
+            return None;
+        }
+        let cfg = MailDbConfig::new(&self.directory, MAIL_DB)
+            .with_policy(JournalPolicy::LiveDeleteFallback)
+            .with_mutation_sink(self.domain_mutation_sink());
+        let opened = match MailDbEngine::open(cfg) {
+            Ok(engine) => Arc::new(engine),
+            Err(err) => {
+                self.push_debug_line(
+                    "storage.engine",
+                    &format!(
+                        "MailDbEngine remount fallback ({}): {}",
+                        err.code, err.message
+                    ),
+                );
+                return None;
+            }
+        };
+        if self.is_update_gate_closed() || (Self::in_bg_db_tick() && self.is_bg_db_detached()) {
+            let _ = opened.shutdown();
+            return None;
+        }
+        let mounted = {
+            let mut guard = match self.mail_db_engine.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            if let Some(existing) = guard.as_ref() {
+                let existing = Arc::clone(existing);
+                drop(guard);
+                let _ = opened.shutdown();
+                existing
+            } else {
+                *guard = Some(Arc::clone(&opened));
+                opened
+            }
+        };
+        if !Self::in_bg_db_tick() {
+            self.reattach_bg_db_if_needed();
+        }
+        Some(mounted)
+    }
+
+    /// Returns a type-erased [`StorageHandle`] for `SpokeHost` consumers when mounted.
+    pub fn storage_handle(&self) -> Option<StorageHandle> {
+        self.mail_db_engine()
+            .map(MailDbEngine::into_storage_handle)
+    }
+
+    /// Builds a post-commit [`DomainMutationSink`] that invalidates read caches,
+    /// marks `RecipientIndex` dirty, queues `fts_sync` updates, and feeds
+    /// `UiDeltaCoalescer` strictly outside SQLite write locks (never holding a DB
+    /// lock across `.await` or UI observers).
+    #[allow(clippy::too_many_arguments)]
+    fn build_domain_mutation_sink(
+        sink_epoch: Arc<AtomicU64>,
+        sink_recipients: Arc<Mutex<recipient_index::RecipientIndex>>,
+        sink_clean: Arc<AtomicBool>,
+        sink_resync: Arc<AtomicBool>,
+        sink_dirty: Arc<Mutex<Vec<String>>>,
+        sink_bg_wake: Arc<ScheduledWake>,
+        sink_delta: Arc<Mutex<delta_push::UiDeltaCoalescer>>,
+        sink_delta_wake: Arc<ScheduledWake>,
+    ) -> DomainMutationSink {
+        Arc::new(move |mutation: DomainMutation| {
+            // Runs strictly AFTER tx.commit() releases SQLite locks.
+            // Never triggers UI observers or awaits under a DB lock.
+            sink_epoch.fetch_add(1, Ordering::SeqCst);
+            {
+                let mut idx = match sink_recipients.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                idx.on_domain_mutation(&mutation);
+            }
+            let (dirty_ids, needs_full_resync): (Vec<String>, bool) = match &mutation {
+                DomainMutation::MessagesUpserted { message_ids, .. }
+                | DomainMutation::FlagsChanged { message_ids, .. }
+                | DomainMutation::MessagesDeleted { message_ids, .. } => {
+                    (message_ids.clone(), message_ids.is_empty())
+                }
+                DomainMutation::DraftChanged { draft_id, .. } => {
+                    if draft_id.is_empty() {
+                        (Vec::new(), true)
+                    } else {
+                        (vec![draft_id.clone()], false)
+                    }
+                }
+                DomainMutation::FoldersChanged { .. } => (Vec::new(), true),
+            };
+            if !dirty_ids.is_empty() {
+                let mut guard = match sink_dirty.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                for id in &dirty_ids {
+                    if !id.is_empty() && !guard.contains(id) {
+                        guard.push(id.clone());
+                    }
+                }
+                drop(guard);
+                sink_resync.store(true, Ordering::SeqCst);
+                sink_clean.store(false, Ordering::SeqCst);
+                sink_bg_wake.notify();
+            } else if needs_full_resync {
+                sink_resync.store(true, Ordering::SeqCst);
+                sink_clean.store(false, Ordering::SeqCst);
+                sink_bg_wake.notify();
+            }
+            delta_push::record_mutation_for_delta_push(&sink_delta, &sink_delta_wake, &mutation);
+        })
+    }
+
+    /// Returns a post-commit [`DomainMutationSink`] that invalidates read caches,
+    /// notifies `RecipientIndex`, queues FTS updates, and feeds `UiDeltaCoalescer`
+    /// strictly outside SQLite write locks.
+    pub fn domain_mutation_sink(&self) -> DomainMutationSink {
+        Self::build_domain_mutation_sink(
+            Arc::clone(&self.db_cache_epoch),
+            Arc::clone(&self.recipient_index),
+            Arc::clone(&self.fts_catch_up_clean),
+            Arc::clone(&self.fts_resync_needed),
+            Arc::clone(&self.fts_dirty_ids),
+            Arc::clone(&self.bg_sync_wake),
+            Arc::clone(&self.delta_coalescer),
+            Arc::clone(&self.delta_push_wake),
+        )
+    }
+
+    /// Records a post-commit [`DomainMutation`] from a production write path whose
+    /// FTS synchronization has already been handled (e.g. `dispatch_spoke` after
+    /// `fts_sync::sync_after_write` or background sync/action settlement).
+    /// Runs strictly outside SQLite write locks with zero I/O.
+    pub(crate) fn emit_post_commit_domain_mutation(&self, mutation: DomainMutation) {
+        self.db_cache_epoch.fetch_add(1, Ordering::SeqCst);
+        {
+            let mut idx = match self.recipient_index.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            idx.on_domain_mutation(&mutation);
+        }
+        delta_push::record_mutation_for_delta_push(
+            &self.delta_coalescer,
+            &self.delta_push_wake,
+            &mutation,
+        );
+    }
+
+    /// Injects up to [`MAX_NEIGHBOR_PREFETCH_SLOTS`] (`4`) cold neighbor `emailId`s
+    /// for `account_id` into the background `BODY.PEEK[]` priority slot.
+    pub(crate) fn enqueue_neighbor_body_prefetch(
+        &self,
+        account_id: &str,
+        email_ids: &[String],
+    ) -> usize {
+        let acct = account_id.trim();
+        if acct.is_empty() || acct == local_archive_read::LOCAL_ACCOUNT_ID || email_ids.is_empty() {
+            return 0;
+        }
+        let mut bounded: Vec<String> = Vec::with_capacity(MAX_NEIGHBOR_PREFETCH_SLOTS);
+        for raw in email_ids {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || bounded.iter().any(|existing| existing == trimmed) {
+                continue;
+            }
+            bounded.push(trimmed.to_owned());
+            if bounded.len() >= MAX_NEIGHBOR_PREFETCH_SLOTS {
+                break;
+            }
+        }
+        if bounded.is_empty() {
+            return 0;
+        }
+        let accepted = bounded.len();
+        let now_ms = now_epoch_ms();
+        let should_wake = self.with_state(|state| {
+            let entry = state.bg_accounts.entry(acct.to_owned()).or_default();
+            entry.priority_body_fill_ids.clear();
+            for id in bounded {
+                entry.priority_body_fill_ids.push_back(id);
+            }
+            if entry.needs_auth
+                || entry.paused_until_ms > now_ms
+                || entry.backoff_until_ms > now_ms
+            {
+                return false;
+            }
+            entry.body_caught_up = false;
+            entry.next_body_fill_at_ms = 0;
+            true
+        });
+        if should_wake && morrow_mail_engine::transport::is_online() {
+            self.notify_bg_sync_wake();
+        }
+        accepted
+    }
+
+    /// Immediately flushes all pending `UiDeltaCoalescer` batches (outside SQLite
+    /// write locks) and broadcasts them on `"mail:emailsUpdated"`.
+    #[cfg(test)]
+    pub(crate) fn flush_pending_deltas_now(&self) -> usize {
+        let batches = {
+            let mut guard = match self.delta_coalescer.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            guard.drain_due(Instant::now(), true)
+        };
+        let mut sent = 0usize;
+        for batch in &batches {
+            if delta_push::broadcast_flushed_delta(self, batch) {
+                sent += 1;
+            }
+        }
+        sent
     }
 
     pub(crate) fn ensure_updater_thread(&self) {
@@ -1665,11 +2147,13 @@ impl<E: PlatformEffects> LiveCore<E> {
                 });
                 self.notify_event_wake();
             }
+            self.reattach_bg_db_if_needed();
             self.notify_scheduled_wake();
             self.notify_action_wake();
             self.notify_bg_sync_wake();
             self.notify_idle_wake();
             self.notify_skill_schedule_wake();
+            self.notify_delta_push_wake();
             if self.live_sqlite {
                 if let Some(ref ctrl) = self.bot_controller {
                     ctrl.sync_state(&self.directory, bot_backend::make_host_mail_ops(self));
@@ -1700,11 +2184,13 @@ impl<E: PlatformEffects> LiveCore<E> {
             }
         });
         self.notify_event_wake();
+        self.reattach_bg_db_if_needed();
         self.notify_scheduled_wake();
         self.notify_action_wake();
         self.notify_bg_sync_wake();
         self.notify_idle_wake();
         self.notify_skill_schedule_wake();
+        self.notify_delta_push_wake();
         self.sync_bot_controller();
     }
 
@@ -1775,6 +2261,10 @@ impl<E: PlatformEffects> LiveCore<E> {
 
     pub(crate) fn notify_skill_schedule_wake(&self) {
         self.skill_schedule_wake.notify();
+    }
+
+    pub(crate) fn notify_delta_push_wake(&self) {
+        self.delta_push_wake.notify();
     }
 
     pub(crate) fn cancel_in_flight_skill_schedule(&self) {
@@ -1848,6 +2338,7 @@ impl<E: PlatformEffects> LiveCore<E> {
     }
 
     pub fn close_window(&self, key: WindowKey) -> bool {
+        self.cancel_window(key);
         ai_draft_write::cancel_window_drafts(self, key);
         ai_summary_translate::cancel_window_tasks(self, key);
         if matches!(key, WindowKey::Reader(_)) {
@@ -1891,7 +2382,27 @@ impl<E: PlatformEffects> LiveCore<E> {
         &self,
         f: impl FnOnce(&mut db::CachedDb) -> Result<T, Value>,
     ) -> Result<T, Value> {
+        if Self::in_bg_db_tick() && self.is_bg_db_detached() {
+            return Err(error_envelope(
+                "mail_not_ready",
+                "Local mail is temporarily unavailable.",
+            ));
+        }
+        let cancel_token = Self::current_request_cancel_token();
+        let is_cancelled = || cancel_token.as_ref().is_some_and(CancelToken::is_cancelled);
+        if is_cancelled() {
+            return Err(error_envelope(
+                db::QUERY_INTERRUPTED_CODE,
+                "Query interrupted",
+            ));
+        }
         let mut guard = self.lock_fast_cache();
+        if is_cancelled() {
+            return Err(error_envelope(
+                db::QUERY_INTERRUPTED_CODE,
+                "Query interrupted",
+            ));
+        }
         let current_epoch = self.db_cache_epoch.load(Ordering::SeqCst);
         let open_file = |dir: &Path, name: &str| {
             self.with_effects(|effects| effects.open_regular_profile_file(dir, name))
@@ -1901,7 +2412,28 @@ impl<E: PlatformEffects> LiveCore<E> {
             &self.active_spokes,
             &self.directory,
             current_epoch,
-            f,
+            |cached| {
+                if is_cancelled() {
+                    return Err(error_envelope(
+                        db::QUERY_INTERRUPTED_CODE,
+                        "Query interrupted",
+                    ));
+                }
+                let _cancel_cb = cancel_token.as_ref().map(|tok| {
+                    let handle = cached.conn.get_interrupt_handle();
+                    tok.on_cancel(move || handle.interrupt())
+                });
+                let res = f(cached);
+                drop(_cancel_cb);
+                if is_cancelled() {
+                    let _ = cached.conn.query_row("SELECT 1", [], |_| Ok(()));
+                    return Err(error_envelope(
+                        db::QUERY_INTERRUPTED_CODE,
+                        "Query interrupted",
+                    ));
+                }
+                res
+            },
         )
     }
 
@@ -1909,6 +2441,12 @@ impl<E: PlatformEffects> LiveCore<E> {
         &self,
         f: impl FnOnce(&mut db::CachedDb) -> Result<T, Value>,
     ) -> Result<T, Value> {
+        if Self::in_bg_db_tick() && self.is_bg_db_detached() {
+            return Err(error_envelope(
+                "mail_not_ready",
+                "Local mail is temporarily unavailable.",
+            ));
+        }
         let mut guard = self.lock_slow_cache();
         let current_epoch = self.db_cache_epoch.load(Ordering::SeqCst);
         let open_file = |dir: &Path, name: &str| {
@@ -1942,7 +2480,12 @@ impl<E: PlatformEffects> LiveCore<E> {
         on_interrupt: impl FnOnce() -> Value,
         f: impl FnOnce(&mut db::CachedDb) -> Result<Value, Value>,
     ) -> Result<Value, Value> {
-        if self.query_interrupts.is_stale(lane, gen) {
+        let cancel_token = Self::current_request_cancel_token();
+        let is_cancelled = || {
+            self.query_interrupts.is_stale(lane, gen)
+                || cancel_token.as_ref().is_some_and(CancelToken::is_cancelled)
+        };
+        if is_cancelled() {
             return Ok(on_interrupt());
         }
         let mut guard = match lane {
@@ -1951,7 +2494,7 @@ impl<E: PlatformEffects> LiveCore<E> {
                 self.lock_slow_cache()
             }
         };
-        if self.query_interrupts.is_stale(lane, gen) {
+        if is_cancelled() {
             return Ok(on_interrupt());
         }
         let current_epoch = self.db_cache_epoch.load(Ordering::SeqCst);
@@ -1966,7 +2509,7 @@ impl<E: PlatformEffects> LiveCore<E> {
             current_epoch,
             |cached| {
                 opened_mail = true;
-                if self.query_interrupts.is_stale(lane, gen) {
+                if is_cancelled() {
                     return Ok(on_interrupt());
                 }
                 let slot = self.query_interrupts.slot(lane);
@@ -1976,15 +2519,20 @@ impl<E: PlatformEffects> LiveCore<E> {
                         Ok(guard) => guard,
                         Err(poisoned) => poisoned.into_inner(),
                     };
-                    if self.query_interrupts.is_stale(lane, gen) {
+                    if is_cancelled() {
                         return Ok(on_interrupt());
                     }
                     *active = Some((gen, handle));
                 }
                 let _active_guard = ActiveQueryGuard { slot, gen };
+                let _cancel_cb = cancel_token.as_ref().map(|tok| {
+                    let cancel_handle = cached.conn.get_interrupt_handle();
+                    tok.on_cancel(move || cancel_handle.interrupt())
+                });
                 let res = f(cached);
+                drop(_cancel_cb);
                 drop(_active_guard);
-                if self.query_interrupts.is_stale(lane, gen) {
+                if is_cancelled() {
                     // Drain any late sqlite3_interrupt flag that landed after the statement stepped
                     // so the cached connection starts clean for the next query.
                     let _ = cached.conn.query_row("SELECT 1", [], |_| Ok(()));
@@ -2017,6 +2565,9 @@ impl<E: PlatformEffects> LiveCore<E> {
         &self,
         f: impl FnOnce(Option<&mut db::CachedDb>) -> T,
     ) -> T {
+        if Self::in_bg_db_tick() && self.is_bg_db_detached() {
+            return f(None);
+        }
         let mut guard = self.lock_fast_cache();
         let current_epoch = self.db_cache_epoch.load(Ordering::SeqCst);
         let open_file = |dir: &Path, name: &str| {
@@ -2035,6 +2586,9 @@ impl<E: PlatformEffects> LiveCore<E> {
         &self,
         f: impl FnOnce(Option<&mut db::CachedDb>) -> T,
     ) -> T {
+        if Self::in_bg_db_tick() && self.is_bg_db_detached() {
+            return f(None);
+        }
         let mut guard = self.lock_slow_cache();
         let current_epoch = self.db_cache_epoch.load(Ordering::SeqCst);
         let open_file = |dir: &Path, name: &str| {
@@ -2170,8 +2724,35 @@ impl<E: PlatformEffects> LiveCore<E> {
     }
 
     pub fn close_cached_db(&self) {
-        self.db_cache_epoch.fetch_add(1, Ordering::SeqCst);
+        self.bg_db_gate.detached.store(true, Ordering::SeqCst);
         self.query_interrupts.interrupt_slow_lanes();
+        self.cancel_in_flight_skill_schedule();
+        self.notify_idle_wake();
+        self.sync_coordinator.notify_all();
+        if !Self::in_bg_db_tick() {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut mu_guard = match self.bg_db_gate.mu.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            while self.bg_db_gate.active_bg_ticks.load(Ordering::SeqCst) > 0 {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                if rem.is_zero() {
+                    break;
+                }
+                let (next_guard, wait_res) = match self.bg_db_gate.cv.wait_timeout(mu_guard, rem) {
+                    Ok(res) => res,
+                    Err(p) => p.into_inner(),
+                };
+                mu_guard = next_guard;
+                if wait_res.timed_out() {
+                    break;
+                }
+            }
+        }
+        self.db_cache_epoch.fetch_add(1, Ordering::SeqCst);
         {
             let mut guard = match self.fast_db_cache.lock() {
                 Ok(guard) => guard,
@@ -2180,6 +2761,16 @@ impl<E: PlatformEffects> LiveCore<E> {
             guard.close_all();
         }
         self.slow_db_pool.close_all_blocking();
+        let engine = {
+            let mut guard = match self.mail_db_engine.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.take()
+        };
+        if let Some(engine) = engine {
+            let _ = engine.shutdown();
+        }
     }
 
     pub(crate) fn mark_fts_dirty_ids(&self, ids: &[String]) {
@@ -2257,16 +2848,12 @@ impl<E: PlatformEffects> LiveCore<E> {
         let _active_guard = async_ipc::ActiveSpokeGuard::enter(&self.active_spokes);
         self.fts_resync_needed.store(false, Ordering::SeqCst);
         let first_dirty = self.take_fts_dirty_ids();
-        let (mut report, first_opened) = match self.with_effects(|effects| {
-            fts_sync::catch_up_slice_for_core(
-                effects,
-                &self.directory,
-                fts_sync::CATCH_UP_BATCH_LIMIT,
-                fts_sync::CATCH_UP_SLICE_BUDGET,
-                self.sidecar_mode,
-                &first_dirty,
-            )
-        }) {
+        let (mut report, first_opened) = match fts_sync::catch_up_slice_on_core(
+            self,
+            fts_sync::CATCH_UP_BATCH_LIMIT,
+            fts_sync::CATCH_UP_SLICE_BUDGET,
+            &first_dirty,
+        ) {
             Ok(res) => res,
             Err(err) => {
                 self.push_fts_dirty_ids(&first_dirty);
@@ -2292,16 +2879,12 @@ impl<E: PlatformEffects> LiveCore<E> {
                     break;
                 }
                 let extra_dirty = self.take_fts_dirty_ids();
-                let (extra, extra_opened) = match self.with_effects(|effects| {
-                    fts_sync::catch_up_slice_for_core(
-                        effects,
-                        &self.directory,
-                        fts_sync::CATCH_UP_BATCH_LIMIT,
-                        fts_sync::CATCH_UP_SLICE_BUDGET,
-                        self.sidecar_mode,
-                        &extra_dirty,
-                    )
-                }) {
+                let (extra, extra_opened) = match fts_sync::catch_up_slice_on_core(
+                    self,
+                    fts_sync::CATCH_UP_BATCH_LIMIT,
+                    fts_sync::CATCH_UP_SLICE_BUDGET,
+                    &extra_dirty,
+                ) {
                     Ok(res) => res,
                     Err(err) => {
                         self.push_fts_dirty_ids(&extra_dirty);
@@ -2517,6 +3100,18 @@ impl<E: PlatformEffects> LiveCore<E> {
         body: &Value,
         shell_save_authorized: bool,
     ) -> Value {
+        let req_channel = body.get("channel").and_then(Value::as_str);
+        if !matches!(
+            req_channel,
+            Some(
+                "host:updateInstall"
+                    | "host:updatePrepared"
+                    | "mail:removeAccount"
+                    | "mail:mboxDiscard"
+            )
+        ) {
+            self.reattach_bg_db_if_needed();
+        }
         let reply =
             handlers::reply_with_key_with_shell_save_auth(self, key, body, shell_save_authorized);
         if key.window() == Window::Main
@@ -2530,6 +3125,7 @@ impl<E: PlatformEffects> LiveCore<E> {
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
             if let Some(account_id) = removed_id {
+                self.cancel_account(account_id);
                 ai_summary_translate::invalidate_account_ai_tasks(self, account_id);
             }
         }
@@ -2655,7 +3251,7 @@ impl<E: PlatformEffects> LiveCore<E> {
             }
             Err(_) => return None,
         }
-        let identity = morrow_attachment_store::fs_nofollow::stat_regular_nofollow(&path).ok()?;
+        let identity = morrow_fs_guard::stat_regular_nofollow(&path).ok()?;
         if identity.size > MAX_SETTINGS_BYTES {
             return None;
         }
@@ -2781,55 +3377,11 @@ impl<E: PlatformEffects> LiveCore<E> {
             ));
         }
         let dir = self.with_effects(|effects| effects.validate_profile_dir(&self.directory))?;
-        let dir_meta = fs::symlink_metadata(&dir)?;
-        if !dir_meta.is_dir() || updater::is_reparse_or_symlink_meta(&dir_meta) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Profile directory must be a regular directory",
-            ));
-        }
-        let dest = dir.join(filename);
-        check_regular_dest_nofollow(&dest)?;
-        let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_name = format!("{filename}.{}.{seq}.tmp", std::process::id());
-        let tmp = dir.join(tmp_name);
         let bytes = serde_json::to_vec_pretty(value)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        handlers::apply_nofollow_flags(&mut opts);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts.open(&tmp)?;
-        let write_res = (|| -> io::Result<()> {
-            let tmp_meta = file.metadata()?;
-            check_regular_file_single_link(&tmp_meta)?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                file.set_permissions(fs::Permissions::from_mode(0o600))?;
-            }
-            Ok(())
-        })();
-        drop(file);
-        if let Err(err) = write_res {
-            let _ = fs::remove_file(&tmp);
-            return Err(err);
-        }
-        if let Err(err) = check_regular_dest_nofollow(&dest) {
-            let _ = fs::remove_file(&tmp);
-            return Err(err);
-        }
-        if let Err(err) = fs::rename(&tmp, &dest) {
-            let _ = fs::remove_file(&tmp);
-            return Err(err);
-        }
-        Ok(())
+        morrow_fs_guard::write_file_atomic_nofollow(&dir, filename, &bytes)
+            .map(|_| ())
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.message))
     }
 }
 
@@ -2842,36 +3394,6 @@ fn lock_mutex<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     match mutex.lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
-    }
-}
-
-fn check_regular_file_single_link(meta: &fs::Metadata) -> io::Result<()> {
-    if updater::is_reparse_or_symlink_meta(meta) || !meta.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Refusing to write to a symlink or non-regular file",
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if meta.nlink() != 1 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Refusing to write to a file with extra hard links",
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn check_regular_dest_nofollow(dest: &Path) -> io::Result<()> {
-    match fs::symlink_metadata(dest) {
-        Ok(_) => morrow_attachment_store::fs_nofollow::stat_regular_nofollow(dest)
-            .map(|_| ())
-            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.message)),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(err),
     }
 }
 

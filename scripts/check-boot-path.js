@@ -213,8 +213,17 @@ assert.throws(() => windowsFileVersion("alpha"), /numeric version/);
 function functionSource(source, name) {
   const start = source.indexOf(`function ${name}(`);
   assert.ok(start >= 0, `missing ${name}`);
+  let paren = 0;
+  let pos = source.indexOf("(", start);
+  for (; pos < source.length; pos++) {
+    if (source[pos] === "(") paren += 1;
+    else if (source[pos] === ")") {
+      paren -= 1;
+      if (paren === 0) break;
+    }
+  }
   let depth = 0;
-  for (let i = source.indexOf("{", start); i < source.length; i++) {
+  for (let i = source.indexOf("{", pos); i < source.length; i++) {
     const ch = source[i];
     if (ch === "{") depth += 1;
     else if (ch === "}") {
@@ -2250,10 +2259,9 @@ assert.ok(bodyPaint.includes("readable("));
 assert.ok(!bodyPaint.includes("innerHTML"));
 assert.ok(functionSource(appJs, "renderBody").includes("appendMessageBody"));
 assert.ok(functionSource(appJs, "composePayload").includes("outgoingBody"));
-assert.ok(!functionSource(appJs, "requestComposeClose").includes("saveDraft"));
-assert.ok(!functionSource(appJs, "requestComposeClose").includes("draft-close-save"));
-assert.ok(html.includes('id="draft-close-discard"') && html.includes('id="draft-close-keep"'));
-assert.ok(!html.includes('id="draft-close-save"'));
+assert.ok(functionSource(appJs, "requestComposeClose").includes("saveDraft"));
+assert.ok(functionSource(appJs, "requestComposeClose").includes("draft-close-save"));
+assert.ok(html.includes('id="draft-close-save"') && html.includes('id="draft-close-discard"') && html.includes('id="draft-close-keep"'));
 assert.ok(html.includes('id="compose-editor"') && html.includes('aria-label="Bold"') && html.includes('aria-label="Underline"'));
 assert.ok(html.includes('aria-label="Italic"') && html.includes('aria-label="Bulleted list"') && html.includes('aria-label="Numbered list"'));
 assert.ok(css.includes("min(85vw, calc(100vw - 24px))"));
@@ -2875,7 +2883,8 @@ assert.ok(!appJs.includes("function showTidy") && !appJs.includes("function tidy
 assert.ok(html.includes('id="agent-panel"') && !html.includes('id="agent-open"') && html.includes('id="studio-home"') && html.includes('id="studio-library"'));
 assert.ok(html.includes('id="agent-peek"') && !html.includes('id="agent-open"') && !html.includes('id="agent-mail"'));
 assert.ok(!functionSource(appJs, "peekMessage").includes("showMail"));
-assert.ok(functionSource(appJs, "openPeekInMail").includes("showMail"));
+assert.ok(functionSource(appJs, "openPeekInMail").includes("openAccountMessageFromSurface"));
+assert.ok(functionSource(appJs, "openAccountMessageFromSurface").includes("showMail"));
 assert.ok(!appJs.includes("Done and Dismiss only update this local Agent list. They do not archive, delete, or reply."));
 assert.ok(!appJs.includes("Mark todo done and Dismiss only update this local Agent list. They do not archive, delete, mark read, or reply."));
 assert.ok(!appJs.includes('note.id = "agent-todo-note"'));
@@ -5466,11 +5475,13 @@ async function checkSecondaryWindowBootAllowlists() {
       }
       const openCall = invoked.find((item) => item.channel === "mail:openEmail");
       assert.ok(openCall);
-      assert.deepStrictEqual(JSON.parse(JSON.stringify(openCall.payload)), {
-        emailId: "msg-1",
-        accountId: "acc-1",
-        includeThread: true,
-      });
+      const openPayload = JSON.parse(JSON.stringify(openCall.payload));
+      assert.strictEqual(openPayload.emailId, "msg-1");
+      assert.strictEqual(openPayload.accountId, "acc-1");
+      assert.strictEqual(openPayload.includeThread, true);
+      assert.strictEqual(openPayload.cancel?.surface, "message_body");
+      assert.ok(Number.isInteger(openPayload.cancel?.epoch) && openPayload.cancel.epoch >= 1);
+      assert.ok(typeof openPayload.cancel?.requestId === "string" && openPayload.cancel.requestId.length > 0);
       assert.ok(invoked.some((item) => item.channel === "mail:markRead"));
       assert.strictEqual(f.document.title, "Quarterly Invoice — Morrow Mail");
       assert.match(f.document.getElementById("reader").textContent, /Invoice body/);

@@ -10,6 +10,7 @@ const { JSDOM } = require("jsdom");
 const calendarSearch = require("../renderer/calendar-search");
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
+const waitCalendarSearchDebounce = () => new Promise((resolve) => setTimeout(resolve, 180));
 
 function createStorage(seed = {}) {
   const map = new Map(Object.entries(seed));
@@ -301,6 +302,7 @@ test("JSDOM: keyboard search, scope badge, detail focus, uncheck recompute, zero
   input.focus();
   input.value = "pottery";
   input.dispatchEvent(new window.Event("input", { bubbles: true }));
+  await waitCalendarSearchDebounce();
 
   let buttons = [...results.querySelectorAll("button.calendar-search-result")];
   assert.equal(buttons.length, 2, "two checked-calendar matches, unchecked and link/desc-only excluded");
@@ -336,6 +338,7 @@ test("JSDOM: keyboard search, scope badge, detail focus, uncheck recompute, zero
   input.focus();
   input.value = "warehouse bay 4";
   input.dispatchEvent(new window.Event("input", { bubbles: true }));
+  await waitCalendarSearchDebounce();
   buttons = [...results.querySelectorAll("button.calendar-search-result")];
   assert.equal(buttons.length, 1);
   assert.equal(buttons[0].dataset.eventId, "ev-location-only");
@@ -347,6 +350,7 @@ test("JSDOM: keyboard search, scope badge, detail focus, uncheck recompute, zero
   // 4. Unchecking a calendar immediately recomputes results
   input.value = "pottery";
   input.dispatchEvent(new window.Event("input", { bubbles: true }));
+  await waitCalendarSearchDebounce();
   assert.equal(results.querySelectorAll("button.calendar-search-result").length, 2);
   const workCheckbox = [...document.querySelectorAll("#calendar-list input[type='checkbox']")].find((el) => el.value === "work");
   assert.ok(workCheckbox);
@@ -360,6 +364,7 @@ test("JSDOM: keyboard search, scope badge, detail focus, uncheck recompute, zero
   run("ipcCalls.length = 0");
   input.value = "nonexistent-room-xyz";
   input.dispatchEvent(new window.Event("input", { bubbles: true }));
+  await waitCalendarSearchDebounce();
   assert.equal(results.hidden, false);
   assert.equal(results.querySelectorAll("button.calendar-search-result").length, 0);
   assert.match(results.textContent, /No matching events in the loaded month/);
@@ -368,6 +373,7 @@ test("JSDOM: keyboard search, scope badge, detail focus, uncheck recompute, zero
   // 6. Changing month immediately clears stale results even before async load finishes
   input.value = "pottery";
   input.dispatchEvent(new window.Event("input", { bubbles: true }));
+  await waitCalendarSearchDebounce();
   assert.equal(results.querySelectorAll("button.calendar-search-result").length, 1);
   run("globalThis.deferNextMonth = true");
   document.getElementById("calendar-next").click();
@@ -385,6 +391,7 @@ test("JSDOM: keyboard search, scope badge, detail focus, uncheck recompute, zero
   await tick();
   input.value = "pottery";
   input.dispatchEvent(new window.Event("input", { bubbles: true }));
+  await waitCalendarSearchDebounce();
   assert.equal(results.querySelectorAll("button.calendar-search-result").length, 1);
 
   const accountSelect = document.getElementById("calendar-account");

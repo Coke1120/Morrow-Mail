@@ -15,6 +15,7 @@ use morrow_bot_server::runtime_bridge::{
     SNIPPET_BYTES, SUBJECT_BYTES, SYNC_WINDOW_DAYS,
 };
 use morrow_ipc_dispatcher::session::WindowKey;
+use morrow_storage_core::ReadLane;
 use rusqlite::{params, types::Value as SqlValue, Connection, OpenFlags, OptionalExtension, Row};
 use serde_json::{json, Value};
 
@@ -40,10 +41,36 @@ impl<E: PlatformEffects> LiveBotMailOps<E> {
     }
 
     fn ensure_not_quiescent(&self) -> Result<(), BotOpError> {
-        if self.core.is_update_gate_closed() {
+        if self.core.is_update_gate_closed() || self.core.is_bg_db_detached() {
             return Err(BotOpError::host_not_ready());
         }
         Ok(())
+    }
+
+    fn with_ro_mail_conn<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<T, BotOpError>,
+    ) -> Result<T, BotOpError> {
+        let _bg_tick = self
+            .core
+            .enter_bg_db_tick()
+            .ok_or_else(BotOpError::host_not_ready)?;
+        if let Some(engine) = self.core.mail_db_engine() {
+            let mut inner_res: Option<Result<T, BotOpError>> = None;
+            let read_res = engine.read(ReadLane::Pooled, None, |conn| {
+                inner_res = Some(f(conn));
+                Ok(())
+            });
+            return match read_res {
+                Ok(()) => inner_res.unwrap_or_else(|| Err(BotOpError::internal())),
+                Err(_) => Err(BotOpError::host_not_ready()),
+            };
+        }
+        if self.core.live_sqlite {
+            return Err(BotOpError::host_not_ready());
+        }
+        let conn = self.open_ro_mail_conn()?;
+        f(&conn)
     }
 
     fn open_ro_mail_conn(&self) -> Result<Connection, BotOpError> {
@@ -112,20 +139,30 @@ struct MsgCols {
 
 impl MsgCols {
     fn detect(conn: &Connection) -> Self {
-        let has_gmail_id = has_col(conn, "messages", "gmail_id");
+        let mut cols = HashSet::new();
+        if let Ok(mut stmt) = conn.prepare_cached("PRAGMA main.table_info(messages)") {
+            if let Ok(mut rows) = stmt.query([]) {
+                while let Ok(Some(row)) = rows.next() {
+                    if let Ok(name) = row.get::<_, String>(1) {
+                        cols.insert(name.to_ascii_lowercase());
+                    }
+                }
+            }
+        }
+        let has_gmail_id = cols.contains("gmail_id");
         Self {
-            has_thread_id: has_col(conn, "messages", "thread_id"),
-            has_from_address: has_col(conn, "messages", "from_address"),
-            has_from_display_name: has_col(conn, "messages", "from_display_name"),
-            has_snippet: has_col(conn, "messages", "snippet"),
-            has_has_body: has_col(conn, "messages", "has_body"),
-            has_body_complete: has_col(conn, "messages", "body_complete"),
-            has_has_attachments: has_col(conn, "messages", "has_attachments"),
-            has_attachments_json: has_col(conn, "messages", "attachments_json"),
-            has_to_json: has_col(conn, "messages", "to_json"),
-            has_is_draft: has_col(conn, "messages", "is_draft"),
-            has_text_body: has_col(conn, "messages", "text_body"),
-            has_html_body: has_col(conn, "messages", "html_body"),
+            has_thread_id: cols.contains("thread_id"),
+            has_from_address: cols.contains("from_address"),
+            has_from_display_name: cols.contains("from_display_name"),
+            has_snippet: cols.contains("snippet"),
+            has_has_body: cols.contains("has_body"),
+            has_body_complete: cols.contains("body_complete"),
+            has_has_attachments: cols.contains("has_attachments"),
+            has_attachments_json: cols.contains("attachments_json"),
+            has_to_json: cols.contains("to_json"),
+            has_is_draft: cols.contains("is_draft"),
+            has_text_body: cols.contains("text_body"),
+            has_html_body: cols.contains("html_body"),
             has_snooze: db::has_table(conn, "snooze"),
             has_gmail_messages: has_gmail_id && db::has_table(conn, "gmail_messages"),
             has_gmail_id,
@@ -650,29 +687,29 @@ impl<E: PlatformEffects> HostMailOps for LiveBotMailOps<E> {
     }
 
     fn account_exists(&self, account_id: &str) -> Result<bool, BotOpError> {
-        let conn = self.open_ro_mail_conn()?;
-        account_exists_in_db(&conn, account_id)
+        self.with_ro_mail_conn(|conn| account_exists_in_db(conn, account_id))
     }
 
     fn message_exists(&self, account_id: &str, message_id: &str) -> Result<bool, BotOpError> {
-        let conn = self.open_ro_mail_conn()?;
-        if !db::has_table(&conn, "messages") {
-            return Ok(false);
-        }
-        conn.query_row(
-            "SELECT EXISTS (
-                SELECT 1 FROM main.messages
-                WHERE id COLLATE BINARY = ?1 AND account_id COLLATE BINARY = ?2
-            )",
-            params![message_id, account_id],
-            |row| row.get(0),
-        )
-        .map_err(|_| BotOpError::internal())
+        self.with_ro_mail_conn(|conn| {
+            if !db::has_table(conn, "messages") {
+                return Ok(false);
+            }
+            conn.query_row(
+                "SELECT EXISTS (
+                    SELECT 1 FROM main.messages
+                    WHERE id COLLATE BINARY = ?1 AND account_id COLLATE BINARY = ?2
+                )",
+                params![message_id, account_id],
+                |row| row.get(0),
+            )
+            .map_err(|_| BotOpError::internal())
+        })
     }
 
     fn list_accounts(&self) -> Result<Vec<BotAccountInfo>, BotOpError> {
-        let conn = self.open_ro_mail_conn()?;
-        if !db::has_table(&conn, "accounts") {
+        self.with_ro_mail_conn(|conn| {
+        if !db::has_table(conn, "accounts") {
             return Ok(Vec::new());
         }
 
@@ -781,6 +818,7 @@ impl<E: PlatformEffects> HostMailOps for LiveBotMailOps<E> {
             });
         }
         Ok(out)
+        })
     }
 
     fn list_cached_messages(
@@ -789,8 +827,8 @@ impl<E: PlatformEffects> HostMailOps for LiveBotMailOps<E> {
         folder: &str,
         limit: usize,
     ) -> Result<CachedMessageList, BotOpError> {
-        let conn = self.open_ro_mail_conn()?;
-        if !account_exists_in_db(&conn, account_id)? {
+        self.with_ro_mail_conn(|conn| {
+        if !account_exists_in_db(conn, account_id)? {
             return Err(BotOpError::not_found());
         }
         let folders = load_folder_sync_meta(&conn, account_id)?;
@@ -905,6 +943,7 @@ impl<E: PlatformEffects> HostMailOps for LiveBotMailOps<E> {
             folders,
             cache_stats,
         })
+        })
     }
 
     fn search_cached_messages(
@@ -913,8 +952,8 @@ impl<E: PlatformEffects> HostMailOps for LiveBotMailOps<E> {
         query: &str,
         limit: usize,
     ) -> Result<CachedMessageList, BotOpError> {
-        let conn = self.open_ro_mail_conn()?;
-        if !account_exists_in_db(&conn, account_id)? {
+        self.with_ro_mail_conn(|conn| {
+        if !account_exists_in_db(conn, account_id)? {
             return Err(BotOpError::not_found());
         }
         let folders = load_folder_sync_meta(&conn, account_id)?;
@@ -989,6 +1028,7 @@ impl<E: PlatformEffects> HostMailOps for LiveBotMailOps<E> {
             folders,
             cache_stats,
         })
+        })
     }
 
     fn get_cached_message(
@@ -998,8 +1038,8 @@ impl<E: PlatformEffects> HostMailOps for LiveBotMailOps<E> {
         max_body_bytes: usize,
         include_attachment_names: bool,
     ) -> Result<CachedMessageDetail, BotOpError> {
-        let conn = self.open_ro_mail_conn()?;
-        if !account_exists_in_db(&conn, account_id)? {
+        self.with_ro_mail_conn(|conn| {
+        if !account_exists_in_db(conn, account_id)? {
             return Err(BotOpError::not_found());
         }
         if !db::has_table(&conn, "messages") {
@@ -1086,6 +1126,7 @@ impl<E: PlatformEffects> HostMailOps for LiveBotMailOps<E> {
             folders,
             cache_stats,
         })
+        })
     }
 
     fn get_cached_attachment_meta(
@@ -1094,8 +1135,8 @@ impl<E: PlatformEffects> HostMailOps for LiveBotMailOps<E> {
         message_id: &str,
         index: usize,
     ) -> Result<CachedAttachmentInfo, BotOpError> {
-        let conn = self.open_ro_mail_conn()?;
-        if !account_exists_in_db(&conn, account_id)?
+        self.with_ro_mail_conn(|conn| {
+        if !account_exists_in_db(conn, account_id)?
             || !db::has_table(&conn, "messages")
             || !has_col(&conn, "messages", "attachments_json")
         {
@@ -1120,35 +1161,37 @@ impl<E: PlatformEffects> HostMailOps for LiveBotMailOps<E> {
             return Err(BotOpError::attachment_not_in_cache());
         };
         Ok(parse_attachment_item(index, item))
+        })
     }
 
     fn get_account_health(&self, account_id: &str) -> Result<AccountHealthSnapshot, BotOpError> {
-        let conn = self.open_ro_mail_conn()?;
-        if !db::has_table(&conn, "accounts") {
-            return Err(BotOpError::not_found());
-        }
-        let auth_err_col = if has_col(&conn, "accounts", "auth_error") {
-            "COALESCE(auth_error, '')"
-        } else {
-            "''"
-        };
-        let auth_err_opt: Option<String> = conn
-            .query_row(
-                &format!(
-                    "SELECT {auth_err_col} FROM main.accounts WHERE id COLLATE BINARY = ?1 LIMIT 1"
-                ),
-                [account_id],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|_| BotOpError::internal())?;
-        let Some(auth_err) = auth_err_opt else {
-            return Err(BotOpError::not_found());
-        };
+        let (auth_err, folders, cache_stats) = self.with_ro_mail_conn(|conn| {
+            if !db::has_table(conn, "accounts") {
+                return Err(BotOpError::not_found());
+            }
+            let auth_err_col = if has_col(conn, "accounts", "auth_error") {
+                "COALESCE(auth_error, '')"
+            } else {
+                "''"
+            };
+            let auth_err_opt: Option<String> = conn
+                .query_row(
+                    &format!(
+                        "SELECT {auth_err_col} FROM main.accounts WHERE id COLLATE BINARY = ?1 LIMIT 1"
+                    ),
+                    [account_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|_| BotOpError::internal())?;
+            let Some(auth_err) = auth_err_opt else {
+                return Err(BotOpError::not_found());
+            };
 
-        let folders = load_folder_sync_meta(&conn, account_id)?;
-        let cache_stats = load_cache_stats(&conn, account_id)?;
-        drop(conn);
+            let folders = load_folder_sync_meta(conn, account_id)?;
+            let cache_stats = load_cache_stats(conn, account_id)?;
+            Ok((auth_err, folders, cache_stats))
+        })?;
 
         let now_ms = super::now_epoch_ms();
         let (bg_needs_auth, paused_ms, last_poll_ms, failures, any_error, any_syncing) =
@@ -1217,11 +1260,12 @@ impl<E: PlatformEffects> HostMailOps for LiveBotMailOps<E> {
         account_id: &str,
         limit: usize,
     ) -> Result<AgentProposalList, BotOpError> {
-        let conn = self.open_ro_mail_conn()?;
-        if !account_exists_in_db(&conn, account_id)? {
-            return Err(BotOpError::not_found());
-        }
-        drop(conn);
+        self.with_ro_mail_conn(|conn| {
+            if !account_exists_in_db(conn, account_id)? {
+                return Err(BotOpError::not_found());
+            }
+            Ok(())
+        })?;
 
         let ai_dir = resolve_ai_dir_for_ops(&self.core);
         let agent_path = ai_dir.join("agent.json");
@@ -1285,8 +1329,8 @@ impl<E: PlatformEffects> HostMailOps for LiveBotMailOps<E> {
 
     fn validate_send_request(&self, account_id: &str, req: &SendMailReq) -> Result<(), BotOpError> {
         self.ensure_not_quiescent()?;
-        let conn = self.open_ro_mail_conn()?;
-        if !db::has_table(&conn, "accounts") {
+        self.with_ro_mail_conn(|conn| {
+        if !db::has_table(conn, "accounts") {
             return Err(BotOpError::not_found());
         }
         let send_as_col = if has_col(&conn, "accounts", "send_as_json") {
@@ -1330,14 +1374,15 @@ impl<E: PlatformEffects> HostMailOps for LiveBotMailOps<E> {
             }
         }
         Ok(())
+        })
     }
 
     fn send_mail(&self, account_id: &str, req: SendMailReq) -> Result<SendMailOutcome, BotOpError> {
         self.ensure_not_quiescent()?;
 
-        let (default_from, reply_rfc_id, reply_thread_id, reply_refs) = {
-            let conn = self.open_ro_mail_conn()?;
-            let email: Option<String> = if db::has_table(&conn, "accounts") {
+        let (default_from, reply_rfc_id, reply_thread_id, reply_refs) =
+            self.with_ro_mail_conn(|conn| {
+            let email: Option<String> = if db::has_table(conn, "accounts") {
                 conn.query_row(
                     "SELECT COALESCE(email, '') FROM main.accounts WHERE id COLLATE BINARY = ?1 LIMIT 1",
                     [account_id],
@@ -1413,10 +1458,14 @@ impl<E: PlatformEffects> HostMailOps for LiveBotMailOps<E> {
             } else {
                 (None, None, None)
             };
-            (primary_email, reply_meta.0, reply_meta.1, reply_meta.2)
-        };
+            Ok((primary_email, reply_meta.0, reply_meta.1, reply_meta.2))
+        })?;
 
         let _user_permit = self.core.sync_coordinator.acquire_user(account_id);
+        let _bg_tick = self
+            .core
+            .enter_bg_db_tick()
+            .ok_or_else(BotOpError::host_not_ready)?;
         let _active_guard = ActiveSpokeGuard::enter(&self.core.active_spokes);
         self.core.release_cached_db_for_write();
 
@@ -1499,6 +1548,10 @@ impl<E: PlatformEffects> HostMailOps for LiveBotMailOps<E> {
         message_id: &str,
     ) -> Result<MailActionOutcome, BotOpError> {
         self.ensure_not_quiescent()?;
+        let _bg_tick = self
+            .core
+            .enter_bg_db_tick()
+            .ok_or_else(BotOpError::host_not_ready)?;
         let _active_guard = ActiveSpokeGuard::enter(&self.core.active_spokes);
         self.core.release_cached_db_for_write();
 
@@ -1588,10 +1641,8 @@ impl<E: PlatformEffects> HostMailOps for LiveBotMailOps<E> {
         action_id: &str,
         generation: u64,
     ) -> Result<Option<MailActionOutcome>, BotOpError> {
-        let Ok(conn) = self.open_ro_mail_conn() else {
-            return Ok(None);
-        };
-        if !db::has_table(&conn, "mail_actions") {
+        let Ok(res) = self.with_ro_mail_conn(|conn| {
+        if !db::has_table(conn, "mail_actions") {
             return Ok(None);
         }
         struct PolledMailActionRow {
@@ -1636,5 +1687,93 @@ impl<E: PlatformEffects> HostMailOps for LiveBotMailOps<E> {
             generation,
         );
         Ok(Some(outcome))
+        }) else {
+            return Ok(None);
+        };
+        Ok(res)
+    }
+}
+
+#[cfg(test)]
+mod w8_rust_3_bot_tests {
+    use super::*;
+
+    #[test]
+    fn msg_cols_detect_matches_schema_columns_and_tables() {
+        let minimal = Connection::open_in_memory().unwrap();
+        minimal
+            .execute_batch(
+                "CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT, folder_path TEXT, subject TEXT, from_addr TEXT, date_iso TEXT, unread INTEGER);",
+            )
+            .unwrap();
+        let min_cols = MsgCols::detect(&minimal);
+        assert!(!min_cols.has_thread_id);
+        assert!(!min_cols.has_from_address);
+        assert!(!min_cols.has_from_display_name);
+        assert!(!min_cols.has_snippet);
+        assert!(!min_cols.has_has_body);
+        assert!(!min_cols.has_body_complete);
+        assert!(!min_cols.has_has_attachments);
+        assert!(!min_cols.has_attachments_json);
+        assert!(!min_cols.has_to_json);
+        assert!(!min_cols.has_is_draft);
+        assert!(!min_cols.has_text_body);
+        assert!(!min_cols.has_html_body);
+        assert!(!min_cols.has_snooze);
+        assert!(!min_cols.has_gmail_id);
+        assert!(!min_cols.has_gmail_messages);
+
+        let full = Connection::open_in_memory().unwrap();
+        full.execute_batch(
+            "CREATE TABLE messages (
+                id TEXT PRIMARY KEY,
+                Thread_ID TEXT,
+                from_address TEXT,
+                from_display_name TEXT,
+                snippet TEXT,
+                has_body INTEGER,
+                body_complete INTEGER,
+                has_attachments INTEGER,
+                attachments_json TEXT,
+                to_json TEXT,
+                is_draft INTEGER,
+                text_body TEXT,
+                html_body TEXT,
+                Gmail_ID TEXT
+             );
+             CREATE TABLE snooze (account_id TEXT, thread_id TEXT, until_iso TEXT);
+             CREATE TABLE gmail_messages (id TEXT);",
+        )
+        .unwrap();
+        let full_cols = MsgCols::detect(&full);
+        assert!(full_cols.has_thread_id);
+        assert!(full_cols.has_from_address);
+        assert!(full_cols.has_from_display_name);
+        assert!(full_cols.has_snippet);
+        assert!(full_cols.has_has_body);
+        assert!(full_cols.has_body_complete);
+        assert!(full_cols.has_has_attachments);
+        assert!(full_cols.has_attachments_json);
+        assert!(full_cols.has_to_json);
+        assert!(full_cols.has_is_draft);
+        assert!(full_cols.has_text_body);
+        assert!(full_cols.has_html_body);
+        assert!(full_cols.has_snooze);
+        assert!(full_cols.has_gmail_id);
+        assert!(full_cols.has_gmail_messages);
+
+        let partial = Connection::open_in_memory().unwrap();
+        partial
+            .execute_batch(
+                "CREATE TABLE messages (id TEXT PRIMARY KEY, thread_id TEXT, snippet TEXT);
+                 CREATE TABLE gmail_messages (id TEXT);",
+            )
+            .unwrap();
+        let partial_cols = MsgCols::detect(&partial);
+        assert!(partial_cols.has_thread_id);
+        assert!(partial_cols.has_snippet);
+        assert!(!partial_cols.has_gmail_id);
+        assert!(!partial_cols.has_gmail_messages);
+        assert!(!partial_cols.has_snooze);
     }
 }

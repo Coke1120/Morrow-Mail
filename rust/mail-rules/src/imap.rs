@@ -48,26 +48,7 @@ fn first_non_empty(values: &[&Value]) -> String {
 }
 
 pub(crate) fn extract_bare_email(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let candidate = trimmed
-        .strip_suffix('>')
-        .and_then(|head| head.rsplit_once('<'))
-        .map_or(trimmed, |(_, addr)| addr.trim());
-    if candidate.is_empty()
-        || candidate.chars().any(|c| {
-            c.is_whitespace() || matches!(c, '\0'..='\u{1f}' | '\u{7f}' | '<' | '>' | '"' | ',')
-        })
-    {
-        return None;
-    }
-    let (local, domain) = candidate.split_once('@')?;
-    if local.is_empty() || domain.is_empty() || domain.contains('@') || !domain.contains('.') {
-        return None;
-    }
-    Some(candidate.to_ascii_lowercase())
+    crate::rules_store::normalize_block_sender_email(raw).ok()
 }
 
 struct Message<'a> {
@@ -92,13 +73,14 @@ impl<'a> Message<'a> {
     fn bare_from(&self) -> Option<&str> {
         self.bare_from
             .get_or_init(|| {
-                let raw = first_non_empty(&[
+                [
                     &self.row["fromAddress"],
                     &self.row["from_address"],
                     &self.row["from"],
                     &self.row["from_addr"],
-                ]);
-                extract_bare_email(&raw)
+                ]
+                .into_iter()
+                .find_map(|v| extract_bare_email(&text_of(v)))
             })
             .as_deref()
     }
@@ -127,7 +109,7 @@ impl<'a> Message<'a> {
                         .get("cc")
                         .filter(|v| !v.is_null())
                         .unwrap_or(&row["cc_json"]);
-                    text_of(&Value::String(format!("{} {}", text_of(to), text_of(cc))))
+                    format!("{} {}", text_of(to), text_of(cc))
                 }
                 2 => text_of(&row["subject"]),
                 _ => {
@@ -136,12 +118,12 @@ impl<'a> Message<'a> {
                     } else {
                         &row["text_body"]
                     };
-                    text_of(&Value::String(format!(
+                    format!(
                         "{} {} {}",
-                        js::string_or_empty(&row["subject"]),
+                        text_of(&row["subject"]),
                         js::string_or_empty(&row["snippet"]),
-                        js::string_or_empty(body),
-                    )))
+                        text_of(body),
+                    )
                 }
             };
             value.to_lowercase()
@@ -206,8 +188,20 @@ impl Conditions {
     }
 }
 
+pub struct CompiledRule(Conditions);
+
+impl CompiledRule {
+    pub fn compile(rule: &Value) -> Self {
+        Self(Conditions::new(rule))
+    }
+
+    pub fn matches_message(&self, message: &Value) -> bool {
+        self.0.matches(&Message::new(message))
+    }
+}
+
 pub fn matches(rule: &Value, message: &Value) -> bool {
-    Conditions::new(rule).matches(&Message::new(message))
+    CompiledRule::compile(rule).matches_message(message)
 }
 
 pub fn plan_imap<'a>(rules: &'a Value, messages: &Value) -> Vec<Step<'a>> {
@@ -225,10 +219,7 @@ pub fn plan_imap<'a>(rules: &'a Value, messages: &Value) -> Vec<Step<'a>> {
             )
         })
         .collect();
-    ordered.sort_by(|a, b| {
-        a.0.partial_cmp(&b.0)
-            .expect("numeric positions never contain NaN")
-    });
+    ordered.sort_by(|a, b| a.0.total_cmp(&b.0));
 
     let mut steps = Vec::new();
     for row in messages.as_array().into_iter().flatten() {
@@ -460,5 +451,49 @@ mod tests {
                 (12.0, Some("r-trash")),
             ]
         );
+    }
+
+    #[test]
+    fn w14_block_sender_rejects_spoofed_and_multi_author_and_falls_back_with_comments() {
+        let rules = json!([
+            {
+                "id": "blk-scammer",
+                "kind": "block_sender",
+                "enabled": true,
+                "position": 1,
+                "sinceUid": 0,
+                "match": { "from": "scammer@evil.example" },
+                "actions": { "trash": true, "stopProcessing": true }
+            }
+        ]);
+        let messages = json!([
+            { "uid": 1, "from": "<ceo@example.com>, <scammer@evil.example>" },
+            { "uid": 2, "from": "ceo@example.com <scammer@evil.example>" },
+            { "uid": 3, "from": "\"unterminated <scammer@evil.example>" },
+            { "uid": 4, "from": "scammer@evil.example (unbalanced" },
+            { "uid": 10, "fromAddress": "undisclosed", "from": "Scammer <scammer@evil.example>" },
+            { "uid": 11, "from": "scammer@evil.example (Promo)" },
+            { "uid": 12, "from": "\"Promo\" <scammer@evil.example> (Mailer)" },
+            { "uid": 13, "from": "\"ceo@example.com\" <scammer@evil.example> (Nested (Comment) \\) ok)" }
+        ]);
+
+        let steps = plan_imap(&rules, &messages);
+        let matched_uids: Vec<f64> = steps.iter().map(|s| s.uid).collect();
+        assert_eq!(matched_uids, vec![10.0, 11.0, 12.0, 13.0]);
+    }
+
+    #[test]
+    fn w14_field_concatenation_does_not_reparse_json_arrays() {
+        let msg_row = json!({
+            "uid": 1,
+            "to": "[\"alpha\",",
+            "cc": "\"beta\"]",
+            "subject": "[\"part1\",",
+            "snippet": "",
+            "textBody": "\"part2\"]"
+        });
+        let msg = Message::new(&msg_row);
+        assert!(msg.field(1).contains("[\"alpha\","), "field(1)={}", msg.field(1));
+        assert!(msg.field(3).contains("[\"part1\","), "field(3)={}", msg.field(3));
     }
 }

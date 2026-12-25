@@ -1,17 +1,19 @@
 //! RFC 8058 One-Click unsubscribe verification and credential-free HTTP POST transport.
 
 use std::{
+    cell::RefCell,
     collections::HashSet,
     fs,
-    io::Read,
     net::{IpAddr, SocketAddr, ToSocketAddrs},
     path::{Component, Path, PathBuf},
     sync::{
         atomic::{AtomicUsize, Ordering},
-        mpsc,
+        mpsc, OnceLock,
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+#[cfg(test)]
+use std::io::Read;
 
 use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
@@ -31,6 +33,92 @@ const DNS_TIMEOUT: Duration = Duration::from_secs(5);
 const ONE_CLICK_BODY: &str = "List-Unsubscribe=One-Click";
 
 static ACTIVE_DNS_THREADS: AtomicUsize = AtomicUsize::new(0);
+static HTTP_REACTOR: OnceLock<Result<tokio::runtime::Handle, ()>> = OnceLock::new();
+static LOOPBACK_VERIFY_CLIENT: OnceLock<Option<reqwest::Client>> = OnceLock::new();
+
+thread_local! {
+    static HOST_RUNTIME_HANDLE: RefCell<Option<tokio::runtime::Handle>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn with_runtime_handle<R>(
+    handle: Option<tokio::runtime::Handle>,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Guard(Option<tokio::runtime::Handle>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            HOST_RUNTIME_HANDLE.with(|cell| {
+                *cell.borrow_mut() = self.0.take();
+            });
+        }
+    }
+    let prev = HOST_RUNTIME_HANDLE.with(|cell| cell.replace(handle));
+    let _guard = Guard(prev);
+    f()
+}
+
+fn resolve_http_reactor() -> Option<tokio::runtime::Handle> {
+    HOST_RUNTIME_HANDLE
+        .with(|cell| cell.borrow().clone())
+        .or_else(|| http_reactor_handle().cloned())
+}
+
+fn http_reactor_handle() -> Option<&'static tokio::runtime::Handle> {
+    HTTP_REACTOR
+        .get_or_init(|| {
+            let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+            let spawned = std::thread::Builder::new()
+                .name("morrow-unsub-http-reactor".to_owned())
+                .spawn(move || {
+                    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    else {
+                        let _ = ready_tx.send(Err(()));
+                        return;
+                    };
+                    let handle = rt.handle().clone();
+                    if ready_tx.send(Ok(handle)).is_err() {
+                        return;
+                    }
+                    rt.block_on(std::future::pending::<()>());
+                });
+            if spawned.is_err() {
+                return Err(());
+            }
+            ready_rx.recv().unwrap_or(Err(()))
+        })
+        .as_ref()
+        .ok()
+}
+
+fn run_http_future<F, T>(fut: F) -> Option<T>
+where
+    F: std::future::Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    let handle = resolve_http_reactor()?;
+    let (tx, rx) = mpsc::sync_channel(1);
+    handle.spawn(async move {
+        let out = fut.await;
+        let _ = tx.send(out);
+    });
+    rx.recv().ok()
+}
+
+fn loopback_verify_client() -> Option<&'static reqwest::Client> {
+    LOOPBACK_VERIFY_CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .redirect(Policy::none())
+                .connect_timeout(Duration::from_secs(2))
+                .timeout(Duration::from_secs(5))
+                .no_proxy()
+                .build()
+                .ok()
+        })
+        .as_ref()
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -91,60 +179,12 @@ fn safe_text(value: &str, max: usize) -> bool {
         })
 }
 
-fn is_reparse_point(meta: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt as _;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return true;
-        }
-    }
-    let _ = meta;
-    false
-}
-
-fn apply_nofollow_open_flags(opts: &mut fs::OpenOptions) {
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd"
-    ))]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.custom_flags(0x0100 | 0x0004); // O_NOFOLLOW | O_NONBLOCK
-    }
-    #[cfg(all(
-        target_os = "linux",
-        any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64")
-    ))]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.custom_flags(0o400000 | 0o4000); // O_NOFOLLOW | O_NONBLOCK
-    }
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.custom_flags(0o100000 | 0o4000); // O_NOFOLLOW | O_NONBLOCK
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt as _;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x00200000;
-        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-}
-
 fn read_regular_nofollow_bounded(
     base_dir: &Path,
     rel_path: &Path,
     max_bytes: usize,
 ) -> Option<Vec<u8>> {
-    let base_meta = fs::symlink_metadata(base_dir).ok()?;
-    if !base_meta.is_dir() || base_meta.file_type().is_symlink() || is_reparse_point(&base_meta) {
-        return None;
-    }
+    let mut cur = morrow_fs_guard::ensure_clean_dir_chain(base_dir).ok()?;
     let mut parts = Vec::new();
     for component in rel_path.components() {
         match component {
@@ -153,52 +193,12 @@ fn read_regular_nofollow_bounded(
         }
     }
     let (file_part, dir_parts) = parts.split_last()?;
-    let mut cur = base_dir.to_path_buf();
     for dir_part in dir_parts {
         cur.push(dir_part);
-        let dmeta = fs::symlink_metadata(&cur).ok()?;
-        if !dmeta.is_dir() || dmeta.file_type().is_symlink() || is_reparse_point(&dmeta) {
-            return None;
-        }
+        cur = morrow_fs_guard::ensure_clean_dir_chain(&cur).ok()?;
     }
     cur.push(file_part);
-    let lmeta = fs::symlink_metadata(&cur).ok()?;
-    if !lmeta.is_file()
-        || lmeta.file_type().is_symlink()
-        || is_reparse_point(&lmeta)
-        || lmeta.len() > max_bytes as u64
-    {
-        return None;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        if lmeta.nlink() != 1 {
-            return None;
-        }
-    }
-    let mut opts = fs::OpenOptions::new();
-    opts.read(true);
-    apply_nofollow_open_flags(&mut opts);
-    let file = opts.open(&cur).ok()?;
-    let fmeta = file.metadata().ok()?;
-    if !fmeta.is_file() || is_reparse_point(&fmeta) || fmeta.len() > max_bytes as u64 {
-        return None;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        if fmeta.nlink() != 1 || fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() {
-            return None;
-        }
-    }
-    #[cfg(windows)]
-    if fmeta.len() != lmeta.len() {
-        return None;
-    }
-    let mut buf = Vec::new();
-    file.take(max_bytes as u64 + 1).read_to_end(&mut buf).ok()?;
-    (buf.len() <= max_bytes).then_some(buf)
+    morrow_fs_guard::read_regular_file_bounded(&cur, max_bytes).ok()
 }
 
 pub fn validate_source_record(
@@ -235,22 +235,16 @@ fn source_json_exists_nofollow_check(
         ));
     }
     let dir_path = profile_dir.join("unsubscribe-sources");
-    match fs::symlink_metadata(&dir_path) {
-        Ok(meta) => {
-            if !meta.is_dir() || meta.file_type().is_symlink() || is_reparse_point(&meta) {
-                return Err(UnsubscribeError::Unavailable(
-                    "This message has no supported unsubscribe option.",
-                ));
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+    let clean_dir = match morrow_fs_guard::ensure_clean_dir_chain(&dir_path) {
+        Ok(dir) => dir,
+        Err(err) if err.code == "ENOENT" => return Ok(false),
         Err(_) => {
             return Err(UnsubscribeError::Unavailable(
                 "This message has no supported unsubscribe option.",
             ));
         }
-    }
-    let file_path = dir_path.join(format!("{email_id}.json"));
+    };
+    let file_path = clean_dir.join(format!("{email_id}.json"));
     match fs::symlink_metadata(&file_path) {
         Ok(_) => Ok(true),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -321,21 +315,22 @@ pub fn verify_one_click_bytes(
     if raw.is_empty() || raw.len() > MAX_SOURCE_BYTES {
         return None;
     }
-    for line in raw.split(|&b| b == b'\n') {
+    let header_scan = &raw[..raw.len().min(MAX_HEADER_BYTES + 4)];
+    let header_end = header_scan.windows(4).position(|w| w == b"\r\n\r\n")?;
+    if header_end > MAX_HEADER_BYTES {
+        return None;
+    }
+    let header_bytes = &raw[..header_end];
+    for line in header_bytes.split(|&b| b == b'\n') {
         if line.len() + 1 > MAX_LINE_BYTES {
             return None;
         }
-    }
-    let header_end = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
-    if header_end > MAX_HEADER_BYTES {
-        return None;
     }
     let url = if allow_loopback_url {
         list::dkim_candidate_with_loopback(raw, true)?
     } else {
         list::dkim_candidate(raw)?
     };
-    let header_bytes = &raw[..header_end];
     let body_bytes = &raw[header_end + 4..];
 
     let mut dkim_headers: Vec<String> = Vec::new();
@@ -439,10 +434,21 @@ fn extract_from_domain(header_bytes: &[u8]) -> Option<String> {
             }
             continue;
         }
+        if angle_end.is_some() {
+            if ch == '(' {
+                comment_depth = 1;
+                continue;
+            }
+            if ch.is_ascii_whitespace() {
+                continue;
+            }
+            return None;
+        }
         match ch {
             '"' => in_quote = true,
             '(' => comment_depth = 1,
             ',' => return None,
+            ';' if angle_start.is_none() => return None,
             '<' => {
                 if angle_start.is_some() {
                     return None;
@@ -456,7 +462,7 @@ fn extract_from_domain(header_bytes: &[u8]) -> Option<String> {
                 angle_end = Some(idx);
             }
             _ => {
-                if angle_start.is_none() || angle_end.is_some() {
+                if angle_start.is_none() {
                     unquoted.push(ch);
                 }
             }
@@ -466,7 +472,15 @@ fn extract_from_domain(header_bytes: &[u8]) -> Option<String> {
         return None;
     }
     let addr = match (angle_start, angle_end) {
-        (Some(start), Some(end)) => decoded[start..end].trim(),
+        (Some(start), Some(end)) => {
+            if unquoted
+                .chars()
+                .any(|c| matches!(c, '@' | '<' | '>' | '\\'))
+            {
+                return None;
+            }
+            decoded[start..end].trim()
+        }
         (None, None) => unquoted.trim(),
         _ => return None,
     };
@@ -486,8 +500,14 @@ fn extract_from_domain(header_bytes: &[u8]) -> Option<String> {
 }
 
 fn domains_aligned(dkim_domain: &str, from_domain: &str) -> bool {
-    let d = dkim_domain.trim().trim_end_matches('.').to_ascii_lowercase();
-    let f = from_domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    let d = dkim_domain
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let f = from_domain
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
     if d.is_empty()
         || f.is_empty()
         || !d
@@ -524,7 +544,9 @@ fn verify_single_dkim(
     let mut signed_headers = None;
     let mut bh = None;
     let mut sig = None;
+    let mut timestamp = None;
     let mut exp = None;
+    let mut auid = None;
 
     let mut seen_tags = HashSet::new();
 
@@ -543,12 +565,19 @@ fn verify_single_dkim(
             "v" => version = Some(val),
             "a" => algo = Some(val),
             "d" => domain = Some(val),
+            "i" => auid = Some(val),
             "s" => selector = Some(val),
             "c" => canon = val,
             "h" => signed_headers = Some(val),
             "bh" => bh = Some(val.replace([' ', '\t', '\r', '\n'], "")),
             "b" => sig = Some(val.replace([' ', '\t', '\r', '\n'], "")),
             "l" => return None, // Never allow canonBodyLengthLimited signatures
+            "t" => {
+                if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                timestamp = Some(val.parse::<u64>().ok()?);
+            }
             "x" => {
                 if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
                     return None;
@@ -570,9 +599,37 @@ fn verify_single_dkim(
     if !from_domain.is_some_and(|from| domains_aligned(domain, from)) {
         return None;
     }
+    if let Some(raw_auid) = auid {
+        let cleaned = raw_auid.replace([' ', '\t'], "");
+        let (_, auid_dom_raw) = cleaned.rsplit_once('@')?;
+        let auid_dom = auid_dom_raw.trim_end_matches('.').to_ascii_lowercase();
+        let d_norm = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+        if auid_dom.is_empty()
+            || !auid_dom.contains('.')
+            || auid_dom.starts_with('.')
+            || auid_dom.contains("..")
+            || !auid_dom
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+        {
+            return None;
+        }
+        let auid_aligned = auid_dom == d_norm
+            || (auid_dom.len() > d_norm.len()
+                && auid_dom.ends_with(&d_norm)
+                && auid_dom.as_bytes()[auid_dom.len() - d_norm.len() - 1] == b'.');
+        if !auid_aligned {
+            return None;
+        }
+    }
     let selector = selector.filter(|s| !s.is_empty())?;
     if exp.is_some_and(|x| x <= now_secs) {
         return None;
+    }
+    if let (Some(ts), Some(x)) = (timestamp, exp) {
+        if x <= ts {
+            return None;
+        }
     }
     let covered: Vec<String> = signed_headers?
         .split(':')
@@ -593,8 +650,7 @@ fn verify_single_dkim(
     {
         return None;
     }
-    let canonical_body = canonicalize_body(body_bytes, body_canon)?;
-    let computed_bh = sha256_digest(&canonical_body);
+    let computed_bh = canonicalize_body_sha256(body_bytes, body_canon)?;
     let expected_bh = bh.as_deref().and_then(base64_decode)?;
     if expected_bh.len() != 32 || !constant_time_eq(&computed_bh, &expected_bh) {
         return None;
@@ -671,6 +727,7 @@ fn trim_end_wsp(mut bytes: &[u8]) -> &[u8] {
     bytes
 }
 
+#[cfg(test)]
 fn canonicalize_body(body: &[u8], mode: &str) -> Option<Vec<u8>> {
     match mode {
         "simple" => {
@@ -710,6 +767,57 @@ fn canonicalize_body(body: &[u8], mode: &str) -> Option<Vec<u8>> {
             let mut out = lines.join(b"\r\n".as_slice());
             out.extend_from_slice(b"\r\n");
             Some(out)
+        }
+        _ => None,
+    }
+}
+
+/// Stream RFC 6376 `simple` or `relaxed` body canonicalization directly into SHA-256
+/// without allocating intermediate line or full-body buffers.
+fn canonicalize_body_sha256(body: &[u8], mode: &str) -> Option<[u8; 32]> {
+    match mode {
+        "simple" => {
+            let mut trimmed = body;
+            while trimmed.ends_with(b"\r\n") {
+                trimmed = &trimmed[..trimmed.len() - 2];
+            }
+            let mut hasher = Sha256::new();
+            hasher.update(trimmed);
+            hasher.update(b"\r\n");
+            Some(hasher.finalize())
+        }
+        "relaxed" => {
+            let mut hasher = Sha256::new();
+            let mut pending_empty_lines: usize = 0;
+            for raw_line in split_crlf(body) {
+                let trimmed_end = trim_end_wsp(raw_line);
+                if trimmed_end.is_empty() {
+                    pending_empty_lines += 1;
+                    continue;
+                }
+                for _ in 0..pending_empty_lines {
+                    hasher.update(b"\r\n");
+                }
+                pending_empty_lines = 0;
+
+                let mut i = 0;
+                while i < trimmed_end.len() {
+                    if matches!(trimmed_end[i], b' ' | b'\t') {
+                        hasher.update(b" ");
+                        while i < trimmed_end.len() && matches!(trimmed_end[i], b' ' | b'\t') {
+                            i += 1;
+                        }
+                    } else {
+                        let start = i;
+                        while i < trimmed_end.len() && !matches!(trimmed_end[i], b' ' | b'\t') {
+                            i += 1;
+                        }
+                        hasher.update(&trimmed_end[start..i]);
+                    }
+                }
+                hasher.update(b"\r\n");
+            }
+            Some(hasher.finalize())
         }
         _ => None,
     }
@@ -794,8 +902,7 @@ enum DnsPreflight {
     LoopbackTest,
     Pinned {
         host: String,
-        port: u16,
-        ip: IpAddr,
+        addrs: Vec<SocketAddr>,
         is_domain: bool,
     },
 }
@@ -827,8 +934,7 @@ where
             }
             Ok(DnsPreflight::Pinned {
                 host: v4.to_string(),
-                port,
-                ip,
+                addrs: vec![SocketAddr::new(ip, port)],
                 is_domain: false,
             })
         }
@@ -839,8 +945,7 @@ where
             }
             Ok(DnsPreflight::Pinned {
                 host: v6.to_string(),
-                port,
-                ip,
+                addrs: vec![SocketAddr::new(ip, port)],
                 is_domain: false,
             })
         }
@@ -849,6 +954,7 @@ where
             if answers.is_empty() || answers.len() > MAX_DNS_ANSWERS {
                 return Err(());
             }
+            let mut addrs = Vec::with_capacity(answers.len());
             for addr in &answers {
                 if let SocketAddr::V6(v6) = addr {
                     if v6.scope_id() != 0 {
@@ -858,11 +964,11 @@ where
                 if !list::public_ip(addr.ip()) {
                     return Err(());
                 }
+                addrs.push(SocketAddr::new(addr.ip(), port));
             }
             Ok(DnsPreflight::Pinned {
                 host: domain.to_string(),
-                port,
-                ip: answers[0].ip(),
+                addrs,
                 is_domain: true,
             })
         }
@@ -882,18 +988,7 @@ fn verify_signature_loopback(
     bh_hex: &str,
     header_hash_hex: &str,
 ) -> bool {
-    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    else {
-        return false;
-    };
-    let Ok(client) = reqwest::Client::builder()
-        .redirect(Policy::none())
-        .timeout(Duration::from_secs(5))
-        .no_proxy()
-        .build()
-    else {
+    let Some(client) = loopback_verify_client().cloned() else {
         return false;
     };
     let payload = serde_json::to_vec(&json!({
@@ -907,9 +1002,10 @@ fn verify_signature_loopback(
     let Ok(body) = payload else {
         return false;
     };
-    rt.block_on(async move {
+    let endpoint = endpoint.to_owned();
+    run_http_future(async move {
         let Ok(resp) = client
-            .post(endpoint)
+            .post(&endpoint)
             .header("content-type", "application/json")
             .body(body)
             .send()
@@ -928,6 +1024,7 @@ fn verify_signature_loopback(
             .and_then(|v| v.get("valid").and_then(Value::as_bool))
             == Some(true)
     })
+    .unwrap_or(false)
 }
 
 pub fn post_one_click(
@@ -964,16 +1061,13 @@ pub fn post_one_click(
             "message": "The mailbox or message changed. Reopen it before trying again."
         });
     }
-    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    else {
+    if resolve_http_reactor().is_none() {
         return json!({
             "status": "error",
             "issued": false,
             "message": "Could not initialize HTTP runtime."
         });
-    };
+    }
     let mut client_builder = reqwest::Client::builder()
         .redirect(Policy::none())
         .connect_timeout(Duration::from_secs(5))
@@ -981,12 +1075,11 @@ pub fn post_one_click(
         .no_proxy();
     if let DnsPreflight::Pinned {
         host,
-        port,
-        ip,
+        addrs,
         is_domain: true,
     } = dns
     {
-        client_builder = client_builder.resolve(&host, SocketAddr::new(ip, port));
+        client_builder = client_builder.resolve_to_addrs(&host, &addrs);
     }
     let Ok(client) = client_builder.build() else {
         return json!({
@@ -1005,10 +1098,11 @@ pub fn post_one_click(
         });
     }
 
+    let url = url.to_owned();
     // One single POST, no redirects, no cookies, no credentials, zero retries.
-    rt.block_on(async move {
+    run_http_future(async move {
         match client
-            .post(url)
+            .post(&url)
             .header("content-type", "application/x-www-form-urlencoded")
             .header("accept", "*/*")
             .body(ONE_CLICK_BODY)
@@ -1055,6 +1149,13 @@ pub fn post_one_click(
                 "message": "The request may have reached the sender. No retry or fallback was made; removal is not confirmed."
             }),
         }
+    })
+    .unwrap_or_else(|| {
+        json!({
+            "status": "uncertain",
+            "issued": true,
+            "message": "The request may have reached the sender. No retry or fallback was made; removal is not confirmed."
+        })
     })
 }
 
@@ -1367,8 +1468,15 @@ fn base64_decode(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Pure-Rust FIPS 180-4 SHA-256 implementation (avoids adding external crypto deps).
-pub fn sha256_digest(data: &[u8]) -> [u8; 32] {
+/// Streaming pure-Rust FIPS 180-4 SHA-256 hasher (avoids adding external crypto deps).
+struct Sha256 {
+    h: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_len: u64,
+}
+
+impl Sha256 {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
         0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
@@ -1381,18 +1489,20 @@ pub fn sha256_digest(data: &[u8]) -> [u8; 32] {
         0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
         0xc67178f2,
     ];
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut msg = data.to_vec();
-    msg.push(0x80);
-    while (msg.len() % 64) != 56 {
-        msg.push(0);
+
+    fn new() -> Self {
+        Self {
+            h: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
+            ],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_len: 0,
+        }
     }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in msg.as_chunks::<64>().0 {
+
+    fn compress(&mut self, chunk: &[u8; 64]) {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([
@@ -1410,15 +1520,15 @@ pub fn sha256_digest(data: &[u8]) -> [u8; 32] {
                 .wrapping_add(w[i - 7])
                 .wrapping_add(s1);
         }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-        for i in 0..64 {
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = self.h;
+        for (&k_i, &w_i) in Self::K.iter().zip(w.iter()) {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
             let temp1 = hh
                 .wrapping_add(s1)
                 .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
+                .wrapping_add(k_i)
+                .wrapping_add(w_i);
             let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
             let maj = (a & b) ^ (a & c) ^ (b & c);
             let temp2 = s0.wrapping_add(maj);
@@ -1431,20 +1541,68 @@ pub fn sha256_digest(data: &[u8]) -> [u8; 32] {
             b = a;
             a = temp1.wrapping_add(temp2);
         }
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-        h[5] = h[5].wrapping_add(f);
-        h[6] = h[6].wrapping_add(g);
-        h[7] = h[7].wrapping_add(hh);
+        self.h[0] = self.h[0].wrapping_add(a);
+        self.h[1] = self.h[1].wrapping_add(b);
+        self.h[2] = self.h[2].wrapping_add(c);
+        self.h[3] = self.h[3].wrapping_add(d);
+        self.h[4] = self.h[4].wrapping_add(e);
+        self.h[5] = self.h[5].wrapping_add(f);
+        self.h[6] = self.h[6].wrapping_add(g);
+        self.h[7] = self.h[7].wrapping_add(hh);
     }
-    let mut digest = [0u8; 32];
-    for (i, word) in h.iter().enumerate() {
-        digest[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+        if self.buf_len > 0 {
+            let need = 64 - self.buf_len;
+            if data.len() < need {
+                self.buf[self.buf_len..self.buf_len + data.len()].copy_from_slice(data);
+                self.buf_len += data.len();
+                return;
+            }
+            self.buf[self.buf_len..64].copy_from_slice(&data[..need]);
+            let block = self.buf;
+            self.compress(&block);
+            self.buf_len = 0;
+            data = &data[need..];
+        }
+        let (chunks, rem) = data.as_chunks::<64>();
+        for chunk in chunks {
+            self.compress(chunk);
+        }
+        if !rem.is_empty() {
+            self.buf[..rem.len()].copy_from_slice(rem);
+            self.buf_len = rem.len();
+        }
     }
-    digest
+
+    fn finalize(mut self) -> [u8; 32] {
+        let bit_len = self.total_len.wrapping_mul(8);
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            self.buf[self.buf_len..64].fill(0);
+            let block = self.buf;
+            self.compress(&block);
+            self.buf_len = 0;
+        }
+        self.buf[self.buf_len..56].fill(0);
+        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        let block = self.buf;
+        self.compress(&block);
+        let mut digest = [0u8; 32];
+        for (i, word) in self.h.iter().enumerate() {
+            digest[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        digest
+    }
+}
+
+/// Pure-Rust FIPS 180-4 SHA-256 implementation (avoids adding external crypto deps).
+pub fn sha256_digest(data: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    hasher.finalize()
 }
 
 #[cfg(test)]
@@ -1871,5 +2029,384 @@ mod tests {
         .unwrap();
         assert_eq!(res["status"], "error");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn streaming_dkim_body_sha256_matches_reference_across_edge_cases_and_rejects_l_tag() {
+        let large_55 = "a".repeat(55);
+        let large_56 = "b".repeat(56);
+        let large_64 = "c".repeat(64);
+        let large_multi = format!(
+            "  \t leading  \t  spaces \t \r\n\r\n   \t  \r\n{}\t\t{}\r\n{}\r\n\r\n\r\n",
+            "x".repeat(130),
+            "y".repeat(70),
+            "z".repeat(63)
+        );
+        let cases: Vec<&[u8]> = vec![
+            b"",
+            b"\r\n",
+            b"\r\n\r\n\r\n",
+            b"   \t \r\n\t  \r\n\r\n",
+            b"hello",
+            b"hello\r\n",
+            b"hello\r\n\r\n\r\n",
+            b"\r\n\r\nhello  \t world   \r\n",
+            b"a\r\n\r\n   \t\r\nb\r\n\r\n",
+            b"  \t leading  spaces",
+            b"Bonjour Ren\xe9  \t monde  \t\r\n\r\n",
+            large_55.as_bytes(),
+            large_56.as_bytes(),
+            large_64.as_bytes(),
+            large_multi.as_bytes(),
+        ];
+
+        for body in &cases {
+            for mode in ["relaxed", "simple"] {
+                let reference = sha256_digest(&canonicalize_body(body, mode).unwrap());
+                let streamed = canonicalize_body_sha256(body, mode).unwrap();
+                assert_eq!(
+                    streamed,
+                    reference,
+                    "digest mismatch for mode={mode}, len={}",
+                    body.len()
+                );
+            }
+            // Length-limited prefix slices (e.g. RFC 6376 l= lengths) also stay bit-identical.
+            for limit in [0, 1, 5, 16, 55, 56, 64, body.len()] {
+                if limit <= body.len() {
+                    let slice = &body[..limit];
+                    for mode in ["relaxed", "simple"] {
+                        let reference = sha256_digest(&canonicalize_body(slice, mode).unwrap());
+                        let streamed = canonicalize_body_sha256(slice, mode).unwrap();
+                        assert_eq!(
+                            streamed, reference,
+                            "l={limit} slice mismatch for mode={mode}"
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(canonicalize_body_sha256(b"hello\r\n", "bogus"), None);
+
+        // RFC 6376 l= length-limited DKIM signatures remain strictly rejected by verify_one_click_bytes.
+        let body = b"hello world\r\n";
+        let d = canonicalize_body_sha256(&body[..5], "relaxed").unwrap();
+        const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut bh_b64 = String::new();
+        for chunk in d.chunks(3) {
+            let b0 = chunk[0] as usize;
+            let b1 = chunk.get(1).copied().unwrap_or(0) as usize;
+            let b2 = chunk.get(2).copied().unwrap_or(0) as usize;
+            bh_b64.push(B64[b0 >> 2] as char);
+            bh_b64.push(B64[((b0 & 0x3) << 4) | (b1 >> 4)] as char);
+            bh_b64.push(if chunk.len() > 1 {
+                B64[((b1 & 0xf) << 2) | (b2 >> 6)] as char
+            } else {
+                '='
+            });
+            bh_b64.push(if chunk.len() > 2 {
+                B64[b2 & 0x3f] as char
+            } else {
+                '='
+            });
+        }
+        let raw_with_l = format!(
+            "From: list@example.com\r\n\
+             List-Unsubscribe: <https://example.com/unsub>\r\n\
+             List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n\
+             DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed; d=example.com; s=sel1; \
+             l=5; h=from:list-unsubscribe:list-unsubscribe-post; bh={bh_b64}; b=c2ln\r\n\r\n\
+             hello world\r\n"
+        );
+        assert_eq!(
+            verify_one_click_bytes(
+                raw_with_l.as_bytes(),
+                1_700_000_000,
+                Some("http://127.0.0.1:9/verify"),
+                false
+            ),
+            None
+        );
+    }
+
+    fn encode_b64_for_test(bytes: &[u8]) -> String {
+        const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let b0 = chunk[0] as usize;
+            let b1 = chunk.get(1).copied().unwrap_or(0) as usize;
+            let b2 = chunk.get(2).copied().unwrap_or(0) as usize;
+            out.push(B64[b0 >> 2] as char);
+            out.push(B64[((b0 & 0x3) << 4) | (b1 >> 4)] as char);
+            out.push(if chunk.len() > 1 {
+                B64[((b1 & 0xf) << 2) | (b2 >> 6)] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                B64[b2 & 0x3f] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+
+    fn spawn_ok_json_server() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let reply_body = r#"{"valid":true}"#;
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    reply_body.len(),
+                    reply_body
+                );
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    #[test]
+    fn w17_nested_tokio_runtime_verify_and_post_do_not_panic() {
+        let base_url = spawn_ok_json_server();
+        let endpoint = format!("{base_url}/verify");
+        let unsub_url = format!("{base_url}/unsub");
+        let body = b"hello\r\n";
+        let bh = encode_b64_for_test(&canonicalize_body_sha256(body, "relaxed").unwrap());
+        let raw = format!(
+            "From: list@example.com\r\n\
+             List-Unsubscribe: <{unsub_url}>\r\n\
+             List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n\
+             DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed; d=example.com; s=sel1; \
+             h=from:list-unsubscribe:list-unsubscribe-post; bh={bh}; b=c2ln\r\n\r\nhello\r\n"
+        );
+
+        let outer_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        outer_rt.block_on(async {
+            let verified =
+                verify_one_click_bytes(raw.as_bytes(), 1_700_000_000, Some(&endpoint), true);
+            assert_eq!(
+                verified,
+                Some((unsub_url.clone(), "example.com".to_owned()))
+            );
+            let posted = post_one_click(&unsub_url, true, || true);
+            assert_eq!(posted["status"], "requested");
+            assert_eq!(posted["issued"], true);
+        });
+    }
+
+    #[test]
+    fn w17_long_body_line_accepted_and_long_header_line_rejected() {
+        let base_url = spawn_ok_json_server();
+        let endpoint = format!("{base_url}/verify");
+        let long_body = format!("<html>{}</html>\r\n", "a".repeat(MAX_LINE_BYTES + 4096));
+        let bh = encode_b64_for_test(
+            &canonicalize_body_sha256(long_body.as_bytes(), "relaxed").unwrap(),
+        );
+        let raw = format!(
+            "From: list@example.com\r\n\
+             List-Unsubscribe: <https://example.com/unsub>\r\n\
+             List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n\
+             DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed; d=example.com; s=sel1; \
+             h=from:list-unsubscribe:list-unsubscribe-post; bh={bh}; b=c2ln\r\n\r\n{long_body}"
+        );
+        assert_eq!(
+            verify_one_click_bytes(raw.as_bytes(), 1_700_000_000, Some(&endpoint), false),
+            Some((
+                "https://example.com/unsub".to_owned(),
+                "example.com".to_owned()
+            ))
+        );
+
+        // Header line exceeding MAX_LINE_BYTES must still be rejected.
+        let long_hdr_raw = format!(
+            "From: list@example.com\r\n\
+             X-Pad: {}\r\n\
+             List-Unsubscribe: <https://example.com/unsub>\r\n\
+             List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n\
+             DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed; d=example.com; s=sel1; \
+             h=from:list-unsubscribe:list-unsubscribe-post; bh={bh}; b=c2ln\r\n\r\n{long_body}",
+            "p".repeat(MAX_LINE_BYTES + 64)
+        );
+        assert_eq!(
+            verify_one_click_bytes(
+                long_hdr_raw.as_bytes(),
+                1_700_000_000,
+                Some(&endpoint),
+                false
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn w17_extract_from_domain_blocks_spoofing_trailing_and_group_syntax() {
+        for bad in [
+            b"From: ceo@bank.com <news@attacker.com>\r\n\r\n".as_slice(),
+            b"From: <news@attacker.com> trailing\r\n\r\n".as_slice(),
+            b"From: <news@attacker.com> \"trailing\"\r\n\r\n".as_slice(),
+            b"From: Group: news@example.com;\r\n\r\n".as_slice(),
+            b"From: a\\b <news@example.com>\r\n\r\n".as_slice(),
+            b"From: <news@example.com> (unclosed\r\n\r\n".as_slice(),
+        ] {
+            assert_eq!(
+                extract_from_domain(bad),
+                None,
+                "expected rejection for {:?}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+
+        assert_eq!(
+            extract_from_domain(b"From: \"Ren\xe9 <spoof@evil.com>\" <news@example.com>\r\n\r\n")
+                .as_deref(),
+            Some("example.com")
+        );
+        assert_eq!(
+            extract_from_domain(b"From: Alice (Ops @ HQ) <news@example.com>\r\n\r\n").as_deref(),
+            Some("example.com")
+        );
+        assert_eq!(
+            extract_from_domain(b"From: <news@example.com> (Team (HK))\r\n\r\n").as_deref(),
+            Some("example.com")
+        );
+    }
+
+    #[test]
+    fn w17_dkim_validates_optional_t_and_i_tags() {
+        let base_url = spawn_ok_json_server();
+        let endpoint = format!("{base_url}/verify");
+        let body = b"hello\r\n";
+        let bh = encode_b64_for_test(&canonicalize_body_sha256(body, "simple").unwrap());
+
+        let build_raw = |from: &str, dkim: &str| -> Vec<u8> {
+            format!(
+                "From: {from}\r\n\
+                 List-Unsubscribe: <https://example.com/unsub>\r\n\
+                 List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n\
+                 DKIM-Signature: {dkim}\r\n\r\nhello\r\n"
+            )
+            .into_bytes()
+        };
+
+        let base = format!(
+            "v=1; a=rsa-sha256; d=example.com; s=sel1; h=from:list-unsubscribe:list-unsubscribe-post; bh={bh}; b=c2ln"
+        );
+
+        for good_extra in [
+            "t=1699999000; x=1800000000",
+            "t=1699999000",
+            "i=user@example.com",
+            "i=@example.com",
+            "i=user@sub.example.com",
+            "i=user@ sub.example.com.",
+        ] {
+            let raw = build_raw("list@example.com", &format!("{base}; {good_extra}"));
+            assert_eq!(
+                verify_one_click_bytes(&raw, 1_700_000_000, Some(&endpoint), false),
+                Some((
+                    "https://example.com/unsub".to_owned(),
+                    "example.com".to_owned()
+                )),
+                "expected valid DKIM for {good_extra}"
+            );
+        }
+
+        for bad_extra in [
+            "t=1800000000; x=1750000000",
+            "t=1800000000; x=1800000000",
+            "t=abc",
+            "t=",
+            "i=user@other.org",
+            "i=user@evil-example.com",
+            "i=no-at-sign",
+            "i=user@",
+            "i=user@..example.com",
+        ] {
+            let raw = build_raw("list@example.com", &format!("{base}; {bad_extra}"));
+            assert_eq!(
+                verify_one_click_bytes(&raw, 1_700_000_000, Some(&endpoint), false),
+                None,
+                "expected DKIM rejection for {bad_extra}"
+            );
+        }
+
+        // RFC 6376 §6.1.1: i= must be same domain or subdomain of d=, never parent domain.
+        let parent_i_raw = build_raw(
+            "list@mail.example.com",
+            &format!(
+                "v=1; a=rsa-sha256; d=mail.example.com; i=user@example.com; s=sel1; \
+                 h=from:list-unsubscribe:list-unsubscribe-post; bh={bh}; b=c2ln"
+            ),
+        );
+        assert_eq!(
+            verify_one_click_bytes(&parent_i_raw, 1_700_000_000, Some(&endpoint), false),
+            None
+        );
+    }
+
+    #[test]
+    fn w17_dns_preflight_pins_all_verified_public_socket_addrs() {
+        let ipv4 = IpAddr::from([8, 8, 8, 8]);
+        let ipv6: IpAddr = "2606:4700:4700::1111".parse().unwrap();
+        let pinned = check_public_dns_with("https://example.net/unsub", false, |_, port| {
+            Ok(vec![
+                SocketAddr::new(ipv4, port),
+                SocketAddr::new(ipv6, port),
+            ])
+        })
+        .unwrap();
+        assert_eq!(
+            pinned,
+            DnsPreflight::Pinned {
+                host: "example.net".to_owned(),
+                addrs: vec![SocketAddr::new(ipv4, 443), SocketAddr::new(ipv6, 443)],
+                is_domain: true,
+            }
+        );
+    }
+
+    #[test]
+    fn p1_w3_b_with_runtime_handle_routes_http_future_to_host_reactor_and_falls_back() {
+        let fallback_id = run_http_future(async { tokio::runtime::Handle::current().id() })
+            .expect("lazy fallback reactor must execute");
+
+        let (tx, rx) = mpsc::sync_channel(1);
+        let host_thread = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let handle = rt.handle().clone();
+            let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+            tx.send((handle, stop_tx)).unwrap();
+            let _ = rt.block_on(stop_rx);
+        });
+        let (host_handle, stop_tx) = rx.recv().unwrap();
+        let expected_id = host_handle.id();
+        assert_ne!(expected_id, fallback_id);
+
+        let observed_id = with_runtime_handle(Some(host_handle), || {
+            run_http_future(async { tokio::runtime::Handle::current().id() })
+        })
+        .expect("injected host reactor must execute");
+        assert_eq!(observed_id, expected_id);
+
+        // After scope exit, fallback reactor is restored cleanly.
+        let after_id = run_http_future(async { tokio::runtime::Handle::current().id() })
+            .expect("fallback reactor restored");
+        assert_eq!(after_id, fallback_id);
+
+        let _ = stop_tx.send(());
+        let _ = host_thread.join();
     }
 }

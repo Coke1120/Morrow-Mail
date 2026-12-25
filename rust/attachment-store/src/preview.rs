@@ -384,38 +384,51 @@ fn unescape_ics_text(raw: &str) -> String {
     out
 }
 
-fn unfold_ics_lines(text: &str, shortened: &mut bool) -> Vec<String> {
-    let mut lines: Vec<String> = Vec::new();
-    for raw_line in text.split('\n') {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        if let Some(cont) = line.strip_prefix(' ').or_else(|| line.strip_prefix('\t')) {
-            if let Some(last) = lines.last_mut() {
+fn unfold_ics_lines(raw: &[u8], shortened: &mut bool) -> Result<Vec<String>, Error> {
+    let mut byte_lines: Vec<(Vec<u8>, bool)> = Vec::new();
+    for raw_line in raw.split(|&b| b == b'\n') {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if let Some(cont) = line.strip_prefix(b" ").or_else(|| line.strip_prefix(b"\t")) {
+            if let Some((last, last_truncated)) = byte_lines.last_mut() {
                 let room = ICS_MAX_LINE_BYTES.saturating_sub(last.len());
                 if cont.len() <= room {
-                    last.push_str(cont);
+                    last.extend_from_slice(cont);
                 } else {
                     *shortened = true;
-                    let mut end = room;
-                    while end > 0 && !cont.is_char_boundary(end) {
-                        end -= 1;
-                    }
-                    last.push_str(&cont[..end]);
+                    *last_truncated = true;
+                    last.extend_from_slice(&cont[..room]);
                 }
                 continue;
             }
         }
         if line.len() <= ICS_MAX_LINE_BYTES {
-            lines.push(line.to_owned());
+            byte_lines.push((line.to_vec(), false));
         } else {
             *shortened = true;
-            let mut end = ICS_MAX_LINE_BYTES;
-            while end > 0 && !line.is_char_boundary(end) {
-                end -= 1;
-            }
-            lines.push(line[..end].to_owned());
+            byte_lines.push((line[..ICS_MAX_LINE_BYTES].to_vec(), true));
         }
     }
-    lines
+
+    let mut lines = Vec::with_capacity(byte_lines.len());
+    for (idx, (bytes, was_truncated)) in byte_lines.into_iter().enumerate() {
+        let valid_str = match std::str::from_utf8(&bytes) {
+            Ok(s) => s,
+            Err(err) if was_truncated && err.error_len().is_none() => {
+                std::str::from_utf8(&bytes[..err.valid_up_to()]).map_err(|_| INVALID_ICS)?
+            }
+            Err(_) => return Err(INVALID_ICS),
+        };
+        if valid_str.contains('\0') {
+            return Err(INVALID_ICS);
+        }
+        let s = if idx == 0 {
+            valid_str.strip_prefix('\u{feff}').unwrap_or(valid_str)
+        } else {
+            valid_str
+        };
+        lines.push(s.to_owned());
+    }
+    Ok(lines)
 }
 
 type IcsParams = Vec<(String, String)>;
@@ -476,6 +489,28 @@ fn find_param<'a>(params: &'a [(String, String)], key: &str) -> Option<&'a str> 
         .map(|(_, v)| v.as_str())
 }
 
+fn parse_ics_offset_seconds(tail: &[u8]) -> Option<i64> {
+    let sign = match *tail.first()? {
+        b'+' => 1i64,
+        b'-' => -1i64,
+        _ => return None,
+    };
+    let (hh_bytes, mm_bytes) = match tail.len() {
+        5 => (&tail[1..3], &tail[3..5]),
+        6 if tail[3] == b':' => (&tail[1..3], &tail[4..6]),
+        _ => return None,
+    };
+    if !hh_bytes.iter().all(u8::is_ascii_digit) || !mm_bytes.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let hh: i64 = std::str::from_utf8(hh_bytes).ok()?.parse().ok()?;
+    let mm: i64 = std::str::from_utf8(mm_bytes).ok()?.parse().ok()?;
+    if hh > 23 || mm > 59 {
+        return None;
+    }
+    Some(sign * (hh * 3600 + mm * 60))
+}
+
 fn parse_ics_datetime(
     raw_value: &str,
     params: &[(String, String)],
@@ -492,18 +527,19 @@ fn parse_ics_datetime(
     let bytes = raw.as_bytes();
     let is_digits = |s: &[u8]| s.iter().all(u8::is_ascii_digit);
 
-    if (value_param.eq_ignore_ascii_case("DATE") || bytes.len() == 8)
-        && bytes.len() >= 8
-        && is_digits(&bytes[..8])
-    {
-        let year = &raw[0..4];
+    if value_param.eq_ignore_ascii_case("DATE") || bytes.len() == 8 {
+        if bytes.len() != 8 || !is_digits(bytes) {
+            return None;
+        }
+        let year: i64 = raw[0..4].parse().ok()?;
         let month: u32 = raw[4..6].parse().ok()?;
         let day: u32 = raw[6..8].parse().ok()?;
-        if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        let max_day = crate::eml_preview::days_in_month(year, month)?;
+        if year < 1 || day == 0 || day > max_day {
             return None;
         }
         return Some(IcsDateTime {
-            iso: format!("{year}-{month:02}-{day:02}"),
+            iso: format!("{year:04}-{month:02}-{day:02}"),
             raw,
             utc: false,
             date_only: true,
@@ -516,33 +552,60 @@ fn parse_ics_datetime(
         && matches!(bytes[8], b'T' | b't')
         && is_digits(&bytes[9..15])
     {
-        let year = &raw[0..4];
+        let year: i64 = raw[0..4].parse().ok()?;
         let month: u32 = raw[4..6].parse().ok()?;
         let day: u32 = raw[6..8].parse().ok()?;
         let hour: u32 = raw[9..11].parse().ok()?;
         let minute: u32 = raw[11..13].parse().ok()?;
         let second: u32 = raw[13..15].parse().ok()?;
-        if !(1..=12).contains(&month)
-            || !(1..=31).contains(&day)
-            || hour > 23
-            || minute > 59
-            || second > 60
-        {
+        let max_day = crate::eml_preview::days_in_month(year, month)?;
+        if year < 1 || day == 0 || day > max_day || hour > 23 || minute > 59 || second > 60 {
             return None;
         }
-        let utc = bytes.get(15).is_some_and(|b| matches!(b, b'Z' | b'z'));
-        let iso = if utc {
-            format!("{year}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
-        } else {
-            format!("{year}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}")
-        };
-        let effective_tzid = if utc { "UTC".to_owned() } else { tzid };
+        let tail = &bytes[15..];
+        if tail.is_empty() {
+            return Some(IcsDateTime {
+                raw,
+                iso: format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}"),
+                utc: false,
+                date_only: false,
+                tzid,
+            });
+        }
+        if tail.len() == 1 && matches!(tail[0], b'Z' | b'z') {
+            return Some(IcsDateTime {
+                raw,
+                iso: format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z"),
+                utc: true,
+                date_only: false,
+                tzid: "UTC".to_owned(),
+            });
+        }
+        let offset_secs = parse_ics_offset_seconds(tail)?;
+        let days = crate::eml_preview::days_from_civil(year, month, day)?;
+        let unix_secs = days
+            .checked_mul(86_400)?
+            .checked_add(
+                i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second.min(59)),
+            )?
+            .checked_sub(offset_secs)?;
+        let utc_days = unix_secs.div_euclid(86_400);
+        let rem = unix_secs.rem_euclid(86_400);
+        let (u_year, u_month, u_day) = crate::eml_preview::civil_from_days(utc_days);
+        if !(1..=9999).contains(&u_year) {
+            return None;
+        }
+        let u_hour = rem / 3600;
+        let u_min = (rem % 3600) / 60;
+        let u_sec = rem % 60;
         return Some(IcsDateTime {
             raw,
-            iso,
-            utc,
+            iso: format!(
+                "{u_year:04}-{u_month:02}-{u_day:02}T{u_hour:02}:{u_min:02}:{u_sec:02}Z"
+            ),
+            utc: true,
             date_only: false,
-            tzid: effective_tzid,
+            tzid: "UTC".to_owned(),
         });
     }
 
@@ -553,14 +616,12 @@ pub fn parse_ics(raw: &[u8]) -> Result<IcsPreview, Error> {
     if raw.len() > ICS_MAX_BYTES {
         return Err(Error::new("too-large", ICS_TOO_LARGE));
     }
-    let text = std::str::from_utf8(raw).map_err(|_| INVALID_ICS)?;
-    if text.contains('\0') {
+    if raw.contains(&0) {
         return Err(INVALID_ICS);
     }
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
 
     let mut shortened = false;
-    let lines = unfold_ics_lines(text, &mut shortened);
+    let lines = unfold_ics_lines(raw, &mut shortened)?;
 
     let mut saw_vcalendar = false;
     let mut stack: Vec<String> = Vec::new();
@@ -879,5 +940,114 @@ mod tests {
         let parsed = parse_ics(raw.as_bytes()).expect("non-ASCII organizer should parse safely");
         assert_eq!(parsed.events.len(), 1);
         assert_eq!(parsed.events[0].organizer_email, "張三李四@example.com");
+    }
+
+    #[test]
+    fn w13_ics_byte_unfolding_rejoins_split_utf8_and_rejects_invalid_bytes() {
+        // RFC 5545 §3.1 75-octet fold splitting 3-byte CJK '會' (E6 9C 83) and 4-byte emoji '🎉' (F0 9F 8E 89)
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"\xef\xbb\xbfBEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n");
+        raw.extend_from_slice(b"SUMMARY:Team \xe6\r\n \x9c\x83\xe8\xad\xb0 \xf0\x9f\n\t\x8e\x89\r\n");
+        raw.extend_from_slice(b"DTSTART:20260715T090000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n");
+
+        let parsed = parse_ics(&raw).expect("RFC 5545 mid-UTF-8 folded line must parse");
+        assert_eq!(parsed.events.len(), 1);
+        assert_eq!(parsed.events[0].summary, "Team 會議 🎉");
+
+        // Long valid UTF-8 line truncated at ICS_MAX_LINE_BYTES on a multi-byte char boundary
+        let mut long_raw = b"BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nSUMMARY:".to_vec();
+        // Fill with 3-byte CJK chars exceeding ICS_MAX_LINE_BYTES (16384)
+        let unit = "會".as_bytes();
+        while long_raw.len() < ICS_MAX_LINE_BYTES + 128 {
+            long_raw.extend_from_slice(unit);
+        }
+        long_raw.extend_from_slice(b"\r\nDTSTART:20260715T090000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n");
+        let parsed_long = parse_ics(&long_raw).expect("overlong valid UTF-8 line must truncate safely");
+        assert!(parsed_long.shortened);
+        assert_eq!(parsed_long.events.len(), 1);
+
+        // Invalid UTF-8 bytes after unfolding must remain fail-closed
+        let invalid_utf8 = b"BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nSUMMARY:bad\xff\xfe\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        assert_eq!(parse_ics(invalid_utf8).unwrap_err().code, "invalid-data-preview");
+
+        // NUL byte after unfolding must remain fail-closed
+        let with_nul = b"BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nSUMMARY:a\r\n \x00b\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        assert_eq!(parse_ics(with_nul).unwrap_err().code, "invalid-data-preview");
+    }
+
+    #[test]
+    fn w13_ics_datetime_calendar_bounds_and_offset_normalization() {
+        let mut shortened = false;
+
+        // Impossible civil dates must be rejected (no silent Date.UTC rollover)
+        for bad in [
+            "20260231",
+            "20260229",
+            "19000229",
+            "20260431",
+            "00000101",
+            "20260231T090000Z",
+            "20260229T120000",
+            "00000501T080000Z",
+        ] {
+            assert_eq!(
+                parse_ics_datetime(bad, &[], &mut shortened),
+                None,
+                "expected invalid calendar date to be rejected: {bad}"
+            );
+        }
+        // Valid leap-year dates must succeed
+        let leap_date = parse_ics_datetime("20240229", &[("VALUE".into(), "DATE".into())], &mut shortened)
+            .expect("2024-02-29 is valid");
+        assert_eq!(leap_date.iso, "2024-02-29");
+        assert!(leap_date.date_only);
+        let leap_2000 = parse_ics_datetime("20000229T120000Z", &[], &mut shortened)
+            .expect("2000-02-29 is valid");
+        assert_eq!(leap_2000.iso, "2000-02-29T12:00:00Z");
+
+        // Trailing garbage on DATE and DATE-TIME must be rejected
+        assert_eq!(
+            parse_ics_datetime("20261225junk", &[("VALUE".into(), "DATE".into())], &mut shortened),
+            None
+        );
+        assert_eq!(
+            parse_ics_datetime("20261225T090000", &[("VALUE".into(), "DATE".into())], &mut shortened),
+            None
+        );
+        for bad_dt in [
+            "20260510T140000Zjunk",
+            "20260715T090000+08",
+            "20260715T090000+2400",
+            "20260715T090000+0860",
+            "20260715T090000+08:00Z",
+            "20260715T090000garbage",
+            "00010101T000000+0800",
+            "99991231T230000-0800",
+        ] {
+            assert_eq!(
+                parse_ics_datetime(bad_dt, &[], &mut shortened),
+                None,
+                "expected malformed datetime suffix to be rejected: {bad_dt}"
+            );
+        }
+
+        // Valid ±HHMM and ±HH:MM offsets normalize to UTC Z
+        let plus8 = parse_ics_datetime("20260715T090000+0800", &[], &mut shortened)
+            .expect("+0800 offset should normalize to UTC");
+        assert_eq!(plus8.iso, "2026-07-15T01:00:00Z");
+        assert!(plus8.utc);
+        assert_eq!(plus8.tzid, "UTC");
+
+        let cross_day_back = parse_ics_datetime("20260715T020000+08:00", &[], &mut shortened)
+            .expect("+08:00 crossing midnight backward");
+        assert_eq!(cross_day_back.iso, "2026-07-14T18:00:00Z");
+        assert!(cross_day_back.utc);
+        assert_eq!(cross_day_back.tzid, "UTC");
+
+        let cross_day_fwd = parse_ics_datetime("20240228T220000-0500", &[], &mut shortened)
+            .expect("-0500 crossing into leap day");
+        assert_eq!(cross_day_fwd.iso, "2024-02-29T03:00:00Z");
+        assert!(cross_day_fwd.utc);
+        assert_eq!(cross_day_fwd.tzid, "UTC");
     }
 }

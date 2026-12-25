@@ -19,7 +19,7 @@
     let source = null, defaults = null, prepared = null, jobId = null, stored = null, serial = 0, listSerial = 0;
     let working = false, starting = false, earlyProgress = null, cancelRequested = false, cancelling = false, preparationFailed = false;
     let origin = null, selected = new Map(), candidates = [], searchSerial = 0, evidenceSerial = 0, sourceTrigger = null;
-    let pendingEmail = null;
+    let pendingEmail = null, accountsUpdatedTimer = null;
     const caseMode = () => node("timeline-mode").value === "case";
     function createCenterLoader(labelText) {
       const pending = document.createElement("div");
@@ -70,7 +70,15 @@
     };
     const status = text => { node("timeline-status").textContent = text; };
     async function invoke(channel, payload = {}) {
-      const result = await api.invoke(channel, payload);
+      let wirePayload = payload;
+      const cancelClient = typeof window !== "undefined" ? window.morrowCancelClient : null;
+      if (cancelClient && typeof cancelClient.withCancel === "function" && cancelClient.isAllowlistedChannel?.(channel)) {
+        const token = typeof cancelClient.begin === "function"
+          ? cancelClient.begin("timeline", { keepEpoch: true })
+          : null;
+        wirePayload = cancelClient.withCancel("timeline", channel, payload, token);
+      }
+      const result = await api.invoke(channel, wirePayload);
       if (!result?.success) throw Object.assign(new Error("Timeline operation failed"), { code: result?.error?.code, budget: result?.error?.budget, calls: result?.error?.calls, validation: result?.error?.validation });
       return result.data;
     }
@@ -275,16 +283,21 @@
         }
       }
     }
+    let savedListSignature = null;
     async function savedList() {
       const current = ++listSerial;
       const rows = await invoke("timeline:list");
       if (current !== listSerial) return;
-      node("timeline-saved").replaceChildren(...rows.map(row => {
-        const button = element("button", `${new Date(row.generated_at).toLocaleString()} · ${row.id.slice(0, 8)}`, "ghost");
-        button.type = "button";
-        button.addEventListener("click", () => load(row.id).catch(report));
-        return button;
-      }));
+      const nextSignature = JSON.stringify(rows.map(row => [row.id, row.generated_at]));
+      if (nextSignature !== savedListSignature) {
+        savedListSignature = nextSignature;
+        node("timeline-saved").replaceChildren(...rows.map(row => {
+          const button = element("button", `${new Date(row.generated_at).toLocaleString()} · ${row.id.slice(0, 8)}`, "ghost");
+          button.type = "button";
+          button.addEventListener("click", () => load(row.id).catch(report));
+          return button;
+        }));
+      }
       node("timeline-history").hidden = !rows.length;
       buttons();
     }
@@ -483,16 +496,30 @@
       catch (error) { cancelling = false; buttons(); throw error; }
     }
     function dismissed() {
-      serial++; prepared = null; source = null; sourceToken = null; pendingEmail = null; listSerial++;
-      searchSerial++; evidenceSerial++; node("timeline-source").hidden = true;
+      const hadStored = !!stored;
+      serial++; prepared = null; source = null; sourceToken = null; pendingEmail = null; stored = null; listSerial++;
+      searchSerial++; evidenceSerial++;
+      if (accountsUpdatedTimer !== null) {
+        clearTimeout(accountsUpdatedTimer);
+        accountsUpdatedTimer = null;
+      }
+      node("timeline-source").hidden = true;
+      node("timeline-source-content").replaceChildren();
+      node("timeline-result").replaceChildren();
+      node("timeline-exports").hidden = true;
+      node("timeline-export-confirm").checked = false;
       setBusyOverlay("");
       const searchBtn = node("timeline-search-button");
       if (searchBtn) {
         searchBtn.classList.remove("is-loading");
         searchBtn.setAttribute("aria-busy", "false");
       }
-      if (!starting && !jobId) working = false;
+      if (!starting && !jobId) {
+        working = false;
+        if (hadStored) node("timeline-form").hidden = false;
+      }
       if (starting || jobId) cancel().catch(report);
+      if (typeof window !== "undefined") window.morrowCancelClient?.bump?.("timeline");
       buttons();
     }
     function dismiss() { dismissed(); closeDialog("timeline-dialog"); }
@@ -527,11 +554,30 @@
         status(`${phaseLabel}: ${value.completed} / ${value.total} · ${value.calls} calls. Cancel stops later calls, not data already delivered.`);
       }
     }
-    dialog.addEventListener("keydown", event => event.stopPropagation());
-    dialog.addEventListener("cancel", event => { event.preventDefault(); dismiss(); });
+    function closeSource() {
+      evidenceSerial++;
+      node("timeline-source").hidden = true;
+      if (sourceTrigger?.isConnected) sourceTrigger.focus();
+    }
+    let lastImeEscapeAt = 0;
+    dialog.addEventListener("keydown", event => {
+      if ((event.key === "Escape" || event.code === "Escape") && (event.isComposing || event.keyCode === 229)) {
+        lastImeEscapeAt = Date.now();
+      }
+      event.stopPropagation();
+    });
+    dialog.addEventListener("cancel", event => {
+      event.preventDefault();
+      if (Date.now() - lastImeEscapeAt < 120) return;
+      if (node("timeline-source") && !node("timeline-source").hidden) {
+        closeSource();
+        return;
+      }
+      dismiss();
+    });
     dialog.addEventListener("close", dismissed);
     node("timeline-close").addEventListener("click", dismiss);
-    node("timeline-source-close").addEventListener("click", () => { evidenceSerial++; node("timeline-source").hidden = true; if (sourceTrigger?.isConnected) sourceTrigger.focus(); });
+    node("timeline-source-close").addEventListener("click", closeSource);
     node("timeline-mode").addEventListener("change", async () => {
       if (!origin || working || starting || jobId) return;
       const current = ++serial; searchSerial++; evidenceSerial++; node("timeline-source").hidden = true;
@@ -649,7 +695,8 @@
       finally { if (serial === current) { working = false; buttons(); } }
     });
     api.on("timeline:progress", value => progress(value).catch(report));
-    api.on("mail:accountsUpdated", () => {
+    function handleAccountsUpdated() {
+      if (!dialog.open) return;
       // This notification also carries sync progress and cosmetic account updates.
       // Only the host can compare incarnation, credentials and frozen source data.
       const current = serial, snapshot = sourceToken;
@@ -670,6 +717,13 @@
         });
       }
       if (dialog.open) savedList().catch(error => { if (serial === current) report(error); });
+    }
+    api.on("mail:accountsUpdated", () => {
+      if (accountsUpdatedTimer !== null) return;
+      accountsUpdatedTimer = setTimeout(() => {
+        accountsUpdatedTimer = null;
+        handleAccountsUpdated();
+      }, 300);
     });
     buttons();
     return { open, renderResult };

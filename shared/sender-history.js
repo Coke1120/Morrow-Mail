@@ -5,12 +5,66 @@
   else root.morrowSenderHistory = api;
 })(typeof window === "object" ? window : globalThis, function () {
   const SENDER_PAGE_SIZE = 50;
-  const ADDR_SPEC = /^[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}$/i;
+  const LOCAL_PART = /^[A-Z0-9._%+-]+$/i;
+  const RAW_DOMAIN = /^[a-z0-9.\-\u0080-\u{10ffff}]+$/iu;
+  const DNS_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+  const TLD_LABEL = /^(?:[a-z]{2,}|xn--[a-z0-9-]{2,})$/;
+  const UNQUOTED_BARE_EMAIL = /(?:^|\s)[^\s<>@,;:"\\()]+@[^\s<>@,;:"\\()]+\.[^\s<>@,;:"\\()]+(?:\s|$)/;
+
+  function normalizeAddrSpec(value) {
+    const text = String(value == null ? "" : value).trim();
+    if (!text || text.length > 254) return "";
+    const at = text.indexOf("@");
+    if (at <= 0 || at !== text.lastIndexOf("@")) return "";
+    const local = text.slice(0, at);
+    const rawDomain = text.slice(at + 1);
+    if (!local || local.length > 64 || !LOCAL_PART.test(local)) return "";
+    if (!rawDomain || rawDomain.startsWith(".") || rawDomain.endsWith(".") || rawDomain.includes("..") || !RAW_DOMAIN.test(rawDomain)) {
+      return "";
+    }
+    let domain = rawDomain.toLowerCase();
+    if (/[^\x00-\x7f]/.test(rawDomain)) {
+      try {
+        domain = new URL("https://" + rawDomain).hostname.toLowerCase();
+      } catch {
+        return "";
+      }
+    }
+    if (!domain || domain.length > 253) return "";
+    const labels = domain.split(".");
+    if (labels.length < 2) return "";
+    for (const label of labels) {
+      if (!DNS_LABEL.test(label)) return "";
+    }
+    if (!TLD_LABEL.test(labels[labels.length - 1])) return "";
+    const normalized = local.toLowerCase() + "@" + domain;
+    return normalized.length <= 254 ? normalized : "";
+  }
 
   function isAddrSpec(value) {
-    const text = String(value == null ? "" : value).trim();
-    if (!text || text.length > 254) return false;
-    return ADDR_SPEC.test(text);
+    return Boolean(normalizeAddrSpec(value));
+  }
+
+  function hasUnquotedBareEmail(rawPrefix) {
+    let out = "";
+    let quote = false;
+    let angle = false;
+    for (let i = 0; i < rawPrefix.length; i += 1) {
+      const ch = rawPrefix[i];
+      if (quote) {
+        if (ch === "\\" && i + 1 < rawPrefix.length) i += 1;
+        else if (ch === '"') { quote = false; out += " "; }
+        continue;
+      }
+      if (angle) {
+        if (ch === ">") { angle = false; out += " "; }
+        continue;
+      }
+      if (ch === '"') { quote = true; out += " "; continue; }
+      if (ch === "<") { angle = true; out += " "; continue; }
+      out += ch;
+    }
+    return UNQUOTED_BARE_EMAIL.test(out);
   }
 
   function splitSenderEntries(header) {
@@ -84,7 +138,7 @@
     const trimmed = String(raw == null ? "" : raw).trim();
     if (!trimmed) return "";
     if (/^"(?:[^"\\]|\\.)*"$/.test(trimmed)) {
-      return trimmed.slice(1, -1).replace(/\\(.)/g, "$1").replace(/"/g, "").trim();
+      return trimmed.slice(1, -1).replace(/\\(.)/g, "$1").trim();
     }
     return trimmed.replace(/^"(.*)"$/, "$1").replace(/"/g, "").trim();
   }
@@ -148,7 +202,8 @@
       if (hasTrailingBody) return null;
       const address = lastAngle.inner.trim();
       if (!isAddrSpec(address)) return null;
-      const displayName = lastAngle.start > 0 ? cleanSenderDisplayName(text.slice(0, lastAngle.start)) : "";
+      const rawPrefix = lastAngle.start > 0 ? text.slice(0, lastAngle.start) : "";
+      const displayName = rawPrefix && !hasUnquotedBareEmail(rawPrefix) ? cleanSenderDisplayName(rawPrefix) : "";
       return { address: address, displayName: displayName };
     }
     const bare = stripSenderComments(text);
@@ -190,8 +245,7 @@
   }
 
   function queryAddress(address) {
-    const addr = canonicalAddress(address);
-    return isAddrSpec(addr) ? addr : "";
+    return normalizeAddrSpec(address);
   }
 
   function gmailFromQuery(address) {
@@ -212,7 +266,7 @@
   function headerMatches(header, address) {
     const want = queryAddress(address);
     if (!want) return false;
-    return parseSenderAddresses(header).some((item) => item.toLowerCase() === want);
+    return parseSenderAddresses(header).some((item) => queryAddress(item) === want);
   }
 
   function normalizeMessageId(value) {
@@ -254,23 +308,57 @@
     };
   }
 
+  function scopedRowKey(accountId, rowId) {
+    return String(accountId == null ? "" : accountId) + "\0" + String(rowId == null ? "" : rowId);
+  }
+
   function pageSenderHistory(input) {
     const opts = input || {};
     const accounts = (Array.isArray(opts.accounts) ? opts.accounts : []).slice();
     accounts.sort((a, b) => (Number(a && a.order) || 0) - (Number(b && b.order) || 0));
     const prefer = String(opts.preferAccountId || "");
     const currentId = String(opts.currentId || "");
+    const currentAccountId = opts.currentAccountId != null ? String(opts.currentAccountId) : "";
     const currentRfc = normalizeMessageId(opts.currentMessageId);
     const resume = opts.resume && typeof opts.resume === "object" && !Array.isArray(opts.resume) ? opts.resume : {};
+    const hasSeenScoped = Array.isArray(resume.seenScopedIds);
+    const seenScopedIds = new Set(hasSeenScoped ? resume.seenScopedIds.map((id) => String(id)) : []);
     const seenIds = new Set(Array.isArray(resume.seenIds) ? resume.seenIds.map((id) => String(id)) : []);
     const seenRfc = new Set(Array.isArray(resume.seenRfc) ? resume.seenRfc.map((id) => String(id)) : []);
     const buffers = resume.buffers && typeof resume.buffers === "object" ? resume.buffers : {};
+    const resumeCursors = resume.cursors && typeof resume.cursors === "object" ? resume.cursors : {};
+    const resumeExhausted = resume.exhausted && typeof resume.exhausted === "object" ? resume.exhausted : {};
+    const resumeStatuses = resume.statuses && typeof resume.statuses === "object" ? resume.statuses : {};
+    const presentAccounts = new Set(accounts.map((account) => String(account && account.accountId || "")));
+    let carryIdx = 0;
+    for (const bufAccountId of Object.keys(buffers)) {
+      if (!bufAccountId || presentAccounts.has(bufAccountId)) continue;
+      const list = buffers[bufAccountId];
+      if (!Array.isArray(list) || !list.length) continue;
+      const bufferedOrder = list.find((row) => row && Number.isFinite(row.order));
+      const prevStatus = resumeStatuses[bufAccountId] && typeof resumeStatuses[bufAccountId] === "object" ? resumeStatuses[bufAccountId] : {};
+      accounts.push({
+        accountId: bufAccountId,
+        order: bufferedOrder ? bufferedOrder.order : accounts.length + carryIdx,
+        hits: [],
+        exhausted: Object.prototype.hasOwnProperty.call(resumeExhausted, bufAccountId) ? resumeExhausted[bufAccountId] === true : true,
+        cursor: Object.prototype.hasOwnProperty.call(resumeCursors, bufAccountId) ? resumeCursors[bufAccountId] : null,
+        status: prevStatus.status || "ok",
+        message: prevStatus.message || "",
+      });
+      presentAccounts.add(bufAccountId);
+      carryIdx += 1;
+    }
+    accounts.sort((a, b) => (Number(a && a.order) || 0) - (Number(b && b.order) || 0));
     const bufferIds = new Set();
-    for (const rows of Object.keys(buffers)) {
-      const list = buffers[rows];
+    for (const bufAccountId of Object.keys(buffers)) {
+      const list = buffers[bufAccountId];
       if (!Array.isArray(list)) continue;
       for (const row of list) {
-        if (row && row.id != null) bufferIds.add(String(row.id));
+        if (row && row.id != null) {
+          const rowAccountId = row.accountId != null && row.accountId !== "" ? String(row.accountId) : bufAccountId;
+          bufferIds.add(scopedRowKey(rowAccountId, row.id));
+        }
       }
     }
 
@@ -284,10 +372,12 @@
       for (const hit of buffered.concat(hits)) {
         if (!hit || hit.id == null || hit.id === "") continue;
         const rowId = String(hit.id);
-        if (seenIds.has(rowId) || pooledIds.has(rowId)) continue;
+        const scopedKey = scopedRowKey(accountId, rowId);
+        const alreadySeen = hasSeenScoped ? seenScopedIds.has(scopedKey) : seenIds.has(rowId);
+        if (alreadySeen || pooledIds.has(scopedKey)) continue;
         const rfc = normalizeMessageId(hit.messageId);
-        if (rfc && seenRfc.has(rfc) && !bufferIds.has(rowId)) continue;
-        pooledIds.add(rowId);
+        if (rfc && seenRfc.has(rfc) && !bufferIds.has(scopedKey)) continue;
+        pooledIds.add(scopedKey);
         pooled.push({
           id: rowId,
           accountId: accountId,
@@ -321,13 +411,11 @@
         }
       }
       if (!winner) {
-        winner = rows.slice().sort((a, b) => a.order - b.order || String(a.id).localeCompare(String(b.id)))[0];
+        winner = rows.slice().sort((a, b) => a.order - b.order || String(a.id).localeCompare(String(b.id)) || String(a.accountId).localeCompare(String(b.accountId)))[0];
       }
+      const winnerKey = scopedRowKey(winner.accountId, winner.id);
+      winner.losers = rows.filter((row) => scopedRowKey(row.accountId, row.id) !== winnerKey);
       survivors.push(winner);
-      seenRfc.add(rfc);
-      for (const row of rows) {
-        if (row.id !== winner.id) seenIds.add(row.id);
-      }
     }
 
     survivors.sort((a, b) => compareRows(a, b, prefer));
@@ -335,18 +423,34 @@
     const rest = survivors.slice(SENDER_PAGE_SIZE);
     const markCurrent = (row) => {
       const rfc = normalizeMessageId(row.messageId);
-      row.current = row.id === currentId || (!!currentRfc && rfc === currentRfc);
+      const idMatches = !!currentId && row.id === currentId && (!currentAccountId || row.accountId === currentAccountId);
+      row.current = idMatches || (!!currentRfc && rfc === currentRfc);
     };
     for (const row of page) {
       markCurrent(row);
       seenIds.add(row.id);
+      seenScopedIds.add(scopedRowKey(row.accountId, row.id));
+      const rfc = normalizeMessageId(row.messageId);
+      if (rfc) seenRfc.add(rfc);
+      if (Array.isArray(row.losers)) {
+        for (const loser of row.losers) {
+          seenIds.add(loser.id);
+          seenScopedIds.add(scopedRowKey(loser.accountId, loser.id));
+        }
+      }
     }
-    for (const row of rest) markCurrent(row);
 
     const nextBuffers = {};
-    for (const row of rest) {
+    const pushBufferRow = (row) => {
+      markCurrent(row);
       if (!nextBuffers[row.accountId]) nextBuffers[row.accountId] = [];
       nextBuffers[row.accountId].push(publicRow(row));
+    };
+    for (const row of rest) {
+      pushBufferRow(row);
+      if (Array.isArray(row.losers)) {
+        for (const loser of row.losers) pushBufferRow(loser);
+      }
     }
 
     const cursors = {};
@@ -371,6 +475,7 @@
       resume: {
         buffers: nextBuffers,
         seenIds: Array.from(seenIds),
+        seenScopedIds: Array.from(seenScopedIds),
         seenRfc: Array.from(seenRfc),
         cursors: cursors,
         exhausted: exhaustedMap,

@@ -8,6 +8,7 @@ use std::{
 };
 
 const MAX_ATTACHMENTS: usize = 256;
+const MAX_PARTS: usize = 1024;
 pub(crate) const RAW_LIMIT: usize = 64 * 1024 * 1024;
 const ENVELOPE_LINE: &[u8] = b"From - Thu Jan  1 00:00:00 1970\n";
 
@@ -223,6 +224,20 @@ pub(crate) fn parse_archive(raw: &[u8], source: &SourceHint) -> Result<ParsedArc
 
     let mut collector = PartCollector::default();
     collect_entity(head_bytes, body_bytes, &mut collector, 0);
+
+    if collector.invalid_multipart {
+        return Err(MimeError::new(
+            "mbox_mime",
+            "MIME could not be safely parsed.",
+        ));
+    }
+
+    if collector.part_limit_exceeded {
+        return Err(MimeError::new(
+            "mbox_mime",
+            "MIME part count exceeds the import limit.",
+        ));
+    }
 
     if collector.attachment_limit_exceeded
         || collector.files.len() > MAX_ATTACHMENTS
@@ -494,12 +509,62 @@ struct PartCollector {
     html_parts: Vec<String>,
     files: Vec<ParsedAttachment>,
     total_attachment_bytes: usize,
+    parts_seen: usize,
     attachment_limit_exceeded: bool,
+    part_limit_exceeded: bool,
+    invalid_multipart: bool,
     lossy: bool,
     unsupported: bool,
     uncertain: bool,
     html_lossy: bool,
     text_lossy: bool,
+}
+
+fn is_base64_data_byte(b: u8) -> bool {
+    matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/')
+}
+
+fn estimate_decoded_len(body_bytes: &[u8], encoding: &str) -> usize {
+    match encoding {
+        "base64" => {
+            let b64_chars = body_bytes
+                .iter()
+                .filter(|&&b| is_base64_data_byte(b))
+                .count();
+            (b64_chars / 4) * 3 + ((b64_chars % 4) * 3) / 4
+        }
+        "quoted-printable" => {
+            let mut count = 0usize;
+            let mut i = 0;
+            while i < body_bytes.len() {
+                if body_bytes[i] == b'=' {
+                    if i + 2 < body_bytes.len()
+                        && body_bytes[i + 1] == b'\r'
+                        && body_bytes[i + 2] == b'\n'
+                    {
+                        i += 3;
+                        continue;
+                    }
+                    if i + 1 < body_bytes.len() && body_bytes[i + 1] == b'\n' {
+                        i += 2;
+                        continue;
+                    }
+                    if i + 2 < body_bytes.len()
+                        && hex_val(body_bytes[i + 1]).is_some()
+                        && hex_val(body_bytes[i + 2]).is_some()
+                    {
+                        count += 1;
+                        i += 3;
+                        continue;
+                    }
+                }
+                count += 1;
+                i += 1;
+            }
+            count
+        }
+        _ => body_bytes.len(),
+    }
 }
 
 fn collect_entity(
@@ -508,35 +573,45 @@ fn collect_entity(
     collector: &mut PartCollector,
     depth: usize,
 ) {
-    if depth > 16 || collector.attachment_limit_exceeded {
+    if depth > 16
+        || collector.attachment_limit_exceeded
+        || collector.part_limit_exceeded
+        || collector.invalid_multipart
+    {
         return;
     }
+    if collector.parts_seen >= MAX_PARTS {
+        collector.part_limit_exceeded = true;
+        return;
+    }
+    collector.parts_seen += 1;
+
     let headers = parse_header_list(head_bytes);
     let content_type =
         header_value(&headers, "content-type").unwrap_or_else(|| "text/plain".into());
     let (mime_type, ct_params) = parse_header_value_params(&content_type);
     if mime_type.starts_with("multipart/") {
         if let Some(boundary) = param_get(&ct_params, "boundary") {
+            if boundary.is_empty() || boundary.len() > 200 {
+                collector.invalid_multipart = true;
+                return;
+            }
             for part in split_multipart(body_bytes, boundary) {
                 let (part_head, part_body) = match find_header_divider(part) {
                     Some((idx, sep_len)) => (&part[..idx], &part[idx + sep_len..]),
                     None => (part, &b""[..]),
                 };
                 collect_entity(part_head, part_body, collector, depth + 1);
+                if collector.attachment_limit_exceeded
+                    || collector.part_limit_exceeded
+                    || collector.invalid_multipart
+                {
+                    return;
+                }
             }
             return;
         }
     }
-
-    let encoding = header_value(&headers, "content-transfer-encoding")
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase();
-    let decoded = match encoding.as_str() {
-        "base64" => decode_base64(body_bytes),
-        "quoted-printable" => decode_quoted_printable(body_bytes),
-        _ => body_bytes.to_vec(),
-    };
 
     let disposition = header_value(&headers, "content-disposition").unwrap_or_default();
     let (disp_kind, disp_params) = parse_header_value_params(&disposition);
@@ -551,6 +626,34 @@ fn collect_entity(
         || (disp_kind == "inline" && content_id.is_some())
         || (!matches!(mime_type.as_str(), "text/plain" | "text/html")
             && !mime_type.starts_with("multipart/"));
+
+    let encoding = header_value(&headers, "content-transfer-encoding")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+
+    if is_attachment {
+        if collector.files.len() >= MAX_ATTACHMENTS {
+            collector.attachment_limit_exceeded = true;
+            return;
+        }
+        let estimated_len = estimate_decoded_len(body_bytes, &encoding);
+        let Some(estimated_total) = collector.total_attachment_bytes.checked_add(estimated_len)
+        else {
+            collector.attachment_limit_exceeded = true;
+            return;
+        };
+        if estimated_total > MESSAGE_LIMIT {
+            collector.attachment_limit_exceeded = true;
+            return;
+        }
+    }
+
+    let decoded = match encoding.as_str() {
+        "base64" => decode_base64(body_bytes),
+        "quoted-printable" => decode_quoted_printable(body_bytes),
+        _ => body_bytes.to_vec(),
+    };
 
     if is_attachment {
         let Some(next_total) = collector.total_attachment_bytes.checked_add(decoded.len()) else {
@@ -914,8 +1017,12 @@ fn split_crlf_or_lf(s: &str) -> Vec<&str> {
         .collect()
 }
 
+fn strip_charset_lang(charset: &str) -> &str {
+    charset.split('*').next().unwrap_or(charset).trim()
+}
+
 fn canonical_header_charset(charset: &str) -> String {
-    match charset.trim().to_ascii_lowercase().as_str() {
+    match strip_charset_lang(charset).to_ascii_lowercase().as_str() {
         "" | "utf-8" | "utf8" => "utf-8".to_owned(),
         "us-ascii" | "ascii" => "us-ascii".to_owned(),
         "iso-8859-1" | "latin1" | "latin-1" | "iso_8859-1" => "iso-8859-1".to_owned(),
@@ -941,7 +1048,7 @@ fn parse_encoded_word(input: &str) -> Option<(&str, Vec<u8>, &str)> {
         return None;
     }
     let bytes = if transfer == b'B' {
-        decode_base64(payload.as_bytes())
+        decode_base64_strict(payload.as_bytes())?
     } else {
         decode_q_encoding(payload.as_bytes())
     };
@@ -1041,6 +1148,48 @@ fn decode_quoted_printable(input: &[u8]) -> Vec<u8> {
     out
 }
 
+fn decode_base64_strict(input: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity((input.len() / 4) * 3 + 2);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    let mut pad_count: usize = 0;
+    let mut data_count: usize = 0;
+    for &b in input {
+        if b == b'=' {
+            pad_count += 1;
+            if pad_count > 2 {
+                return None;
+            }
+            continue;
+        }
+        if pad_count > 0 {
+            return None;
+        }
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        data_count += 1;
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    if data_count % 4 == 1 {
+        return None;
+    }
+    if pad_count > 0 && !(data_count + pad_count).is_multiple_of(4) {
+        return None;
+    }
+    Some(out)
+}
+
 fn decode_base64(input: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity((input.len() * 3) / 4);
     let mut buf: u32 = 0;
@@ -1075,7 +1224,7 @@ fn hex_val(b: u8) -> Option<u8> {
 }
 
 fn decode_charset(bytes: &[u8], charset: &str) -> (String, bool, bool, bool) {
-    let norm = charset.trim().to_ascii_lowercase();
+    let norm = strip_charset_lang(charset).to_ascii_lowercase();
     match norm.as_str() {
         "" | "utf-8" | "utf8" | "us-ascii" | "ascii" => match std::str::from_utf8(bytes) {
             Ok(s) => (s.to_owned(), false, false, false),
@@ -1124,9 +1273,87 @@ fn split_mailbox_items(raw: &str) -> Vec<&str> {
     let mut items = Vec::new();
     let mut start = 0;
     let mut in_quotes = false;
+    let mut comment_depth = 0usize;
     let mut in_angle = 0usize;
     let mut escaped = false;
     for (idx, ch) in raw.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && (in_quotes || comment_depth > 0) {
+            escaped = true;
+        } else if ch == '"' && comment_depth == 0 {
+            in_quotes = !in_quotes;
+        } else if !in_quotes && ch == '(' {
+            comment_depth += 1;
+        } else if !in_quotes && ch == ')' && comment_depth > 0 {
+            comment_depth -= 1;
+        } else if !in_quotes && comment_depth == 0 {
+            if ch == '<' {
+                in_angle += 1;
+            } else if ch == '>' {
+                in_angle = in_angle.saturating_sub(1);
+            } else if ch == ',' && in_angle == 0 {
+                items.push(&raw[start..idx]);
+                start = idx + 1;
+            }
+        }
+    }
+    items.push(&raw[start..]);
+    items
+}
+
+fn strip_mailbox_comments_checked(input: &str) -> Option<String> {
+    let mut out = String::with_capacity(input.len());
+    let mut in_quotes = false;
+    let mut comment_depth = 0usize;
+    let mut escaped = false;
+    for ch in input.chars() {
+        if escaped {
+            escaped = false;
+            if comment_depth == 0 {
+                out.push(ch);
+            }
+            continue;
+        }
+        if ch == '\\' && (in_quotes || comment_depth > 0) {
+            escaped = true;
+            if comment_depth == 0 {
+                out.push(ch);
+            }
+        } else if ch == '"' && comment_depth == 0 {
+            in_quotes = !in_quotes;
+            out.push(ch);
+        } else if !in_quotes && ch == '(' {
+            if comment_depth == 0 {
+                out.push(' ');
+            }
+            comment_depth += 1;
+        } else if !in_quotes && ch == ')' {
+            if comment_depth == 0 {
+                return None;
+            }
+            comment_depth -= 1;
+        } else if comment_depth == 0 {
+            out.push(ch);
+        }
+    }
+    if in_quotes || comment_depth != 0 || escaped {
+        return None;
+    }
+    Some(out)
+}
+
+fn find_terminal_angle_addr(s: &str) -> Option<(usize, usize)> {
+    if !s.ends_with('>') {
+        return None;
+    }
+    let gt = s.len() - 1;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut last_lt = None;
+    for (idx, ch) in s[..gt].char_indices() {
         if escaped {
             escaped = false;
             continue;
@@ -1135,36 +1362,65 @@ fn split_mailbox_items(raw: &str) -> Vec<&str> {
             escaped = true;
         } else if ch == '"' {
             in_quotes = !in_quotes;
-        } else if ch == '<' && !in_quotes {
-            in_angle += 1;
-        } else if ch == '>' && !in_quotes {
-            in_angle = in_angle.saturating_sub(1);
-        } else if ch == ',' && !in_quotes && in_angle == 0 {
-            items.push(&raw[start..idx]);
-            start = idx + 1;
+        } else if !in_quotes && ch == '<' {
+            last_lt = Some(idx);
         }
     }
-    items.push(&raw[start..]);
-    items
+    last_lt.map(|lt| (lt, gt))
+}
+
+fn parse_display_name(prefix: &str) -> String {
+    if prefix.is_empty() {
+        return String::new();
+    }
+    let mut unquoted = String::with_capacity(prefix.len());
+    let mut decoded = String::with_capacity(prefix.len());
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for ch in prefix.chars() {
+        if escaped {
+            escaped = false;
+            decoded.push(ch);
+            continue;
+        }
+        if ch == '\\' && in_quotes {
+            escaped = true;
+        } else if ch == '"' {
+            in_quotes = !in_quotes;
+            unquoted.push(' ');
+        } else if in_quotes {
+            decoded.push(ch);
+        } else {
+            unquoted.push(ch);
+            decoded.push(ch);
+        }
+    }
+    let has_spoofed_email = unquoted.split_whitespace().any(|token| {
+        let cleaned = token.trim_matches(|c: char| matches!(c, '<' | '>' | ',' | ';' | ':' | '\''));
+        cleaned
+            .split_once('@')
+            .is_some_and(|(local, domain)| !local.is_empty() && !domain.is_empty())
+    });
+    if has_spoofed_email {
+        return String::new();
+    }
+    decoded
+        .replace(|c: char| c.is_control(), " ")
+        .trim()
+        .to_owned()
 }
 
 fn parse_mailbox_item(raw: &str) -> Option<(String, String)> {
-    let trimmed = raw.trim();
+    let stripped = strip_mailbox_comments_checked(raw)?;
+    let trimmed = stripped.trim();
     if trimmed.is_empty() {
         return None;
     }
-    if let (Some(lt), Some(gt)) = (trimmed.rfind('<'), trimmed.rfind('>')) {
-        if lt < gt {
-            let addr = trimmed[lt + 1..gt].trim().to_ascii_lowercase();
-            if is_valid_email(&addr) {
-                let name = trimmed[..lt]
-                    .trim()
-                    .trim_matches('"')
-                    .replace(|c: char| c.is_control(), " ")
-                    .trim()
-                    .to_owned();
-                return Some((name, addr));
-            }
+    if let Some((lt, gt)) = find_terminal_angle_addr(trimmed) {
+        let addr = trimmed[lt + 1..gt].trim().to_ascii_lowercase();
+        if is_valid_email(&addr) {
+            let name = parse_display_name(trimmed[..lt].trim());
+            return Some((name, addr));
         }
     }
     let addr = trimmed
@@ -1258,21 +1514,71 @@ fn build_recipient_headers(
     })
 }
 
+fn strip_rfc2822_comments(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut depth = 0usize;
+    let mut escaped = false;
+    for ch in input.chars() {
+        if depth == 0 {
+            if ch == '(' {
+                depth = 1;
+                out.push(' ');
+            } else {
+                out.push(ch);
+            }
+        } else if escaped {
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '(' {
+            depth += 1;
+        } else if ch == ')' {
+            depth -= 1;
+        }
+    }
+    out
+}
+
+fn is_rfc2822_weekday(day: &str) -> bool {
+    matches!(
+        day.to_ascii_lowercase().as_str(),
+        "mon"
+            | "monday"
+            | "tue"
+            | "tues"
+            | "tuesday"
+            | "wed"
+            | "weds"
+            | "wednesday"
+            | "thu"
+            | "thur"
+            | "thurs"
+            | "thursday"
+            | "fri"
+            | "friday"
+            | "sat"
+            | "saturday"
+            | "sun"
+            | "sunday"
+    )
+}
+
 pub(crate) fn parse_rfc2822_date_to_utc(raw: &str) -> Option<(String, i64)> {
-    let cleaned = raw.trim();
+    let stripped = if raw.contains('(') {
+        Cow::Owned(strip_rfc2822_comments(raw))
+    } else {
+        Cow::Borrowed(raw)
+    };
+    let cleaned = stripped.trim();
     if cleaned.is_empty() {
         return None;
     }
     if let Some(ms) = parse_iso8601_utc_ms(cleaned) {
         return Some((format_unix_ms_iso(ms), ms));
     }
-    // Strip optional "Day," prefix
+    // Strip optional "Day," prefix (3-letter or full English weekday name)
     let without_day = match cleaned.split_once(',') {
-        Some((day, rest))
-            if day.trim().len() <= 3 && day.trim().chars().all(|c| c.is_ascii_alphabetic()) =>
-        {
-            rest.trim()
-        }
+        Some((day, rest)) if is_rfc2822_weekday(day.trim()) => rest.trim(),
         _ => cleaned,
     };
     let parts: Vec<&str> = without_day.split_whitespace().collect();
@@ -1281,18 +1587,18 @@ pub(crate) fn parse_rfc2822_date_to_utc(raw: &str) -> Option<(String, i64)> {
     }
     let day: u32 = parts[0].parse().ok()?;
     let month = match parts[1].to_ascii_lowercase().as_str() {
-        "jan" => 1u32,
-        "feb" => 2,
-        "mar" => 3,
-        "apr" => 4,
+        "jan" | "january" => 1u32,
+        "feb" | "february" => 2,
+        "mar" | "march" => 3,
+        "apr" | "april" => 4,
         "may" => 5,
-        "jun" => 6,
-        "jul" => 7,
-        "aug" => 8,
-        "sep" => 9,
-        "oct" => 10,
-        "nov" => 11,
-        "dec" => 12,
+        "jun" | "june" => 6,
+        "jul" | "july" => 7,
+        "aug" | "august" => 8,
+        "sep" | "sept" | "september" => 9,
+        "oct" | "october" => 10,
+        "nov" | "november" => 11,
+        "dec" | "december" => 12,
         _ => return None,
     };
     let mut year: i32 = parts[2].parse().ok()?;
@@ -1331,8 +1637,14 @@ pub(crate) fn parse_rfc2822_date_to_utc(raw: &str) -> Option<(String, i64)> {
 
 fn parse_tz_offset(tz: &str) -> Option<i64> {
     let t = tz.trim();
-    if matches!(t.to_ascii_uppercase().as_str(), "UTC" | "GMT" | "Z" | "UT") {
-        return Some(0);
+    match t.to_ascii_uppercase().as_str() {
+        "UTC" | "GMT" | "Z" | "UT" => return Some(0),
+        "EDT" => return Some(-4 * 3600),
+        "EST" | "CDT" => return Some(-5 * 3600),
+        "CST" | "MDT" => return Some(-6 * 3600),
+        "MST" | "PDT" => return Some(-7 * 3600),
+        "PST" => return Some(-8 * 3600),
+        _ => {}
     }
     let bytes = t.as_bytes();
     if bytes.len() == 5
@@ -1376,7 +1688,13 @@ fn parse_iso_tz_offset(tz: &str) -> Option<i64> {
 
 pub(crate) fn parse_iso8601_utc_ms(raw: &str) -> Option<i64> {
     let s = raw.trim();
-    let (date_part, time_part) = s.split_once('T')?;
+    let (date_part, time_part, require_tz) = if let Some((d, t)) = s.split_once(['T', 't']) {
+        (d, t, false)
+    } else if let Some((d, t)) = s.split_once(' ') {
+        (d, t.trim_start(), true)
+    } else {
+        return None;
+    };
     let mut d = date_part.split('-');
     let year: i64 = d.next()?.parse().ok()?;
     let month: i64 = d.next()?.parse().ok()?;
@@ -1386,20 +1704,23 @@ pub(crate) fn parse_iso8601_utc_ms(raw: &str) -> Option<i64> {
     }
     let (time_no_tz, tz_offset_secs) = if let Some(tz_idx) = time_part.find(['+', '-']) {
         let (head, tz_str) = time_part.split_at(tz_idx);
-        (head, parse_iso_tz_offset(tz_str)?)
+        (head.trim_end(), parse_iso_tz_offset(tz_str)?)
     } else if let Some(stripped) = time_part.strip_suffix(['Z', 'z']) {
-        (stripped, 0)
+        (stripped.trim_end(), 0)
+    } else if require_tz {
+        return None;
     } else {
         (time_part, 0)
     };
     let (hms, frac_ms) = match time_no_tz.split_once('.') {
         Some((l, r)) => {
-            let digits: String = r.chars().take_while(char::is_ascii_digit).collect();
-            let ms = match digits.len() {
-                0 => 0,
-                1 => digits.parse::<i64>().ok()? * 100,
-                2 => digits.parse::<i64>().ok()? * 10,
-                _ => digits.get(..3)?.parse::<i64>().ok()?,
+            if r.is_empty() || !r.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let ms = match r.len() {
+                1 => r.parse::<i64>().ok()? * 100,
+                2 => r.parse::<i64>().ok()? * 10,
+                _ => r.get(..3)?.parse::<i64>().ok()?,
             };
             (l, ms)
         }
@@ -1425,7 +1746,21 @@ pub(crate) fn parse_iso8601_utc_ms(raw: &str) -> Option<i64> {
 }
 
 fn days_from_civil(year: i64, month: i64, day: i64) -> Option<i64> {
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    let is_leap =
+        year.rem_euclid(4) == 0 && (year.rem_euclid(100) != 0 || year.rem_euclid(400) == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return None,
+    };
+    if !(1..=max_day).contains(&day) {
         return None;
     }
     let y = year.checked_sub(i64::from(month <= 2))?;
@@ -1477,7 +1812,7 @@ mod tests {
             parse_rfc2822_date_to_utc("Tue, 08 Dec 2026 10:00:00 +1\u{e9}0").map(|(iso, _)| iso),
             Some("2026-12-08T10:00:00.000Z".to_owned())
         );
-        assert!(parse_iso8601_utc_ms("2026-12-08T10:00:00.1\u{e9}0Z").is_some());
+        assert_eq!(parse_iso8601_utc_ms("2026-12-08T10:00:00.1\u{e9}0Z"), None);
         let eml = b"From: a@b.test\r\nReceived: from mx (\xe9) for <dest@b.test>\r\nDate: Tue, 08 Dec 2026 10:00:00 +1\xe90\r\n\r\nhi";
         let parsed = parse_archive(eml, &SourceHint::default()).unwrap();
         assert_eq!(parsed.info["date"], "2026-12-08T10:00:00.000Z");
@@ -1721,5 +2056,190 @@ mod tests {
         let latin1 = b"From: a@b.test\r\nSubject: Caf\xe9\r\n\r\nBody\r\n";
         let parsed_latin1 = parse_archive(latin1, &SourceHint::default()).unwrap();
         assert_eq!(parsed_latin1.info["subject"], "Café");
+    }
+
+    #[test]
+    fn w6_rfc2047_strips_lang_tag_for_charset_and_adjacent_utf8_merge() {
+        assert_eq!(decode_header_text("=?ISO-8859-1*en?Q?Caf=E9?="), "Café");
+        assert_eq!(
+            decode_header_text("=?UTF-8*en?B?5Lg=?= =?UTF-8?B?rQ==?="),
+            "中"
+        );
+        assert_eq!(
+            decode_header_text("=?UTF-8*en?Q?=E4=B8?= =?UTF-8?Q?=AD?="),
+            "中"
+        );
+        assert_eq!(
+            decode_charset(b"Caf\xe9", "ISO-8859-1*en"),
+            ("Café".to_owned(), false, false, false)
+        );
+    }
+
+    #[test]
+    fn w6_rfc2822_date_handles_us_tz_comments_and_month_day_bounds() {
+        assert_eq!(parse_tz_offset("EST"), Some(-5 * 3600));
+        assert_eq!(parse_tz_offset("EDT"), Some(-4 * 3600));
+        assert_eq!(parse_tz_offset("CST"), Some(-6 * 3600));
+        assert_eq!(parse_tz_offset("CDT"), Some(-5 * 3600));
+        assert_eq!(parse_tz_offset("MST"), Some(-7 * 3600));
+        assert_eq!(parse_tz_offset("MDT"), Some(-6 * 3600));
+        assert_eq!(parse_tz_offset("PST"), Some(-8 * 3600));
+        assert_eq!(parse_tz_offset("PDT"), Some(-7 * 3600));
+
+        assert_eq!(
+            parse_rfc2822_date_to_utc("Tue, 08 Dec 2026 10:00:00 +0800(HKT)")
+                .map(|(iso, _)| iso),
+            Some("2026-12-08T02:00:00.000Z".to_owned())
+        );
+        assert_eq!(
+            parse_rfc2822_date_to_utc("Tue, (note) 08 Dec 2026 10:00:00 PST (Pacific)")
+                .map(|(iso, _)| iso),
+            Some("2026-12-08T18:00:00.000Z".to_owned())
+        );
+        assert_eq!(
+            parse_rfc2822_date_to_utc("Tue, 08 Dec 2026 10:00:00 +0800 (HKT (UTC+8))")
+                .map(|(iso, _)| iso),
+            Some("2026-12-08T02:00:00.000Z".to_owned())
+        );
+
+        assert_eq!(
+            parse_rfc2822_date_to_utc("Sat, 31 Feb 2026 10:00:00 +0000"),
+            None
+        );
+        assert_eq!(parse_rfc2822_date_to_utc("29 Feb 2025 10:00:00 +0000"), None);
+        assert_eq!(parse_rfc2822_date_to_utc("31 Apr 2026 10:00:00 +0000"), None);
+        assert_eq!(parse_iso8601_utc_ms("2026-02-31T00:00:00Z"), None);
+        assert!(parse_rfc2822_date_to_utc("29 Feb 2024 10:00:00 +0000").is_some());
+        assert!(parse_rfc2822_date_to_utc("29 Feb 2000 10:00:00 +0000").is_some());
+        assert_eq!(parse_rfc2822_date_to_utc("29 Feb 1900 10:00:00 +0000"), None);
+    }
+
+    #[test]
+    fn w6_mime_bounds_nested_boundary_and_strict_encoded_word_base64() {
+        assert_eq!(
+            decode_header_text("=?UTF-8?B?SGVs!G8=?="),
+            "=?UTF-8?B?SGVs!G8=?="
+        );
+        assert_eq!(
+            decode_header_text("=?UTF-8?B?SG=VsbG8=?="),
+            "=?UTF-8?B?SG=VsbG8=?="
+        );
+        assert_eq!(decode_header_text("=?UTF-8?B?!!!?="), "=?UTF-8?B?!!!?=");
+        assert_eq!(decode_header_text("=?UTF-8?B?SGVsbG8=?="), "Hello");
+
+        let empty_nested = concat!(
+            "From: a@b.test\r\n",
+            "Content-Type: multipart/mixed; boundary=\"outer\"\r\n\r\n",
+            "--outer\r\n",
+            "Content-Type: multipart/alternative; boundary=\"\"\r\n\r\n",
+            "--\r\nContent-Type: text/plain\r\n\r\nHi\r\n--\r\n",
+            "--outer--\r\n"
+        );
+        let err_empty = parse_archive(empty_nested.as_bytes(), &SourceHint::default())
+            .expect_err("nested empty boundary must be rejected");
+        assert_eq!(err_empty.code, "mbox_mime");
+
+        let long_b = "x".repeat(201);
+        let overlong_nested = format!(
+            "From: a@b.test\r\nContent-Type: multipart/mixed; boundary=\"outer\"\r\n\r\n\
+             --outer\r\nContent-Type: multipart/alternative; boundary=\"{long_b}\"\r\n\r\n\
+             --{long_b}\r\nContent-Type: text/plain\r\n\r\nHi\r\n--{long_b}--\r\n\
+             --outer--\r\n"
+        );
+        let err_long = parse_archive(overlong_nested.as_bytes(), &SourceHint::default())
+            .expect_err("nested >200-char boundary must be rejected");
+        assert_eq!(err_long.code, "mbox_mime");
+
+        let mut many_parts = String::from(
+            "From: a@b.test\r\nContent-Type: multipart/mixed; boundary=\"mp\"\r\n\r\n",
+        );
+        for _ in 0..1025 {
+            many_parts.push_str("--mp\r\nContent-Type: text/plain\r\n\r\nx\r\n");
+        }
+        many_parts.push_str("--mp--\r\n");
+        let err_parts = parse_archive(many_parts.as_bytes(), &SourceHint::default())
+            .expect_err("exceeding MAX_PARTS must be rejected");
+        assert_eq!(err_parts.code, "mbox_mime");
+
+        assert_eq!(estimate_decoded_len(b"SGVs\r\nbG8=", "base64"), 5);
+        assert_eq!(estimate_decoded_len(b"Caf=E9=\r\n!", "quoted-printable"), 5);
+        assert_eq!(estimate_decoded_len(b"abcdef", "7bit"), 6);
+
+        let mut oversize_att = Vec::with_capacity(MESSAGE_LIMIT + 256);
+        oversize_att.extend_from_slice(
+            b"From: a@b.test\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"big.bin\"\r\n\r\n",
+        );
+        oversize_att.resize(oversize_att.len() + MESSAGE_LIMIT + 1, b'A');
+        let err_big = parse_archive(&oversize_att, &SourceHint::default())
+            .expect_err("attachment exceeding MESSAGE_LIMIT must be rejected before decode");
+        assert_eq!(err_big.code, "mbox_mime");
+    }
+
+    #[test]
+    fn w15_mailbox_comments_escaped_quotes_and_spoofed_unquoted_prefix() {
+        let items = split_mailbox_items("alice@example.com (Doe, Jane), bob@example.com");
+        assert_eq!(items.len(), 2);
+        assert_eq!(
+            extract_bare_addresses("alice@example.com (Doe, Jane), bob@example.com"),
+            vec!["alice@example.com", "bob@example.com"]
+        );
+        assert_eq!(
+            parse_mailbox_item("alice@example.com (Alice Smith)"),
+            Some((String::new(), "alice@example.com".to_owned()))
+        );
+        assert_eq!(
+            parse_mailbox_item("Alice <alice@example.com> (Team > Ops)"),
+            Some(("Alice".to_owned(), "alice@example.com".to_owned()))
+        );
+        assert_eq!(
+            parse_mailbox_item(r#""Bob \"BJ\" Jones" <bob@example.com>"#),
+            Some((r#"Bob "BJ" Jones"#.to_owned(), "bob@example.com".to_owned()))
+        );
+        assert_eq!(
+            parse_mailbox_item("ceo@company.com <attacker@evil.example>"),
+            Some((String::new(), "attacker@evil.example".to_owned()))
+        );
+        assert_eq!(
+            parse_mailbox_item("Alice @ Corp <alice@example.com>"),
+            Some(("Alice @ Corp".to_owned(), "alice@example.com".to_owned()))
+        );
+        assert_eq!(
+            parse_mailbox_item("Alice <alice@example.com> (unclosed"),
+            None
+        );
+    }
+
+    #[test]
+    fn w15_rfc2822_full_weekday_month_and_iso8601_strict_fraction() {
+        assert_eq!(
+            parse_rfc2822_date_to_utc("Thursday, 24 Dec 2026 06:50:00 +0800").map(|(iso, _)| iso),
+            Some("2026-12-23T22:50:00.000Z".to_owned())
+        );
+        assert_eq!(
+            parse_rfc2822_date_to_utc("Monday, 15 January 2026 12:00:00 +0000")
+                .map(|(iso, _)| iso),
+            Some("2026-01-15T12:00:00.000Z".to_owned())
+        );
+        assert_eq!(
+            parse_rfc2822_date_to_utc("Wednesday, 09 September 2026 08:30:00 +0000")
+                .map(|(iso, _)| iso),
+            Some("2026-09-09T08:30:00.000Z".to_owned())
+        );
+        let expected_iso = parse_iso8601_utc_ms("2026-07-15T01:00:00Z").unwrap();
+        assert_eq!(
+            parse_iso8601_utc_ms("2026-07-15t01:00:00z"),
+            Some(expected_iso)
+        );
+        assert_eq!(
+            parse_iso8601_utc_ms("2026-07-15 09:00:00+08:00"),
+            Some(expected_iso)
+        );
+        assert_eq!(
+            parse_iso8601_utc_ms("2026-07-15 09:00:00 +0800"),
+            Some(expected_iso)
+        );
+        assert_eq!(parse_iso8601_utc_ms("2026-07-15 09:00:00"), None);
+        assert_eq!(parse_iso8601_utc_ms("2026-07-15T09:00:00.123junkZ"), None);
+        assert_eq!(parse_iso8601_utc_ms("2026-07-15T09:00:00.Z"), None);
     }
 }

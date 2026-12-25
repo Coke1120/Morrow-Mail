@@ -1108,6 +1108,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.2.17",
+ "morrow-fs-guard",
  "morrow-ipc-dispatcher",
  "regex",
  "reqwest",
@@ -1124,7 +1125,9 @@ dependencies = [
 name = "morrow-ai-assistant"
 version = "0.1.0"
 dependencies = [
+ "morrow-fs-guard",
  "morrow-ipc-dispatcher",
+ "morrow-storage-core",
  "reqwest",
  "rusqlite",
  "serde",
@@ -1139,7 +1142,9 @@ name = "morrow-attachment-store"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "morrow-fs-guard",
  "morrow-ipc-dispatcher",
+ "morrow-storage-core",
  "regex",
  "rusqlite",
  "serde",
@@ -1157,7 +1162,9 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "morrow-fs-guard",
  "morrow-ipc-dispatcher",
+ "morrow-storage-core",
  "rusqlite",
  "serde",
  "serde_json",
@@ -1175,6 +1182,7 @@ dependencies = [
  "chrono",
  "getrandom 0.2.17",
  "jiff",
+ "morrow-fs-guard",
  "morrow-ipc-dispatcher",
  "reqwest",
  "serde",
@@ -1196,8 +1204,10 @@ dependencies = [
 name = "morrow-compose-reply"
 version = "0.1.0"
 dependencies = [
+ "morrow-fs-guard",
  "morrow-ipc-dispatcher",
  "morrow-mail-rules",
+ "morrow-storage-core",
  "regex",
  "rusqlite",
  "serde",
@@ -1218,6 +1228,7 @@ dependencies = [
  "morrow-calendar-dates",
  "morrow-compose-assist",
  "morrow-compose-reply",
+ "morrow-fs-guard",
  "morrow-ipc-bridge",
  "morrow-ipc-dispatcher",
  "morrow-mail-engine",
@@ -1229,6 +1240,7 @@ dependencies = [
  "morrow-receipt-pdf",
  "morrow-secrets-store",
  "morrow-sqlite-fts",
+ "morrow-storage-core",
  "morrow-timeline-ai-core",
  "morrow-updater-policy",
  "regex",
@@ -1240,6 +1252,16 @@ dependencies = [
  "tempfile",
  "tokio",
  "unicode-normalization",
+]
+
+[[package]]
+name = "morrow-fs-guard"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.2.17",
+ "rusqlite",
+ "rustix",
+ "winapi-util",
 ]
 
 [[package]]
@@ -1275,8 +1297,10 @@ name = "morrow-mail-engine"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "morrow-fs-guard",
  "morrow-ipc-dispatcher",
  "morrow-mail-client",
+ "morrow-storage-core",
  "regex",
  "reqwest",
  "rusqlite",
@@ -1295,6 +1319,7 @@ name = "morrow-mail-protocol-parse"
 version = "0.1.0"
 dependencies = [
  "mailparse",
+ "morrow-fs-guard",
  "morrow-ipc-dispatcher",
  "percent-encoding",
  "regex",
@@ -1309,7 +1334,9 @@ dependencies = [
 name = "morrow-mail-rules"
 version = "0.1.0"
 dependencies = [
+ "morrow-fs-guard",
  "morrow-ipc-dispatcher",
+ "morrow-storage-core",
  "rusqlite",
  "rustls",
  "serde",
@@ -1324,6 +1351,7 @@ dependencies = [
 name = "morrow-mail-storage"
 version = "0.1.0"
 dependencies = [
+ "morrow-fs-guard",
  "rusqlite",
  "serde",
  "serde_json",
@@ -1336,7 +1364,9 @@ version = "0.1.0"
 dependencies = [
  "icu_collator",
  "icu_locale_core",
+ "morrow-fs-guard",
  "morrow-ipc-dispatcher",
+ "morrow-storage-core",
  "rusqlite",
  "serde",
  "serde_json",
@@ -1346,7 +1376,9 @@ dependencies = [
 name = "morrow-mailbox-transfer"
 version = "0.1.0"
 dependencies = [
+ "morrow-fs-guard",
  "morrow-ipc-dispatcher",
+ "morrow-storage-core",
  "reqwest",
  "rusqlite",
  "serde",
@@ -1358,7 +1390,9 @@ dependencies = [
 name = "morrow-mbox-archive"
 version = "0.1.0"
 dependencies = [
+ "morrow-fs-guard",
  "morrow-ipc-dispatcher",
+ "morrow-storage-core",
  "regex",
  "rusqlite",
  "serde",
@@ -1376,6 +1410,7 @@ dependencies = [
  "cap-std",
  "chrono",
  "getrandom 0.2.17",
+ "morrow-fs-guard",
  "morrow-ipc-bridge",
  "regex",
  "rustix",
@@ -1414,12 +1449,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "morrow-storage-core"
+version = "0.1.0"
+dependencies = [
+ "morrow-fs-guard",
+ "morrow-ipc-dispatcher",
+ "rusqlite",
+]
+
+[[package]]
 name = "morrow-timeline-ai-core"
 version = "0.1.0"
 dependencies = [
  "chrono",
  "getrandom 0.2.17",
+ "morrow-fs-guard",
  "morrow-ipc-dispatcher",
+ "morrow-storage-core",
  "reqwest",
  "rusqlite",
  "serde",
@@ -1432,6 +1478,7 @@ name = "morrow-updater-policy"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "morrow-fs-guard",
  "regex",
  "ring",
  "serde_json",

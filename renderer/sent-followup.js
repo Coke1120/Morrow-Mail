@@ -193,13 +193,17 @@
     panel.append(heading, content, status);
     dialog.appendChild(panel);
     document.body.appendChild(dialog);
-    let timer, revision = 0, page = "", listSignature;
+    const FOCUS_COOLDOWN_MS = 15_000;
+    const SYNC_DEBOUNCE_MS = 250;
+    let timer, debounceTimer, revision = 0, page = "", listSignature;
     let rows = [], personal = [], history = [], accounts = [], selectedAccount = "";
     let awaitingReply = [], waitingOnOthers = [], handledByOthers = [], settings, semanticStatus;
     let running, rerun = false, rerunSemantic = false, shortcut;
+    let lastRefreshAt = 0;
     const expanded = new Set();
 
     let subpage = "";
+    let originalReturnFocusId = "";
     function show(title, next) {
       const wasOpen = dialog.open && dialog.dataset.closing !== "1";
       const switched = wasOpen && subpage !== next;
@@ -225,9 +229,15 @@
     }
     dialog.addEventListener("cancel", event => {
       event.preventDefault();
+      if (page === "original") {
+        const returnFocusId = originalReturnFocusId;
+        originalReturnFocusId = "";
+        showList(returnFocusId);
+        return;
+      }
       void close();
     });
-    dialog.addEventListener("close", () => { if (!dialog.open) { ++revision; page = ""; subpage = ""; } });
+    dialog.addEventListener("close", () => { if (!dialog.open) { ++revision; page = ""; subpage = ""; originalReturnFocusId = ""; } });
     function fail(error) { status.textContent = error?.message || "The reminder could not be checked."; }
     function target(row) {
       return { accountId: row.accountId, messageId: row.messageId, expectedDueAt: row.dueAt };
@@ -279,7 +289,7 @@
           else await request("save", { ...target(row), emailId: row.emailId, dueAt,
             ...(row.threadReminder ? { threadReminder: true } : {}) });
           if (editing === revision) close();
-          refresh();
+          runRefresh(false);
         } catch (error) {
           if (editing === revision) { fail(error); save.disabled = false; }
         }
@@ -289,6 +299,7 @@
 
     async function openOriginal(action, fields) {
       const viewing = revision;
+      const openerId = content.contains(document.activeElement) ? document.activeElement.id : "";
       try {
         let data = await request(action, fields);
         if (viewing !== revision) return;
@@ -299,10 +310,18 @@
         const email = data?.email;
         if (!email) throw new Error("The original message could not be loaded.");
         show(email.subject || "(No subject)", "original");
+        originalReturnFocusId = openerId;
         content.append(make("p", `From ${email.from || ""}`, "meta"), make("p", `To ${(email.to || []).join(", ")}`, "meta"));
         paintOriginal(content, email);
-        content.append(button("Back to follow-ups", showList), button("Close", close));
+        const back = button("Back to follow-ups", () => {
+          const returnFocusId = originalReturnFocusId;
+          originalReturnFocusId = "";
+          showList(returnFocusId);
+        });
+        back.id = "sent-followups-back";
+        content.append(back, button("Close", close));
         if (typeof window !== "undefined") window.morrowMotion?.swapContent?.(content);
+        back.focus();
       } catch (error) { if (viewing === revision) fail(error); }
     }
 
@@ -384,7 +403,7 @@
           try {
             await request("closeThread", { accountId: row.accountId, threadKey: row.threadKey,
               closedReason, closedLastTs: row.closedLastTs, closedMessageId: row.closedMessageId });
-            if (viewing === revision) refresh();
+            if (viewing === revision) runRefresh(false);
           } catch (error) {
             if (viewing === revision) {
               fail(error);
@@ -413,7 +432,7 @@
       const done = button("Complete follow-up", async () => {
         const viewing = revision;
         done.disabled = true;
-        try { await request("completePersonal", personalTarget(row)); refresh(); }
+        try { await request("completePersonal", personalTarget(row)); runRefresh(false); }
         catch (error) { if (viewing === revision) { fail(error); done.disabled = false; } }
       });
       const key = encodeURIComponent(JSON.stringify([row.accountId, row.emailId]));
@@ -454,7 +473,7 @@
         const dismiss = button("Dismiss reminder", async () => {
           const viewing = revision;
           dismiss.disabled = true;
-          try { await request("dismiss", target(row)); refresh(); }
+          try { await request("dismiss", target(row)); runRefresh(false); }
           catch (error) { if (viewing === revision) { fail(error); dismiss.disabled = false; } }
         });
         const key = encodeURIComponent(JSON.stringify([row.accountId, row.messageId]));
@@ -491,19 +510,23 @@
       if (focus) (document.getElementById(focus) || done).focus();
     }
 
-    async function refresh(checkSemantic = false) {
+    async function runRefresh(checkSemantic = false) {
       if (!shortcut) return;
+      const semantic = checkSemantic === true;
       if (running) {
         rerun = true;
-        rerunSemantic ||= checkSemantic === true;
+        rerunSemantic ||= semantic;
         return;
       }
       running = true;
+      lastRefreshAt = Date.now();
       clearTimeout(timer);
+      clearTimeout(debounceTimer);
+      debounceTimer = null;
       try {
         const viewing = revision;
         if (dialog.open && page === "list") {
-          const overview = await request("overview", { semanticCheck: checkSemantic === true });
+          const overview = await request("overview", { semanticCheck: semantic });
           if (viewing === revision) {
             ({ sent: rows, personal, history, accounts, settings, semanticStatus,
               awaitingReply = [], waitingOnOthers = [], handledByOthers = [] } = overview);
@@ -521,7 +544,9 @@
         if (dialog.open && page === "list") paintList();
         const next = reminders.reduce((deadline, row) => row.state === "waiting" && Number.isFinite(row.dueAt)
           ? Math.min(deadline, row.dueAt) : deadline, Infinity);
-        if (Number.isFinite(next)) timer = setTimeout(refresh, Math.max(100, Math.min(2 ** 31 - 1, next - Date.now() + 20)));
+        if (Number.isFinite(next)) {
+          timer = setTimeout(() => { void runRefresh(false); }, Math.max(100, Math.min(2 ** 31 - 1, next - Date.now() + 20)));
+        }
       } catch (error) { if (dialog.open && page === "list") fail(error); }
       finally {
         running = false;
@@ -529,18 +554,45 @@
           const check = rerunSemantic;
           rerun = false;
           rerunSemantic = false;
-          refresh(check);
+          void runRefresh(check);
         }
       }
     }
 
-    function showList() {
+    function scheduleRefresh(options = {}) {
+      if (!shortcut) return;
+      const semantic = options?.checkSemantic === true;
+      if (options?.source === "focus") {
+        if (Date.now() - lastRefreshAt < FOCUS_COOLDOWN_MS) return;
+        void runRefresh(false);
+        return;
+      }
+      if (semantic) {
+        void runRefresh(true);
+        return;
+      }
+      clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => {
+        debounceTimer = null;
+        void runRefresh(false);
+      }, SYNC_DEBOUNCE_MS);
+    }
+
+    function refresh(checkSemantic = false) {
+      if (checkSemantic === true) return runRefresh(true);
+      scheduleRefresh({ source: "sync", checkSemantic: false });
+    }
+
+    function showList(restoreFocusId = "") {
       const switched = show("Follow-up reminders", "list");
       listSignature = undefined;
       expanded.clear();
       paintList();
+      if (typeof restoreFocusId === "string" && restoreFocusId) {
+        (document.getElementById(restoreFocusId) || document.getElementById("sent-followups-close"))?.focus();
+      }
       if (switched && typeof window !== "undefined") window.morrowMotion?.swapContent?.(content);
-      refresh(true);
+      void runRefresh(true);
     }
 
     function installList(parent) {
@@ -548,9 +600,9 @@
       shortcut.setAttribute("aria-haspopup", "dialog");
       shortcut.setAttribute("aria-controls", dialog.id);
       parent.appendChild(shortcut);
-      window.addEventListener("focus", refresh);
-      mountSettings(request, refresh);
-      refresh();
+      window.addEventListener("focus", () => scheduleRefresh({ source: "focus", checkSemantic: false }));
+      mountSettings(request, () => { void runRefresh(false); });
+      void runRefresh(false);
     }
 
     function addReaderAction(parent, email, privateDate = false) {

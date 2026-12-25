@@ -2,11 +2,12 @@
 
 use crate::identity;
 use crate::storage::{
-    fail, get_account, new_uuid, now_ms, ok, open_mail_ro_if_present, open_mail_rw,
-    open_templates_rw_if_present, profile_dir, random_hex, table_exists,
+    fail, new_uuid, now_ms, ok, open_templates_rw_if_present, profile_dir, random_hex,
+    table_exists, with_mail_read_if_present, with_mail_write,
 };
 use morrow_ipc_dispatcher::spoke::SpokeHost;
-use rusqlite::{params, Connection, OptionalExtension};
+use morrow_storage_core::WritePriority;
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Value};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
@@ -82,6 +83,7 @@ const TEMPLATE_ATTRS: &[&str] = &[
 ];
 
 const MAX_TEMPLATES_PER_ACCOUNT: i64 = 50;
+const MAX_SIGNATURES_PER_ACCOUNT: i64 = 100;
 const MAX_HTML_LEN: usize = 100_000;
 const MAX_DOMAINS: usize = 100;
 
@@ -180,12 +182,24 @@ fn scan_open_tag_end(tag: &str, rest: &str) -> Option<usize> {
     parse_attrs(tag, rest)
 }
 
+fn is_bidi_or_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061c}'
+            | '\u{200e}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{feff}'
+    )
+}
+
 fn parse_attrs(tag: &str, input: &str) -> Option<usize> {
     let bytes = input.as_bytes();
     let mut i = 0;
     if i >= bytes.len() || (!bytes[i].is_ascii_whitespace() && !matches!(bytes[i], b'/' | b'>')) {
         return None;
     }
+    let mut seen_attrs: Vec<String> = Vec::new();
     while i < bytes.len() {
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
@@ -211,9 +225,13 @@ fn parse_attrs(tag: &str, input: &str) -> Option<usize> {
             i += 1;
         }
         let attr_name = input[key_start..i].to_ascii_lowercase();
-        if attr_name.is_empty() || !TEMPLATE_ATTRS.contains(&attr_name.as_str()) {
+        if attr_name.is_empty()
+            || !TEMPLATE_ATTRS.contains(&attr_name.as_str())
+            || seen_attrs.contains(&attr_name)
+        {
             return None;
         }
+        seen_attrs.push(attr_name.clone());
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
@@ -287,39 +305,47 @@ fn is_safe_dir(tag: &str, value: &str) -> bool {
 
 fn is_safe_href(value: &str) -> bool {
     let has_forbidden = |s: &str| {
-        s.chars()
-            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '<' | '>'))
+        s.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || is_bidi_or_format_char(c)
+                || matches!(c, '"' | '\'' | '<' | '>' | '`' | '\\')
+        })
     };
     if has_forbidden(value) {
         return false;
     }
     let decoded = decode_html_entities(value);
-    if has_forbidden(&decoded) {
+    if has_forbidden(&decoded) || decoded.len() > 2000 {
         return false;
     }
     let lower = decoded.to_ascii_lowercase();
-    let rest = if let Some(r) = lower.strip_prefix("https://") {
-        r
-    } else if let Some(r) = lower.strip_prefix("http://") {
-        r
-    } else if let Some(r) = lower.strip_prefix("mailto:") {
-        r
-    } else {
-        return false;
-    };
-    !rest.is_empty()
+    if let Some(rest) = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+    {
+        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        return !authority.is_empty()
+            && !authority.contains('@')
+            && !authority.trim_matches('.').is_empty();
+    }
+    if let Some(rest) = lower.strip_prefix("mailto:") {
+        return !rest.is_empty() && decoded.len() <= 500;
+    }
+    false
 }
 
 fn has_unsafe_style(value: &str) -> bool {
-    if value.contains('\0') {
+    let has_ctrl_or_bidi = |s: &str| {
+        s.chars()
+            .any(|c| (c.is_control() && !matches!(c, '\t' | '\n' | '\r')) || is_bidi_or_format_char(c))
+    };
+    if has_ctrl_or_bidi(value) {
         return true;
     }
     let decoded = decode_html_entities(value);
-    if decoded.contains('\0')
-        || decoded
-            .bytes()
-            .any(|b| (b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r')) || b == 0x7f)
-    {
+    if has_ctrl_or_bidi(&decoded) {
         return true;
     }
     let lower = decoded.to_ascii_lowercase();
@@ -488,95 +514,118 @@ fn is_valid_uuid_lower(id: &str) -> bool {
         })
 }
 
+fn account_exists(conn: &Connection, account_id: &str) -> bool {
+    if account_id.is_empty() || account_id.encode_utf16().count() > 256 {
+        return false;
+    }
+    if !table_exists(conn, "accounts") {
+        return false;
+    }
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM accounts WHERE id COLLATE BINARY = ?1)",
+        [account_id],
+        |row| row.get::<_, bool>(0),
+    )
+    .unwrap_or(false)
+}
+
 pub fn handle_list_templates(host: &mut dyn SpokeHost, payload: &Value) -> Value {
-    let profile = match profile_dir(host) {
-        Ok(p) => p,
-        Err(err) => return err,
-    };
-    let Some(conn) = (match open_mail_ro_if_present(profile) {
-        Ok(c) => c,
-        Err(err) => return err,
-    }) else {
-        return fail(
+    match with_mail_read_if_present(host, |conn| {
+        let Some(account_id) = payload.get("accountId").and_then(Value::as_str) else {
+            return Ok(fail(
+                "template_mailbox",
+                "Choose a connected mailbox for templates.",
+            ));
+        };
+        if !account_exists(conn, account_id) {
+            return Ok(fail(
+                "template_mailbox",
+                "Choose a connected mailbox for templates.",
+            ));
+        }
+        if !table_exists(conn, "mail_templates") {
+            return Ok(ok(json!([])));
+        }
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT id, name, subject, html_body FROM mail_templates
+             WHERE account_id COLLATE BINARY = ?1 ORDER BY name COLLATE NOCASE, id",
+        ) else {
+            return Ok(fail("mail_db", "Templates query failed."));
+        };
+        let rows = stmt
+            .query_map([account_id], |row| {
+                Ok(json!({
+                    "id": row.get::<_, String>(0)?,
+                    "name": row.get::<_, String>(1)?,
+                    "subject": row.get::<_, String>(2)?,
+                    "htmlBody": row.get::<_, String>(3)?,
+                }))
+            })
+            .and_then(|mapped| mapped.collect::<rusqlite::Result<Vec<_>>>());
+        Ok(match rows {
+            Ok(items) => ok(json!(items)),
+            Err(_) => fail("mail_db", "Templates query failed."),
+        })
+    }) {
+        Ok(Some(v)) => v,
+        Ok(None) => fail(
             "mail_not_ready",
             "Local mail is still opening. Try again when the mailbox is ready.",
-        );
-    };
-    let Some(account_id) = payload.get("accountId").and_then(Value::as_str) else {
-        return fail(
-            "template_mailbox",
-            "Choose a connected mailbox for templates.",
-        );
-    };
-    if account_id.len() > 256 || get_account(&conn, account_id).is_none() {
-        return fail(
-            "template_mailbox",
-            "Choose a connected mailbox for templates.",
-        );
-    }
-    if !table_exists(&conn, "mail_templates") {
-        return ok(json!([]));
-    }
-    let Ok(mut stmt) = conn.prepare(
-        "SELECT id, name, subject, html_body FROM mail_templates
-         WHERE account_id COLLATE BINARY = ?1 ORDER BY name COLLATE NOCASE, id",
-    ) else {
-        return fail("mail_db", "Templates query failed.");
-    };
-    let rows = stmt
-        .query_map([account_id], |row| {
-            Ok(json!({
-                "id": row.get::<_, String>(0)?,
-                "name": row.get::<_, String>(1)?,
-                "subject": row.get::<_, String>(2)?,
-                "htmlBody": row.get::<_, String>(3)?,
-            }))
-        })
-        .and_then(|mapped| mapped.collect::<rusqlite::Result<Vec<_>>>());
-    match rows {
-        Ok(items) => ok(json!(items)),
-        Err(_) => fail("mail_db", "Templates query failed."),
+        ),
+        Err(err) => err,
     }
 }
 
 pub fn handle_save_template(host: &mut dyn SpokeHost, payload: &Value) -> Value {
     let profile = match profile_dir(host) {
-        Ok(p) => p,
+        Ok(p) => p.to_path_buf(),
         Err(err) => return err,
     };
-    let mut conn = match open_mail_rw(profile) {
-        Ok(c) => c,
-        Err(err) => return err,
-    };
+    let payload_owned = payload.clone();
+    match with_mail_write(host, WritePriority::Foreground, move |conn| {
+        handle_save_template_inner(conn, &payload_owned)
+    }) {
+        Ok((account_id, saved)) => {
+            sync_templates_snapshot_save(&profile, &account_id, &saved);
+            ok(saved)
+        }
+        Err(err) => err,
+    }
+}
+
+fn handle_save_template_inner(
+    conn: &mut Connection,
+    payload: &Value,
+) -> Result<(String, Value), Value> {
     let Some(account_id) = payload.get("accountId").and_then(Value::as_str) else {
-        return fail(
+        return Err(fail(
             "template_mailbox",
             "Choose a connected mailbox for templates.",
-        );
+        ));
     };
-    if account_id.len() > 256 || get_account(&conn, account_id).is_none() {
-        return fail(
+    if !account_exists(conn, account_id) {
+        return Err(fail(
             "template_mailbox",
             "Choose a connected mailbox for templates.",
-        );
+        ));
     }
     let id = match payload.get("id") {
         None | Some(Value::Null) => "",
         Some(Value::String(s)) => s.as_str(),
-        _ => return fail("template_id", "Invalid template ID."),
+        _ => return Err(fail("template_id", "Invalid template ID.")),
     };
     if !id.is_empty() && !is_valid_uuid_lower(id) {
-        return fail("template_id", "Invalid template ID.");
+        return Err(fail("template_id", "Invalid template ID."));
     }
     let (Some(name), Some(subject), Some(html_body)) = (
         payload.get("name").and_then(Value::as_str),
         payload.get("subject").and_then(Value::as_str),
         payload.get("htmlBody").and_then(Value::as_str),
     ) else {
-        return fail(
+        return Err(fail(
             "template_fields",
             "Enter a template name and keep the formatted message under 100,000 characters.",
-        );
+        ));
     };
     let trimmed_name = name.trim();
     if trimmed_name.is_empty()
@@ -586,24 +635,19 @@ pub fn handle_save_template(host: &mut dyn SpokeHost, payload: &Value) -> Value 
         || subject.contains(['\r', '\n', '\0'])
         || html_body.chars().count() > MAX_HTML_LEN
     {
-        return fail(
+        return Err(fail(
             "template_fields",
             "Enter a template name and keep the formatted message under 100,000 characters.",
-        );
+        ));
     }
     if !has_clean_template_markup(html_body) {
-        return fail(
+        return Err(fail(
             "template_markup",
             "Remove unsupported formatting and try saving again.",
-        );
+        ));
     }
-    let saved = match save_template_tx(&mut conn, account_id, id, trimmed_name, subject, html_body)
-    {
-        Ok(v) => v,
-        Err(err) => return err,
-    };
-    sync_templates_snapshot_save(profile, account_id, &saved);
-    ok(saved)
+    let saved = save_template_tx(conn, account_id, id, trimmed_name, subject, html_body)?;
+    Ok((account_id.to_owned(), saved))
 }
 
 fn save_template_tx(
@@ -615,7 +659,7 @@ fn save_template_tx(
     html_body: &str,
 ) -> Result<Value, Value> {
     let tx = conn
-        .transaction()
+        .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| fail("template_write", "Could not start template transaction."))?;
     ensure_mail_templates_table(&tx)
         .map_err(|_| fail("template_write", "Could not prepare templates table."))?;
@@ -675,41 +719,55 @@ fn save_template_tx(
 
 pub fn handle_delete_template(host: &mut dyn SpokeHost, payload: &Value) -> Value {
     let profile = match profile_dir(host) {
-        Ok(p) => p,
+        Ok(p) => p.to_path_buf(),
         Err(err) => return err,
     };
-    let mut conn = match open_mail_rw(profile) {
-        Ok(c) => c,
-        Err(err) => return err,
-    };
+    let payload_owned = payload.clone();
+    match with_mail_write(host, WritePriority::Foreground, move |conn| {
+        handle_delete_template_inner(conn, &payload_owned)
+    }) {
+        Ok((account_id, id)) => {
+            sync_templates_snapshot_delete(&profile, &account_id, &id);
+            ok(json!(true))
+        }
+        Err(err) => err,
+    }
+}
+
+fn handle_delete_template_inner(
+    conn: &mut Connection,
+    payload: &Value,
+) -> Result<(String, String), Value> {
     let Some(account_id) = payload.get("accountId").and_then(Value::as_str) else {
-        return fail(
+        return Err(fail(
             "template_mailbox",
             "Choose a connected mailbox for templates.",
-        );
+        ));
     };
-    if account_id.len() > 256 || get_account(&conn, account_id).is_none() {
-        return fail(
+    if !account_exists(conn, account_id) {
+        return Err(fail(
             "template_mailbox",
             "Choose a connected mailbox for templates.",
-        );
+        ));
     }
     let id = match payload.get("id") {
         None | Some(Value::Null) => "",
         Some(Value::String(s)) => s.as_str(),
-        _ => return fail("template_id", "Invalid template ID."),
+        _ => return Err(fail("template_id", "Invalid template ID.")),
     };
     if id.is_empty() || !is_valid_uuid_lower(id) {
-        return fail(
+        return Err(fail(
             "template_id",
             if id.is_empty() {
                 "Choose a template to delete."
             } else {
                 "Invalid template ID."
             },
-        );
+        ));
     }
-    let deleted = conn.transaction().and_then(|tx| {
+    let deleted = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .and_then(|tx| {
         ensure_mail_templates_table(&tx)?;
         tx.execute(
             "DELETE FROM mail_templates WHERE account_id = ?1 AND id = ?2",
@@ -718,10 +776,9 @@ pub fn handle_delete_template(host: &mut dyn SpokeHost, payload: &Value) -> Valu
         tx.commit()
     });
     if deleted.is_err() {
-        return fail("template_write", "Could not delete template.");
+        return Err(fail("template_write", "Could not delete template."));
     }
-    sync_templates_snapshot_delete(profile, account_id, id);
-    ok(json!(true))
+    Ok((account_id.to_owned(), id.to_owned()))
 }
 
 fn sync_templates_snapshot_save(profile: &Path, account_id: &str, saved: &Value) {
@@ -807,106 +864,115 @@ fn empty_signatures_pack() -> Value {
     }))
 }
 
+fn optional_str_field<'a>(payload: &'a Value, key: &str) -> Result<&'a str, ()> {
+    match payload.get(key) {
+        None | Some(Value::Null) => Ok(""),
+        Some(Value::String(s)) => Ok(s.as_str()),
+        Some(_) => Err(()),
+    }
+}
+
 pub fn handle_list_signatures(host: &mut dyn SpokeHost, payload: &Value) -> Value {
-    let profile = match profile_dir(host) {
-        Ok(p) => p,
-        Err(err) => return err,
+    if let Err(err) = profile_dir(host) {
+        return err;
+    }
+    let Ok(account_id) = optional_str_field(payload, "accountId") else {
+        return fail("invalid", "Invalid account ID.");
     };
-    let Some(conn) = (match open_mail_ro_if_present(profile) {
-        Ok(c) => c,
-        Err(err) => return err,
-    }) else {
-        return empty_signatures_pack();
-    };
-    let account_id = payload
-        .get("accountId")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
-    let has_signatures = table_exists(&conn, "signatures");
-    let rows: Vec<SignatureRow> = if !has_signatures {
-        Vec::new()
-    } else if account_id.is_empty() {
-        conn.prepare(
-            "SELECT id, account_id, name, body_text, body_html FROM signatures ORDER BY created_at ASC, id ASC",
-        )
-        .and_then(|mut st| {
-            st.query_map([], |row| {
-                Ok(SignatureRow {
-                    id: row.get(0)?,
-                    account_id: row.get(1)?,
-                    name: row.get(2)?,
-                    body_text: row.get(3)?,
-                    body_html: row.get(4)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()
-        })
-        .unwrap_or_default()
-    } else {
-        conn.prepare(
-            "SELECT id, account_id, name, body_text, body_html FROM signatures WHERE account_id = ?1 ORDER BY created_at ASC, id ASC",
-        )
-        .and_then(|mut st| {
-            st.query_map([&account_id], |row| {
-                Ok(SignatureRow {
-                    id: row.get(0)?,
-                    account_id: row.get(1)?,
-                    name: row.get(2)?,
-                    body_text: row.get(3)?,
-                    body_html: row.get(4)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()
-        })
-        .unwrap_or_default()
-    };
+    if account_id.encode_utf16().count() > 256 {
+        return fail("invalid", "Invalid account ID.");
+    }
+    let account_id = account_id.to_owned();
+    match with_mail_read_if_present(host, |conn| {
+        let has_signatures = table_exists(conn, "signatures");
+        let rows: Vec<SignatureRow> = if !has_signatures {
+            Vec::new()
+        } else if account_id.is_empty() {
+            conn.prepare(
+                "SELECT id, account_id, name, body_text, body_html FROM signatures ORDER BY created_at ASC, id ASC",
+            )
+            .and_then(|mut st| {
+                st.query_map([], |row| {
+                    Ok(SignatureRow {
+                        id: row.get(0)?,
+                        account_id: row.get(1)?,
+                        name: row.get(2)?,
+                        body_text: row.get(3)?,
+                        body_html: row.get(4)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .unwrap_or_default()
+        } else {
+            conn.prepare(
+                "SELECT id, account_id, name, body_text, body_html FROM signatures WHERE account_id = ?1 ORDER BY created_at ASC, id ASC",
+            )
+            .and_then(|mut st| {
+                st.query_map([&account_id], |row| {
+                    Ok(SignatureRow {
+                        id: row.get(0)?,
+                        account_id: row.get(1)?,
+                        name: row.get(2)?,
+                        body_text: row.get(3)?,
+                        body_html: row.get(4)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .unwrap_or_default()
+        };
 
-    let mut per = BTreeMap::<String, String>::new();
-    if has_signatures {
-        if let Ok(mut st) = conn.prepare(
-            "SELECT id, account_id FROM signatures WHERE is_default = 1 ORDER BY account_id ASC",
-        ) {
-            if let Ok(mapped) = st.query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            }) {
-                for (sig_id, acct) in mapped.flatten() {
-                    per.insert(acct, sig_id);
+        let mut per = BTreeMap::<String, String>::new();
+        if has_signatures {
+            if let Ok(mut st) = conn.prepare(
+                "SELECT id, account_id FROM signatures WHERE is_default = 1 ORDER BY account_id ASC",
+            ) {
+                if let Ok(mapped) = st.query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                }) {
+                    for (sig_id, acct) in mapped.flatten() {
+                        per.insert(acct, sig_id);
+                    }
                 }
             }
         }
-    }
 
-    let mut by_domain = BTreeMap::<String, BTreeMap<String, String>>::new();
-    if table_exists(&conn, "signature_domains") {
-        if let Ok(mut st) = conn.prepare(
-            "SELECT account_id, domain, signature_id FROM signature_domains ORDER BY account_id ASC, domain ASC",
-        ) {
-            if let Ok(mapped) = st.query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            }) {
-                for (acct, domain, sig_id) in mapped.flatten() {
-                    by_domain.entry(acct).or_default().insert(domain, sig_id);
+        let mut by_domain = BTreeMap::<String, BTreeMap<String, String>>::new();
+        if table_exists(conn, "signature_domains") {
+            if let Ok(mut st) = conn.prepare(
+                "SELECT account_id, domain, signature_id FROM signature_domains ORDER BY account_id ASC, domain ASC",
+            ) {
+                if let Ok(mapped) = st.query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                }) {
+                    for (acct, domain, sig_id) in mapped.flatten() {
+                        by_domain.entry(acct).or_default().insert(domain, sig_id);
+                    }
                 }
             }
         }
-    }
 
-    let default_id = if account_id.is_empty() {
-        Value::Null
-    } else {
-        per.get(&account_id).map_or(Value::Null, |id| json!(id))
-    };
-    ok(json!({
-        "signatures": rows.iter().map(public_signature).collect::<Vec<_>>(),
-        "defaultSignatureId": default_id,
-        "defaultSignaturePerAccount": per,
-        "signatureByDomainPerAccount": by_domain,
-    }))
+        let default_id = if account_id.is_empty() {
+            Value::Null
+        } else {
+            per.get(&account_id).map_or(Value::Null, |id| json!(id))
+        };
+        Ok(ok(json!({
+            "signatures": rows.iter().map(public_signature).collect::<Vec<_>>(),
+            "defaultSignatureId": default_id,
+            "defaultSignaturePerAccount": per,
+            "signatureByDomainPerAccount": by_domain,
+        })))
+    }) {
+        Ok(Some(v)) => v,
+        Ok(None) => empty_signatures_pack(),
+        Err(err) => err,
+    }
 }
 
 fn normalize_domain_keys(value: &Value) -> Result<Vec<String>, &'static str> {
@@ -932,20 +998,90 @@ fn normalize_domain_keys(value: &Value) -> Result<Vec<String>, &'static str> {
 }
 
 pub fn handle_upsert_signature(host: &mut dyn SpokeHost, payload: &Value) -> Value {
-    let profile = match profile_dir(host) {
-        Ok(p) => p,
-        Err(err) => return err,
+    let payload_owned = payload.clone();
+    match with_mail_write(host, WritePriority::Foreground, move |conn| {
+        Ok(handle_upsert_signature_inner(conn, &payload_owned))
+    }) {
+        Ok(v) | Err(v) => v,
+    }
+}
+
+fn handle_upsert_signature_inner(conn: &mut Connection, payload: &Value) -> Value {
+    let Ok(requested_acct) = optional_str_field(payload, "accountId") else {
+        return fail("invalid", "Invalid account ID.");
     };
-    let mut conn = match open_mail_rw(profile) {
-        Ok(c) => c,
-        Err(err) => return err,
+    if requested_acct.encode_utf16().count() > 256 {
+        return fail("invalid", "Invalid account ID.");
+    }
+    let Ok(id) = optional_str_field(payload, "id") else {
+        return fail("invalid", "Invalid signature ID.");
     };
-    let requested_acct = payload
-        .get("accountId")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let id = payload.get("id").and_then(Value::as_str).unwrap_or("");
-    let existing = query_signature_by_id(&conn, id);
+    if id.len() > 128
+        || id
+            .chars()
+            .any(|c| c.is_control() || is_bidi_or_format_char(c))
+    {
+        return fail("invalid", "Invalid signature ID.");
+    }
+    let Ok(raw_name) = optional_str_field(payload, "name") else {
+        return fail("invalid", "Invalid signature name.");
+    };
+    let Ok(raw_text) = optional_str_field(payload, "text") else {
+        return fail("invalid", "Invalid signature text.");
+    };
+    let Ok(raw_html) = optional_str_field(payload, "html") else {
+        return fail("invalid", "Invalid signature HTML.");
+    };
+    let name = raw_name.trim();
+    if name.is_empty() {
+        return fail("invalid", "Add a name.");
+    }
+    if raw_name.chars().count() > 120 || raw_name.contains(['\r', '\n', '\0']) {
+        return fail(
+            "invalid",
+            "Use a signature name of at most 120 characters without line breaks.",
+        );
+    }
+    if raw_text.contains('\0')
+        || raw_text.chars().count() > MAX_HTML_LEN
+        || raw_html.contains('\0')
+        || raw_html.chars().count() > MAX_HTML_LEN
+    {
+        return fail(
+            "invalid",
+            "Keep the signature under 100,000 characters without null bytes.",
+        );
+    }
+    let text = raw_text.trim();
+    let html = raw_html.trim();
+    if text.is_empty() && html.is_empty() {
+        return fail("invalid", "Add signature text.");
+    }
+    let domains = match payload.get("domains") {
+        None | Some(Value::Null) => None,
+        Some(v) => match normalize_domain_keys(v) {
+            Ok(list) => Some(list),
+            Err(msg) => return fail("invalid", msg),
+        },
+    };
+    let is_default = match payload.get("isDefault") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(_) => return fail("invalid", "Expected true or false for default signature."),
+    };
+    let now = now_ms();
+    let body_text = if html.is_empty() { Some(text) } else { None };
+    let body_html = if html.is_empty() { None } else { Some(html) };
+
+    let tx = match conn.transaction_with_behavior(TransactionBehavior::Immediate) {
+        Ok(t) => t,
+        Err(_) => return fail("invalid", "Could not start signature transaction."),
+    };
+    let existing = if !id.is_empty() && table_exists(&tx, "signatures") {
+        query_signature_by_id(&tx, id)
+    } else {
+        None
+    };
     if !id.is_empty() && existing.is_none() {
         return fail("not-found", "That signature is gone.");
     }
@@ -956,52 +1092,34 @@ pub fn handle_upsert_signature(host: &mut dyn SpokeHost, payload: &Value) -> Val
             .as_ref()
             .map_or_else(String::new, |s| s.account_id.clone())
     };
-    if owner.is_empty() || get_account(&conn, &owner).is_none() {
+    if !account_exists(&tx, &owner) {
         return fail("not-found", "Connect an account before saving a signature.");
     }
     if existing.as_ref().is_some_and(|s| s.account_id != owner) {
         return fail("not-found", "That signature is gone.");
     }
-    let name = payload
-        .get("name")
-        .and_then(Value::as_str)
-        .map_or("", str::trim);
-    let text = payload
-        .get("text")
-        .and_then(Value::as_str)
-        .map_or("", str::trim);
-    let html = payload
-        .get("html")
-        .and_then(Value::as_str)
-        .map_or("", str::trim);
-    if name.is_empty() {
-        return fail("invalid", "Add a name.");
-    }
-    if text.is_empty() && html.is_empty() {
-        return fail("invalid", "Add signature text.");
-    }
-    let domains = match payload.get("domains") {
-        Some(v) if v.is_array() => match normalize_domain_keys(v) {
-            Ok(list) => Some(list),
-            Err(msg) => return fail("invalid", msg),
-        },
-        _ => None,
-    };
-    let sig_id = existing
-        .as_ref()
-        .map_or_else(|| format!("sig-{}", random_hex(8)), |row| row.id.clone());
-    let is_default = payload.get("isDefault").and_then(Value::as_bool);
-    let now = now_ms();
-    let body_text = if html.is_empty() { Some(text) } else { None };
-    let body_html = if html.is_empty() { None } else { Some(html) };
-
-    let tx = match conn.transaction() {
-        Ok(t) => t,
-        Err(_) => return fail("invalid", "Could not start signature transaction."),
-    };
     if ensure_signatures_tables(&tx).is_err() {
         return fail("invalid", "Could not prepare signatures table.");
     }
+    if existing.is_none() {
+        let count: i64 = match tx.query_row(
+            "SELECT COUNT(*) FROM signatures WHERE account_id = ?1",
+            [&owner],
+            |row| row.get(0),
+        ) {
+            Ok(c) => c,
+            Err(_) => return fail("invalid", "Could not count signatures."),
+        };
+        if count >= MAX_SIGNATURES_PER_ACCOUNT {
+            return fail(
+                "invalid",
+                "This mailbox has reached its limit of 100 signatures.",
+            );
+        }
+    }
+    let sig_id = existing
+        .as_ref()
+        .map_or_else(|| format!("sig-{}", random_hex(8)), |row| row.id.clone());
     if existing.is_some() {
         if tx
             .execute(
@@ -1098,10 +1216,10 @@ pub fn handle_upsert_signature(host: &mut dyn SpokeHost, payload: &Value) -> Val
             }
         }
     }
+    let saved = query_signature_by_id(&tx, &sig_id);
     if tx.commit().is_err() {
         return fail("invalid", "Could not save signature.");
     }
-    let saved = query_signature_by_id(&conn, &sig_id);
     match saved {
         Some(row) => ok(public_signature(&row)),
         None => fail("not-found", "That signature is gone."),
@@ -1109,35 +1227,52 @@ pub fn handle_upsert_signature(host: &mut dyn SpokeHost, payload: &Value) -> Val
 }
 
 pub fn handle_delete_signature(host: &mut dyn SpokeHost, payload: &Value) -> Value {
-    let profile = match profile_dir(host) {
-        Ok(p) => p,
-        Err(err) => return err,
+    let payload_owned = payload.clone();
+    match with_mail_write(host, WritePriority::Foreground, move |conn| {
+        Ok(handle_delete_signature_inner(conn, &payload_owned))
+    }) {
+        Ok(v) | Err(v) => v,
+    }
+}
+
+fn handle_delete_signature_inner(conn: &mut Connection, payload: &Value) -> Value {
+    let Ok(id) = optional_str_field(payload, "id") else {
+        return fail("invalid", "Invalid signature ID.");
     };
-    let mut conn = match open_mail_rw(profile) {
-        Ok(c) => c,
-        Err(err) => return err,
+    let Ok(account_id) = optional_str_field(payload, "accountId") else {
+        return fail("invalid", "Invalid account ID.");
     };
-    let id = payload.get("id").and_then(Value::as_str).unwrap_or("");
-    let Some(existing) = query_signature_by_id(&conn, id) else {
+    if account_id.encode_utf16().count() > 256 {
+        return fail("invalid", "Invalid account ID.");
+    }
+    if id.is_empty() {
+        return fail("not-found", "That signature is gone.");
+    }
+    let tx = match conn.transaction_with_behavior(TransactionBehavior::Immediate) {
+        Ok(t) => t,
+        Err(_) => return fail("mail_db", "Could not delete signature."),
+    };
+    if !table_exists(&tx, "signatures") {
+        return fail("not-found", "That signature is gone.");
+    }
+    let Some(existing) = query_signature_by_id(&tx, id) else {
         return fail("not-found", "That signature is gone.");
     };
-    let account_id = payload
-        .get("accountId")
-        .and_then(Value::as_str)
-        .unwrap_or("");
     if !account_id.is_empty() && existing.account_id != account_id {
         return fail("not-found", "That signature is gone.");
     }
-    let deleted = conn.transaction().and_then(|tx| {
-        ensure_signatures_tables(&tx)?;
-        tx.execute(
-            "DELETE FROM signature_domains WHERE signature_id = ?1",
-            [id],
-        )?;
-        tx.execute("DELETE FROM signatures WHERE id = ?1", [id])?;
-        tx.commit()
-    });
-    if deleted.is_err() {
+    if table_exists(&tx, "signature_domains")
+        && tx
+            .execute("DELETE FROM signature_domains WHERE signature_id = ?1", [id])
+            .is_err()
+    {
+        return fail("mail_db", "Could not delete signature.");
+    }
+    if tx
+        .execute("DELETE FROM signatures WHERE id = ?1", [id])
+        .is_err()
+        || tx.commit().is_err()
+    {
         return fail("mail_db", "Could not delete signature.");
     }
     ok(json!(true))
@@ -1201,5 +1336,325 @@ mod tests {
         ] {
             assert!(!has_clean_template_markup(bad), "expected rejection: {bad}");
         }
+    }
+
+    struct SigTestHost {
+        dir: std::path::PathBuf,
+    }
+
+    impl SigTestHost {
+        fn new(label: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir = std::env::temp_dir().join(format!(
+                "morrow-w20-ts-{label}-{}-{nanos}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self { dir }
+        }
+
+        fn seed_accounts(&self, account_ids: &[&str]) {
+            let conn = Connection::open(self.dir.join("mail.sqlite")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS accounts (
+                    id TEXT PRIMARY KEY, email TEXT NOT NULL, username TEXT NOT NULL,
+                    profile TEXT NOT NULL, imap_host TEXT NOT NULL, imap_port INTEGER NOT NULL,
+                    imap_tls INTEGER NOT NULL, smtp_host TEXT NOT NULL, smtp_port INTEGER NOT NULL,
+                    smtp_tls INTEGER NOT NULL, delimiter TEXT NOT NULL DEFAULT '/',
+                    auth_error TEXT, created_at INTEGER NOT NULL, display_name TEXT,
+                    label TEXT, send_as_json TEXT, mail_transport TEXT NOT NULL DEFAULT 'imap'
+                );",
+            )
+            .unwrap();
+            for (idx, id) in account_ids.iter().enumerate() {
+                conn.execute(
+                    "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, created_at)
+                     VALUES (?1, ?2, ?2, 'custom', 'imap.example.invalid', 993, 1, 'smtp.example.invalid', 587, 1, 1000)",
+                    params![id, format!("user{idx}@example.invalid")],
+                )
+                .unwrap();
+            }
+        }
+    }
+
+    impl Drop for SigTestHost {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    impl SpokeHost for SigTestHost {
+        fn profile_dir(&self) -> Option<&Path> {
+            Some(&self.dir)
+        }
+        fn window(&self) -> morrow_ipc_dispatcher::Window {
+            morrow_ipc_dispatcher::Window::Main
+        }
+        fn reader_seed(&self) -> Option<&Value> {
+            None
+        }
+        fn emit_event(&mut self, _channel: &str, _payload: Value) {}
+        fn read_secret(&self, _account: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn write_secret(&mut self, _account: &str, _secret_json: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn delete_secret(&mut self, _account: &str) -> Result<bool, String> {
+            Ok(false)
+        }
+        fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
+    }
+
+    #[test]
+    fn w20_template_markup_blocks_bidi_c1_userinfo_backslash_and_duplicate_attrs() {
+        let long_https = format!("<a href=\"https://example.test/{}\">L</a>", "a".repeat(2000));
+        let long_mailto = format!(
+            "<a href=\"mailto:{}@example.test\">M</a>",
+            "a".repeat(500)
+        );
+        for bad in [
+            "<a href=\"https://trusted.bank.com@evil.example/login\">Pay</a>",
+            "<a href=\"http://user:pass@evil.example/path\">Pay</a>",
+            "<a href=\"https://evil.example\\@trusted.example/\">Pay</a>",
+            "<a href=\"https://evil.example/`tick\">Pay</a>",
+            "<a href=\"https:///missing-host\">Pay</a>",
+            "<a href=\"https://.../\">Dots</a>",
+            "<a href=\"https://example.test/\u{202e}fdp.exe\">BiDi</a>",
+            "<a href=\"https://example.test/&#x202e;fdp.exe\">BiDiEnt</a>",
+            "<a href=\"https://example.test/\u{061c}x\">ALM</a>",
+            "<a href=\"https://example.test/\u{2066}x\">LRI</a>",
+            "<a href=\"https://example.test/\u{feff}x\">BOM</a>",
+            "<p style=\"color: red;\u{0085}x\">C1</p>",
+            "<p style=\"color: red;&#x85;x\">C1Ent</p>",
+            "<p style=\"color: red;\u{202e}x\">StyleBiDi</p>",
+            "<a href=\"https://a.test\" href=\"https://b.test\">Dup</a>",
+            "<p dir=\"ltr\" dir=\"rtl\">DupDir</p>",
+            "<p class=\"a\" CLASS=\"b\">DupCase</p>",
+            long_https.as_str(),
+            long_mailto.as_str(),
+        ] {
+            assert!(!has_clean_template_markup(bad), "expected rejection: {bad}");
+        }
+        for good in [
+            "<a href=\"https://example.test/path?q=1#frag\">OK</a>",
+            "<a href=\"http://sub.example.test:8080/a\">OK</a>",
+            "<a href=\"mailto:alice@example.test?subject=Hi\">Mail</a>",
+        ] {
+            assert!(
+                has_clean_template_markup(good),
+                "expected acceptance: {good}"
+            );
+        }
+    }
+
+    #[test]
+    fn w20_templates_utf16_account_id_and_signature_hardening() {
+        let mut host = SigTestHost::new("utf16-sig");
+        // 100 CJK chars = 300 UTF-8 bytes (>256) but 100 UTF-16 code units (<=256).
+        let cjk_acct = "郵".repeat(100);
+        let over_utf16_acct = "a".repeat(257);
+        host.seed_accounts(&[&cjk_acct, "acc-1"]);
+
+        // Template save/list/delete work for 100-CJK-char account ID (<=256 UTF-16).
+        let saved_tpl = handle_save_template(
+            &mut host,
+            &json!({
+                "accountId": cjk_acct,
+                "name": "Greeting",
+                "subject": "Hello",
+                "htmlBody": "<p>Hi</p>"
+            }),
+        );
+        assert_eq!(saved_tpl["value"]["success"], true, "{saved_tpl}");
+        let tpl_id = saved_tpl["value"]["data"]["id"].as_str().unwrap().to_owned();
+        let listed = handle_list_templates(&mut host, &json!({ "accountId": cjk_acct }));
+        assert_eq!(listed["value"]["success"], true);
+        assert_eq!(listed["value"]["data"].as_array().unwrap().len(), 1);
+        let deleted = handle_delete_template(
+            &mut host,
+            &json!({ "accountId": cjk_acct, "id": tpl_id }),
+        );
+        assert_eq!(deleted["value"]["success"], true);
+
+        // Over-256 UTF-16 accountId rejected in list_signatures & delete_signature.
+        let bad_list = handle_list_signatures(&mut host, &json!({ "accountId": over_utf16_acct }));
+        assert_eq!(bad_list["value"]["success"], false);
+        assert_eq!(bad_list["value"]["error"]["code"], "invalid");
+
+        // Deleting on empty DB (before signatures table exists) returns not-found cleanly.
+        let missing_del = handle_delete_signature(
+            &mut host,
+            &json!({ "accountId": "acc-1", "id": "sig-missing" }),
+        );
+        assert_eq!(missing_del["value"]["success"], false);
+        assert_eq!(missing_del["value"]["error"]["code"], "not-found");
+
+        // Signature strict type & bounds checks.
+        let bad_domains = handle_upsert_signature(
+            &mut host,
+            &json!({ "accountId": "acc-1", "name": "S", "text": "Body", "domains": "example.com" }),
+        );
+        assert_eq!(bad_domains["value"]["success"], false);
+        assert_eq!(
+            bad_domains["value"]["error"]["message"],
+            "Expected a list of signature domains."
+        );
+
+        let bad_default = handle_upsert_signature(
+            &mut host,
+            &json!({ "accountId": "acc-1", "name": "S", "text": "Body", "isDefault": "false" }),
+        );
+        assert_eq!(bad_default["value"]["success"], false);
+        assert_eq!(bad_default["value"]["error"]["code"], "invalid");
+
+        let bad_name_len = handle_upsert_signature(
+            &mut host,
+            &json!({ "accountId": "acc-1", "name": "x".repeat(121), "text": "Body" }),
+        );
+        assert_eq!(bad_name_len["value"]["success"], false);
+
+        let bad_name_nl = handle_upsert_signature(
+            &mut host,
+            &json!({ "accountId": "acc-1", "name": "Line1\nLine2", "text": "Body" }),
+        );
+        assert_eq!(bad_name_nl["value"]["success"], false);
+
+        let bad_html_nul = handle_upsert_signature(
+            &mut host,
+            &json!({ "accountId": "acc-1", "name": "Nul", "html": "<p>a\0b</p>" }),
+        );
+        assert_eq!(bad_html_nul["value"]["success"], false);
+
+        let bad_id_ctrl = handle_upsert_signature(
+            &mut host,
+            &json!({ "accountId": "acc-1", "id": "sig-\u{202e}1", "name": "B", "text": "Body" }),
+        );
+        assert_eq!(bad_id_ctrl["value"]["success"], false);
+        assert_eq!(bad_id_ctrl["value"]["error"]["code"], "invalid");
+
+        // Legitimate editor-readback data:image/* <img> signature remains accepted.
+        let data_img_sig = handle_upsert_signature(
+            &mut host,
+            &json!({
+                "accountId": "acc-1",
+                "name": "Brand",
+                "html": "<p>Best,<br><img src=\"data:image/png;base64,iVBORw0KGgo=\" alt=\"logo\"></p>"
+            }),
+        );
+        assert_eq!(data_img_sig["value"]["success"], true, "{data_img_sig}");
+        let first_id = data_img_sig["value"]["data"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // Fill up to 100 signatures for acc-1; 101st insert rejected, update still allowed.
+        for i in 1..100 {
+            let res = handle_upsert_signature(
+                &mut host,
+                &json!({ "accountId": "acc-1", "name": format!("Sig {i}"), "text": "Hello" }),
+            );
+            assert_eq!(res["value"]["success"], true, "sig {i} failed: {res}");
+        }
+        let over_cap = handle_upsert_signature(
+            &mut host,
+            &json!({ "accountId": "acc-1", "name": "Sig 101", "text": "Too many" }),
+        );
+        assert_eq!(over_cap["value"]["success"], false);
+        assert_eq!(over_cap["value"]["error"]["code"], "invalid");
+
+        let update_at_cap = handle_upsert_signature(
+            &mut host,
+            &json!({
+                "accountId": "acc-1",
+                "id": first_id,
+                "name": "Brand Updated",
+                "html": "<p><img src=\"data:image/png;base64,iVBORw0KGgo=\" alt=\"logo\"></p>"
+            }),
+        );
+        assert_eq!(update_at_cap["value"]["success"], true, "{update_at_cap}");
+    }
+
+    #[test]
+    fn wal_template_and_signature_writes_acquire_immediate_lock_upfront() {
+        let host = SigTestHost::new("wal-immediate");
+        host.seed_accounts(&["acc-1"]);
+        let db_path = host.dir.join("mail.sqlite");
+
+        let wal_setup = Connection::open(&db_path).unwrap();
+        wal_setup.execute_batch("PRAGMA journal_mode = WAL;").unwrap();
+        drop(wal_setup);
+
+        let blocker = Connection::open(&db_path).unwrap();
+        blocker.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+        let mut conn = Connection::open(&db_path).unwrap();
+        conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+
+        // save_template_tx must fail at BEGIN IMMEDIATE before reading or creating tables.
+        let save_err = save_template_tx(&mut conn, "acc-1", "", "T1", "Subj", "<p>Body</p>")
+            .expect_err("locked WAL must reject save_template_tx");
+        assert_eq!(save_err["value"]["error"]["code"], "template_write");
+        assert_eq!(
+            save_err["value"]["error"]["message"],
+            "Could not start template transaction."
+        );
+
+        // handle_delete_template_inner must fail at BEGIN IMMEDIATE.
+        let del_tpl_err = handle_delete_template_inner(
+            &mut conn,
+            &json!({ "accountId": "acc-1", "id": "00000000-0000-4000-8000-000000000001" }),
+        )
+        .expect_err("locked WAL must reject handle_delete_template_inner");
+        assert_eq!(del_tpl_err["value"]["error"]["code"], "template_write");
+
+        // handle_upsert_signature_inner with a nonexistent ID would return not-found under DEFERRED;
+        // IMMEDIATE must fail immediately at transaction start with "Could not start signature transaction.".
+        let upsert_err = handle_upsert_signature_inner(
+            &mut conn,
+            &json!({ "accountId": "acc-1", "id": "sig-missing", "name": "S", "text": "Hi" }),
+        );
+        assert_eq!(upsert_err["value"]["success"], false, "{upsert_err}");
+        assert_eq!(
+            upsert_err["value"]["error"]["message"],
+            "Could not start signature transaction."
+        );
+
+        // handle_delete_signature_inner with a nonexistent ID would return not-found under DEFERRED;
+        // IMMEDIATE must fail immediately at transaction start with mail_db.
+        let del_sig_err = handle_delete_signature_inner(
+            &mut conn,
+            &json!({ "accountId": "acc-1", "id": "sig-missing" }),
+        );
+        assert_eq!(del_sig_err["value"]["success"], false, "{del_sig_err}");
+        assert_eq!(del_sig_err["value"]["error"]["code"], "mail_db", "{del_sig_err}");
+
+        blocker.execute_batch("ROLLBACK;").unwrap();
+        drop(blocker);
+
+        // After lock release, template and signature write paths succeed cleanly.
+        let saved_tpl = save_template_tx(&mut conn, "acc-1", "", "T1", "Subj", "<p>Body</p>")
+            .expect("save_template_tx should succeed once lock released");
+        let tpl_id = saved_tpl["id"].as_str().unwrap().to_owned();
+        assert!(handle_delete_template_inner(
+            &mut conn,
+            &json!({ "accountId": "acc-1", "id": tpl_id }),
+        )
+        .is_ok());
+
+        let saved_sig = handle_upsert_signature_inner(
+            &mut conn,
+            &json!({ "accountId": "acc-1", "name": "Work", "text": "Regards" }),
+        );
+        assert_eq!(saved_sig["value"]["success"], true, "{saved_sig}");
+        let sig_id = saved_sig["value"]["data"]["id"].as_str().unwrap().to_owned();
+        let del_sig_ok = handle_delete_signature_inner(
+            &mut conn,
+            &json!({ "accountId": "acc-1", "id": sig_id }),
+        );
+        assert_eq!(del_sig_ok["value"]["success"], true, "{del_sig_ok}");
     }
 }

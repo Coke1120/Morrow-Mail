@@ -972,6 +972,10 @@ impl LiveProfile {
             .reply_for_key_with_shell_save_auth(key, body, shell_save_authorized)
     }
 
+    pub fn cancel_window(&self, key: WindowKey) -> usize {
+        self.core.cancel_window(key)
+    }
+
     pub fn close_window(&self, key: WindowKey) -> bool {
         if let WindowKey::Reader(id) = key {
             let _ = self.active_reader_id.compare_exchange(
@@ -988,6 +992,7 @@ impl LiveProfile {
                 Ordering::SeqCst,
             );
         }
+        self.core.cancel_window(key);
         self.core.close_window(key)
     }
 
@@ -2318,5 +2323,29 @@ mod tests {
         assert_eq!(arr.len(), 1);
         assert_eq!(arr[0]["staging"], ".morrow-update-v2.2.1");
         assert_eq!(arr[0]["state"], "rolled-back");
+    }
+
+    #[test]
+    fn p2_w4a_macos_cancel_window_isolates_secondary_window_close() {
+        use morrow_ipc_dispatcher::cancel::CancelSurface;
+
+        let dir = temp_profile();
+        let live = LiveProfile::new_default_memory_for_test(dir.path().to_path_buf(), true).unwrap();
+        let tree = live.core.app_runtime().cancel_tree();
+
+        let main_tok = tree.request("acct-1", WindowKey::Main, CancelSurface::MailList, 1, "r-m1");
+        let reader1_tok =
+            tree.request("acct-1", WindowKey::Reader(1), CancelSurface::OpenEmail, 1, "r-r1");
+        let reader2_tok =
+            tree.request("acct-1", WindowKey::Reader(2), CancelSurface::OpenEmail, 1, "r-r2");
+
+        live.close_window(WindowKey::Reader(1));
+        assert!(reader1_tok.is_cancelled());
+        assert!(!reader2_tok.is_cancelled());
+        assert!(!main_tok.is_cancelled());
+
+        assert_eq!(live.cancel_window(WindowKey::Reader(2)), 1);
+        assert!(reader2_tok.is_cancelled());
+        assert!(!main_tok.is_cancelled());
     }
 }

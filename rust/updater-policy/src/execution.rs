@@ -10,8 +10,7 @@ use std::{
     collections::HashSet,
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
-    path::{Component, Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    path::{Path, PathBuf},
 };
 
 #[cfg(unix)]
@@ -47,8 +46,6 @@ const MAX_ZIP_DIRECTORY: usize = 16 * 1024 * 1024;
 const MAX_ZIP_FILE: u64 = 512 * 1024 * 1024;
 const MAX_ZIP_EXPANDED: u64 = 3 * 1024 * 1024 * 1024;
 const IO_CHUNK: usize = 64 * 1024;
-
-static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const UNSAFE_PATH: Error = Error::new("Unsafe update filesystem path.");
 const UNSAFE_STAGING_PERMS: Error = Error::new("Unsafe update staging permissions.");
@@ -110,10 +107,19 @@ pub struct ExecutionRequest<'a> {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct DirIdentity {
-    #[cfg(unix)]
     dev: u64,
-    #[cfg(unix)]
     ino: u64,
+    birthtime_ns: i128,
+}
+
+impl From<morrow_fs_guard::EntryIdentity> for DirIdentity {
+    fn from(entry: morrow_fs_guard::EntryIdentity) -> Self {
+        Self {
+            dev: entry.dev,
+            ino: entry.ino,
+            birthtime_ns: entry.birthtime_ns,
+        }
+    }
 }
 
 fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
@@ -171,31 +177,15 @@ fn verify_unaliased_dir(path: &Path) -> io::Result<fs::Metadata> {
 
 pub fn ensure_clean_path(path: &Path) -> Result<()> {
     let raw = path.to_str().ok_or(UNSAFE_PATH)?;
-    if raw.is_empty() || raw.contains('\0') || !path.is_absolute() {
+    if raw.is_empty() || raw.contains('\0') {
         return Err(UNSAFE_PATH);
     }
-    for component in path.components() {
-        if matches!(component, Component::ParentDir | Component::CurDir) {
-            return Err(UNSAFE_PATH);
-        }
-    }
-    Ok(())
+    morrow_fs_guard::ensure_clean_absolute_path(path).map_err(|_| UNSAFE_PATH)
 }
 
 #[cfg(unix)]
-fn current_process_uid(dir: &Path) -> Result<u32> {
-    let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let probe = dir.join(format!(".morrow-uid-probe.{}.{seq}", std::process::id()));
-    let file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&probe)
-        .map_err(|_| UNSAFE_STAGING_PERMS)?;
-    let uid_res = file.metadata().map(|meta| meta.uid());
-    drop(file);
-    let _ = fs::remove_file(&probe);
-    uid_res.map_err(|_| UNSAFE_STAGING_PERMS)
+fn current_process_uid() -> u32 {
+    morrow_fs_guard::current_uid()
 }
 
 fn validate_parent_dir(parent: &Path, platform: &str) -> Result<u32> {
@@ -220,14 +210,7 @@ fn validate_parent_dir(parent: &Path, platform: &str) -> Result<u32> {
             mode: lstat.mode(),
         };
         let parent_str = parent.to_str().ok_or(UNSAFE_PATH)?;
-        // Reject untrusted group/world-writable parents before creating any probe file.
-        if (meta.mode & 0o022) != 0 && !trusted_parent(parent_str, meta, platform, 0) {
-            return Err(Error::coded(
-                "The installation folder is shared with untrusted writers. Use Show downloaded update for manual installation; no system permissions will be changed.",
-                "UPDATE_MANUAL_LOCATION",
-            ));
-        }
-        let uid = current_process_uid(parent)?;
+        let uid = current_process_uid();
         if !trusted_parent(parent_str, meta, platform, uid) {
             return Err(Error::coded(
                 "The installation folder is shared with untrusted writers. Use Show downloaded update for manual installation; no system permissions will be changed.",
@@ -297,7 +280,7 @@ fn ensure_private_file(file: &Path, expected_uid: u32, max_bytes: u64) -> Result
     }
     #[cfg(unix)]
     {
-        if meta.uid() != expected_uid || (meta.mode() & 0o077) != 0 {
+        if meta.uid() != expected_uid || (meta.mode() & 0o077) != 0 || meta.nlink() != 1 {
             return Err(UNSAFE_STAGING_PERMS);
         }
     }
@@ -306,43 +289,59 @@ fn ensure_private_file(file: &Path, expected_uid: u32, max_bytes: u64) -> Result
     Ok(meta)
 }
 
+fn create_private_dir_0700(path: &Path) -> Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path).map_err(|_| UNSAFE_STAGING_PERMS)?;
+    #[cfg(unix)]
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+        .map_err(|_| UNSAFE_STAGING_PERMS)?;
+    Ok(())
+}
+
 fn apply_nofollow_flags(opts: &mut OpenOptions) {
-    #[cfg(target_os = "macos")]
-    opts.custom_flags(0x0100); // O_NOFOLLOW
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    opts.custom_flags(0x0100 | 0x0004); // O_NOFOLLOW | O_NONBLOCK
     #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
-    opts.custom_flags(0o400000); // O_NOFOLLOW
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    opts.custom_flags(0o100000); // O_NOFOLLOW
+    opts.custom_flags(0o400000 | 0o4000); // O_NOFOLLOW | O_NONBLOCK
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "aarch64",
+            target_arch = "riscv64",
+            target_arch = "loongarch64"
+        )
+    ))]
+    opts.custom_flags(0o100000 | 0o4000); // O_NOFOLLOW | O_NONBLOCK
     #[cfg(windows)]
     opts.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
 }
 
 pub(crate) fn open_regular_file_nofollow(path: &Path) -> Result<(File, fs::Metadata)> {
     ensure_clean_path(path)?;
-    let lmeta = fs::symlink_metadata(path).map_err(|_| UNSAFE_PATH)?;
-    if is_reparse_or_symlink(&lmeta) || !lmeta.is_file() {
-        return Err(UNSAFE_PATH);
-    }
-
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    apply_nofollow_flags(&mut opts);
-
-    let file = opts.open(path).map_err(|_| UNSAFE_PATH)?;
+    let (file, _) = morrow_fs_guard::open_regular_file_nofollow(path).map_err(|_| UNSAFE_PATH)?;
     let fmeta = file.metadata().map_err(|_| UNSAFE_PATH)?;
-    if is_reparse_or_symlink(&fmeta) || !fmeta.is_file() || fmeta.len() != lmeta.len() {
-        return Err(UNSAFE_PATH);
-    }
-    #[cfg(unix)]
-    if fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() {
-        return Err(UNSAFE_PATH);
-    }
     Ok((file, fmeta))
 }
 
 fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     ensure_clean_path(path)?;
     let parent = path.parent().ok_or(UNSAFE_PATH)?;
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or(UNSAFE_PATH)?;
     let parent_meta = fs::symlink_metadata(parent).map_err(|_| UNSAFE_PATH)?;
     if is_reparse_or_symlink(&parent_meta) || !parent_meta.is_dir() {
         return Err(UNSAFE_PATH);
@@ -352,35 +351,13 @@ fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
             return Err(UNSAFE_PATH);
         }
     }
-
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or(UNSAFE_PATH)?;
-    let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(".{name}.{}.{seq}.tmp", std::process::id()));
-
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    opts.mode(0o600);
-    let mut file = opts.open(&tmp_path).map_err(|_| UNSAFE_STAGING_PERMS)?;
-
-    let write_res = (|| -> io::Result<()> {
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    drop(file);
-    if write_res.is_err() {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(UNSAFE_STAGING_PERMS);
-    }
-
-    if fs::rename(&tmp_path, path).is_err() {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(UNSAFE_STAGING_PERMS);
-    }
+    morrow_fs_guard::write_file_atomic_nofollow(parent, name, bytes).map_err(|err| {
+        if matches!(err.code, "destination-changed" | "invalid") {
+            UNSAFE_PATH
+        } else {
+            UNSAFE_STAGING_PERMS
+        }
+    })?;
     Ok(())
 }
 
@@ -412,9 +389,7 @@ fn write_journal(staging: &Path, entry: JournalEntry<'_>) -> Result<()> {
 fn read_journal(staging: &Path, expected_uid: u32) -> Result<Value> {
     let journal_path = staging.join("journal.json");
     ensure_private_file(&journal_path, expected_uid, JOURNAL_LIMIT)?;
-    let (mut file, _) = open_regular_file_nofollow(&journal_path)?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
+    let bytes = morrow_fs_guard::read_private_file_bounded(&journal_path, JOURNAL_LIMIT as usize)
         .map_err(|_| UNSAFE_STAGING_PERMS)?;
     serde_json::from_slice(&bytes).map_err(|_| UNSAFE_STAGING_PERMS)
 }
@@ -465,15 +440,9 @@ pub fn verify_artifact_file(path: &Path, manifest: &Manifest) -> Result<()> {
 
 fn capture_dir_identity(path: &Path) -> Result<DirIdentity> {
     ensure_clean_path(path)?;
-    let meta = verify_unaliased_dir(path).map_err(|_| IDENTITY_CHANGED)?;
-    #[cfg(not(unix))]
-    let _ = meta;
-    Ok(DirIdentity {
-        #[cfg(unix)]
-        dev: meta.dev(),
-        #[cfg(unix)]
-        ino: meta.ino(),
-    })
+    let _ = verify_unaliased_dir(path).map_err(|_| IDENTITY_CHANGED)?;
+    let (_, entry) = morrow_fs_guard::inspect_regular_dir(path).map_err(|_| IDENTITY_CHANGED)?;
+    Ok(DirIdentity::from(entry))
 }
 
 fn assert_dir_identity(path: &Path, expected: DirIdentity) -> Result<()> {
@@ -528,12 +497,26 @@ fn read_exact_at(file: &mut File, len: usize, offset: u64) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
+fn contains_unsafe_zip_control_or_bidi(text: &str) -> bool {
+    text.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                '\u{061c}'
+                    | '\u{200e}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{feff}'
+            )
+    })
+}
+
 fn safe_zip_path(raw: &str, bundle_name: &str) -> Result<(String, bool)> {
     if raw.is_empty()
         || raw.contains('\\')
         || raw.contains(':')
         || raw.starts_with('/')
-        || raw.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || contains_unsafe_zip_control_or_bidi(raw)
     {
         return Err(INVALID_ZIP);
     }
@@ -776,157 +759,163 @@ pub fn extract_zip(archive: &Path, destination: &Path, bundle_name: &str) -> Res
         }
     }
 
-    fs::create_dir(destination).map_err(|_| UNSAFE_STAGING_PERMS)?;
-    #[cfg(unix)]
-    fs::set_permissions(destination, fs::Permissions::from_mode(0o700))
-        .map_err(|_| UNSAFE_STAGING_PERMS)?;
+    create_private_dir_0700(destination)?;
 
-    let mut pending_links: Vec<(PathBuf, String)> = Vec::new();
-    let mut buf = [0u8; IO_CHUNK];
+    let extract_res = (|| -> Result<PathBuf> {
+        let mut pending_links: Vec<(PathBuf, String)> = Vec::new();
+        let mut buf = [0u8; IO_CHUNK];
 
-    for entry in &entries {
-        let mut out_path = destination.to_path_buf();
-        for part in entry.relative.split('/') {
-            out_path.push(part);
-        }
-        if let Some(parent) = out_path.parent() {
-            fs::create_dir_all(parent).map_err(|_| INVALID_ZIP)?;
-        }
-
-        if entry.is_dir {
-            fs::create_dir_all(&out_path).map_err(|_| INVALID_ZIP)?;
-            if entry.size != 0 || crc32_update(0xffff_ffff, &[]) ^ 0xffff_ffff != entry.crc {
-                return Err(INVALID_ZIP);
+        for entry in &entries {
+            let mut out_path = destination.to_path_buf();
+            for part in entry.relative.split('/') {
+                out_path.push(part);
             }
-            if entry.method == 8 {
-                file.seek(SeekFrom::Start(entry.start))
-                    .map_err(|_| INVALID_ZIP)?;
-                inflate::inflate_raw_bounded(&mut file, entry.compressed, 0)
-                    .map_err(|_| INVALID_ZIP)?;
+            if let Some(parent) = out_path.parent() {
+                fs::create_dir_all(parent).map_err(|_| INVALID_ZIP)?;
             }
-            continue;
-        }
 
-        file.seek(SeekFrom::Start(entry.start))
-            .map_err(|_| INVALID_ZIP)?;
-
-        if entry.entry_type == 0xa000 {
-            let target_bytes = if entry.method == 8 {
-                let bytes = inflate::inflate_raw_bounded(&mut file, entry.compressed, entry.size)
-                    .map_err(|_| INVALID_ZIP)?;
-                let crc_acc = crc32_update(0xffff_ffff, &bytes);
-                if (crc_acc ^ 0xffff_ffff) != entry.crc {
+            if entry.is_dir {
+                fs::create_dir_all(&out_path).map_err(|_| INVALID_ZIP)?;
+                if entry.size != 0 || crc32_update(0xffff_ffff, &[]) ^ 0xffff_ffff != entry.crc {
                     return Err(INVALID_ZIP);
                 }
-                bytes
+                if entry.method == 8 {
+                    file.seek(SeekFrom::Start(entry.start))
+                        .map_err(|_| INVALID_ZIP)?;
+                    inflate::inflate_raw_bounded(&mut file, entry.compressed, 0)
+                        .map_err(|_| INVALID_ZIP)?;
+                }
+                continue;
+            }
+
+            file.seek(SeekFrom::Start(entry.start))
+                .map_err(|_| INVALID_ZIP)?;
+
+            if entry.entry_type == 0xa000 {
+                let target_bytes = if entry.method == 8 {
+                    let bytes =
+                        inflate::inflate_raw_bounded(&mut file, entry.compressed, entry.size)
+                            .map_err(|_| INVALID_ZIP)?;
+                    let crc_acc = crc32_update(0xffff_ffff, &bytes);
+                    if (crc_acc ^ 0xffff_ffff) != entry.crc {
+                        return Err(INVALID_ZIP);
+                    }
+                    bytes
+                } else {
+                    let mut remaining = entry.size;
+                    let mut crc_acc = 0xffff_ffffu32;
+                    let mut target_bytes = Vec::with_capacity(entry.size as usize);
+                    while remaining > 0 {
+                        let take = remaining.min(buf.len() as u64) as usize;
+                        file.read_exact(&mut buf[..take]).map_err(|_| INVALID_ZIP)?;
+                        crc_acc = crc32_update(crc_acc, &buf[..take]);
+                        target_bytes.extend_from_slice(&buf[..take]);
+                        remaining -= take as u64;
+                    }
+                    if (crc_acc ^ 0xffff_ffff) != entry.crc {
+                        return Err(INVALID_ZIP);
+                    }
+                    target_bytes
+                };
+
+                let link_target = std::str::from_utf8(&target_bytes).map_err(|_| INVALID_ZIP)?;
+                if link_target.is_empty()
+                    || link_target.starts_with('/')
+                    || link_target.contains('\\')
+                    || link_target.contains(':')
+                    || contains_unsafe_zip_control_or_bidi(link_target)
+                {
+                    return Err(INVALID_ZIP);
+                }
+                let parent_rel = entry.relative.rsplit_once('/').map(|x| x.0).unwrap_or("");
+                let joined = if parent_rel.is_empty() {
+                    link_target.to_owned()
+                } else {
+                    format!("{parent_rel}/{link_target}")
+                };
+                let resolved = normalize_relative_posix(&joined).ok_or(INVALID_ZIP)?;
+                if !resolved.starts_with(&format!("{bundle_name}/")) {
+                    return Err(INVALID_ZIP);
+                }
+                pending_links.push((out_path, link_target.to_owned()));
+                continue;
+            }
+
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            opts.mode(if (entry.mode & 0o111) != 0 {
+                0o755
+            } else {
+                0o644
+            });
+            let mut out_file = opts.open(&out_path).map_err(|_| INVALID_ZIP)?;
+
+            if entry.method == 8 {
+                let mut crc_writer = CrcWriter {
+                    inner: &mut out_file,
+                    crc: 0xffff_ffff,
+                };
+                let written = inflate::inflate_raw_bounded_to_writer(
+                    &mut file,
+                    entry.compressed,
+                    entry.size,
+                    &mut crc_writer,
+                )
+                .map_err(|_| INVALID_ZIP)?;
+                if written != entry.size || (crc_writer.crc ^ 0xffff_ffff) != entry.crc {
+                    return Err(INVALID_ZIP);
+                }
             } else {
                 let mut remaining = entry.size;
                 let mut crc_acc = 0xffff_ffffu32;
-                let mut target_bytes = Vec::with_capacity(entry.size as usize);
                 while remaining > 0 {
                     let take = remaining.min(buf.len() as u64) as usize;
                     file.read_exact(&mut buf[..take]).map_err(|_| INVALID_ZIP)?;
                     crc_acc = crc32_update(crc_acc, &buf[..take]);
-                    target_bytes.extend_from_slice(&buf[..take]);
+                    out_file.write_all(&buf[..take]).map_err(|_| INVALID_ZIP)?;
                     remaining -= take as u64;
                 }
                 if (crc_acc ^ 0xffff_ffff) != entry.crc {
                     return Err(INVALID_ZIP);
                 }
-                target_bytes
-            };
-
-            let link_target = std::str::from_utf8(&target_bytes).map_err(|_| INVALID_ZIP)?;
-            if link_target.is_empty()
-                || link_target.starts_with('/')
-                || link_target
-                    .bytes()
-                    .any(|b| b == b'\\' || b == b':' || b < 0x20 || b == 0x7f)
-            {
-                return Err(INVALID_ZIP);
             }
-            let parent_rel = entry.relative.rsplit_once('/').map(|x| x.0).unwrap_or("");
-            let joined = if parent_rel.is_empty() {
-                link_target.to_owned()
-            } else {
-                format!("{parent_rel}/{link_target}")
-            };
-            let resolved = normalize_relative_posix(&joined).ok_or(INVALID_ZIP)?;
-            if !resolved.starts_with(&format!("{bundle_name}/")) {
-                return Err(INVALID_ZIP);
-            }
-            pending_links.push((out_path, link_target.to_owned()));
-            continue;
         }
 
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
+        let bundle_dir = destination.join(bundle_name);
         #[cfg(unix)]
-        opts.mode(if (entry.mode & 0o111) != 0 {
-            0o755
-        } else {
-            0o644
-        });
-        let mut out_file = opts.open(&out_path).map_err(|_| INVALID_ZIP)?;
-
-        if entry.method == 8 {
-            let mut crc_writer = CrcWriter {
-                inner: &mut out_file,
-                crc: 0xffff_ffff,
-            };
-            let written = inflate::inflate_raw_bounded_to_writer(
-                &mut file,
-                entry.compressed,
-                entry.size,
-                &mut crc_writer,
-            )
-            .map_err(|_| INVALID_ZIP)?;
-            if written != entry.size || (crc_writer.crc ^ 0xffff_ffff) != entry.crc {
-                return Err(INVALID_ZIP);
+        {
+            for (link_path, link_target) in &pending_links {
+                std::os::unix::fs::symlink(link_target, link_path).map_err(|_| INVALID_ZIP)?;
             }
-        } else {
-            let mut remaining = entry.size;
-            let mut crc_acc = 0xffff_ffffu32;
-            while remaining > 0 {
-                let take = remaining.min(buf.len() as u64) as usize;
-                file.read_exact(&mut buf[..take]).map_err(|_| INVALID_ZIP)?;
-                crc_acc = crc32_update(crc_acc, &buf[..take]);
-                out_file.write_all(&buf[..take]).map_err(|_| INVALID_ZIP)?;
-                remaining -= take as u64;
-            }
-            if (crc_acc ^ 0xffff_ffff) != entry.crc {
-                return Err(INVALID_ZIP);
-            }
-        }
-    }
-
-    let bundle_dir = destination.join(bundle_name);
-    #[cfg(unix)]
-    {
-        for (link_path, link_target) in &pending_links {
-            std::os::unix::fs::symlink(link_target, link_path).map_err(|_| INVALID_ZIP)?;
-        }
-        if !pending_links.is_empty() {
-            let canonical_bundle = normalized_canonical(&bundle_dir).map_err(|_| INVALID_ZIP)?;
-            for (link_path, _) in &pending_links {
-                let resolved = normalized_canonical(link_path).map_err(|_| INVALID_ZIP)?;
-                if !resolved.starts_with(&canonical_bundle) {
-                    return Err(INVALID_ZIP);
+            if !pending_links.is_empty() {
+                let canonical_bundle =
+                    normalized_canonical(&bundle_dir).map_err(|_| INVALID_ZIP)?;
+                for (link_path, _) in &pending_links {
+                    let resolved = normalized_canonical(link_path).map_err(|_| INVALID_ZIP)?;
+                    if !resolved.starts_with(&canonical_bundle) {
+                        return Err(INVALID_ZIP);
+                    }
                 }
             }
         }
-    }
-    #[cfg(not(unix))]
-    {
-        if !pending_links.is_empty() {
+        #[cfg(not(unix))]
+        {
+            if !pending_links.is_empty() {
+                return Err(INVALID_ZIP);
+            }
+        }
+
+        if !bundle_dir.is_dir() {
             return Err(INVALID_ZIP);
         }
-    }
+        Ok(bundle_dir)
+    })();
 
-    if !bundle_dir.is_dir() {
-        return Err(INVALID_ZIP);
+    if extract_res.is_err() {
+        let _ = cleanup_unswapped_path_nofollow(destination);
     }
-    Ok(bundle_dir)
+    extract_res
 }
 
 /// Backward-compatible alias for `extract_zip` supporting stored (method 0) and deflated (method 8) archives.
@@ -1219,12 +1208,61 @@ fn remove_regular_file_nofollow(path: &Path, expected_uid: u32) -> Result<()> {
                 return Err(UNSAFE_STAGING_PERMS);
             }
             #[cfg(unix)]
-            if meta.uid() != expected_uid {
+            if meta.uid() != expected_uid || meta.nlink() != 1 {
                 return Err(UNSAFE_STAGING_PERMS);
             }
             #[cfg(not(unix))]
             let _ = expected_uid;
             fs::remove_file(path).map_err(|_| UNSAFE_STAGING_PERMS)
+        }
+        Err(_) => Err(UNSAFE_STAGING_PERMS),
+    }
+}
+
+fn cleanup_unswapped_tree_nofollow_inner(dir: &Path, depth: usize) -> Result<()> {
+    if depth >= MAX_CLEANUP_DEPTH {
+        return Err(UNSAFE_STAGING_PERMS);
+    }
+    for entry in fs::read_dir(dir).map_err(|_| UNSAFE_STAGING_PERMS)? {
+        let entry = entry.map_err(|_| UNSAFE_STAGING_PERMS)?;
+        let child_path = entry.path();
+        let meta = fs::symlink_metadata(&child_path).map_err(|_| UNSAFE_STAGING_PERMS)?;
+        if is_reparse_or_symlink(&meta) {
+            #[cfg(windows)]
+            return Err(UNSAFE_STAGING_PERMS);
+            #[cfg(not(windows))]
+            {
+                // Internal relative bundle symlinks are unlinked without following targets.
+                fs::remove_file(&child_path).map_err(|_| UNSAFE_STAGING_PERMS)?;
+                continue;
+            }
+        }
+        if meta.is_dir() {
+            cleanup_unswapped_tree_nofollow_inner(&child_path, depth + 1)?;
+        } else if meta.is_file() {
+            fs::remove_file(&child_path).map_err(|_| UNSAFE_STAGING_PERMS)?;
+        } else {
+            return Err(UNSAFE_STAGING_PERMS);
+        }
+    }
+    fs::remove_dir(dir).map_err(|_| UNSAFE_STAGING_PERMS)
+}
+
+fn cleanup_unswapped_path_nofollow(path: &Path) -> Result<()> {
+    ensure_clean_path(path).map_err(|_| UNSAFE_STAGING_PERMS)?;
+    match fs::symlink_metadata(path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Ok(meta) => {
+            if is_reparse_or_symlink(&meta) {
+                return Err(UNSAFE_STAGING_PERMS);
+            }
+            if meta.is_dir() {
+                cleanup_unswapped_tree_nofollow_inner(path, 0)
+            } else if meta.is_file() {
+                fs::remove_file(path).map_err(|_| UNSAFE_STAGING_PERMS)
+            } else {
+                Err(UNSAFE_STAGING_PERMS)
+            }
         }
         Err(_) => Err(UNSAFE_STAGING_PERMS),
     }
@@ -1312,7 +1350,7 @@ fn inspect_active_staging_dir(staging: &Path, uid: u32) -> Result<StagingInspect
             return Err(UNSAFE_STAGING_PERMS);
         }
         #[cfg(unix)]
-        if meta.uid() != uid {
+        if meta.uid() != uid || (meta.is_file() && meta.nlink() != 1) {
             return Err(UNSAFE_STAGING_PERMS);
         }
         match name {
@@ -1401,7 +1439,7 @@ fn verify_pre_swap_failed_staging(
             return Err(UNSAFE_STAGING_PERMS);
         }
         #[cfg(unix)]
-        if meta.uid() != uid {
+        if meta.uid() != uid || (meta.is_file() && meta.nlink() != 1) {
             return Err(UNSAFE_STAGING_PERMS);
         }
         if PRE_SWAP_STAGING_FILES.contains(&name) {
@@ -1502,15 +1540,7 @@ fn record_pre_swap_failure(
     cleanup_paths: &[&Path],
 ) {
     for path in cleanup_paths {
-        if let Ok(meta) = fs::symlink_metadata(path) {
-            if !is_reparse_or_symlink(&meta) {
-                if meta.is_dir() {
-                    let _ = fs::remove_dir_all(path);
-                } else {
-                    let _ = fs::remove_file(path);
-                }
-            }
-        }
+        let _ = cleanup_unswapped_path_nofollow(path);
     }
     let _ = write_journal(
         staging,
@@ -1614,10 +1644,7 @@ where
             }
         }
     } else {
-        fs::create_dir(&staging).map_err(|_| UNSAFE_STAGING_PERMS)?;
-        #[cfg(unix)]
-        fs::set_permissions(&staging, fs::Permissions::from_mode(0o700))
-            .map_err(|_| UNSAFE_STAGING_PERMS)?;
+        create_private_dir_0700(&staging)?;
         write_journal(
             &staging,
             JournalEntry {
@@ -1648,10 +1675,22 @@ where
             return Err(UNSAFE_STAGING_PERMS);
         }
         #[cfg(unix)]
-        if fmeta.dev() != expected_meta.dev() || fmeta.ino() != expected_meta.ino() {
+        if fmeta.dev() != expected_meta.dev()
+            || fmeta.ino() != expected_meta.ino()
+            || fmeta.uid() != uid
+            || (fmeta.mode() & 0o077) != 0
+            || fmeta.nlink() != 1
+        {
             return Err(UNSAFE_STAGING_PERMS);
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt as _;
+            if fmeta.creation_time() != expected_meta.creation_time() {
+                return Err(UNSAFE_STAGING_PERMS);
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
         let _ = expected_meta;
         file
     } else {
@@ -2783,13 +2822,13 @@ mod tests {
     }
 
     fn test_process_uid(dir: &Path) -> u32 {
+        let _ = dir;
         #[cfg(unix)]
         {
-            current_process_uid(dir).unwrap_or(0)
+            current_process_uid()
         }
         #[cfg(not(unix))]
         {
-            let _ = dir;
             0
         }
     }
@@ -3524,6 +3563,253 @@ mod tests {
         assert!(
             fs::read_dir(&canonical).unwrap().next().is_none(),
             "expected no probe file to be created in untrusted parent"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn w19_rejects_hardlinked_files_and_nonblocking_fifo_open() {
+        let root = test_root("w19-hardlink-fifo");
+        let uid = current_process_uid();
+
+        // 1. Hardlinked regular file rejected by open_regular_file_nofollow, ensure_private_file,
+        //    read_journal, and remove_regular_file_nofollow.
+        let staging = root.join(".morrow-update-v2.0.0");
+        fs::create_dir(&staging).unwrap();
+        fs::set_permissions(&staging, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let journal = staging.join("journal.json");
+        fs::write(&journal, br#"{"state":"staging"}"#).unwrap();
+        fs::set_permissions(&journal, fs::Permissions::from_mode(0o600)).unwrap();
+        let alias = root.join("journal-hardlink.json");
+        fs::hard_link(&journal, &alias).unwrap();
+
+        assert_eq!(open_regular_file_nofollow(&journal).unwrap_err(), UNSAFE_PATH);
+        assert_eq!(
+            ensure_private_file(&journal, uid, JOURNAL_LIMIT).unwrap_err(),
+            UNSAFE_STAGING_PERMS
+        );
+        assert_eq!(read_journal(&staging, uid).unwrap_err(), UNSAFE_STAGING_PERMS);
+        assert_eq!(
+            remove_regular_file_nofollow(&journal, uid).unwrap_err(),
+            UNSAFE_STAGING_PERMS
+        );
+
+        // 2. Hardlinked artifact.part rejected by inspect_active_staging_dir.
+        fs::remove_file(&alias).unwrap();
+        let part = staging.join("artifact.part");
+        fs::write(&part, b"partial").unwrap();
+        fs::set_permissions(&part, fs::Permissions::from_mode(0o600)).unwrap();
+        let part_alias = root.join("part-hardlink");
+        fs::hard_link(&part, &part_alias).unwrap();
+        assert_eq!(
+            inspect_active_staging_dir(&staging, uid).err(),
+            Some(UNSAFE_STAGING_PERMS)
+        );
+
+        // 3. apply_nofollow_flags must set O_NONBLOCK so opening a FIFO never hangs.
+        let fifo = root.join("raced.fifo");
+        let status = std::process::Command::new("/usr/bin/mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let fifo_clone = fifo.clone();
+        let handle = std::thread::spawn(move || {
+            let mut opts = OpenOptions::new();
+            opts.read(true);
+            apply_nofollow_flags(&mut opts);
+            let res = opts.open(&fifo_clone).map(|_| ());
+            let _ = tx.send(res);
+        });
+        let opened = rx.recv_timeout(std::time::Duration::from_millis(400));
+        if opened.is_err() {
+            // Unblock the hung reader thread so cleanup does not stall.
+            let _ = OpenOptions::new().write(true).open(&fifo);
+            let _ = handle.join();
+            panic!("apply_nofollow_flags blocked on FIFO open (missing O_NONBLOCK)");
+        }
+        let _ = handle.join();
+        assert!(opened.unwrap().is_ok());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn w19_zip_rejects_c1_bidi_and_cleans_destination_on_mid_extract_failure() {
+        let root = test_root("w19-zip-hardening");
+
+        for bad_name in [
+            "Morrow Mail.app/Contents/c1-\u{0085}.txt",
+            "Morrow Mail.app/Contents/bidi-\u{202e}txt.exe",
+            "Morrow Mail.app/Contents/lrm-\u{200e}.txt",
+            "Morrow Mail.app/Contents/rlm-\u{200f}.txt",
+            "Morrow Mail.app/Contents/alm-\u{061c}.txt",
+            "Morrow Mail.app/Contents/fsi-\u{2066}.txt",
+            "Morrow Mail.app/Contents/bom-\u{feff}.txt",
+        ] {
+            assert_eq!(
+                safe_zip_path(bad_name, "Morrow Mail.app").unwrap_err(),
+                INVALID_ZIP,
+                "expected safe_zip_path to reject {bad_name:?}"
+            );
+        }
+
+        // Mid-extraction CRC-32 failure after writing a valid first entry must remove destination.
+        let mut corrupt_zip = build_stored_zip(&[
+            ("Morrow Mail.app/Contents/ok.txt", b"ok-first", 0o100644),
+            ("Morrow Mail.app/Contents/bad.txt", b"corrupt-me", 0o100644),
+        ]);
+        let needle = b"corrupt-me";
+        let pos = corrupt_zip
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .unwrap();
+        corrupt_zip[pos] ^= 0xff;
+        let corrupt_path = root.join("corrupt.zip");
+        fs::write(&corrupt_path, &corrupt_zip).unwrap();
+        let dest_crc = root.join("dest-crc");
+        assert_eq!(
+            extract_zip(&corrupt_path, &dest_crc, "Morrow Mail.app").unwrap_err(),
+            INVALID_ZIP
+        );
+        assert!(
+            fs::symlink_metadata(&dest_crc).is_err(),
+            "failed extract_zip must remove partial destination directory"
+        );
+
+        // Symlink target with BiDi override must be rejected and leave no destination residue.
+        let bidi_link_zip = build_stored_zip(&[
+            ("Morrow Mail.app/Contents/ok.txt", b"ok", 0o100644),
+            (
+                "Morrow Mail.app/Contents/link",
+                "ok\u{202e}.txt".as_bytes(),
+                0o120777,
+            ),
+        ]);
+        let bidi_path = root.join("bidi-link.zip");
+        fs::write(&bidi_path, &bidi_link_zip).unwrap();
+        let dest_bidi = root.join("dest-bidi");
+        assert_eq!(
+            extract_zip(&bidi_path, &dest_bidi, "Morrow Mail.app").unwrap_err(),
+            INVALID_ZIP
+        );
+        assert!(
+            fs::symlink_metadata(&dest_bidi).is_err(),
+            "failed extract_zip on BiDi symlink must remove partial destination directory"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn w19_record_pre_swap_failure_cleans_symlinks_without_following_targets() {
+        let root = test_root("w19-pre-swap-cleanup");
+        let outside = root.join("outside");
+        fs::create_dir(&outside).unwrap();
+        let sentinel = outside.join("keep.txt");
+        fs::write(&sentinel, b"do-not-delete").unwrap();
+
+        let target = root.join("Morrow Mail.app");
+        fs::create_dir(&target).unwrap();
+        let staging = root.join(".morrow-update-v2.0.0");
+        fs::create_dir(&staging).unwrap();
+        fs::set_permissions(&staging, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let extracted = staging.join("extracted");
+        fs::create_dir_all(extracted.join("Morrow Mail.app/Contents")).unwrap();
+        std::os::unix::fs::symlink(&outside, extracted.join("Morrow Mail.app/Contents/ext_dir"))
+            .unwrap();
+        std::os::unix::fs::symlink(
+            &sentinel,
+            extracted.join("Morrow Mail.app/Contents/ext_file"),
+        )
+        .unwrap();
+
+        let zip_bytes = build_stored_zip(&[("Morrow Mail.app/Contents/v.txt", b"2.0.0", 0o100644)]);
+        let (manifest_bytes, sig, key) = sign_manifest_fixture("2.0.0", &zip_bytes);
+        let manifest = manifest::verify_manifest_with_key(
+            &manifest_bytes,
+            &sig,
+            manifest::Options {
+                platform: "darwin",
+                arch: "arm64",
+                current_version: "1.0.0",
+                expected_version: None,
+                highest_accepted_version: None,
+            },
+            &key,
+        )
+        .unwrap();
+
+        record_pre_swap_failure(
+            &staging,
+            &manifest,
+            &target,
+            zip_bytes.len() as u64,
+            "archive-extraction-failed",
+            &[&extracted],
+        );
+
+        assert!(fs::symlink_metadata(&extracted).is_err());
+        assert_eq!(fs::read(&sentinel).unwrap(), b"do-not-delete");
+        let uid = current_process_uid();
+        let journal = read_journal(&staging, uid).unwrap();
+        assert_eq!(journal["state"].as_str(), Some("failed"));
+        assert_eq!(
+            journal["reason"].as_str(),
+            Some("archive-extraction-failed")
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_parent_dir_creates_no_probe_files_even_in_readonly_dir() {
+        let root = test_root("no-probe-readonly");
+        let readonly_parent = root.join("readonly-apps");
+        fs::create_dir(&readonly_parent).unwrap();
+        fs::set_permissions(&readonly_parent, fs::Permissions::from_mode(0o500)).unwrap();
+        let canonical = normalized_canonical(&readonly_parent).unwrap();
+
+        let uid = validate_parent_dir(&canonical, "darwin").unwrap();
+        assert_eq!(uid, current_process_uid());
+        assert!(
+            fs::read_dir(&canonical).unwrap().next().is_none(),
+            "validate_parent_dir must not create probe files in the parent directory"
+        );
+
+        let _ = fs::set_permissions(&readonly_parent, fs::Permissions::from_mode(0o700));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dir_identity_detects_directory_replacement_cross_platform() {
+        let root = test_root("dir-identity-swap");
+        let dir_a = root.join("Morrow Mail.app");
+        let dir_b = root.join("Morrow Mail.replacement");
+        fs::create_dir(&dir_a).unwrap();
+        fs::create_dir(&dir_b).unwrap();
+
+        let id_a = capture_dir_identity(&dir_a).unwrap();
+        assert!(
+            id_a.dev != 0 || id_a.ino != 0,
+            "DirIdentity must carry real OS filesystem identity"
+        );
+        assert_dir_identity(&dir_a, id_a).unwrap();
+
+        // Keep dir_b alive before removing dir_a so inode/file_index reuse cannot mask replacement.
+        fs::remove_dir(&dir_a).unwrap();
+        fs::rename(&dir_b, &dir_a).unwrap();
+        assert_eq!(
+            assert_dir_identity(&dir_a, id_a).unwrap_err(),
+            IDENTITY_CHANGED
         );
 
         let _ = fs::remove_dir_all(&root);

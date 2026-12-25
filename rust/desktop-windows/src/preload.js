@@ -321,6 +321,8 @@ const GENERIC_INVOKE_CHANNELS = [
   "translate:open",
   "translate:pullSeed",
   "translate:report",
+  // Native host channel registered in rust/ipc-bridge/src/registry.rs
+  "reader:openExternalLink",
 ];
 const GENERIC_INVOKE_SET = new Set(GENERIC_INVOKE_CHANNELS);
 const SMOKE_INVOKE_SET = new Set([
@@ -331,6 +333,13 @@ const SMOKE_INVOKE_SET = new Set([
   "live:smokeWindowAction",
 ]);
 const DEFAULT_MAX_PAYLOAD_BYTES = 4096;
+const MEDIUM_MAX_PAYLOAD_BYTES = 262_144;
+const MEDIUM_PAYLOAD_CHANNELS = new Set([
+  "calendar:list",
+  "emailBrain:fixCategory",
+  "emailBrain:fixItem",
+  "mail:listFromCache",
+]);
 const LARGE_MAX_PAYLOAD_BYTES = 38_000_000;
 const LARGE_PAYLOAD_CHANNELS = new Set([
   "compose:open",
@@ -674,7 +683,11 @@ if (window === window.top && [mainEntry, readerEntry, composeEntry, translateEnt
       if (channel !== undefined) bodyObj.channel = channel;
       if (payload !== undefined) bodyObj.payload = encodeBridgeValue(payload);
       const message = JSON.stringify([id, bodyObj]);
-      const cap = LARGE_PAYLOAD_CHANNELS.has(channel) ? LARGE_MAX_PAYLOAD_BYTES : DEFAULT_MAX_PAYLOAD_BYTES;
+      const cap = LARGE_PAYLOAD_CHANNELS.has(channel)
+        ? LARGE_MAX_PAYLOAD_BYTES
+        : MEDIUM_PAYLOAD_CHANNELS.has(channel)
+          ? MEDIUM_MAX_PAYLOAD_BYTES
+          : DEFAULT_MAX_PAYLOAD_BYTES;
       if (bridgeRequestExceedsLimit(message, cap)) {
         reject(new Error("Invalid bridge request"));
         return;
@@ -913,6 +926,16 @@ if (window === window.top && [mainEntry, readerEntry, composeEntry, translateEnt
         on: subscribe,
       }),
     });
+
+    if (location.href === readerEntry || location.href === translateEntry) {
+      Object.defineProperty(window, "close", {
+        configurable: true,
+        writable: true,
+        value: () => {
+          invoke("host:closeSecondaryWindow").catch(() => {});
+        },
+      });
+    }
   }
 
   // The development host appends this hook only for --smoke.

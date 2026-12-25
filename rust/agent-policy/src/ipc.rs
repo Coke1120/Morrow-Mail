@@ -2294,4 +2294,74 @@ mod tests {
             "keychain secret must roll back when ai.json write fails"
         );
     }
+
+    #[test]
+    fn legacy_migration_cache_skips_reread_per_profile_and_preserves_first_write() {
+        // 1. Fresh profile without ai.json must not cache NotFound before first write.
+        let fresh = TempProfile::new("legacy-cache-fresh");
+        let mut fresh_host = TestHost::new(&fresh.0, Window::AiSetup);
+        let status = fresh_host.call("host:chatgptStatus", Value::Null);
+        assert_eq!(status["value"]["connected"], false);
+
+        let fresh_ai_path = fresh.0.join("ai.json");
+        runtime::write_json_atomic(
+            &fresh_ai_path,
+            &json!({
+                "baseUrl": "https://api.example.invalid/v1",
+                "model": "legacy-model",
+                "apiKey": "sk-late-legacy-9999",
+                "authMode": "api_key"
+            }),
+        )
+        .unwrap();
+        assert!(
+            migrate_legacy_plaintext_api_key(&mut fresh_host, &fresh.0).unwrap(),
+            "first legacy ai.json written after empty-profile calls must still migrate"
+        );
+        assert!(fresh_host.secrets[runtime::API_KEY_SECRET].contains("sk-late-legacy-9999"));
+
+        // Overwrite ai.json with malformed JSON to prove cached per-profile calls skip disk parse.
+        fs::write(&fresh_ai_path, "{not-valid-json").unwrap();
+        assert!(
+            !migrate_legacy_plaintext_api_key(&mut fresh_host, &fresh.0).unwrap(),
+            "post-migration calls must hit per-profile cache without re-reading ai.json"
+        );
+
+        // 2. Clean ai.json (no apiKey) also populates the per-profile cache after first inspection.
+        let clean = TempProfile::new("legacy-cache-clean");
+        let clean_ai_path = clean.0.join("ai.json");
+        runtime::write_json_atomic(
+            &clean_ai_path,
+            &json!({
+                "baseUrl": "https://api.example.invalid/v1",
+                "model": "clean-model",
+                "authMode": "api_key"
+            }),
+        )
+        .unwrap();
+        let mut clean_host = TestHost::new(&clean.0, Window::AiSetup);
+        assert!(!migrate_legacy_plaintext_api_key(&mut clean_host, &clean.0).unwrap());
+
+        fs::write(&clean_ai_path, "{not-valid-json").unwrap();
+        assert!(
+            !migrate_legacy_plaintext_api_key(&mut clean_host, &clean.0).unwrap(),
+            "clean ai.json must be cached per canonical profile dir after first check"
+        );
+
+        // 3. A distinct profile dir is unaffected by cached profiles.
+        let other = TempProfile::new("legacy-cache-other");
+        let other_ai_path = other.0.join("ai.json");
+        runtime::write_json_atomic(
+            &other_ai_path,
+            &json!({
+                "baseUrl": "https://api.example.invalid/v1",
+                "model": "other-model",
+                "apiKey": "sk-other-profile-4321"
+            }),
+        )
+        .unwrap();
+        let mut other_host = TestHost::new(&other.0, Window::AiSetup);
+        assert!(migrate_legacy_plaintext_api_key(&mut other_host, &other.0).unwrap());
+        assert!(other_host.secrets[runtime::API_KEY_SECRET].contains("sk-other-profile-4321"));
+    }
 }

@@ -87,6 +87,146 @@ async function check(decide) {
     "mail:translateStart",
     "mail:translateCancel",
   ]);
+  const translateAllowedEvents = new Set([
+    "translate:update",
+    "mail:translate:event",
+  ]);
+  const readerAllowedEvents = new Set([
+    "mail:translate:event",
+    "mail:bodyUpdated",
+    "mail:emailsUpdated",
+    "mail:actionsSettled",
+    "mail:accountsUpdated",
+    "mail:localFoldersUpdated",
+    "mail:attachmentProgress",
+    "timeline:progress",
+  ]);
+  const composeAllowedEvents = new Set([
+    "compose:requestClose",
+    "aiDraftWrite:event",
+    "mail:accountsUpdated",
+    "mail:attachmentProgress",
+  ]);
+  const readerAllowedBusInvokes = new Set([
+    "mail:listAccounts",
+    "config:getTheme",
+    "morrow:configGetAccent",
+    "morrow:configGetAutoLoadRemoteImages",
+    "morrow:configGetTranslateTargetLanguage",
+    "morrow:configGetTimeFormat",
+    "morrow:configGetDateFormat",
+    "morrow:configGetConversationViewEnabled",
+    "morrow:configGetSnoozeEffective",
+    "mail:openEmail",
+    "mail:readCachedBody",
+    "mail:previewAttachmentData",
+    "mail:prepareSummary",
+    "mail:summarizeEmail",
+    "mail:cancelSummary",
+    "mail:translateStart",
+    "mail:translateCancel",
+    "mail:markRead",
+    "mail:markReadBatch",
+    "mail:toggleStar",
+    "mail:toggleStarBatch",
+    "mail:archive",
+    "mail:delete",
+    "mail:moveToFolder",
+    "mail:snoozeThread",
+    "mail:unsnoozeThread",
+    "mail:listProviderFolders",
+    "mail:modifyMessageLabels",
+    "mail:moveProviderMessage",
+    "mail:unsubscribe",
+    "mail:grantRules",
+    "mail:listInboxRules",
+    "mail:saveInboxRule",
+    "mail:deleteInboxRule",
+    "mail:localFolders",
+    "mail:moveLocalMessage",
+    "mail:exportLocalMessage",
+    "mail:listSnoozed",
+    "mail:downloadAttachment",
+    "mail:revealSavedAttachment",
+    "mail:downloadAttachmentsZip",
+    "mail:attachmentSaveList",
+    "mail:fetchAttachmentBytes",
+    "mail:previewAttachedMessage",
+    "mail:cancelAttachmentRequest",
+    "mail:openAttachmentExternally",
+    "mail:prepareForward",
+    "mail:reviewForwardOriginals",
+    "mail:stageForwardOriginals",
+    "mail:prepareDraft",
+    "mail:readDraftWording",
+    "mail:getComposeContext",
+    "mail:dsnRedraft",
+    "mail:sentFollowups",
+    "aiDraftWrite:replySuggestions",
+    "timeline:check",
+    "timeline:search",
+    "timeline:source",
+    "timeline:prepare",
+    "timeline:generate",
+    "timeline:cancel",
+    "timeline:list",
+    "timeline:get",
+    "timeline:export",
+  ]);
+  const composeAllowedBusInvokes = new Set([
+    "mail:listAccounts",
+    "config:getTheme",
+    "morrow:configGetAccent",
+    "morrow:configGetAiWriteAutoOpenOnReply",
+    "morrow:configGetAutoLoadRemoteImages",
+    "morrow:configGetMarkReadCompletesAgentTodos",
+    "morrow:configGetTranslateTargetLanguage",
+    "morrow:configGetUndoSendDelaySeconds",
+    "morrow:configGetComposeQuoteWidth",
+    "morrow:configGetDefaultScheduleDelayMinutes",
+    "morrow:configGetTimeFormat",
+    "morrow:configGetDateFormat",
+    "mail:send",
+    "mail:getComposeContext",
+    "mail:prepareDraft",
+    "mail:prepareForward",
+    "mail:reviewForwardOriginals",
+    "mail:stageForwardOriginals",
+    "mail:dsnRedraft",
+    "mail:upsertDraft",
+    "mail:readDraftWording",
+    "mail:scheduleSend",
+    "mail:listScheduled",
+    "mail:cancelScheduled",
+    "mail:restoreScheduled",
+    "mail:editScheduled",
+    "mail:listTemplates",
+    "mail:listSignatures",
+    "mail:upsertSignature",
+    "mail:deleteSignature",
+    "mail:suggestRecipients",
+    "mail:listFromCache",
+    "mail:listThreadMessages",
+    "mail:readCachedBody",
+    "mail:openEmail",
+    "mail:previewAttachmentData",
+    "emailBrain:getComposeSettings",
+    "aiDraftWrite:start",
+    "aiDraftWrite:cancel",
+    "aiDraftWrite:replySuggestions",
+    "calendar:list",
+    "nativeAgent:home:replyTarget",
+    "nativeAgent:home:todoUpdate",
+    "mail:uploadAttachment",
+    "mail:downloadAttachment",
+    "mail:revealSavedAttachment",
+    "mail:downloadAttachmentsZip",
+    "mail:attachmentSaveList",
+    "mail:fetchAttachmentBytes",
+    "mail:previewAttachedMessage",
+    "mail:cancelAttachmentRequest",
+    "mail:openAttachmentExternally",
+  ]);
   const mainBlockedInvokes = new Set([
     "reader:pullSeed",
   ]);
@@ -101,6 +241,12 @@ async function check(decide) {
     "host:chatgptPreferences",
   ]);
   function isWindowAllowed(window, operation, channel) {
+    if (operation === "subscribe") {
+      if (window === "translate") return translateAllowedEvents.has(channel);
+      if (window === "reader") return readerAllowedEvents.has(channel);
+      if (window === "compose") return composeAllowedEvents.has(channel);
+      return window === "main";
+    }
     if (operation === "send") {
       if (channel === "compose:allowClose") return window === "compose";
       return window === "main";
@@ -111,7 +257,7 @@ async function check(decide) {
     if (window === "reader") {
       return (
         chOwner === "reader"
-        || chOwner === "bus"
+        || (chOwner === "bus" && readerAllowedBusInvokes.has(channel))
         || chOwner === "translate"
         || channel === "compose:open"
         || channel === "compose:pullSeed"
@@ -121,7 +267,7 @@ async function check(decide) {
     if (window === "compose") {
       return (
         chOwner === "compose"
-        || chOwner === "bus"
+        || (chOwner === "bus" && composeAllowedBusInvokes.has(channel))
         || channel === "reader:open"
         || channel === "translate:pullSeed"
       );
@@ -167,16 +313,28 @@ async function check(decide) {
     }
     for (const channel of events) {
       const deliveries = [];
-      const first = peer.ipc.subscribe(peer.event, channel, data => deliveries.push(data));
-      const second = peer.ipc.subscribe(peer.event, channel, data => deliveries.push(data));
-      for (const other of peers.filter(other => other !== peer)) await other.ipc.publish(channel, "other window");
-      first();
-      const data = { event: channel };
-      await peer.ipc.publish(channel, data);
-      assert.deepEqual(deliveries, [data], channel);
-      second();
-      await peer.ipc.publish(channel, "after removal");
-      assert.deepEqual(deliveries, [data], channel);
+      if (isWindowAllowed(peer.window, "subscribe", channel)) {
+        const first = peer.ipc.subscribe(peer.event, channel, data => deliveries.push(data));
+        const second = peer.ipc.subscribe(peer.event, channel, data => deliveries.push(data));
+        for (const other of peers.filter(other => other !== peer)) await other.ipc.publish(channel, "other window");
+        first();
+        const data = { event: channel };
+        await peer.ipc.publish(channel, data);
+        assert.deepEqual(deliveries, [data], `${peer.window} ${channel}`);
+        second();
+        await peer.ipc.publish(channel, "after removal");
+        assert.deepEqual(deliveries, [data], `${peer.window} ${channel}`);
+      } else {
+        assert.equal(
+          (await decide({ request: "route", window: peer.window, operation: "subscribe", channel, payload: "none" })).rejection,
+          "unsupportedChannel",
+          `${peer.window} must reject route subscribe ${channel}`,
+        );
+        const blocked = peer.ipc.subscribe(peer.event, channel, data => deliveries.push(data));
+        await peer.ipc.publish(channel, { event: channel });
+        assert.deepEqual(deliveries, [], `${peer.window} must not receive blocked event ${channel}`);
+        blocked();
+      }
     }
   }
   assert.equal(admittedInvokes.size, invokes.length);
@@ -261,12 +419,26 @@ async function check(decide) {
   const preview = bind("receiptPdf", { handlers: { receiptPdf: { invoke: () => bytes } } });
   assert.equal(await preview.ipc.invoke(preview.event, "receipt-pdf:bytes"), bytes);
 
-  // Exercise Rust EventBus (27 subscriptions, disposer, navigation cleanup, broadcast queue).
+  // Exercise Rust EventBus (27 subscriptions, Translate whitelist, disposer, navigation cleanup, broadcast queue).
   const mainDoc = (await decide({ request: "bindDocument", window: "main" })).documentId;
   const readerDoc = (await decide({ request: "bindDocument", window: "reader" })).documentId;
+  const composeDoc = (await decide({ request: "bindDocument", window: "compose" })).documentId;
+  const translateDoc = (await decide({ request: "bindDocument", window: "translate" })).documentId;
   const setupDoc = (await decide({ request: "bindDocument", window: "aiSetup" })).documentId;
   assert.equal((await decide({ request: "subscribe", documentId: setupDoc, channel: "mail:bodyUpdated" })).rejection, "unsupportedChannel");
   assert.equal((await decide({ request: "subscribe", documentId: mainDoc, channel: "mail:unknown" })).rejection, "unsupportedChannel");
+
+  for (const channel of events) {
+    const sub = await decide({ request: "subscribe", documentId: translateDoc, channel });
+    if (translateAllowedEvents.has(channel)) {
+      assert.ok(Number.isInteger(sub.subscriptionId), `translate must allow EventBus subscribe ${channel}`);
+    } else {
+      assert.equal(sub.rejection, "unsupportedChannel", `translate must reject EventBus subscribe ${channel}`);
+    }
+  }
+  assert.ok(Number.isInteger((await decide({ request: "subscribe", documentId: composeDoc, channel: "aiDraftWrite:event" })).subscriptionId));
+  assert.equal((await decide({ request: "disposeDocument", documentId: translateDoc })).disposed, true);
+  assert.equal((await decide({ request: "disposeDocument", documentId: composeDoc })).disposed, true);
 
   const subs = [];
   for (const channel of events) {
@@ -409,6 +581,15 @@ async function check(decide) {
     const cap = await decide({ request: "inspectMaxPayload", channel: largeCh });
     assert.equal(cap.maxBytes, 38_000_000, largeCh);
   }
+  for (const mediumCh of [
+    "calendar:list",
+    "emailBrain:fixCategory",
+    "emailBrain:fixItem",
+    "mail:listFromCache",
+  ]) {
+    const cap = await decide({ request: "inspectMaxPayload", channel: mediumCh });
+    assert.equal(cap.maxBytes, 262_144, mediumCh);
+  }
   for (const cappedCh of [
     "nativeAgent:sendChat",
     "nativeAgent:saveMemory",
@@ -423,7 +604,38 @@ async function check(decide) {
   console.log("Rust dispatcher matches 283 invokes, 27 events and 15/15/4 dedicated methods across six window roles.");
 }
 
+function checkPhase1RuntimeSeamSources() {
+  const norm = file => read(file).replace(/\r\n/g, "\n");
+  const libSrc = norm("rust/ipc-dispatcher/src/lib.rs");
+  assert.match(libSrc, /^#!\[forbid\(unsafe_code\)\]/m, "ipc-dispatcher must forbid unsafe_code");
+  assert.match(libSrc, /^pub mod cancel;/m, "ipc-dispatcher must export cancel module");
+  assert.match(libSrc, /^pub mod runtime_seam;/m, "ipc-dispatcher must export runtime_seam module");
+
+  const cancelSrc = norm("rust/ipc-dispatcher/src/cancel.rs");
+  for (const sym of ["pub struct CancelToken", "pub struct CancelTree", "pub enum CancelSurface", "pub fn cancel_surface_before_epoch"]) {
+    assert.ok(cancelSrc.includes(sym), `cancel.rs missing ${sym}`);
+  }
+
+  const seamSrc = norm("rust/ipc-dispatcher/src/runtime_seam.rs");
+  for (const sym of ["pub enum QoSLane", "pub enum HttpProfile", "pub enum DomainMutation", "pub struct RuntimeHandle", "pub struct StorageHandle", "pub struct HttpClientHandle"]) {
+    assert.ok(seamSrc.includes(sym), `runtime_seam.rs missing ${sym}`);
+  }
+
+  const spokeSrc = norm("rust/ipc-dispatcher/src/spoke.rs");
+  for (const method of [
+    "fn request_cancel_token(&self) -> Option<CancelToken>",
+    "fn qos_lane(&self) -> Option<QoSLane>",
+    "fn runtime_handle(&self) -> Option<RuntimeHandle>",
+    "fn storage_handle(&self) -> Option<StorageHandle>",
+    "fn http_client_handle(&self, _profile: HttpProfile) -> Option<HttpClientHandle>",
+    "fn domain_mutation_sink(&self) -> Option<DomainMutationSink>",
+  ]) {
+    assert.ok(spokeSrc.includes(method), `spoke.rs missing default seam method: ${method}`);
+  }
+}
+
 async function main() {
+  checkPhase1RuntimeSeamSources();
   const child = spawn("cargo", [
     "run", "--quiet", "--locked", "--manifest-path", "rust/ipc-dispatcher/Cargo.toml",
   ], { cwd: root, stdio: ["pipe", "pipe", "inherit"] });

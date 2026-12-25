@@ -58,27 +58,84 @@
     return candidate.toLowerCase();
   }
 
+  function stripBalancedComments(text) {
+    let out = "";
+    let inQuote = false;
+    let commentDepth = 0;
+    for (let i = 0; i < text.length; i += 1) {
+      const ch = text[i];
+      if (inQuote) {
+        out += ch;
+        if (ch === "\\") {
+          if (i + 1 >= text.length) return null;
+          i += 1;
+          out += text[i];
+        } else if (ch === '"') {
+          inQuote = false;
+        }
+        continue;
+      }
+      if (commentDepth > 0) {
+        if (ch === "\\") {
+          if (i + 1 >= text.length) return null;
+          i += 1;
+          continue;
+        }
+        if (ch === "(") {
+          commentDepth += 1;
+        } else if (ch === ")") {
+          commentDepth -= 1;
+          if (commentDepth === 0) out += " ";
+        }
+        continue;
+      }
+      if (ch === '"') {
+        inQuote = true;
+        out += ch;
+        continue;
+      }
+      if (ch === "(") {
+        commentDepth = 1;
+        continue;
+      }
+      if (ch === ")") {
+        return null;
+      }
+      out += ch;
+    }
+    if (inQuote || commentDepth !== 0) return null;
+    return out;
+  }
+
   function normalizeBareEmail(raw) {
     const text = String(raw || "");
     if (/[\r\n]/.test(text)) return "";
     const trimmed = text.trim();
     if (!trimmed || trimmed.length > 512 || /[\x00-\x1f\x7f]/.test(trimmed)) return "";
-    if (trimmed.includes("<") || trimmed.includes(">")) {
-      if (!trimmed.endsWith(">")) return "";
-      const idx = trimmed.lastIndexOf("<");
+    const stripped = stripBalancedComments(trimmed);
+    if (stripped === null) return "";
+    const cleaned = stripped.trim();
+    if (!cleaned) return "";
+    if (cleaned.includes("<") || cleaned.includes(">")) {
+      if (!cleaned.endsWith(">")) return "";
+      const idx = cleaned.lastIndexOf("<");
       if (idx < 0) return "";
-      const prefix = trimmed.slice(0, idx);
+      const prefix = cleaned.slice(0, idx);
       // Allow "@" inside complete double-quoted display names (including escaped quotes) while still rejecting unquoted spoofing/delimiters.
       const unquotedPrefix = prefix.replace(/"(?:[^"\\]|\\.)*"/g, "");
       if (/[<>@,;\\"\r\n]/.test(unquotedPrefix)) return "";
-      return normalizeSingleAddress(trimmed.slice(idx + 1, -1).trim());
+      return normalizeSingleAddress(cleaned.slice(idx + 1, -1).trim());
     }
-    return normalizeSingleAddress(trimmed);
+    return normalizeSingleAddress(cleaned);
   }
 
   function extractSenderAddress(email) {
     if (!email || typeof email !== "object") return "";
-    return normalizeBareEmail(email.fromAddress) || normalizeBareEmail(email.from);
+    for (const candidate of [email.fromAddress, email.from_address, email.from, email.from_addr]) {
+      const addr = normalizeBareEmail(candidate);
+      if (addr) return addr;
+    }
+    return "";
   }
 
   function collectAliasInto(value, out) {
