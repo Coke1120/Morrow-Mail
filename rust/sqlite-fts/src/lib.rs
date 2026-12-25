@@ -260,14 +260,6 @@ where
                             }
                         })
                     }
-                    None => entry.max_remaining_sort_ts.is_some_and(|rem_ts| {
-                        entry.relevance <= worst.relevance
-                            && if ascending {
-                                rem_ts > worst.sort_ts
-                            } else {
-                                rem_ts < worst.sort_ts
-                            }
-                    }),
                     _ => false,
                 };
                 if can_early_stop {
@@ -1999,5 +1991,142 @@ mod tests {
         );
         assert_eq!(res.err(), Some(SearchExecutionError::Cancelled));
         assert_eq!(probes.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn p3_w2a_2_scan_postings_top_k_does_not_early_stop_when_max_remaining_relevance_is_none() {
+        // Postings arrive with decreasing sort_ts and max_remaining_relevance: None.
+        // A later posting has higher relevance (subject = 6) and must not be missed.
+        let postings = vec![
+            PostingEntry {
+                message_id: "body-new".to_owned(),
+                relevance: 1,
+                sort_ts: 300,
+                max_remaining_relevance: None,
+                max_remaining_sort_ts: Some(200),
+            },
+            PostingEntry {
+                message_id: "body-mid".to_owned(),
+                relevance: 1,
+                sort_ts: 200,
+                max_remaining_relevance: None,
+                max_remaining_sort_ts: Some(100),
+            },
+            PostingEntry {
+                message_id: "subject-old".to_owned(),
+                relevance: 6,
+                sort_ts: 100,
+                max_remaining_relevance: None,
+                max_remaining_sort_ts: Some(50),
+            },
+        ];
+        let total = postings.len();
+        let mut iter = postings.into_iter();
+        let outcome = scan_postings_top_k(TopKOptions::new(2), || false, || -> Result<_, ()> {
+            Ok(iter.next())
+        })
+        .unwrap();
+
+        assert!(!outcome.early_terminated);
+        assert_eq!(outcome.scanned, total);
+        assert_eq!(
+            outcome.message_ids,
+            vec!["subject-old".to_owned(), "body-new".to_owned()]
+        );
+    }
+
+    #[test]
+    fn p3_w2a_2_scan_postings_top_k_ascending_early_terminates_and_preserves_order() {
+        // Ascending sort_ts: smaller timestamps rank higher within the same relevance tier.
+        let postings = vec![
+            PostingEntry {
+                message_id: "s-100".to_owned(),
+                relevance: 6,
+                sort_ts: 100,
+                max_remaining_relevance: Some(6),
+                max_remaining_sort_ts: Some(200),
+            },
+            PostingEntry {
+                message_id: "s-200".to_owned(),
+                relevance: 6,
+                sort_ts: 200,
+                max_remaining_relevance: Some(6),
+                max_remaining_sort_ts: Some(300),
+            },
+            // Should never be scanned because rem_rel == 6 and rem_ts (300) > worst.sort_ts (200).
+            PostingEntry {
+                message_id: "s-300".to_owned(),
+                relevance: 6,
+                sort_ts: 300,
+                max_remaining_relevance: Some(1),
+                max_remaining_sort_ts: Some(400),
+            },
+            PostingEntry {
+                message_id: "b-050".to_owned(),
+                relevance: 1,
+                sort_ts: 50,
+                max_remaining_relevance: Some(0),
+                max_remaining_sort_ts: None,
+            },
+        ];
+        let mut iter = postings.into_iter();
+        let outcome = scan_postings_top_k(
+            TopKOptions {
+                ascending: true,
+                ..TopKOptions::new(2)
+            },
+            || false,
+            || -> Result<_, ()> { Ok(iter.next()) },
+        )
+        .unwrap();
+
+        assert!(outcome.early_terminated);
+        assert_eq!(outcome.scanned, 2);
+        assert_eq!(
+            outcome.message_ids,
+            vec!["s-100".to_owned(), "s-200".to_owned()]
+        );
+
+        // With ascending: true and max_remaining_relevance: None, must NOT early stop before a later higher-relevance hit.
+        let postings_none = vec![
+            PostingEntry {
+                message_id: "b-100".to_owned(),
+                relevance: 1,
+                sort_ts: 100,
+                max_remaining_relevance: None,
+                max_remaining_sort_ts: Some(200),
+            },
+            PostingEntry {
+                message_id: "b-200".to_owned(),
+                relevance: 1,
+                sort_ts: 200,
+                max_remaining_relevance: None,
+                max_remaining_sort_ts: Some(300),
+            },
+            PostingEntry {
+                message_id: "s-500".to_owned(),
+                relevance: 6,
+                sort_ts: 500,
+                max_remaining_relevance: None,
+                max_remaining_sort_ts: Some(600),
+            },
+        ];
+        let mut iter_none = postings_none.into_iter();
+        let outcome_none = scan_postings_top_k(
+            TopKOptions {
+                ascending: true,
+                ..TopKOptions::new(2)
+            },
+            || false,
+            || -> Result<_, ()> { Ok(iter_none.next()) },
+        )
+        .unwrap();
+
+        assert!(!outcome_none.early_terminated);
+        assert_eq!(outcome_none.scanned, 3);
+        assert_eq!(
+            outcome_none.message_ids,
+            vec!["s-500".to_owned(), "b-100".to_owned()]
+        );
     }
 }

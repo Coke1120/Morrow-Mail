@@ -3501,13 +3501,13 @@ pub fn read_full_email(
     );
     let mut stmt = db
         .prepare_cached(&full_sql)
-        .map_err(|_| error_envelope("mail_db", "Message query failed."))?;
+        .map_err(|err| map_db_err(err, "mail_db", "Message query failed."))?;
     let mut rows = stmt
         .query(params![email_id, account_id])
-        .map_err(|_| error_envelope("mail_db", "Message query failed."))?;
+        .map_err(|err| map_db_err(err, "mail_db", "Message query failed."))?;
     let Some(row) = rows
         .next()
-        .map_err(|_| error_envelope("mail_db", "Message query failed."))?
+        .map_err(|err| map_db_err(err, "mail_db", "Message query failed."))?
     else {
         return Ok(None);
     };
@@ -7475,7 +7475,16 @@ fn handle_search_inner(
                 row.get::<_, i64>(0).map(|n| n as u64)
             })
         };
-        let planned_opt = match build_query_cancellable(&options, || false, count) {
+        let active_cancel = active_request_cancel_token();
+        let planned_opt = match build_query_cancellable(
+            &options,
+            || {
+                active_cancel
+                    .as_ref()
+                    .is_some_and(CancelToken::is_cancelled)
+            },
+            count,
+        ) {
             Ok(planned) => planned,
             Err(SearchExecutionError::Cancelled) => {
                 return Err(error_envelope(QUERY_INTERRUPTED_CODE, "Search cancelled."));
@@ -9773,6 +9782,10 @@ fn warm_oversize_body_page_cache(
     Ok(())
 }
 
+fn active_request_cancel_token() -> Option<CancelToken> {
+    super::ACTIVE_REQUEST_CANCEL_TOKEN.with(|cell| cell.borrow().clone())
+}
+
 fn read_cached_body_batch_with_db(
     db: &Connection,
     payload: &Value,
@@ -9781,8 +9794,8 @@ fn read_cached_body_batch_with_db(
     if cancel_token.is_some_and(CancelToken::is_cancelled) {
         return Err(error_envelope(QUERY_INTERRUPTED_CODE, "Read cancelled."));
     }
-    if let Some(epoch) = payload.get("bodyEpoch").and_then(Value::as_i64) {
-        if epoch != 0 {
+    if let Some(epoch_val) = payload.get("bodyEpoch").filter(|v| !v.is_null()) {
+        if epoch_val.as_i64() != Some(0) {
             return Err(error_envelope(
                 "message_changed",
                 "The mailbox connection changed. Reopen the message.",
@@ -9875,7 +9888,8 @@ pub(crate) fn handle_read_cached_body_with_db(
     db: &Connection,
     payload: &Value,
 ) -> Result<Value, Value> {
-    handle_read_cached_body_with_db_cancellable(db, payload, None)
+    let cancel_token = active_request_cancel_token();
+    handle_read_cached_body_with_db_cancellable(db, payload, cancel_token.as_ref())
 }
 
 pub(crate) fn handle_read_cached_body_with_db_cancellable(
@@ -9933,7 +9947,9 @@ pub(crate) fn handle_read_cached_body_with_engine(
             "This reviewed message action is invalid. Close it and review the messages again.",
         ));
     }
-    if cancel_token.is_some_and(CancelToken::is_cancelled) {
+    let scoped_cancel = active_request_cancel_token();
+    let effective_cancel = cancel_token.or(scoped_cancel.as_ref());
+    if effective_cancel.is_some_and(CancelToken::is_cancelled) {
         return Err(error_envelope(QUERY_INTERRUPTED_CODE, "Read cancelled."));
     }
     let lane = if is_batch_read_cached_body_payload(payload) {
@@ -9941,12 +9957,17 @@ pub(crate) fn handle_read_cached_body_with_engine(
     } else {
         ReadLane::Fast
     };
-    let engine_res = engine.read(lane, cancel_token, |conn| {
-        Ok(handle_read_cached_body_with_db_cancellable(
-            conn,
-            payload,
-            cancel_token,
-        ))
+    let engine_res = engine.read(lane, effective_cancel, |conn| {
+        let out = handle_read_cached_body_with_db_cancellable(conn, payload, effective_cancel);
+        if effective_cancel.is_some_and(CancelToken::is_cancelled) {
+            // Drain any latched sqlite3_interrupt flag before returning the pooled connection.
+            let _ = conn.query_row("SELECT 1", [], |_| Ok(()));
+            return Ok(Err(error_envelope(
+                QUERY_INTERRUPTED_CODE,
+                "Read cancelled.",
+            )));
+        }
+        Ok(out)
     });
     match engine_res {
         Ok(inner) => inner,
@@ -13737,18 +13758,33 @@ mod p3_w2a_2_pooled_prefetch_tests {
         assert_eq!(mixed["email"]["id"], "m-1");
         assert!(mixed.get("bodies").is_none());
 
-        // 3. Stale bodyEpoch and contextOwners remain rejected.
-        let stale = handle_read_cached_body_with_engine(
-            &engine,
-            None,
-            &json!({
-                "accountId": "acct-1",
-                "emailIds": ["m-1"],
-                "bodyEpoch": 1
-            }),
-        )
-        .unwrap_err();
-        assert_eq!(stale["error"]["code"], "message_changed");
+        // 3. Stale or malformed non-null bodyEpoch and contextOwners remain rejected.
+        for bad_epoch in [json!(1), json!("1"), json!("0"), json!(true), json!(0.5)] {
+            let stale = handle_read_cached_body_with_engine(
+                &engine,
+                None,
+                &json!({
+                    "accountId": "acct-1",
+                    "emailIds": ["m-1"],
+                    "bodyEpoch": bad_epoch
+                }),
+            )
+            .unwrap_err();
+            assert_eq!(stale["error"]["code"], "message_changed");
+        }
+        for ok_epoch in [json!(0), Value::Null] {
+            let ok = handle_read_cached_body_with_engine(
+                &engine,
+                None,
+                &json!({
+                    "accountId": "acct-1",
+                    "emailIds": ["m-1"],
+                    "bodyEpoch": ok_epoch
+                }),
+            )
+            .unwrap();
+            assert_eq!(ok["bodies"].as_array().unwrap().len(), 1);
+        }
 
         let bad_ctx = handle_read_cached_body_with_engine(
             &engine,
@@ -13761,5 +13797,148 @@ mod p3_w2a_2_pooled_prefetch_tests {
         )
         .unwrap_err();
         assert_eq!(bad_ctx["error"]["code"], "invalid_context");
+    }
+
+    #[test]
+    fn p3_w2a_2_active_request_cancel_scope_cancels_search_and_read_cached_body() {
+        let (_dir, engine) = open_seeded_engine();
+        engine
+            .write_raw(WritePriority::Foreground, |conn| {
+                conn.execute_batch(
+                    "CREATE TABLE message_fts (
+                         term TEXT NOT NULL,
+                         message_id TEXT NOT NULL,
+                         field TEXT NOT NULL,
+                         PRIMARY KEY (term, message_id, field)
+                     );
+                     INSERT INTO message_fts (term, message_id, field)
+                     VALUES ('neighbor', 'm-1', 'body');",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let cancelled = CancelToken::new_root();
+        cancelled.cancel();
+
+        engine
+            .read(ReadLane::Fast, None, |conn| {
+                let _scope = super::super::RequestCancelScope::enter(Some(cancelled.clone()));
+
+                let search_err = handle_search_with_db(
+                    conn,
+                    &json!({
+                        "accountId": "acct-1",
+                        "query": "neighbor"
+                    }),
+                )
+                .unwrap_err();
+                assert_eq!(search_err["error"]["code"], QUERY_INTERRUPTED_CODE);
+
+                let batch_err = handle_read_cached_body_with_db(
+                    conn,
+                    &json!({
+                        "accountId": "acct-1",
+                        "emailIds": ["m-1"]
+                    }),
+                )
+                .unwrap_err();
+                assert_eq!(batch_err["error"]["code"], QUERY_INTERRUPTED_CODE);
+
+                let single_err = handle_read_cached_body_with_db(
+                    conn,
+                    &json!({
+                        "accountId": "acct-1",
+                        "emailId": "m-1",
+                        "bodyEpoch": 0
+                    }),
+                )
+                .unwrap_err();
+                assert_eq!(single_err["error"]["code"], QUERY_INTERRUPTED_CODE);
+
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn p3_w2a_2_mid_flight_cancel_preserves_query_interrupted_and_drains_pooled_connection() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+
+        let (_dir, engine) = open_seeded_engine();
+        let token = CancelToken::new_root();
+        let fired = Arc::new(AtomicBool::new(false));
+        let arm_cancel = Arc::new(AtomicBool::new(false));
+
+        // 1. Prime the single Pooled connection with a one-shot progress handler that cancels
+        //    the token mid-query (firing sqlite3_interrupt on this exact pooled connection).
+        {
+            let token_clone = token.clone();
+            let fired_clone = Arc::clone(&fired);
+            let arm_clone = Arc::clone(&arm_cancel);
+            engine
+                .read(ReadLane::Pooled, None, |conn| {
+                    conn.progress_handler(
+                        1,
+                        Some(move || {
+                            if arm_clone.load(Ordering::Acquire)
+                                && !fired_clone.swap(true, Ordering::AcqRel)
+                            {
+                                token_clone.cancel();
+                                return true;
+                            }
+                            false
+                        }),
+                    )
+                    .unwrap();
+                    Ok(())
+                })
+                .unwrap();
+        }
+
+        arm_cancel.store(true, Ordering::Release);
+        let err = handle_read_cached_body_with_engine(
+            &engine,
+            Some(&token),
+            &json!({
+                "accountId": "acct-1",
+                "emailIds": ["m-1", "m-2", "m-3"]
+            }),
+        )
+        .unwrap_err();
+        assert!(fired.load(Ordering::Acquire), "mid-flight cancel hook must have fired");
+        assert_eq!(
+            err["error"]["code"], QUERY_INTERRUPTED_CODE,
+            "mid-flight SQLITE_INTERRUPT must not be swallowed as mail_db: {err}"
+        );
+        assert_eq!(engine.stats().readers.pooled_in_use, 0);
+
+        // 2. Immediately reuse the recycled Pooled connection for a fresh query; must succeed cleanly.
+        let ok = handle_read_cached_body_with_engine(
+            &engine,
+            None,
+            &json!({
+                "accountId": "acct-1",
+                "emailIds": ["m-1", "m-2"]
+            }),
+        )
+        .unwrap();
+        assert_eq!(ok["bodies"].as_array().unwrap().len(), 2);
+        assert_eq!(engine.stats().readers.pooled_in_use, 0);
+        assert!(!engine.stats().readers.fast_open);
+
+        // 3. Direct read_full_email SQLITE_INTERRUPT preservation check.
+        engine
+            .read(ReadLane::Pooled, None, |conn| {
+                conn.progress_handler(1, Some(|| true)).unwrap();
+                let direct_err = read_full_email(conn, Some("acct-1"), "m-1").unwrap_err();
+                conn.progress_handler(0, None::<fn() -> bool>).unwrap();
+                assert_eq!(direct_err["error"]["code"], QUERY_INTERRUPTED_CODE);
+                Ok(())
+            })
+            .unwrap();
     }
 }
