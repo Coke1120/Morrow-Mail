@@ -477,16 +477,18 @@ pub fn has_purpose_scopes(granted: &str, provider: &str, purpose: &str) -> bool 
         match purpose {
             "vacation" => has_settings,
             "rules" => has_settings && (has_gmail_modify || has_labels),
-            "organize" | "imap" => has_gmail_modify,
+            "organize" | "imap" | "messages_modify" => has_gmail_modify,
             _ => false,
         }
     } else if provider == "microsoft" {
         let has_mailbox_settings = tokens.contains("mailboxsettings.readwrite");
         let has_mail_read = tokens.contains("mail.read") || tokens.contains("mail.readwrite");
+        let has_mail_readwrite = tokens.contains("mail.readwrite");
         match purpose {
             "vacation" => has_mailbox_settings,
             "rules" => has_mailbox_settings && has_mail_read,
-            "organize" => tokens.contains("mail.readwrite") && tokens.contains("mail.send"),
+            "messages_modify" => has_mail_readwrite,
+            "organize" => has_mail_readwrite && tokens.contains("mail.send"),
             _ => false,
         }
     } else {
@@ -499,6 +501,23 @@ pub fn secret_candidates(account: &AccountRow, purpose: &str) -> Vec<String> {
         return vec![account.id.clone()];
     }
     let provider = account.provider();
+    if purpose == "messages_modify" {
+        return if provider == "google" && account.mail_transport == "gmail_api" {
+            vec![
+                account.id.clone(),
+                format!("{}:bundle", account.id),
+                format!("{}:organize", account.id),
+                format!("{}:rules", account.id),
+            ]
+        } else {
+            vec![
+                format!("{}:bundle", account.id),
+                format!("{}:organize", account.id),
+                format!("{}:rules", account.id),
+                account.id.clone(),
+            ]
+        };
+    }
     if provider == "google" && purpose == "calendar" {
         vec![
             format!("{}:calendar", account.id),
@@ -586,6 +605,12 @@ pub fn gate_account(
         let msg = match (provider, purpose) {
             ("microsoft", "rules") => "Outlook rules need the MailboxSettings.ReadWrite grant.",
             ("google", "rules") => "Gmail filters need the gmail.settings.basic grant.",
+            ("microsoft", "messages_modify") => {
+                "Applying rules to existing Outlook messages needs the Mail.ReadWrite grant."
+            }
+            ("google", "messages_modify") => {
+                "Applying rules to existing Gmail messages needs the gmail.modify grant."
+            }
             ("microsoft", "vacation") => "Automatic replies need the MailboxSettings.ReadWrite grant. The existing mailbox stays connected.",
             ("google", "vacation") => "Automatic replies need the gmail.settings.basic grant. The existing mailbox stays connected.",
             _ => "That mail API grant is not saved.",

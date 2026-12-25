@@ -320,6 +320,7 @@ pub struct FolderRow {
     pub path: String,
     pub name: String,
     pub well_known: String,
+    pub provider_id: String,
     pub uid_cursor: i64,
 }
 
@@ -328,13 +329,18 @@ pub fn folders_for(db: &Connection, account_id: &str) -> Vec<FolderRow> {
     if cols.is_empty() {
         return Vec::new();
     }
+    let provider_id_expr = if cols.contains("provider_id") {
+        "COALESCE(provider_id, '')"
+    } else {
+        "''"
+    };
     let uid_cursor_expr = if cols.contains("uid_cursor") {
         "COALESCE(uid_cursor, 0)"
     } else {
         "0"
     };
     let sql = format!(
-        "SELECT path, COALESCE(name, path), COALESCE(well_known, ''), {uid_cursor_expr} FROM folders WHERE account_id = ?1 ORDER BY path ASC"
+        "SELECT path, COALESCE(name, path), COALESCE(well_known, ''), {provider_id_expr}, {uid_cursor_expr} FROM folders WHERE account_id = ?1 ORDER BY path ASC"
     );
     let Ok(mut stmt) = db.prepare(&sql) else {
         return Vec::new();
@@ -344,7 +350,8 @@ pub fn folders_for(db: &Connection, account_id: &str) -> Vec<FolderRow> {
             path: row.get(0)?,
             name: row.get(1)?,
             well_known: row.get(2)?,
-            uid_cursor: row.get(3)?,
+            provider_id: row.get(3)?,
+            uid_cursor: row.get(4)?,
         })
     })
     .ok()
@@ -2309,6 +2316,7 @@ pub struct BatchApplyAction {
     pub move_to_id: String,
     pub add_label_ids: Vec<String>,
     pub target_folder: Option<String>,
+    pub remote_archive_dest_id: Option<String>,
 }
 
 pub fn resolve_batch_apply_action(
@@ -2362,44 +2370,68 @@ pub fn resolve_batch_apply_action(
     }
 
     let folders = folders_for(db, account_id);
+    let mut effective_move_to_id = move_to_id.clone();
+    let mut remote_archive_dest_id: Option<String> = None;
+
     let target_folder = if trash {
         let found = folders
             .iter()
-            .find(|f| !f.path.is_empty() && f.well_known.eq_ignore_ascii_case("deleteditems"))
+            .find(|f| {
+                !f.path.is_empty()
+                    && (f.well_known.eq_ignore_ascii_case("deleteditems")
+                        || (backend == "gmail" && f.provider_id == "TRASH"))
+            })
             .map(|f| f.path.clone());
-        if backend == "imap" && found.is_none() {
+        let Some(path) = found else {
             return Err(ApiError::new(
                 "invalid",
                 "This mailbox has no Trash folder for that rule.",
             ));
+        };
+        Some(path)
+    } else if !move_to_id.is_empty() {
+        let found = folders
+            .iter()
+            .find(|f| !f.path.is_empty() && !f.provider_id.is_empty() && f.provider_id == move_to_id)
+            .or_else(|| folders.iter().find(|f| !f.path.is_empty() && f.path == move_to_id));
+        let Some(folder) = found else {
+            return Err(ApiError::new("invalid", "Choose a folder on this mailbox."));
+        };
+        if folder.well_known.eq_ignore_ascii_case("inbox") {
+            return Err(ApiError::new("invalid", "Choose a folder on this mailbox."));
         }
-        found
+        if !folder.provider_id.is_empty() {
+            effective_move_to_id = folder.provider_id.clone();
+        }
+        Some(folder.path.clone())
     } else if archive {
         let found = folders
             .iter()
             .find(|f| !f.path.is_empty() && f.well_known.eq_ignore_ascii_case("archive"))
-            .map(|f| f.path.clone());
-        if backend == "imap" && found.is_none() {
+            .or_else(|| {
+                folders
+                    .iter()
+                    .find(|f| !f.path.is_empty() && f.well_known.eq_ignore_ascii_case("all"))
+            })
+            .or_else(|| {
+                folders
+                    .iter()
+                    .find(|f| !f.path.is_empty() && f.provider_id == "__gmail_all__")
+            });
+        let Some(folder) = found else {
             return Err(ApiError::new(
                 "invalid",
                 "This mailbox has no Archive folder for that rule.",
             ));
-        }
-        found
-    } else if !move_to_id.is_empty() {
-        if backend == "imap" {
-            let found = folders.iter().find(|f| f.path == move_to_id);
-            if found.is_none_or(|f| f.well_known.eq_ignore_ascii_case("inbox")) {
-                return Err(ApiError::new("invalid", "Choose a folder on this mailbox."));
-            }
-            Some(move_to_id.clone())
+        };
+        remote_archive_dest_id = if !folder.provider_id.is_empty()
+            && folder.provider_id != "__gmail_all__"
+        {
+            Some(folder.provider_id.clone())
         } else {
-            let local_match = folders
-                .iter()
-                .find(|f| f.path == move_to_id && !f.well_known.eq_ignore_ascii_case("inbox"))
-                .map(|f| f.path.clone());
-            local_match.or_else(|| Some(move_to_id.clone()))
-        }
+            Some("archive".to_owned())
+        };
+        Some(folder.path.clone())
     } else {
         None
     };
@@ -2409,9 +2441,10 @@ pub fn resolve_batch_apply_action(
         star,
         archive,
         trash,
-        move_to_id,
+        move_to_id: effective_move_to_id,
         add_label_ids,
         target_folder,
+        remote_archive_dest_id,
     })
 }
 
@@ -2630,7 +2663,7 @@ pub fn apply_gmail_message_action(
     api_json(
         host,
         account,
-        "rules",
+        "messages_modify",
         &url,
         "POST",
         Some(&body),
@@ -2659,7 +2692,7 @@ pub fn apply_graph_message_action(
         api_json(
             host,
             account,
-            "rules",
+            "messages_modify",
             &patch_url,
             "PATCH",
             Some(&body),
@@ -2670,7 +2703,7 @@ pub fn apply_graph_message_action(
         Some("deleteditems".to_owned())
     } else if action.archive {
         action
-            .target_folder
+            .remote_archive_dest_id
             .clone()
             .filter(|s| !s.is_empty())
             .or_else(|| Some("archive".to_owned()))
@@ -2685,7 +2718,7 @@ pub fn apply_graph_message_action(
         api_json(
             host,
             account,
-            "rules",
+            "messages_modify",
             &move_url,
             "POST",
             Some(&body),

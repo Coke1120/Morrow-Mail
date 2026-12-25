@@ -1056,6 +1056,13 @@ fn cleanup_blocked_sender_rule_best_effort(
 fn handle_save_inbox_rule(host: &mut dyn SpokeHost, payload: &Value) -> Value {
     if payload.get("action").and_then(Value::as_str) == Some("apply_rule_to_inbox") {
         return match apply_rule_to_inbox(host, payload, None) {
+            Ok(data) if data.get("aborted").and_then(Value::as_bool) == Some(true) => json!({
+                "value": {
+                    "success": false,
+                    "data": data,
+                    "error": data["error"].clone(),
+                }
+            }),
             Ok(data) => ok(data),
             Err(err) => fail_api(err),
         };
@@ -1459,17 +1466,28 @@ pub fn preview_apply_rule(
     }))
 }
 
+fn supports_remote_batch_apply(account: &AccountRow, backend: &str) -> bool {
+    let transport = account.mail_transport.trim();
+    match backend {
+        "gmail" => transport.eq_ignore_ascii_case("gmail_api"),
+        "microsoft" => !transport.is_empty() && !transport.eq_ignore_ascii_case("imap"),
+        _ => false,
+    }
+}
+
 /// Bounded batch application of a rule to downloaded `INBOX` messages (hard cap `<= 200`).
-/// Requires explicit `ruleId` or explicit confirmed `emailIds` (`<= 200`), rejects permanent delete,
-/// executes all remote I/O strictly outside DB locks, uses `TransactionBehavior::Immediate` for local
-/// SQLite writes, and supports mid-run cancellation with safe partial settlement.
+/// Requires explicit `confirmed: true` plus `ruleId` or explicit `emailIds` (`<= 200`),
+/// fails closed for IMAP or non-remote-modify transports, verifies message-modify OAuth scopes,
+/// rejects permanent delete, executes all remote I/O strictly outside DB locks, aborts immediately
+/// on 401/429/network errors with settled progress, uses `TransactionBehavior::Immediate` for
+/// local SQLite writes, and supports mid-run cancellation with safe partial settlement.
 pub fn apply_rule_to_inbox(
     host: &mut dyn SpokeHost,
     payload: &Value,
     cancel: Option<&AtomicBool>,
 ) -> Result<Value, ApiError> {
     reject_permanent_delete(payload)?;
-    if payload.get("confirmed").and_then(Value::as_bool) == Some(false) {
+    if payload.get("confirmed").and_then(Value::as_bool) != Some(true) {
         return Err(ApiError::new(
             "invalid",
             "Confirmation is required before applying a rule to Inbox messages.",
@@ -1495,11 +1513,17 @@ pub fn apply_rule_to_inbox(
         .ok_or_else(|| ApiError::new("no_account", "Connect the mailbox first."))?;
     let backend = backend_for(&account);
 
-    if backend != "imap" {
-        let (gate_ok, reason, _prov, _scopes, message) = gate_account(host, &account, "rules");
-        if !gate_ok {
-            return Err(ApiError::new(reason, &message));
-        }
+    if !supports_remote_batch_apply(&account, backend) {
+        return Err(ApiError::new(
+            "unsupported",
+            "Applying rules to existing Inbox messages is only supported for Gmail API and Microsoft Graph accounts.",
+        ));
+    }
+
+    let (gate_ok, reason, _prov, _scopes, message) =
+        gate_account(host, &account, "messages_modify");
+    if !gate_ok {
+        return Err(ApiError::new(reason, &message));
     }
 
     let (rule_id, rule) = resolve_rule_for_inbox_op(host, &account, backend, payload)?;
@@ -1555,6 +1579,7 @@ pub fn apply_rule_to_inbox(
     let mut applied_ids: Vec<String> = Vec::new();
     let mut cancelled = false;
     let mut remaining_count: usize = 0;
+    let mut aborted_error: Option<ApiError> = None;
 
     for (idx, msg) in batch.iter().enumerate() {
         if is_cancelled(host, cancel) {
@@ -1563,28 +1588,28 @@ pub fn apply_rule_to_inbox(
             break;
         }
 
+        // Never fabricate local-only success when the remote provider message ID is missing.
+        if msg.gmail_id.trim().is_empty() {
+            skipped_ids.push(msg.id.clone());
+            continue;
+        }
+
         // All remote I/O executes strictly outside any SQLite lock.
-        if backend == "gmail" && !msg.gmail_id.is_empty() {
-            match apply_gmail_message_action(host, &account, &msg.gmail_id, &action, check_current) {
-                Ok(()) => {}
-                Err(err) if err.code == "conflict" || err.code == "scope_missing" => {
-                    return Err(err);
-                }
-                Err(_) => {
-                    skipped_ids.push(msg.id.clone());
-                    continue;
-                }
+        let remote_res = if backend == "gmail" {
+            apply_gmail_message_action(host, &account, &msg.gmail_id, &action, check_current)
+        } else {
+            apply_graph_message_action(host, &account, &msg.gmail_id, &action, check_current)
+        };
+        match remote_res {
+            Ok(()) => {}
+            Err(err) if err.code == "not-found" => {
+                skipped_ids.push(msg.id.clone());
+                continue;
             }
-        } else if backend == "microsoft" && !msg.gmail_id.is_empty() {
-            match apply_graph_message_action(host, &account, &msg.gmail_id, &action, check_current) {
-                Ok(()) => {}
-                Err(err) if err.code == "conflict" || err.code == "scope_missing" => {
-                    return Err(err);
-                }
-                Err(_) => {
-                    skipped_ids.push(msg.id.clone());
-                    continue;
-                }
+            Err(err) => {
+                remaining_count = batch.len().saturating_sub(idx);
+                aborted_error = Some(err);
+                break;
             }
         }
 
@@ -1610,7 +1635,7 @@ pub fn apply_rule_to_inbox(
         }
     }
 
-    Ok(json!({
+    let mut out = json!({
         "accountId": account.id,
         "ruleId": rule_id,
         "folder": "INBOX",
@@ -1618,12 +1643,27 @@ pub fn apply_rule_to_inbox(
         "totalMatched": total_matched,
         "capped": capped,
         "cancelled": cancelled,
+        "aborted": aborted_error.is_some(),
         "appliedCount": applied_ids.len(),
         "skippedCount": skipped_ids.len(),
         "remainingCount": remaining_count,
         "appliedIds": applied_ids,
         "skippedIds": skipped_ids,
-    }))
+    });
+    if let Some(err) = aborted_error {
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert(
+                "error".into(),
+                json!({
+                    "code": err.code,
+                    "message": err.message,
+                    "status": err.status,
+                    "retryable": err.retryable,
+                }),
+            );
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -1684,6 +1724,7 @@ mod tests {
                     path TEXT NOT NULL,
                     name TEXT NOT NULL,
                     well_known TEXT,
+                    provider_id TEXT,
                     uid_validity INTEGER,
                     unread INTEGER NOT NULL DEFAULT 0,
                     total INTEGER NOT NULL DEFAULT 0,
@@ -3738,32 +3779,52 @@ mod tests {
 
     #[test]
     fn preview_and_apply_enforce_200_message_batch_cap() {
+        let _env_guard = ENV_LOCK.lock().unwrap();
         let mut host = TestHost::new("batch-cap-200");
         let db = Connection::open(host.dir.join("mail.sqlite")).unwrap();
         seed_messages_table(&db);
         db.execute(
-            "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, created_at)
-             VALUES ('imap-cap', 'me@example.test', 'me@example.test', 'custom', 'imap.example.test', 993, 1, 'smtp.example.test', 465, 1, 100)",
+            "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, created_at, auth_kind, mail_transport)
+             VALUES
+             ('imap-cap', 'me@example.test', 'me@example.test', 'custom', 'imap.example.test', 993, 1, 'smtp.example.test', 465, 1, 100, 'password', 'imap'),
+             ('g-cap', 'ada@gmail.com', 'ada@gmail.com', 'gmail', 'imap.gmail.com', 993, 1, 'smtp.gmail.com', 465, 1, 101, 'oauth2', 'gmail_api')",
             [],
         )
         .unwrap();
         db.execute(
-            "INSERT INTO folders (account_id, path, name, well_known, unread, total, uid_cursor) VALUES
-             ('imap-cap', 'INBOX', 'Inbox', 'inbox', 235, 235, 300),
-             ('imap-cap', 'Bills', 'Bills', NULL, 0, 0, 0)",
+            "INSERT INTO folders (account_id, path, name, well_known, provider_id, unread, total, uid_cursor) VALUES
+             ('imap-cap', 'INBOX', 'Inbox', 'inbox', NULL, 235, 235, 300),
+             ('imap-cap', 'Bills', 'Bills', NULL, NULL, 0, 0, 0),
+             ('g-cap', 'INBOX', 'Inbox', 'inbox', 'INBOX', 235, 235, 300),
+             ('g-cap', '[Gmail]/All Mail', 'All Mail', 'all', '__gmail_all__', 0, 0, 0),
+             ('g-cap', 'Bills', 'Bills', NULL, 'Label_Bills', 0, 0, 0)",
             [],
         )
         .unwrap();
         {
             let mut stmt = db
                 .prepare(
-                    "INSERT INTO messages (id, account_id, folder_path, uid, subject, from_addr, from_address, list_sort_ts, unread)
-                     VALUES (?1, 'imap-cap', 'INBOX', ?2, 'Monthly Bill', 'billing@power-co.example', 'billing@power-co.example', ?3, 1)",
+                    "INSERT INTO messages (id, account_id, folder_path, uid, subject, from_addr, from_address, list_sort_ts, unread, gmail_id)
+                     VALUES (?1, ?2, 'INBOX', ?3, 'Monthly Bill', 'billing@power-co.example', 'billing@power-co.example', ?4, 1, ?5)",
                 )
                 .unwrap();
             for i in 1..=235i64 {
-                stmt.execute(rusqlite::params![format!("bill-{i:03}"), i, 10_000 + i])
-                    .unwrap();
+                stmt.execute(rusqlite::params![
+                    format!("bill-{i:03}"),
+                    "imap-cap",
+                    i,
+                    10_000 + i,
+                    ""
+                ])
+                .unwrap();
+                stmt.execute(rusqlite::params![
+                    format!("gbill-{i:03}"),
+                    "g-cap",
+                    i,
+                    10_000 + i,
+                    format!("gmsg-bill-{i:03}")
+                ])
+                .unwrap();
             }
         }
         drop(db);
@@ -3784,7 +3845,7 @@ mod tests {
         assert_eq!(saved["value"]["success"], true, "{saved}");
         let rule_id = saved["value"]["data"]["id"].as_str().unwrap().to_owned();
 
-        // Preview truncates to 200 and flags capped/truncated.
+        // Preview on IMAP truncates to 200 and flags capped/truncated.
         let preview = dispatch(
             &mut host,
             "mail:listInboxRules",
@@ -3810,24 +3871,8 @@ mod tests {
             200
         );
 
-        // Explicit emailIds > 200 is rejected.
-        let too_many_ids: Vec<String> = (1..=201).map(|i| format!("bill-{i:03}")).collect();
-        let rejected = dispatch(
-            &mut host,
-            "mail:saveInboxRule",
-            &json!({
-                "action": "apply_rule_to_inbox",
-                "accountId": "imap-cap",
-                "ruleId": rule_id,
-                "emailIds": too_many_ids
-            }),
-        )
-        .unwrap();
-        assert_eq!(rejected["value"]["success"], false);
-        assert_eq!(rejected["value"]["error"]["code"], "invalid");
-
-        // Bounded apply by ruleId processes at most 200 and leaves 35 in INBOX.
-        let applied = dispatch(
+        // IMAP apply fails closed with zero local mutations.
+        let imap_denied = dispatch(
             &mut host,
             "mail:saveInboxRule",
             &json!({
@@ -3838,69 +3883,199 @@ mod tests {
             }),
         )
         .unwrap();
+        assert_eq!(imap_denied["value"]["success"], false);
+        assert_eq!(imap_denied["value"]["error"]["code"], "unsupported");
+
+        let cid = "test-client.apps.googleusercontent.com";
+        let g_grant = json!({
+            "provider": "google",
+            "purpose": "imap",
+            "accessToken": "fresh-g",
+            "refreshToken": "rt-g",
+            "expiresAtMs": 9_999_999_999_999i64,
+            "grantedScopes": "openid email https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/gmail.settings.basic",
+            "googleClientId": cid,
+        });
+        host.write_secret("g-cap", &g_grant.to_string()).unwrap();
+        std::fs::write(
+            host.dir.join("google-oauth.json"),
+            json!({ "installed": { "client_id": cid, "client_secret": "g-sec" } }).to_string(),
+        )
+        .unwrap();
+
+        // Explicit emailIds > 200 is rejected.
+        let too_many_ids: Vec<String> = (1..=201).map(|i| format!("gbill-{i:03}")).collect();
+        let rejected = dispatch(
+            &mut host,
+            "mail:saveInboxRule",
+            &json!({
+                "action": "apply_rule_to_inbox",
+                "accountId": "g-cap",
+                "confirmed": true,
+                "emailIds": too_many_ids,
+                "rule": {
+                    "match": { "from": "billing@power-co.example" },
+                    "actions": { "markRead": true, "moveToId": "Label_Bills" }
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(rejected["value"]["success"], false);
+        assert_eq!(rejected["value"]["error"]["code"], "invalid");
+
+        // Bounded apply by ruleId on Gmail API processes at most 200 and leaves 35 in INBOX.
+        let api_srv = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let api_port = api_srv.local_addr().unwrap().port();
+        let modify_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let modify_calls_srv = Arc::clone(&modify_calls);
+        let srv_handle = thread::spawn(move || {
+            // Expect 1 GET /settings/filters + 200 POST /messages/*/modify = 201 requests.
+            for _ in 0..201 {
+                let (mut s, _) = api_srv.accept().unwrap();
+                let mut reader = BufReader::new(s.try_clone().unwrap());
+                let mut req_line = String::new();
+                reader.read_line(&mut req_line).unwrap();
+                let mut content_len = 0usize;
+                loop {
+                    let mut h = String::new();
+                    reader.read_line(&mut h).unwrap();
+                    if h == "\r\n" || h.is_empty() {
+                        break;
+                    }
+                    if let Some(rest) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                        content_len = rest.trim().parse().unwrap_or(0);
+                    }
+                }
+                if content_len > 0 {
+                    let mut body_bytes = vec![0u8; content_len];
+                    reader.read_exact(&mut body_bytes).unwrap();
+                }
+                let resp = if req_line.starts_with("GET /gmail/v1/users/me/settings/filters") {
+                    r#"{"filter":[{"id":"flt-cap","criteria":{"from":"billing@power-co.example"},"action":{"addLabelIds":["Label_Bills"],"removeLabelIds":["UNREAD","INBOX"]}}]}"#.to_owned()
+                } else {
+                    modify_calls_srv.fetch_add(1, Ordering::AcqRel);
+                    r#"{"id":"ok"}"#.to_owned()
+                };
+                s.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{resp}",
+                        resp.len()
+                    )
+                    .as_bytes(),
+                )
+                .unwrap();
+            }
+        });
+
+        std::env::set_var(
+            "MORROW_MAIL_TEST_LOOPBACK_JSON",
+            json!({ "gmailPort": api_port, "nowMs": 10_000 }).to_string(),
+        );
+        let applied = dispatch(
+            &mut host,
+            "mail:saveInboxRule",
+            &json!({
+                "action": "apply_rule_to_inbox",
+                "accountId": "g-cap",
+                "ruleId": "flt-cap",
+                "confirmed": true
+            }),
+        )
+        .unwrap();
+        std::env::remove_var("MORROW_MAIL_TEST_LOOPBACK_JSON");
         assert_eq!(applied["value"]["success"], true, "{applied}");
+        srv_handle.join().unwrap();
+
         assert_eq!(applied["value"]["data"]["totalMatched"], 235);
         assert_eq!(applied["value"]["data"]["batchLimit"], 200);
         assert_eq!(applied["value"]["data"]["capped"], true);
         assert_eq!(applied["value"]["data"]["appliedCount"], 200);
         assert_eq!(applied["value"]["data"]["skippedCount"], 0);
         assert_eq!(applied["value"]["data"]["cancelled"], false);
+        assert_eq!(modify_calls.load(Ordering::Acquire), 200);
 
         let db = Connection::open(host.dir.join("mail.sqlite")).unwrap();
         let inbox_left: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE account_id = 'g-cap' AND folder_path = 'INBOX'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let archived_moved: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE account_id = 'g-cap' AND folder_path = '[Gmail]/All Mail' AND unread = 0",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let imap_untouched: i64 = db
             .query_row(
                 "SELECT COUNT(*) FROM messages WHERE account_id = 'imap-cap' AND folder_path = 'INBOX'",
                 [],
                 |r| r.get(0),
             )
             .unwrap();
-        let bills_moved: i64 = db
-            .query_row(
-                "SELECT COUNT(*) FROM messages WHERE account_id = 'imap-cap' AND folder_path = 'Bills' AND unread = 0",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
         assert_eq!(inbox_left, 35);
-        assert_eq!(bills_moved, 200);
+        assert_eq!(archived_moved, 200);
+        assert_eq!(imap_untouched, 235);
     }
 
     #[test]
     fn apply_rule_to_inbox_succeeds_rejects_permanent_delete_and_cancels_safely() {
+        let _env_guard = ENV_LOCK.lock().unwrap();
         let mut host = TestHost::new("apply-and-cancel");
         let db = Connection::open(host.dir.join("mail.sqlite")).unwrap();
         seed_messages_table(&db);
         db.execute(
-            "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, created_at)
-             VALUES ('imap-a1', 'me@example.test', 'me@example.test', 'custom', 'imap.example.test', 993, 1, 'smtp.example.test', 465, 1, 100)",
+            "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, created_at, auth_kind, mail_transport)
+             VALUES ('g-a1', 'me@gmail.com', 'me@gmail.com', 'gmail', 'imap.gmail.com', 993, 1, 'smtp.gmail.com', 465, 1, 100, 'oauth2', 'gmail_api')",
             [],
         )
         .unwrap();
         db.execute(
-            "INSERT INTO folders (account_id, path, name, well_known, unread, total, uid_cursor) VALUES
-             ('imap-a1', 'INBOX', 'Inbox', 'inbox', 3, 3, 50),
-             ('imap-a1', 'Sent', 'Sent', 'sentitems', 0, 1, 0),
-             ('imap-a1', 'Archive', 'Archive', 'archive', 0, 0, 0),
-             ('imap-a1', 'Bills', 'Bills', NULL, 0, 0, 0)",
+            "INSERT INTO folders (account_id, path, name, well_known, provider_id, unread, total, uid_cursor) VALUES
+             ('g-a1', 'INBOX', 'Inbox', 'inbox', 'INBOX', 3, 3, 50),
+             ('g-a1', 'Sent', 'Sent', 'sentitems', 'SENT', 0, 1, 0),
+             ('g-a1', '[Gmail]/All Mail', 'All Mail', 'all', '__gmail_all__', 0, 0, 0),
+             ('g-a1', 'Bills', 'Bills', NULL, 'Label_Bills', 0, 0, 0)",
             [],
         )
         .unwrap();
         db.execute(
-            "INSERT INTO messages (id, account_id, folder_path, uid, subject, from_addr, from_address, list_sort_ts, unread) VALUES
-             ('m1', 'imap-a1', 'INBOX', 1, 'Bill #1', 'billing@power-co.example', 'billing@power-co.example', 101, 1),
-             ('m2', 'imap-a1', 'INBOX', 2, 'Bill #2', 'billing@power-co.example', 'billing@power-co.example', 102, 1),
-             ('m3', 'imap-a1', 'INBOX', 3, 'Hello', 'friend@power-co.example', 'friend@power-co.example', 103, 1),
-             ('m-sent', 'imap-a1', 'Sent', 4, 'Bill Sent', 'billing@power-co.example', 'billing@power-co.example', 104, 0)",
+            "INSERT INTO messages (id, account_id, folder_path, uid, subject, from_addr, from_address, list_sort_ts, unread, gmail_id) VALUES
+             ('m1', 'g-a1', 'INBOX', 1, 'Bill #1', 'billing@power-co.example', 'billing@power-co.example', 101, 1, 'gmsg-1'),
+             ('m2', 'g-a1', 'INBOX', 2, 'Bill #2', 'billing@power-co.example', 'billing@power-co.example', 102, 1, 'gmsg-2'),
+             ('m3', 'g-a1', 'INBOX', 3, 'Hello', 'friend@power-co.example', 'friend@power-co.example', 103, 1, 'gmsg-3'),
+             ('m-sent', 'g-a1', 'Sent', 4, 'Bill Sent', 'billing@power-co.example', 'billing@power-co.example', 104, 0, 'gmsg-sent')",
             [],
         )
         .unwrap();
         drop(db);
 
+        let cid = "test-client.apps.googleusercontent.com";
+        let g_grant = json!({
+            "provider": "google",
+            "purpose": "imap",
+            "accessToken": "fresh-g",
+            "refreshToken": "rt-g",
+            "expiresAtMs": 9_999_999_999_999i64,
+            "grantedScopes": "openid email https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/gmail.settings.basic",
+            "googleClientId": cid,
+        });
+        host.write_secret("g-a1", &g_grant.to_string()).unwrap();
+        std::fs::write(
+            host.dir.join("google-oauth.json"),
+            json!({ "installed": { "client_id": cid, "client_secret": "g-sec" } }).to_string(),
+        )
+        .unwrap();
+
         // 1) Reject permanent delete in rule.actions and in top-level payload.
         for bad_payload in [
             json!({
                 "action": "apply_rule_to_inbox",
-                "accountId": "imap-a1",
+                "accountId": "g-a1",
+                "confirmed": true,
                 "emailIds": ["m1"],
                 "rule": {
                     "match": { "from": "billing@power-co.example" },
@@ -3909,7 +4084,8 @@ mod tests {
             }),
             json!({
                 "action": "apply_rule_to_inbox",
-                "accountId": "imap-a1",
+                "accountId": "g-a1",
+                "confirmed": true,
                 "emailIds": ["m1"],
                 "hardDelete": true,
                 "rule": {
@@ -3919,7 +4095,8 @@ mod tests {
             }),
             json!({
                 "action": "apply_rule_to_inbox",
-                "accountId": "imap-a1",
+                "accountId": "g-a1",
+                "confirmed": true,
                 "emailIds": ["m1"],
                 "rule": {
                     "match": { "from": "billing@power-co.example" },
@@ -3932,7 +4109,7 @@ mod tests {
             assert_eq!(resp["value"]["error"]["code"], "invalid");
         }
 
-        // 2) Pre-cancelled flag returns safe partial settlement with 0 writes.
+        // 2) Pre-cancelled flag returns safe partial settlement with 0 writes and 0 remote calls.
         let cancel_flag = Arc::new(AtomicBool::new(true));
         host.cancel = Some(Arc::clone(&cancel_flag));
         let cancelled_resp = dispatch(
@@ -3940,11 +4117,12 @@ mod tests {
             "mail:saveInboxRule",
             &json!({
                 "action": "apply_rule_to_inbox",
-                "accountId": "imap-a1",
+                "accountId": "g-a1",
+                "confirmed": true,
                 "emailIds": ["m1", "m2"],
                 "rule": {
                     "match": { "from": "billing@power-co.example" },
-                    "actions": { "markRead": true, "moveToId": "Bills" }
+                    "actions": { "markRead": true, "moveToId": "Label_Bills" }
                 }
             }),
         )
@@ -3956,20 +4134,63 @@ mod tests {
 
         // 3) Clear cancellation and apply with confirmed emailIds including a non-INBOX Sent ID.
         cancel_flag.store(false, Ordering::Release);
+        let api_srv = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let api_port = api_srv.local_addr().unwrap().port();
+        let srv_handle = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut s, _) = api_srv.accept().unwrap();
+                let mut reader = BufReader::new(s.try_clone().unwrap());
+                let mut req_line = String::new();
+                reader.read_line(&mut req_line).unwrap();
+                let mut content_len = 0usize;
+                loop {
+                    let mut h = String::new();
+                    reader.read_line(&mut h).unwrap();
+                    if h == "\r\n" || h.is_empty() {
+                        break;
+                    }
+                    if let Some(rest) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                        content_len = rest.trim().parse().unwrap_or(0);
+                    }
+                }
+                if content_len > 0 {
+                    let mut body_bytes = vec![0u8; content_len];
+                    reader.read_exact(&mut body_bytes).unwrap();
+                }
+                let resp = r#"{"id":"ok"}"#;
+                s.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{resp}",
+                        resp.len()
+                    )
+                    .as_bytes(),
+                )
+                .unwrap();
+            }
+        });
+
+        std::env::set_var(
+            "MORROW_MAIL_TEST_LOOPBACK_JSON",
+            json!({ "gmailPort": api_port, "nowMs": 10_000 }).to_string(),
+        );
         let ok_resp = dispatch(
             &mut host,
             "mail:saveInboxRule",
             &json!({
                 "action": "apply_rule_to_inbox",
-                "accountId": "imap-a1",
+                "accountId": "g-a1",
+                "confirmed": true,
                 "emailIds": ["m1", "m2", "m-sent"],
                 "rule": {
                     "match": { "from": "billing@power-co.example" },
-                    "actions": { "markRead": true, "moveToId": "Bills" }
+                    "actions": { "markRead": true, "moveToId": "Label_Bills" }
                 }
             }),
         )
         .unwrap();
+        std::env::remove_var("MORROW_MAIL_TEST_LOOPBACK_JSON");
+        srv_handle.join().unwrap();
+
         assert_eq!(ok_resp["value"]["success"], true, "{ok_resp}");
         assert_eq!(ok_resp["value"]["data"]["cancelled"], false);
         assert_eq!(ok_resp["value"]["data"]["appliedCount"], 2);
@@ -3989,7 +4210,7 @@ mod tests {
             .query_row("SELECT folder_path FROM messages WHERE id = 'm-sent'", [], |r| r.get(0))
             .unwrap();
         let bills_total: i64 = db
-            .query_row("SELECT total FROM folders WHERE account_id = 'imap-a1' AND path = 'Bills'", [], |r| r.get(0))
+            .query_row("SELECT total FROM folders WHERE account_id = 'g-a1' AND path = 'Bills'", [], |r| r.get(0))
             .unwrap();
         assert_eq!(m1, ("Bills".to_owned(), 0));
         assert_eq!(m3_folder, "INBOX");
@@ -4106,6 +4327,7 @@ mod tests {
             &json!({
                 "action": "apply_rule_to_inbox",
                 "accountId": "g-batch",
+                "confirmed": true,
                 "emailIds": ["gm-2", "gm-1"],
                 "rule": {
                     "match": { "from": "billing@shop.example" },
@@ -4150,5 +4372,596 @@ mod tests {
         assert_eq!(gm2, ("Archive".to_owned(), 0));
         assert_eq!(gm1, ("INBOX".to_owned(), 1));
         assert_eq!(gm2_labels, "[\"Label_Receipts\"]");
+    }
+
+    #[test]
+    fn apply_rule_to_inbox_rejects_imap_and_skips_empty_gmail_id_without_local_mutation() {
+        let _env_guard = ENV_LOCK.lock().unwrap();
+        let mut host = TestHost::new("imap-and-empty-id");
+        let db = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        seed_messages_table(&db);
+        db.execute(
+            "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, created_at, auth_kind, mail_transport)
+             VALUES
+             ('imap-only', 'imap@example.test', 'imap@example.test', 'custom', 'imap.example.test', 993, 1, 'smtp.example.test', 465, 1, 100, 'password', 'imap'),
+             ('g-imap-transport', 'gimap@gmail.com', 'gimap@gmail.com', 'gmail', 'imap.gmail.com', 993, 1, 'smtp.gmail.com', 465, 1, 101, 'oauth2', 'imap'),
+             ('g-api', 'gapi@gmail.com', 'gapi@gmail.com', 'gmail', 'imap.gmail.com', 993, 1, 'smtp.gmail.com', 465, 1, 102, 'oauth2', 'gmail_api')",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO folders (account_id, path, name, well_known, provider_id, unread, total, uid_cursor) VALUES
+             ('imap-only', 'INBOX', 'Inbox', 'inbox', NULL, 1, 1, 10),
+             ('imap-only', 'Work', 'Work', NULL, NULL, 0, 0, 0),
+             ('g-imap-transport', 'INBOX', 'Inbox', 'inbox', 'INBOX', 1, 1, 10),
+             ('g-imap-transport', 'Work', 'Work', NULL, 'Label_Work', 0, 0, 0),
+             ('g-api', 'INBOX', 'Inbox', 'inbox', 'INBOX', 2, 2, 10),
+             ('g-api', 'Work', 'Work', NULL, 'Label_Work', 0, 0, 0)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO messages (id, account_id, folder_path, uid, subject, from_addr, from_address, list_sort_ts, unread, gmail_id) VALUES
+             ('im-1', 'imap-only', 'INBOX', 10, 'Status', 'boss@work.example', 'boss@work.example', 100, 1, ''),
+             ('gim-1', 'g-imap-transport', 'INBOX', 20, 'Status', 'boss@work.example', 'boss@work.example', 101, 1, 'gmsg-imap'),
+             ('ga-empty', 'g-api', 'INBOX', 30, 'Status 1', 'boss@work.example', 'boss@work.example', 102, 1, ''),
+             ('ga-valid', 'g-api', 'INBOX', 31, 'Status 2', 'boss@work.example', 'boss@work.example', 103, 1, 'gmsg-valid')",
+            [],
+        )
+        .unwrap();
+        drop(db);
+
+        let cid = "test-client.apps.googleusercontent.com";
+        let g_grant = json!({
+            "provider": "google",
+            "purpose": "imap",
+            "accessToken": "fresh-g",
+            "refreshToken": "rt-g",
+            "expiresAtMs": 9_999_999_999_999i64,
+            "grantedScopes": "openid email https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/gmail.settings.basic",
+            "googleClientId": cid,
+        });
+        host.write_secret("g-imap-transport", &g_grant.to_string()).unwrap();
+        host.write_secret("g-api", &g_grant.to_string()).unwrap();
+        std::fs::write(
+            host.dir.join("google-oauth.json"),
+            json!({ "installed": { "client_id": cid, "client_secret": "g-sec" } }).to_string(),
+        )
+        .unwrap();
+
+        let db_check = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        let ver_before: i64 = db_check
+            .pragma_query_value(None, "data_version", |r| r.get(0))
+            .unwrap();
+
+        // 1) Plain IMAP account fails closed with zero SQLite writes.
+        let r_imap = dispatch(
+            &mut host,
+            "mail:saveInboxRule",
+            &json!({
+                "action": "apply_rule_to_inbox",
+                "accountId": "imap-only",
+                "confirmed": true,
+                "emailIds": ["im-1"],
+                "rule": {
+                    "match": { "from": "boss@work.example" },
+                    "actions": { "markRead": true, "moveToId": "Work" }
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(r_imap["value"]["success"], false);
+        assert_eq!(r_imap["value"]["error"]["code"], "unsupported");
+
+        // 2) Gmail OAuth2 account using IMAP transport also fails closed with zero SQLite writes.
+        let r_gimap = dispatch(
+            &mut host,
+            "mail:saveInboxRule",
+            &json!({
+                "action": "apply_rule_to_inbox",
+                "accountId": "g-imap-transport",
+                "confirmed": true,
+                "emailIds": ["gim-1"],
+                "rule": {
+                    "match": { "from": "boss@work.example" },
+                    "actions": { "markRead": true, "moveToId": "Label_Work" }
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(r_gimap["value"]["success"], false);
+        assert_eq!(r_gimap["value"]["error"]["code"], "unsupported");
+
+        let ver_after_denied: i64 = db_check
+            .pragma_query_value(None, "data_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver_before, ver_after_denied, "fail-closed accounts must do zero SQLite writes");
+
+        // 3) Gmail API account skips empty gmail_id without local mutation, while applying valid gmail_id.
+        let api_srv = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let api_port = api_srv.local_addr().unwrap().port();
+        let srv_handle = thread::spawn(move || {
+            let (mut s, _) = api_srv.accept().unwrap();
+            let mut reader = BufReader::new(s.try_clone().unwrap());
+            let mut req_line = String::new();
+            reader.read_line(&mut req_line).unwrap();
+            assert!(
+                req_line.starts_with("POST /gmail/v1/users/me/messages/gmsg-valid/modify "),
+                "unexpected request: {req_line}"
+            );
+            let mut content_len = 0usize;
+            loop {
+                let mut h = String::new();
+                reader.read_line(&mut h).unwrap();
+                if h == "\r\n" || h.is_empty() {
+                    break;
+                }
+                if let Some(rest) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                    content_len = rest.trim().parse().unwrap_or(0);
+                }
+            }
+            if content_len > 0 {
+                let mut body_bytes = vec![0u8; content_len];
+                reader.read_exact(&mut body_bytes).unwrap();
+            }
+            let resp = r#"{"id":"gmsg-valid"}"#;
+            s.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{resp}",
+                    resp.len()
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        });
+
+        std::env::set_var(
+            "MORROW_MAIL_TEST_LOOPBACK_JSON",
+            json!({ "gmailPort": api_port, "nowMs": 10_000 }).to_string(),
+        );
+        let r_gapi = dispatch(
+            &mut host,
+            "mail:saveInboxRule",
+            &json!({
+                "action": "apply_rule_to_inbox",
+                "accountId": "g-api",
+                "confirmed": true,
+                "emailIds": ["ga-empty", "ga-valid"],
+                "rule": {
+                    "match": { "from": "boss@work.example" },
+                    "actions": { "markRead": true, "moveToId": "Label_Work" }
+                }
+            }),
+        )
+        .unwrap();
+        std::env::remove_var("MORROW_MAIL_TEST_LOOPBACK_JSON");
+        srv_handle.join().unwrap();
+
+        assert_eq!(r_gapi["value"]["success"], true, "{r_gapi}");
+        assert_eq!(r_gapi["value"]["data"]["appliedIds"], json!(["ga-valid"]));
+        assert_eq!(r_gapi["value"]["data"]["skippedIds"], json!(["ga-empty"]));
+
+        let ga_empty: (String, i64, i64) = db_check
+            .query_row("SELECT folder_path, unread, uid FROM messages WHERE id = 'ga-empty'", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        let ga_valid: (String, i64) = db_check
+            .query_row("SELECT folder_path, unread FROM messages WHERE id = 'ga-valid'", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(ga_empty, ("INBOX".to_owned(), 1, 30));
+        assert_eq!(ga_valid, ("Work".to_owned(), 0));
+    }
+
+    #[test]
+    fn apply_rule_to_inbox_maps_gmail_provider_id_and_all_mail_archive_and_rejects_unknown_dest() {
+        let _env_guard = ENV_LOCK.lock().unwrap();
+        let mut host = TestHost::new("gmail-provider-id-and-all-mail");
+        let db = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        seed_messages_table(&db);
+        db.execute(
+            "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, created_at, auth_kind, mail_transport)
+             VALUES ('g-map', 'ada@gmail.com', 'ada@gmail.com', 'gmail', 'imap.gmail.com', 993, 1, 'smtp.gmail.com', 465, 1, 100, 'oauth2', 'gmail_api')",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO folders (account_id, path, name, well_known, provider_id, unread, total, uid_cursor) VALUES
+             ('g-map', 'INBOX', 'Inbox', 'inbox', 'INBOX', 2, 2, 10),
+             ('g-map', 'Work', 'Work', NULL, 'Label_Work', 0, 0, 0),
+             ('g-map', '[Gmail]/All Mail', 'All Mail', 'all', '__gmail_all__', 0, 0, 0)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO messages (id, account_id, folder_path, uid, subject, from_addr, from_address, list_sort_ts, unread, gmail_id) VALUES
+             ('gm-work', 'g-map', 'INBOX', 1, 'Project update', 'pm@corp.example', 'pm@corp.example', 101, 1, 'gmsg-work'),
+             ('gm-arch', 'g-map', 'INBOX', 2, 'Newsletter', 'news@corp.example', 'news@corp.example', 102, 1, 'gmsg-arch')",
+            [],
+        )
+        .unwrap();
+        drop(db);
+
+        let cid = "test-client.apps.googleusercontent.com";
+        let g_grant = json!({
+            "provider": "google",
+            "purpose": "imap",
+            "accessToken": "fresh-g",
+            "refreshToken": "rt-g",
+            "expiresAtMs": 9_999_999_999_999i64,
+            "grantedScopes": "openid email https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/gmail.settings.basic",
+            "googleClientId": cid,
+        });
+        host.write_secret("g-map", &g_grant.to_string()).unwrap();
+        std::fs::write(
+            host.dir.join("google-oauth.json"),
+            json!({ "installed": { "client_id": cid, "client_secret": "g-sec" } }).to_string(),
+        )
+        .unwrap();
+
+        // 1) Unknown moveToId must be rejected before any remote call or local write.
+        let bad_dest = dispatch(
+            &mut host,
+            "mail:saveInboxRule",
+            &json!({
+                "action": "apply_rule_to_inbox",
+                "accountId": "g-map",
+                "confirmed": true,
+                "emailIds": ["gm-work"],
+                "rule": {
+                    "match": { "from": "pm@corp.example" },
+                    "actions": { "moveToId": "Label_DoesNotExist" }
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(bad_dest["value"]["success"], false);
+        assert_eq!(bad_dest["value"]["error"]["code"], "invalid");
+
+        // 2) provider_id='Label_Work' maps to local folder.path='Work'; archive maps to well_known='all' ('[Gmail]/All Mail').
+        let api_srv = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let api_port = api_srv.local_addr().unwrap().port();
+        let srv_handle = thread::spawn(move || {
+            for expected_path in [
+                "POST /gmail/v1/users/me/messages/gmsg-work/modify ",
+                "POST /gmail/v1/users/me/messages/gmsg-arch/modify ",
+            ] {
+                let (mut s, _) = api_srv.accept().unwrap();
+                let mut reader = BufReader::new(s.try_clone().unwrap());
+                let mut req_line = String::new();
+                reader.read_line(&mut req_line).unwrap();
+                assert!(req_line.starts_with(expected_path), "unexpected: {req_line}");
+                let mut content_len = 0usize;
+                loop {
+                    let mut h = String::new();
+                    reader.read_line(&mut h).unwrap();
+                    if h == "\r\n" || h.is_empty() {
+                        break;
+                    }
+                    if let Some(rest) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                        content_len = rest.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body_bytes = vec![0u8; content_len];
+                if content_len > 0 {
+                    reader.read_exact(&mut body_bytes).unwrap();
+                }
+                let body_json: Value = serde_json::from_slice(&body_bytes).unwrap();
+                if expected_path.contains("gmsg-work") {
+                    assert_eq!(body_json["addLabelIds"], json!(["Label_Work"]));
+                    assert_eq!(body_json["removeLabelIds"], json!(["INBOX"]));
+                } else {
+                    assert_eq!(body_json["addLabelIds"], json!([]));
+                    assert_eq!(body_json["removeLabelIds"], json!(["INBOX"]));
+                }
+                let resp = r#"{"id":"ok"}"#;
+                s.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{resp}",
+                        resp.len()
+                    )
+                    .as_bytes(),
+                )
+                .unwrap();
+            }
+        });
+
+        std::env::set_var(
+            "MORROW_MAIL_TEST_LOOPBACK_JSON",
+            json!({ "gmailPort": api_port, "nowMs": 10_000 }).to_string(),
+        );
+        let work_resp = dispatch(
+            &mut host,
+            "mail:saveInboxRule",
+            &json!({
+                "action": "apply_rule_to_inbox",
+                "accountId": "g-map",
+                "confirmed": true,
+                "emailIds": ["gm-work"],
+                "rule": {
+                    "match": { "from": "pm@corp.example" },
+                    "actions": { "moveToId": "Label_Work" }
+                }
+            }),
+        )
+        .unwrap();
+        let arch_resp = dispatch(
+            &mut host,
+            "mail:saveInboxRule",
+            &json!({
+                "action": "apply_rule_to_inbox",
+                "accountId": "g-map",
+                "confirmed": true,
+                "emailIds": ["gm-arch"],
+                "rule": {
+                    "match": { "from": "news@corp.example" },
+                    "actions": { "archive": true }
+                }
+            }),
+        )
+        .unwrap();
+        std::env::remove_var("MORROW_MAIL_TEST_LOOPBACK_JSON");
+        srv_handle.join().unwrap();
+
+        assert_eq!(work_resp["value"]["success"], true, "{work_resp}");
+        assert_eq!(arch_resp["value"]["success"], true, "{arch_resp}");
+
+        let db = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        let work_folder: String = db
+            .query_row("SELECT folder_path FROM messages WHERE id = 'gm-work'", [], |r| r.get(0))
+            .unwrap();
+        let arch_folder: String = db
+            .query_row("SELECT folder_path FROM messages WHERE id = 'gm-arch'", [], |r| r.get(0))
+            .unwrap();
+        let all_mail_total: i64 = db
+            .query_row(
+                "SELECT total FROM folders WHERE account_id = 'g-map' AND path = '[Gmail]/All Mail'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(work_folder, "Work", "must map provider_id Label_Work to folder.path Work");
+        assert_eq!(arch_folder, "[Gmail]/All Mail", "archive must map well_known='all' / __gmail_all__");
+        assert_eq!(all_mail_total, 1);
+    }
+
+    #[test]
+    fn apply_rule_to_inbox_enforces_confirmed_scopes_and_aborts_immediately_on_401_and_429() {
+        let _env_guard = ENV_LOCK.lock().unwrap();
+        let mut host = TestHost::new("confirmed-scope-abort");
+        let db = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        seed_messages_table(&db);
+        db.execute(
+            "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, created_at, auth_kind, mail_transport)
+             VALUES
+             ('g-sc', 'ada@gmail.com', 'ada@gmail.com', 'gmail', 'imap.gmail.com', 993, 1, 'smtp.gmail.com', 465, 1, 100, 'oauth2', 'gmail_api'),
+             ('m-sc', 'bob@outlook.com', 'bob@outlook.com', 'outlook', 'outlook.office365.com', 993, 1, 'smtp.office365.com', 587, 1, 101, 'oauth2', 'graph')",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO folders (account_id, path, name, well_known, provider_id, unread, total, uid_cursor) VALUES
+             ('g-sc', 'INBOX', 'Inbox', 'inbox', 'INBOX', 3, 3, 10),
+             ('g-sc', '[Gmail]/All Mail', 'All Mail', 'all', '__gmail_all__', 0, 0, 0),
+             ('m-sc', 'INBOX', 'Inbox', 'inbox', 'inbox-id', 1, 1, 10),
+             ('m-sc', 'Archive', 'Archive', 'archive', 'archive-id', 0, 0, 0)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO messages (id, account_id, folder_path, uid, subject, from_addr, from_address, list_sort_ts, unread, gmail_id) VALUES
+             ('gs-1', 'g-sc', 'INBOX', 1, 'Notice 1', 'alerts@svc.example', 'alerts@svc.example', 101, 1, 'gmsg-1'),
+             ('gs-2', 'g-sc', 'INBOX', 2, 'Notice 2', 'alerts@svc.example', 'alerts@svc.example', 102, 1, 'gmsg-2'),
+             ('gs-3', 'g-sc', 'INBOX', 3, 'Notice 3', 'alerts@svc.example', 'alerts@svc.example', 103, 1, 'gmsg-3'),
+             ('ms-1', 'm-sc', 'INBOX', 1, 'Notice M', 'alerts@svc.example', 'alerts@svc.example', 104, 1, 'graph-msg-1')",
+            [],
+        )
+        .unwrap();
+        drop(db);
+
+        let cid = "test-client.apps.googleusercontent.com";
+        std::fs::write(
+            host.dir.join("google-oauth.json"),
+            json!({ "installed": { "client_id": cid, "client_secret": "g-sec" } }).to_string(),
+        )
+        .unwrap();
+
+        // 1) Omitting confirmed (and confirmed=false) rejected with zero writes.
+        for payload in [
+            json!({
+                "action": "apply_rule_to_inbox",
+                "accountId": "g-sc",
+                "emailIds": ["gs-1"],
+                "rule": {
+                    "match": { "from": "alerts@svc.example" },
+                    "actions": { "archive": true }
+                }
+            }),
+            json!({
+                "action": "apply_rule_to_inbox",
+                "accountId": "g-sc",
+                "confirmed": false,
+                "emailIds": ["gs-1"],
+                "rule": {
+                    "match": { "from": "alerts@svc.example" },
+                    "actions": { "archive": true }
+                }
+            }),
+        ] {
+            let r = dispatch(&mut host, "mail:saveInboxRule", &payload).unwrap();
+            assert_eq!(r["value"]["success"], false);
+            assert_eq!(r["value"]["error"]["code"], "invalid");
+        }
+
+        // 2) Gmail token with ONLY gmail.settings.basic + gmail.labels (no gmail.modify) is rejected.
+        let g_readonly_grant = json!({
+            "provider": "google",
+            "purpose": "rules",
+            "accessToken": "tok-g-ro",
+            "refreshToken": "rt-g-ro",
+            "expiresAtMs": 9_999_999_999_999i64,
+            "grantedScopes": "openid email https://www.googleapis.com/auth/gmail.settings.basic https://www.googleapis.com/auth/gmail.labels",
+            "googleClientId": cid,
+        });
+        host.write_secret("g-sc:rules", &g_readonly_grant.to_string()).unwrap();
+        let g_scope_err = dispatch(
+            &mut host,
+            "mail:saveInboxRule",
+            &json!({
+                "action": "apply_rule_to_inbox",
+                "accountId": "g-sc",
+                "confirmed": true,
+                "emailIds": ["gs-1"],
+                "rule": {
+                    "match": { "from": "alerts@svc.example" },
+                    "actions": { "archive": true }
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(g_scope_err["value"]["success"], false);
+        assert_eq!(g_scope_err["value"]["error"]["code"], "scope_missing");
+
+        // 3) Microsoft Graph token with ONLY MailboxSettings.ReadWrite + Mail.Read (no Mail.ReadWrite) is rejected.
+        let m_readonly_grant = json!({
+            "provider": "microsoft",
+            "purpose": "rules",
+            "accessToken": "tok-m-ro",
+            "refreshToken": "rt-m-ro",
+            "expiresAtMs": 9_999_999_999_999i64,
+            "grantedScopes": "MailboxSettings.ReadWrite Mail.Read offline_access",
+        });
+        host.write_secret("m-sc:rules", &m_readonly_grant.to_string()).unwrap();
+        let m_scope_err = dispatch(
+            &mut host,
+            "mail:saveInboxRule",
+            &json!({
+                "action": "apply_rule_to_inbox",
+                "accountId": "m-sc",
+                "confirmed": true,
+                "emailIds": ["ms-1"],
+                "rule": {
+                    "match": { "from": "alerts@svc.example" },
+                    "actions": { "archive": true }
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(m_scope_err["value"]["success"], false);
+        assert_eq!(m_scope_err["value"]["error"]["code"], "scope_missing");
+
+        // 4) Grant gmail.modify and verify 429 aborts immediately after 1st success + 2nd 429 (never calls 3rd).
+        let g_mod_grant = json!({
+            "provider": "google",
+            "purpose": "imap",
+            "accessToken": "tok-g-mod",
+            "refreshToken": "rt-g-mod",
+            "expiresAtMs": 9_999_999_999_999i64,
+            "grantedScopes": "openid email https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/gmail.settings.basic",
+            "googleClientId": cid,
+        });
+        host.write_secret("g-sc", &g_mod_grant.to_string()).unwrap();
+
+        let api_srv = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let api_port = api_srv.local_addr().unwrap().port();
+        let hit_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hit_count_srv = Arc::clone(&hit_count);
+        let srv_handle = thread::spawn(move || {
+            // 1st call: 200 OK; 2nd call: 429 Too Many Requests; 3rd call (next test): 401 Unauthorized.
+            for status_line in [
+                "HTTP/1.1 200 OK",
+                "HTTP/1.1 429 Too Many Requests",
+                "HTTP/1.1 401 Unauthorized",
+            ] {
+                let (mut s, _) = api_srv.accept().unwrap();
+                hit_count_srv.fetch_add(1, Ordering::AcqRel);
+                let mut reader = BufReader::new(s.try_clone().unwrap());
+                let mut req_line = String::new();
+                reader.read_line(&mut req_line).unwrap();
+                let mut content_len = 0usize;
+                loop {
+                    let mut h = String::new();
+                    reader.read_line(&mut h).unwrap();
+                    if h == "\r\n" || h.is_empty() {
+                        break;
+                    }
+                    if let Some(rest) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                        content_len = rest.trim().parse().unwrap_or(0);
+                    }
+                }
+                if content_len > 0 {
+                    let mut body_bytes = vec![0u8; content_len];
+                    reader.read_exact(&mut body_bytes).unwrap();
+                }
+                let resp = r#"{"id":"ok"}"#;
+                s.write_all(
+                    format!(
+                        "{status_line}\r\nContent-Length: {}\r\n\r\n{resp}",
+                        resp.len()
+                    )
+                    .as_bytes(),
+                )
+                .unwrap();
+            }
+        });
+
+        std::env::set_var(
+            "MORROW_MAIL_TEST_LOOPBACK_JSON",
+            json!({ "gmailPort": api_port, "nowMs": 10_000 }).to_string(),
+        );
+        let r_429 = dispatch(
+            &mut host,
+            "mail:saveInboxRule",
+            &json!({
+                "action": "apply_rule_to_inbox",
+                "accountId": "g-sc",
+                "confirmed": true,
+                "emailIds": ["gs-3", "gs-2", "gs-1"],
+                "rule": {
+                    "match": { "from": "alerts@svc.example" },
+                    "actions": { "archive": true }
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(r_429["value"]["success"], false, "{r_429}");
+        assert_eq!(r_429["value"]["error"]["code"], "rate_limit");
+        assert_eq!(r_429["value"]["error"]["status"], 429);
+        assert_eq!(r_429["value"]["data"]["aborted"], true);
+        assert_eq!(r_429["value"]["data"]["appliedCount"], 1);
+        assert_eq!(r_429["value"]["data"]["appliedIds"], json!(["gs-3"]));
+        assert_eq!(r_429["value"]["data"]["skippedIds"], json!([]));
+        assert_eq!(r_429["value"]["data"]["remainingCount"], 2);
+        assert_eq!(hit_count.load(Ordering::Acquire), 2, "must abort immediately after 429 without calling 3rd message");
+
+        // 5) Remaining 2 messages: 401 needs_auth aborts immediately on first message without calling second.
+        let r_401 = dispatch(
+            &mut host,
+            "mail:saveInboxRule",
+            &json!({
+                "action": "apply_rule_to_inbox",
+                "accountId": "g-sc",
+                "confirmed": true,
+                "emailIds": ["gs-2", "gs-1"],
+                "rule": {
+                    "match": { "from": "alerts@svc.example" },
+                    "actions": { "archive": true }
+                }
+            }),
+        )
+        .unwrap();
+        std::env::remove_var("MORROW_MAIL_TEST_LOOPBACK_JSON");
+        srv_handle.join().unwrap();
+
+        assert_eq!(r_401["value"]["success"], false, "{r_401}");
+        assert_eq!(r_401["value"]["error"]["code"], "needs_auth");
+        assert_eq!(r_401["value"]["error"]["status"], 401);
+        assert_eq!(r_401["value"]["data"]["aborted"], true);
+        assert_eq!(r_401["value"]["data"]["appliedCount"], 0);
+        assert_eq!(r_401["value"]["data"]["skippedIds"], json!([]));
+        assert_eq!(r_401["value"]["data"]["remainingCount"], 2);
+        assert_eq!(hit_count.load(Ordering::Acquire), 3, "must abort immediately after 401 without calling next message");
     }
 }
