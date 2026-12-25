@@ -1636,6 +1636,16 @@ pub(crate) fn ensure_deferred_mail_indexes(conn: &Connection) -> Result<usize, S
              ON mail_actions(message_id, phase) WHERE phase <> 'closed';\n",
         );
         count += 2;
+        if has_column(conn, "mail_actions", "account_id")
+            && has_column(conn, "mail_actions", "created_at")
+        {
+            ddl.push_str(
+                "CREATE INDEX IF NOT EXISTS idx_mail_actions_open_phase_account \
+                 ON mail_actions(phase, account_id, created_at ASC, generation ASC) \
+                 WHERE phase <> 'closed';\n",
+            );
+            count += 1;
+        }
     }
     if !ddl.is_empty() {
         conn.execute_batch(&ddl)
@@ -1643,6 +1653,39 @@ pub(crate) fn ensure_deferred_mail_indexes(conn: &Connection) -> Result<usize, S
     }
     count += ensure_message_fts_covering_index(conn)?;
     Ok(count)
+}
+
+pub(crate) fn ensure_mail_actions_maintenance(conn: &Connection) -> Result<usize, String> {
+    if !has_table(conn, "mail_actions") {
+        return Ok(0);
+    }
+    let mut work = 0usize;
+    if has_column(conn, "mail_actions", "phase")
+        && has_column(conn, "mail_actions", "account_id")
+        && has_column(conn, "mail_actions", "created_at")
+        && has_column(conn, "mail_actions", "generation")
+    {
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_mail_actions_open_phase_account \
+             ON mail_actions(phase, account_id, created_at ASC, generation ASC) \
+             WHERE phase <> 'closed';",
+        )
+        .map_err(|err| format!("Failed to ensure mail_actions open-phase account index: {err}"))?;
+        work += 1;
+    }
+    if has_column(conn, "mail_actions", "phase")
+        && has_column(conn, "mail_actions", "prior_row_json")
+    {
+        let cleared = conn
+            .execute(
+                "UPDATE mail_actions SET prior_row_json = NULL \
+                 WHERE phase = 'closed' AND prior_row_json IS NOT NULL",
+                [],
+            )
+            .map_err(|err| format!("Failed to prune closed mail_actions prior_row_json: {err}"))?;
+        work += cleared;
+    }
+    Ok(work)
 }
 
 pub(crate) fn ensure_body_fill_mail_index(conn: &Connection) -> Result<usize, String> {

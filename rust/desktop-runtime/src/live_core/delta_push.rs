@@ -3,7 +3,7 @@
 //! post-commit and outside SQLite write locks).
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -354,23 +354,47 @@ fn load_action_gens(
 }
 
 fn load_folder_counts(conn: &Connection, account_id: &str) -> rusqlite::Result<Value> {
+    let mut totals: HashMap<String, i64> = HashMap::new();
+    {
+        // Covering index scan on idx_messages_account_folder_sort(account_id, folder_path, ...).
+        let mut stmt = conn.prepare_cached(
+            "SELECT folder_path, COUNT(*)
+             FROM main.messages
+             WHERE account_id = ?1
+             GROUP BY folder_path",
+        )?;
+        let rows = stmt.query_map([account_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        for row in rows {
+            let (folder_id, total) = row?;
+            totals.insert(folder_id, total);
+        }
+    }
+    let mut unreads: HashMap<String, i64> = HashMap::new();
+    {
+        // Covering index scan on partial index messages_unread_counts(account_id, folder_path, ...) WHERE unread = 1.
+        let mut stmt = conn.prepare_cached(
+            "SELECT folder_path, COUNT(*)
+             FROM main.messages
+             WHERE account_id = ?1 AND unread = 1
+             GROUP BY folder_path",
+        )?;
+        let rows = stmt.query_map([account_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        for row in rows {
+            let (folder_id, unread) = row?;
+            unreads.insert(folder_id, unread);
+        }
+    }
     let mut counts = Map::new();
-    let mut stmt = conn.prepare(
-        "SELECT folder_path, COUNT(*), COALESCE(SUM(CASE WHEN unread != 0 THEN 1 ELSE 0 END), 0)
-         FROM main.messages
-         WHERE account_id = ?1
-         GROUP BY folder_path",
-    )?;
-    let rows = stmt.query_map([account_id], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, i64>(1)?,
-            row.get::<_, i64>(2)?,
-        ))
-    })?;
-    for row in rows {
-        let (folder_id, total, unread) = row?;
+    for (folder_id, total) in totals {
+        let unread = unreads.remove(&folder_id).unwrap_or(0);
         counts.insert(folder_id, json!({ "total": total, "unread": unread }));
+    }
+    for (folder_id, unread) in unreads {
+        counts.insert(folder_id, json!({ "total": unread, "unread": unread }));
     }
     Ok(Value::Object(counts))
 }
@@ -637,7 +661,7 @@ pub(crate) fn broadcast_flushed_delta<E: PlatformEffects>(
     }
     let payload = if let Some(engine) = core.mail_db_engine() {
         let batch_clone = batch.clone();
-        match engine.read(ReadLane::Fast, None, move |conn| {
+        match engine.read(ReadLane::Pooled, None, move |conn| {
             Ok(hydrate_delta_payload_on_conn(conn, &batch_clone)?)
         }) {
             Ok(Some(val)) => val,
@@ -769,5 +793,343 @@ pub(crate) fn record_mutation_for_delta_push(
     };
     if queued {
         wake.notify();
+    }
+}
+
+fn non_local_account(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "*" && *s != super::local_archive_read::LOCAL_ACCOUNT_ID)
+}
+
+fn push_unique_id(map: &mut BTreeMap<String, Vec<String>>, account_id: &str, id: &str) {
+    let acct = account_id.trim();
+    if acct.is_empty() || acct == "*" || acct == super::local_archive_read::LOCAL_ACCOUNT_ID {
+        return;
+    }
+    let entry = map.entry(acct.to_owned()).or_default();
+    let trimmed = id.trim();
+    if !trimmed.is_empty() && !entry.iter().any(|existing| existing == trimmed) {
+        entry.push(trimmed.to_owned());
+    }
+}
+
+fn collect_grouped_message_ids(payload: &Value, reply: &Value) -> BTreeMap<String, Vec<String>> {
+    let mut grouped: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let fallback_account = non_local_account(payload["accountId"].as_str())
+        .or_else(|| non_local_account(reply["value"]["data"]["accountId"].as_str()));
+
+    if let Some(outcomes) = reply["value"]["data"]["outcomes"].as_array() {
+        for item in outcomes {
+            let acct = non_local_account(item["accountId"].as_str()).or(fallback_account);
+            if let Some(acct) = acct {
+                let id = item["id"]
+                    .as_str()
+                    .or_else(|| item["messageId"].as_str())
+                    .or_else(|| item["emailId"].as_str())
+                    .unwrap_or("");
+                push_unique_id(&mut grouped, acct, id);
+            }
+        }
+    }
+    if let Some(pending) = reply["value"]["data"]["pending"].as_array() {
+        for item in pending {
+            let acct = non_local_account(item["accountId"].as_str()).or(fallback_account);
+            if let Some(acct) = acct {
+                let id = item["messageId"]
+                    .as_str()
+                    .or_else(|| item["id"].as_str())
+                    .or_else(|| item["emailId"].as_str())
+                    .unwrap_or("");
+                push_unique_id(&mut grouped, acct, id);
+            }
+        }
+    }
+    if let Some(items) = payload["items"].as_array() {
+        for item in items {
+            let acct = non_local_account(item["accountId"].as_str()).or(fallback_account);
+            if let Some(acct) = acct {
+                let id = item["emailId"]
+                    .as_str()
+                    .or_else(|| item["id"].as_str())
+                    .or_else(|| item["messageId"].as_str())
+                    .unwrap_or("");
+                push_unique_id(&mut grouped, acct, id);
+            }
+        }
+    }
+    if let Some(acct) = fallback_account {
+        for key in ["emailId", "id", "messageId"] {
+            if let Some(id) = payload[key].as_str().filter(|s| !s.trim().is_empty()) {
+                push_unique_id(&mut grouped, acct, id);
+            }
+            if let Some(id) = reply["value"]["data"][key]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+            {
+                push_unique_id(&mut grouped, acct, id);
+            }
+        }
+        for key in ["emailIds", "ids", "messageIds", "restoredIds"] {
+            for arr in [payload[key].as_array(), reply["value"]["data"][key].as_array()]
+                .into_iter()
+                .flatten()
+            {
+                for item in arr {
+                    if let Some(id) = item.as_str().filter(|s| !s.trim().is_empty()) {
+                        push_unique_id(&mut grouped, acct, id);
+                    }
+                }
+            }
+        }
+        if grouped.is_empty() {
+            grouped.entry(acct.to_owned()).or_default();
+        }
+    }
+    grouped
+}
+
+/// Maps a successful production spoke write reply to post-commit [`DomainMutation`]s
+/// so `UiDeltaCoalescer` and `RecipientIndex` stay synchronized outside SQLite locks.
+pub(crate) fn collect_spoke_domain_mutations(
+    channel: &str,
+    payload: &Value,
+    reply: &Value,
+) -> Vec<DomainMutation> {
+    if reply["value"]["success"] != true {
+        return Vec::new();
+    }
+    let mut mutations = Vec::new();
+    match channel {
+        "mail:listFromNetwork" => {
+            let mut grouped: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            let fallback_account = non_local_account(payload["accountId"].as_str())
+                .or_else(|| non_local_account(reply["value"]["data"]["accountId"].as_str()));
+            if let Some(emails) = reply["value"]["data"]["emails"].as_array() {
+                for item in emails {
+                    let acct = non_local_account(item["accountId"].as_str()).or(fallback_account);
+                    if let Some(acct) = acct {
+                        let id = item["id"].as_str().unwrap_or("");
+                        push_unique_id(&mut grouped, acct, id);
+                    }
+                }
+            }
+            if grouped.is_empty() {
+                if let Some(acct) = fallback_account {
+                    mutations.push(DomainMutation::FoldersChanged {
+                        account_id: acct.to_owned(),
+                    });
+                }
+            } else {
+                for (account_id, message_ids) in grouped {
+                    mutations.push(DomainMutation::MessagesUpserted {
+                        account_id,
+                        folder: None,
+                        message_ids,
+                    });
+                }
+            }
+        }
+        "mail:markRead" | "mail:markReadBatch" | "mail:toggleStar" | "mail:toggleStarBatch" => {
+            for (account_id, message_ids) in collect_grouped_message_ids(payload, reply) {
+                mutations.push(DomainMutation::FlagsChanged {
+                    account_id,
+                    message_ids,
+                });
+            }
+        }
+        "mail:archive"
+        | "mail:archiveBatch"
+        | "mail:threadArchive"
+        | "mail:moveToFolder"
+        | "mail:moveProviderMessage"
+        | "mail:modifyMessageLabels"
+        | "mail:undoRemoval" => {
+            for (account_id, message_ids) in collect_grouped_message_ids(payload, reply) {
+                mutations.push(DomainMutation::MessagesUpserted {
+                    account_id,
+                    folder: None,
+                    message_ids,
+                });
+            }
+        }
+        "mail:delete" | "mail:deleteBatch" | "mail:threadTrash" => {
+            let permanent = payload["permanent"] == true
+                || reply["value"]["data"]["permanent"] == true
+                || reply["value"]["data"]["deleted"] == true;
+            for (account_id, message_ids) in collect_grouped_message_ids(payload, reply) {
+                if permanent {
+                    mutations.push(DomainMutation::MessagesDeleted {
+                        account_id,
+                        message_ids,
+                    });
+                } else {
+                    mutations.push(DomainMutation::MessagesUpserted {
+                        account_id,
+                        folder: None,
+                        message_ids,
+                    });
+                }
+            }
+        }
+        "mail:upsertDraft" | "mail:dsnRedraft" => {
+            if let Some(acct) = non_local_account(payload["accountId"].as_str())
+                .or_else(|| non_local_account(reply["value"]["data"]["accountId"].as_str()))
+            {
+                let draft_id = reply["value"]["data"]["emailId"]
+                    .as_str()
+                    .or_else(|| reply["value"]["data"]["draftId"].as_str())
+                    .or_else(|| payload["emailId"].as_str())
+                    .or_else(|| payload["draftId"].as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_owned();
+                mutations.push(DomainMutation::DraftChanged {
+                    account_id: acct.to_owned(),
+                    draft_id,
+                    deleted: false,
+                });
+            }
+        }
+        "mail:send" => {
+            if let Some(acct) = non_local_account(payload["accountId"].as_str())
+                .or_else(|| non_local_account(reply["value"]["data"]["accountId"].as_str()))
+            {
+                let draft_id = payload["draftId"]
+                    .as_str()
+                    .or_else(|| payload["emailId"].as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(did) = draft_id {
+                    mutations.push(DomainMutation::DraftChanged {
+                        account_id: acct.to_owned(),
+                        draft_id: did.to_owned(),
+                        deleted: true,
+                    });
+                }
+                if let Some(sent_id) = reply["value"]["data"]["emailId"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    mutations.push(DomainMutation::MessagesUpserted {
+                        account_id: acct.to_owned(),
+                        folder: None,
+                        message_ids: vec![sent_id.to_owned()],
+                    });
+                } else if draft_id.is_none() {
+                    mutations.push(DomainMutation::FoldersChanged {
+                        account_id: acct.to_owned(),
+                    });
+                }
+            }
+        }
+        "mail:createProviderFolder"
+        | "mail:renameProviderFolder"
+        | "mail:deleteProviderFolder"
+        | "mail:moveProviderFolder"
+        | "mail:moveFolder"
+        | "mail:snoozeThread"
+        | "mail:unsnoozeThread" => {
+            if let Some(acct) = non_local_account(payload["accountId"].as_str())
+                .or_else(|| non_local_account(reply["value"]["data"]["accountId"].as_str()))
+            {
+                mutations.push(DomainMutation::FoldersChanged {
+                    account_id: acct.to_owned(),
+                });
+            }
+        }
+        "mail:removeAccount" => {
+            if let Some(acct) = non_local_account(payload["accountId"].as_str())
+                .or_else(|| non_local_account(payload["id"].as_str()))
+            {
+                mutations.push(DomainMutation::FoldersChanged {
+                    account_id: acct.to_owned(),
+                });
+            }
+        }
+        "mail:folderManagement" => {
+            if !matches!(
+                payload["action"].as_str(),
+                Some("review" | "cancelReview" | "operations")
+            ) {
+                if let Some(acct) = non_local_account(payload["accountId"].as_str())
+                    .or_else(|| non_local_account(reply["value"]["data"]["accountId"].as_str()))
+                {
+                    mutations.push(DomainMutation::FoldersChanged {
+                        account_id: acct.to_owned(),
+                    });
+                }
+            }
+        }
+        "mail:crossMailboxMove" | "mail:crossMailboxCopy" => {
+            if !matches!(payload["action"].as_str(), Some("review" | "cancelReview")) {
+                let mut seen: Vec<String> = Vec::new();
+                for candidate in [
+                    payload["sourceAccountId"].as_str(),
+                    payload["targetAccountId"].as_str(),
+                    payload["destAccountId"].as_str(),
+                    payload["accountId"].as_str(),
+                ] {
+                    if let Some(acct) = non_local_account(candidate) {
+                        if !seen.iter().any(|s| s == acct) {
+                            seen.push(acct.to_owned());
+                            mutations.push(DomainMutation::FoldersChanged {
+                                account_id: acct.to_owned(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        "mail:transferToLocal" => {
+            if reply["value"]["data"]["status"] == "moved" {
+                for (account_id, message_ids) in collect_grouped_message_ids(payload, reply) {
+                    mutations.push(DomainMutation::MessagesDeleted {
+                        account_id,
+                        message_ids,
+                    });
+                }
+            }
+        }
+        "mail:scheduleSend" | "mail:cancelScheduled" | "mail:editScheduled"
+        | "mail:restoreScheduled" => {
+            if let Some(acct) = non_local_account(payload["accountId"].as_str())
+                .or_else(|| non_local_account(reply["value"]["data"]["accountId"].as_str()))
+            {
+                let draft_id = reply["value"]["data"]["draftId"]
+                    .as_str()
+                    .or_else(|| reply["value"]["data"]["emailId"].as_str())
+                    .or_else(|| payload["draftId"].as_str())
+                    .or_else(|| payload["emailId"].as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(did) = draft_id {
+                    mutations.push(DomainMutation::DraftChanged {
+                        account_id: acct.to_owned(),
+                        draft_id: did.to_owned(),
+                        deleted: channel == "mail:scheduleSend",
+                    });
+                } else {
+                    mutations.push(DomainMutation::FoldersChanged {
+                        account_id: acct.to_owned(),
+                    });
+                }
+            }
+        }
+        _ => {}
+    }
+    mutations
+}
+
+/// Emits post-commit [`DomainMutation`]s for a completed spoke write strictly
+/// outside SQLite write locks.
+pub(crate) fn emit_spoke_domain_mutations<E: PlatformEffects>(
+    core: &LiveCore<E>,
+    channel: &str,
+    payload: &Value,
+    reply: &Value,
+) {
+    for mutation in collect_spoke_domain_mutations(channel, payload, reply) {
+        core.emit_post_commit_domain_mutation(mutation);
     }
 }

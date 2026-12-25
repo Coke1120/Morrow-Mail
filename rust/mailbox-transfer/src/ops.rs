@@ -4295,58 +4295,146 @@ fn list_folder_ops_raw(journal: &Connection, account_id: &str) -> Result<Vec<Val
     Ok(ops)
 }
 
-fn cleanup_deleted_gmail_label_sqlite(
-    mail_db: &Connection,
+const GMAIL_LABEL_CLEANUP_BATCH_SIZE: usize = 200;
+
+fn cleanup_deleted_gmail_label_sqlite_batched(
+    profile_dir: &Path,
     account_id: &str,
     folder_path: &str,
     provider_id: &str,
-) {
-    if column_exists(mail_db, "folders", "provider_id") && !provider_id.is_empty() {
-        let _ = mail_db.execute(
-            "DELETE FROM folders WHERE account_id = ?1 AND (path = ?2 OR provider_id = ?3)",
-            params![account_id, folder_path, provider_id],
-        );
-    } else {
-        let _ = mail_db.execute(
-            "DELETE FROM folders WHERE account_id = ?1 AND path = ?2",
-            params![account_id, folder_path],
-        );
-    }
-    if table_exists(mail_db, "messages") && !folder_path.is_empty() {
-        let _ = mail_db.execute(
-            "DELETE FROM messages WHERE account_id = ?1 AND folder_path = ?2",
-            params![account_id, folder_path],
-        );
-    }
-    if table_exists(mail_db, "gmail_messages") {
-        let rows: Vec<(String, String)> = mail_db
-            .prepare("SELECT provider_id, labels_json FROM gmail_messages WHERE account_id = ?1")
-            .ok()
-            .and_then(|mut stmt| {
-                stmt.query_map([account_id], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                })
-                .ok()
-                .map(|it| it.filter_map(Result::ok).collect())
-            })
-            .unwrap_or_default();
-        for (msg_pid, raw_json) in rows {
-            if let Ok(mut arr) = serde_json::from_str::<Vec<String>>(&raw_json) {
-                let before = arr.len();
-                arr.retain(|lbl| {
-                    lbl != provider_id && (folder_path.is_empty() || lbl != folder_path)
-                });
-                if arr.len() != before {
-                    if let Ok(next_json) = serde_json::to_string(&arr) {
-                        let _ = mail_db.execute(
-                            "UPDATE gmail_messages SET labels_json = ?1 WHERE account_id = ?2 AND provider_id = ?3",
-                            params![next_json, account_id, msg_pid],
-                        );
-                    }
+) -> (usize, usize) {
+    // 1. Micro-tx: remove the deleted label folder metadata row.
+    let acc_folder = account_id.to_owned();
+    let path_folder = folder_path.to_owned();
+    let pid_folder = provider_id.to_owned();
+    let _ = with_mail_write(profile_dir, WritePriority::Background, move |mail_db| {
+        if let Ok(tx) = mail_db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
+            if column_exists(&tx, "folders", "provider_id") && !pid_folder.is_empty() {
+                let _ = tx.execute(
+                    "DELETE FROM folders WHERE account_id = ?1 AND (path = ?2 OR provider_id = ?3)",
+                    params![acc_folder, path_folder, pid_folder],
+                );
+            } else {
+                let _ = tx.execute(
+                    "DELETE FROM folders WHERE account_id = ?1 AND path = ?2",
+                    params![acc_folder, path_folder],
+                );
+            }
+            let _ = tx.commit();
+        }
+        Ok(())
+    });
+
+    // 2. Micro-tx loop: delete cached message projections for this label in bounded
+    //    batches so foreground UI writes can interleave between commits.
+    let mut deleted_messages_total = 0usize;
+    if !folder_path.is_empty() {
+        loop {
+            let acc_msg = account_id.to_owned();
+            let path_msg = folder_path.to_owned();
+            let batch_deleted = with_mail_write(profile_dir, WritePriority::Background, move |mail_db| {
+                if !table_exists(mail_db, "messages") {
+                    return Ok(0usize);
                 }
+                let Ok(tx) = mail_db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) else {
+                    return Ok(0usize);
+                };
+                let deleted = tx
+                    .execute(
+                        "DELETE FROM messages
+                         WHERE rowid IN (
+                             SELECT rowid FROM messages
+                             WHERE account_id = ?1 AND folder_path = ?2
+                             LIMIT ?3
+                         )",
+                        params![acc_msg, path_msg, GMAIL_LABEL_CLEANUP_BATCH_SIZE as i64],
+                    )
+                    .unwrap_or(0);
+                let _ = tx.commit();
+                Ok(deleted)
+            })
+            .unwrap_or(0);
+            deleted_messages_total = deleted_messages_total.saturating_add(batch_deleted);
+            if batch_deleted < GMAIL_LABEL_CLEANUP_BATCH_SIZE {
+                break;
             }
         }
     }
+
+    // 3. Micro-tx loop: keyset-paginated strip of the deleted label from gmail_messages.labels_json.
+    let mut updated_gmail_total = 0usize;
+    let mut cursor_provider_id = String::new();
+    loop {
+        let acc_gm = account_id.to_owned();
+        let path_gm = folder_path.to_owned();
+        let pid_gm = provider_id.to_owned();
+        let cursor_in = cursor_provider_id.clone();
+        let step = with_mail_write(profile_dir, WritePriority::Background, move |mail_db| {
+            if !table_exists(mail_db, "gmail_messages") {
+                return Ok((0usize, 0usize, String::new()));
+            }
+            let rows: Vec<(String, String)> = mail_db
+                .prepare(
+                    "SELECT provider_id, labels_json
+                     FROM gmail_messages
+                     WHERE account_id = ?1 AND provider_id > ?2
+                     ORDER BY provider_id ASC
+                     LIMIT ?3",
+                )
+                .ok()
+                .and_then(|mut stmt| {
+                    stmt.query_map(
+                        params![acc_gm, cursor_in, GMAIL_LABEL_CLEANUP_BATCH_SIZE as i64],
+                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                    )
+                    .ok()
+                    .map(|it| it.filter_map(Result::ok).collect())
+                })
+                .unwrap_or_default();
+            let fetched = rows.len();
+            let next_cursor = rows
+                .last()
+                .map(|(pid, _)| pid.clone())
+                .unwrap_or_default();
+            let mut updates: Vec<(String, String)> = Vec::new();
+            for (msg_pid, raw_json) in rows {
+                if let Ok(mut arr) = serde_json::from_str::<Vec<String>>(&raw_json) {
+                    let before = arr.len();
+                    arr.retain(|lbl| lbl != &pid_gm && (path_gm.is_empty() || lbl != &path_gm));
+                    if arr.len() != before {
+                        if let Ok(next_json) = serde_json::to_string(&arr) {
+                            updates.push((msg_pid, next_json));
+                        }
+                    }
+                }
+            }
+            let mut updated = 0usize;
+            if !updates.is_empty() {
+                if let Ok(tx) = mail_db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
+                    if let Ok(mut stmt) = tx.prepare_cached(
+                        "UPDATE gmail_messages SET labels_json = ?1 WHERE account_id = ?2 AND provider_id = ?3",
+                    ) {
+                        for (msg_pid, next_json) in updates {
+                            if stmt.execute(params![next_json, acc_gm, msg_pid]).is_ok() {
+                                updated += 1;
+                            }
+                        }
+                    }
+                    let _ = tx.commit();
+                }
+            }
+            Ok((fetched, updated, next_cursor))
+        })
+        .unwrap_or((0, 0, String::new()));
+        let (fetched, updated, next_cursor) = step;
+        updated_gmail_total = updated_gmail_total.saturating_add(updated);
+        if fetched < GMAIL_LABEL_CLEANUP_BATCH_SIZE || next_cursor.is_empty() {
+            break;
+        }
+        cursor_provider_id = next_cursor;
+    }
+
+    (deleted_messages_total, updated_gmail_total)
 }
 
 fn persist_failed_folder_delete(
@@ -4535,13 +4623,12 @@ fn commit_pending_folder_delete_with(
             params![ts_done, enc_done, dig_done, op_id],
         );
         drop(journal);
-        let acc_id_w = account_id.to_owned();
-        let folder_path_w = folder_path.clone();
-        let target_pid_w = target_provider_id.clone();
-        let _ = with_mail_write(profile_dir, WritePriority::Background, move |mail_db| {
-            cleanup_deleted_gmail_label_sqlite(mail_db, &acc_id_w, &folder_path_w, &target_pid_w);
-            Ok(())
-        });
+        let _ = cleanup_deleted_gmail_label_sqlite_batched(
+            profile_dir,
+            account_id,
+            &folder_path,
+            &target_provider_id,
+        );
         Ok(Some(op))
     } else {
         // Deterministic 4xx (excluding 408 timeout) confirms the label was not removed by an ambiguous write.
@@ -15866,6 +15953,109 @@ mod tests {
 
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
         srv.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave_a_gmail_label_delete_batched_micro_transactions() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("morrow-wave-a-gmail-batch-{unique}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        {
+            let conn = Connection::open(dir.join("mail.sqlite")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE folders (
+                     account_id TEXT NOT NULL, path TEXT NOT NULL, provider_id TEXT,
+                     PRIMARY KEY (account_id, path)
+                 );
+                 CREATE TABLE messages (
+                     id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL
+                 );
+                 CREATE TABLE gmail_messages (
+                     account_id TEXT NOT NULL, provider_id TEXT NOT NULL, labels_json TEXT NOT NULL,
+                     PRIMARY KEY (account_id, provider_id)
+                 );
+                 INSERT INTO folders VALUES
+                     ('g1', 'INBOX', 'INBOX'),
+                     ('g1', 'Projects', 'Label_Projects');",
+            )
+            .unwrap();
+            let tx = conn.unchecked_transaction().unwrap();
+            for i in 0..450usize {
+                tx.execute(
+                    "INSERT INTO messages (id, account_id, folder_path) VALUES (?1, 'g1', 'Projects')",
+                    params![format!("g1:Projects:gm-{i:04}")],
+                )
+                .unwrap();
+                tx.execute(
+                    "INSERT INTO gmail_messages (account_id, provider_id, labels_json) VALUES ('g1', ?1, ?2)",
+                    params![
+                        format!("gm-{i:04}"),
+                        "[\"INBOX\",\"Label_Projects\",\"UNREAD\"]"
+                    ],
+                )
+                .unwrap();
+            }
+            tx.execute(
+                "INSERT INTO messages (id, account_id, folder_path) VALUES ('g1:INBOX:keep', 'g1', 'INBOX')",
+                [],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO gmail_messages (account_id, provider_id, labels_json) VALUES ('g1', 'gm-keep', '[\"INBOX\"]')",
+                [],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+
+        let (deleted_msgs, updated_gm) = cleanup_deleted_gmail_label_sqlite_batched(
+            &dir,
+            "g1",
+            "Projects",
+            "Label_Projects",
+        );
+        assert_eq!(deleted_msgs, 450, "must delete all 450 label message projections across batches");
+        assert_eq!(updated_gm, 450, "must strip deleted label from all 450 gmail_messages rows across batches");
+
+        let conn = Connection::open(dir.join("mail.sqlite")).unwrap();
+        let remaining_folder: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM folders WHERE account_id = 'g1' AND path = 'Projects'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let remaining_label_msgs: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE account_id = 'g1' AND folder_path = 'Projects'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let kept_inbox_msgs: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE account_id = 'g1' AND folder_path = 'INBOX'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let sample_labels: String = conn
+            .query_row(
+                "SELECT labels_json FROM gmail_messages WHERE account_id = 'g1' AND provider_id = 'gm-0449'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining_folder, 0);
+        assert_eq!(remaining_label_msgs, 0);
+        assert_eq!(kept_inbox_msgs, 1);
+        assert_eq!(sample_labels, "[\"INBOX\",\"UNREAD\"]");
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

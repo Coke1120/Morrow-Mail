@@ -44,7 +44,7 @@ function checkStaticInvariants() {
     "pub const DELTA_MAX_FLAGS: usize = 256",
     "pub const DELTA_MAX_REMOVED: usize = 256",
     "pub struct UiDeltaCoalescer",
-    "ReadLane::Fast",
+    "ReadLane::Pooled",
     '"mail:emailsUpdated"',
     '"invalidate"',
     '"patch"',
