@@ -41585,6 +41585,273 @@ function senderAccountLabel(account) {
   });
 }
 
+function isLocalSenderAccountId(accountId) {
+  const id = String(accountId || "").trim();
+  if (!id) return false;
+  return typeof LOCAL_ACCOUNT_ID === "string" && id === LOCAL_ACCOUNT_ID;
+}
+
+function senderMailboxLabel(accountId) {
+  const id = String(accountId || "").trim();
+  if (!id || isLocalSenderAccountId(id)) return "selected mailbox";
+  const viewAccounts = (senderHistoryView && senderHistoryView.accounts) || [];
+  const fromView = viewAccounts.find((item) => item && item.accountId === id);
+  if (fromView) {
+    const label = senderAccountLabel(fromView);
+    if (label) return label;
+  }
+  const stateAccounts = (typeof state === "object" && state && Array.isArray(state.accounts)) ? state.accounts : [];
+  const fromState = stateAccounts.find((item) => item && item.id === id);
+  if (fromState) {
+    const label = accountLabel(fromState);
+    if (label) return label;
+  }
+  return id;
+}
+
+function senderScopeAccounts(view) {
+  const seen = new Set();
+  const list = [];
+  const push = (item) => {
+    const accountId = String((item && (item.accountId || item.id)) || "").trim();
+    if (!accountId || seen.has(accountId)) return;
+    if (typeof LOCAL_ACCOUNT_ID === "string" && accountId === LOCAL_ACCOUNT_ID) return;
+    if (item && item.isLocal) return;
+    seen.add(accountId);
+    list.push({
+      accountId,
+      email: (item && (item.email || item.displayEmail)) || "",
+      label: (item && item.label) || "",
+      name: (item && item.name) || "",
+      status: (item && item.status) || "ok",
+    });
+  };
+  for (const item of ((view && view.accounts) || [])) push(item);
+  const stateAccounts = (typeof state === "object" && state && Array.isArray(state.accounts)) ? state.accounts : [];
+  for (const item of stateAccounts) push(item);
+  return list;
+}
+
+function ensureSenderLatestHost(dialog, body) {
+  if (!dialog || !body || !body.parentNode) return null;
+  let host = $("sender-history-latest");
+  if (!host) {
+    host = document.createElement("section");
+    host.id = "sender-history-latest";
+    host.className = "sender-history-latest";
+    host.setAttribute("aria-label", "Latest downloaded mail");
+  }
+  if (host.parentNode !== body.parentNode || host.nextSibling !== body) {
+    body.parentNode.insertBefore(host, body);
+  }
+  return host;
+}
+
+function setSenderLatestNotice(message, isError = false) {
+  const text = String(message || "").trim();
+  if (senderHistoryView) {
+    senderHistoryView.latestNotice = text;
+    senderHistoryView.latestNoticeError = !!isError && !!text;
+  }
+  const status = $("sender-history-latest-status");
+  if (!status) return;
+  status.textContent = text;
+  status.hidden = !text;
+  status.classList.toggle("is-error", !!isError && !!text);
+}
+
+async function openContactLatestRow(row) {
+  if (isReaderWindow()) return;
+  if (!row || !row.id || !row.accountId || row.sourceUnavailable || row.unavailable) {
+    setSenderLatestNotice("Local message source is unavailable.", true);
+    return;
+  }
+  const viewAccounts = (senderHistoryView && senderHistoryView.accounts) || [];
+  const account = viewAccounts.find((item) => item && item.accountId === row.accountId);
+  if (account && account.status === "unavailable") {
+    setSenderLatestNotice("Local message source is unavailable for " + senderMailboxLabel(row.accountId) + ".", true);
+    return;
+  }
+  setSenderLatestNotice("", false);
+  const result = await openSenderReader(row, /* keepUnread */ true);
+  if (result && result.ok === false) {
+    setSenderLatestNotice(result.message || "Local message source is unavailable.", true);
+  }
+}
+
+function switchSenderLatestScope(nextAccountId) {
+  if (isReaderWindow() || !senderHistoryView) return;
+  const targetId = String(nextAccountId || "").trim();
+  if (!targetId || targetId === senderHistoryView.selectedAccountId) return;
+  senderHistoryGen += 1;
+  const gen = senderHistoryGen;
+  senderHistoryView.previousAccountId = senderHistoryView.selectedAccountId || "";
+  senderHistoryView.selectedAccountId = targetId;
+  senderHistoryView.scopeSwitched = true;
+  senderHistoryView.mailboxLatest = null;
+  senderHistoryView.latestFailed = false;
+  senderHistoryView.latestNotice = "";
+  senderHistoryView.latestNoticeError = false;
+  senderHistoryView.resume = null;
+  senderHistoryView.loading = true;
+  senderHistoryView.loadingMore = false;
+  paintSenderHistory();
+  return requestSenderHistory(gen, false, "");
+}
+
+function senderLatestCardCell(direction, row, mailboxName) {
+  const isIncoming = direction === "incoming";
+  const heading = isIncoming ? "Last received" : "Last sent";
+  const emptyText = isIncoming ? "No downloaded incoming mail" : "No downloaded sent mail";
+  if (!row) {
+    const empty = document.createElement("div");
+    empty.className = "sender-history-latest-card is-empty";
+    empty.dataset.latestDirection = direction;
+    const label = document.createElement("span");
+    label.className = "sender-history-latest-label";
+    label.textContent = heading;
+    const note = document.createElement("span");
+    note.className = "sender-history-latest-empty";
+    note.textContent = emptyText;
+    empty.append(label, note);
+    return empty;
+  }
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "sender-history-latest-card" + (row.unread ? " unread" : "");
+  button.dataset.latestDirection = direction;
+  if (row.current) button.setAttribute("aria-current", "true");
+  const subject = row.subject || "(no subject)";
+  const when = senderWhen(row.date);
+  const parts = [heading, when, subject, mailboxName, row.unread ? "Unread, keeps unread status" : "Read"];
+  if (row.current) parts.push("Current");
+  button.setAttribute("aria-label", parts.filter(Boolean).join(", "));
+  const head = document.createElement("span");
+  head.className = "sender-history-latest-head";
+  const label = document.createElement("span");
+  label.className = "sender-history-latest-label";
+  label.textContent = heading;
+  head.appendChild(label);
+  if (when) {
+    const dateNode = document.createElement("span");
+    dateNode.className = "sender-history-latest-when";
+    dateNode.textContent = when;
+    head.appendChild(dateNode);
+  }
+  const subjectNode = document.createElement("span");
+  subjectNode.className = "sender-history-latest-subject";
+  subjectNode.textContent = subject;
+  button.append(head, subjectNode);
+  if (row.unread || row.current) {
+    const meta = document.createElement("span");
+    meta.className = "sender-history-latest-meta";
+    const tags = [];
+    if (row.unread) tags.push("Unread");
+    if (row.current) tags.push("Current");
+    meta.textContent = tags.join(" · ");
+    button.appendChild(meta);
+  }
+  button.addEventListener("click", () => { openContactLatestRow(row); });
+  return button;
+}
+
+function paintSenderLatestSummary(dialog, body, view) {
+  if (isReaderWindow()) return;
+  const host = ensureSenderLatestHost(dialog, body);
+  if (!host) return;
+  host.replaceChildren();
+  const latest = view && view.mailboxLatest && typeof view.mailboxLatest === "object" ? view.mailboxLatest : null;
+  const accountId = (latest && latest.accountId) || (view && (view.selectedAccountId || view.preferAccountId)) || "";
+  const mailboxName = senderMailboxLabel(accountId);
+  const header = document.createElement("div");
+  header.className = "sender-history-latest-header";
+  const title = document.createElement("h3");
+  title.className = "sender-history-latest-title";
+  title.textContent = "Latest downloaded in " + mailboxName;
+  header.appendChild(title);
+  const scopeAccounts = senderScopeAccounts(view);
+  const hasMatchingScope = !!accountId && scopeAccounts.some((acct) => acct.accountId === accountId);
+  if (scopeAccounts.length > 1 || (scopeAccounts.length > 0 && !hasMatchingScope)) {
+    const scopeWrap = document.createElement("label");
+    scopeWrap.className = "sender-history-latest-scope";
+    const scopeLabel = document.createElement("span");
+    scopeLabel.className = "sender-history-latest-scope-label";
+    scopeLabel.textContent = "Mailbox";
+    const select = document.createElement("select");
+    select.className = "sender-history-latest-select";
+    select.setAttribute("aria-label", "Mailbox scope for latest downloaded mail");
+    if (!hasMatchingScope) {
+      const placeholder = document.createElement("option");
+      placeholder.value = "";
+      placeholder.disabled = true;
+      placeholder.selected = true;
+      placeholder.textContent = "Select a mailbox…";
+      select.appendChild(placeholder);
+    }
+    for (const acct of scopeAccounts) {
+      const option = document.createElement("option");
+      option.value = acct.accountId;
+      option.textContent = senderAccountLabel(acct);
+      if (acct.accountId === accountId) option.selected = true;
+      select.appendChild(option);
+    }
+    select.disabled = !!view.loading;
+    select.addEventListener("change", () => { switchSenderLatestScope(select.value); });
+    scopeWrap.append(scopeLabel, select);
+    header.appendChild(scopeWrap);
+  }
+  host.appendChild(header);
+  const scopeNote = document.createElement("p");
+  scopeNote.className = "sender-history-latest-scope-note";
+  if (view.scopeSwitched && view.previousAccountId && view.previousAccountId !== accountId) {
+    scopeNote.textContent = "Scope switched to " + mailboxName + " (downloaded mail only) · Opening keeps unread status";
+  } else if (view.preferAccountId && accountId && view.preferAccountId !== accountId) {
+    scopeNote.textContent = "Showing downloaded mail in " + mailboxName + " · Opening keeps unread status";
+  } else {
+    scopeNote.textContent = "Downloaded mail only · Opening keeps unread status";
+  }
+  host.appendChild(scopeNote);
+  const grid = document.createElement("div");
+  grid.className = "sender-history-latest-grid";
+  if (view.loading && !latest) {
+    const loadingNote = document.createElement("p");
+    loadingNote.className = "sender-history-latest-loading";
+    loadingNote.textContent = "Checking downloaded mail…";
+    grid.appendChild(loadingNote);
+  } else if (!latest && (view.failed || view.latestFailed)) {
+    const unavailableNote = document.createElement("p");
+    unavailableNote.className = "sender-history-latest-loading";
+    unavailableNote.textContent = "Latest downloaded mail is unavailable.";
+    grid.appendChild(unavailableNote);
+  } else {
+    grid.append(
+      senderLatestCardCell("incoming", latest ? latest.incoming : null, mailboxName),
+      senderLatestCardCell("sent", latest ? latest.sent : null, mailboxName),
+    );
+  }
+  host.appendChild(grid);
+  const status = document.createElement("p");
+  status.id = "sender-history-latest-status";
+  status.className = "sender-history-latest-status";
+  status.setAttribute("role", "status");
+  status.setAttribute("aria-live", "polite");
+  let noticeText = view.latestNotice || "";
+  let noticeError = !!view.latestNoticeError;
+  if (!noticeText && !view.loading && !latest) {
+    const acctRecord = ((view && view.accounts) || []).find((item) => item && item.accountId === accountId);
+    if (!accountId) {
+      noticeText = "Select a mailbox to view latest downloaded mail.";
+    } else if (view.failed || view.latestFailed || (acctRecord && acctRecord.status && acctRecord.status !== "ok") || !acctRecord) {
+      noticeText = "Local downloaded mail is unavailable for " + mailboxName + ".";
+      noticeError = true;
+    }
+  }
+  status.textContent = noticeText;
+  status.hidden = !noticeText;
+  if (noticeError && noticeText) status.classList.add("is-error");
+  host.appendChild(status);
+}
+
 function toastSenderFailures(accounts) {
   const list = Array.isArray(accounts) ? accounts : [];
   const auth = list.find((row) => row && row.status === "auth");
@@ -41675,11 +41942,12 @@ function paintSenderHistory() {
   const chips = $("sender-history-chips");
   const body = $("sender-history-body");
   const more = $("sender-history-more");
-  if (!view || !dialog || !body) return;
+  if (!view || !dialog || !body || isReaderWindow()) return;
   if (desc) desc.textContent = "From " + view.address;
   const busy = !!(view.loading && !view.rows.length);
   dialog.setAttribute("aria-busy", busy ? "true" : "false");
   if (chips) paintSenderChips(chips);
+  paintSenderLatestSummary(dialog, body, view);
   const hadPending = !!body.querySelector(":scope > .body-pending");
   body.replaceChildren();
   if (view.loading && !view.rows.length) {
@@ -41714,6 +41982,7 @@ async function requestSenderHistory(gen, append, retryAccountId) {
   const payload = {
     address: view.address,
     preferAccountId: view.preferAccountId,
+    selectedAccountId: view.selectedAccountId || view.preferAccountId || "",
     currentId: view.currentId,
     currentMessageId: view.currentMessageId,
     limit: 50,
@@ -41726,31 +41995,62 @@ async function requestSenderHistory(gen, append, retryAccountId) {
     senderHistoryView.resume = data && data.resume;
     senderHistoryView.accounts = (data && data.accounts) || [];
     senderHistoryView.exhausted = !!(data && data.exhausted);
+    if (!append || (data && data.mailboxLatest)) {
+      senderHistoryView.mailboxLatest = (data && data.mailboxLatest) || null;
+      senderHistoryView.latestFailed = false;
+    }
     const rows = (data && data.rows) || [];
     senderHistoryView.rows = append ? senderHistoryView.rows.concat(rows) : rows;
     senderHistoryView.failed = false;
+    senderHistoryView.latestFailed = false;
     senderHistoryView.loading = false;
     senderHistoryView.loadingMore = false;
     paintSenderHistory();
     toastSenderFailures(senderHistoryView.accounts);
   } catch (error) {
     if (gen !== senderHistoryGen || !senderHistoryView || (senderToken && !senderToken.isCurrent())) return;
+    const message = (error && typeof error.message === "string" && error.message.trim())
+      ? error.message.trim()
+      : String(error || "");
     senderHistoryView.loading = false;
     senderHistoryView.loadingMore = false;
     if (!senderHistoryView.rows.length) senderHistoryView.failed = true;
+    if (!append || !senderHistoryView.mailboxLatest) {
+      senderHistoryView.latestFailed = true;
+      senderHistoryView.latestNotice = message || ("Local downloaded mail is unavailable for " + senderMailboxLabel(senderHistoryView.selectedAccountId || senderHistoryView.preferAccountId) + ".");
+      senderHistoryView.latestNoticeError = true;
+    }
     paintSenderHistory();
-    showStatus(error instanceof Error ? error.message : String(error), true);
+    showStatus(message, true);
   }
 }
 
 function openSenderHistory(address) {
   if (isReaderWindow()) return;
   const email = state.email || {};
+  const nonLocalId = (value) => {
+    const id = String(value || "").trim();
+    return id && !isLocalSenderAccountId(id) ? id : "";
+  };
+  const activeAccountId = (!state.allInbox && !state.outbox) ? nonLocalId(state.accountId) : "";
+  const emailAccountId = nonLocalId(email.accountId);
+  const stateAccountId = nonLocalId(state.accountId);
+  const stateAccounts = (typeof state === "object" && state && Array.isArray(state.accounts)) ? state.accounts : [];
+  const fallbackSynced = stateAccounts.find((item) => item && !item.isLocal && nonLocalId(item.id || item.accountId));
+  const fallbackAccountId = fallbackSynced ? nonLocalId(fallbackSynced.id || fallbackSynced.accountId) : "";
+  const selectedAccountId = activeAccountId || emailAccountId || stateAccountId || fallbackAccountId || "";
   senderHistoryGen += 1;
   const gen = senderHistoryGen;
   senderHistoryView = {
     address: address,
-    preferAccountId: email.accountId || "",
+    preferAccountId: emailAccountId,
+    selectedAccountId: selectedAccountId,
+    previousAccountId: "",
+    scopeSwitched: false,
+    mailboxLatest: null,
+    latestFailed: false,
+    latestNotice: "",
+    latestNoticeError: false,
     currentId: email.id || "",
     currentMessageId: email.messageId || "",
     resume: null,
@@ -41788,7 +42088,7 @@ function retrySenderAccount(accountId) {
 }
 
 async function openSenderReader(row, keepUnread = false) {
-  if (!row) return;
+  if (!row) return { ok: false, message: "Local message source is unavailable." };
   const seed = {
     accountId: String(row.accountId),
     messageId: String(row.id),
@@ -41815,12 +42115,15 @@ async function openSenderReader(row, keepUnread = false) {
   }
   if (!api || typeof api.openReaderWindow !== "function") {
     showStatus("That message could not be opened.", true);
-    return;
+    return { ok: false, message: "Local message source is unavailable." };
   }
   try {
     await api.openReaderWindow(seed);
+    return { ok: true };
   } catch (error) {
-    showStatus(error instanceof Error ? error.message : String(error), true);
+    const msg = error instanceof Error ? error.message : String(error);
+    showStatus(msg, true);
+    return { ok: false, message: msg || "Local message source is unavailable." };
   }
 }
 
@@ -41839,7 +42142,9 @@ function wireSenderHistory() {
   if (more) more.addEventListener("click", () => { loadMoreSenderHistory(); });
   if (api && typeof api.on === "function") {
     api.on("reader:openFailed", (payload) => {
-      showStatus((payload && payload.message) || "That message could not be opened.", true);
+      const msg = (payload && payload.message) || "That message could not be opened.";
+      showStatus(msg, true);
+      if (senderHistoryView) setSenderLatestNotice(msg, true);
     });
   }
 }
