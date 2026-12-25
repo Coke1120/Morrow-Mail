@@ -7034,7 +7034,11 @@ mod tests {
 
             // Extraction
             let has_focus = msgs.len() > 2;
-            if has_focus && !is_schema_retry && !ext_flag.swap(true, Ordering::SeqCst) {
+            if has_focus
+                && !is_schema_retry
+                && msg_bytes > 15_000
+                && !ext_flag.swap(true, Ordering::SeqCst)
+            {
                 return (
                     200,
                     json!({
