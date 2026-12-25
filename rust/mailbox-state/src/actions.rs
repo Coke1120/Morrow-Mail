@@ -2056,7 +2056,6 @@ fn build_remove_command(
         };
     };
     let is_gmail = transport == "gmail_api";
-    let is_outlook = is_outlook_graph_transport(&transport);
     if permanent && is_gmail {
         permanent = false;
         well = Some("deleteditems");
@@ -2127,9 +2126,7 @@ fn build_remove_command(
         .filter(|s| !s.is_empty())
         .or_else(|| (!folder_provider_id.is_empty()).then_some(folder_provider_id))
         .unwrap_or_default();
-    let use_move_provider = force_move_provider
-        || clean_dest_provider_id.is_some()
-        || (is_outlook && (target_path.is_some() || clean_dest_provider_id.is_some()));
+    let use_move_provider = force_move_provider || clean_dest_provider_id.is_some();
     let mut intent = json!({
         "kind": if use_move_provider { "move_provider" } else { "remove" },
         "permanent": false,
@@ -2387,7 +2384,7 @@ fn accept_all_core(
     let mut reasons: BTreeSet<&'static str> = BTreeSet::new();
     let mut did_mutate = false;
 
-    let mut run_commands = || -> Result<(), StateError> {
+    let run_commands = || -> Result<(), StateError> {
         let mut queue: std::collections::VecDeque<Command> = commands.into_iter().collect();
         while let Some(cmd) = queue.pop_front() {
             let kind = cmd.intent.get("kind").and_then(Value::as_str).unwrap_or("");
@@ -2505,6 +2502,17 @@ fn accept_all_core(
                     .and_then(Value::as_str)
                     .unwrap_or("");
                 if action.phase == "accepted" {
+                    if !matches!(action_kind, "remove" | "move_provider" | "read" | "star") {
+                        outcomes.push(json!({
+                            "id": action.message_id,
+                            "actionId": action.id,
+                            "generation": action.generation,
+                            "status": "failed",
+                            "error": "This Undo is no longer available.",
+                            "kind": "undo",
+                        }));
+                        continue;
+                    }
                     if has_newer_pending_in_family(
                         conn,
                         &action.message_id,
@@ -2521,13 +2529,35 @@ fn accept_all_core(
                         }));
                         continue;
                     }
+                    let closed = conn
+                        .execute(
+                            "UPDATE mail_actions SET phase = 'closed', receipt = 'completed', prior_row_json = NULL WHERE id = ?1 AND phase = 'accepted'",
+                            [&action.id],
+                        )
+                        .map_err(|_| StateError::new("mail_db", "Could not close mail action."))?;
+                    if closed == 0 {
+                        outcomes.push(json!({
+                            "id": action.message_id,
+                            "actionId": action.id,
+                            "generation": action.generation,
+                            "status": "failed",
+                            "error": "This message is moving or being deleted. Wait for server confirmation, then try again.",
+                            "kind": "undo",
+                        }));
+                        continue;
+                    }
                     let current_before = load_message_with_caps(conn, &caps, &action.message_id)
                         .ok()
                         .flatten();
                     if let Some(ref cur) = current_before {
                         dirty_folders.insert((cur.account_id.clone(), cur.folder_path.clone()));
                     }
-                    if let Some(ref prior_row) = action.prior_row {
+                    let is_permanent_remove = action_kind == "remove"
+                        && action.intent.get("permanent").and_then(Value::as_bool) == Some(true);
+                    if let (true, Some(prior_row)) = (
+                        is_permanent_remove || current_before.is_none(),
+                        action.prior_row.as_ref(),
+                    ) {
                         try_restore_message_row_replace(conn, prior_row).map_err(|_| {
                             StateError::new("mail_db", "Could not restore mail state.")
                         })?;
@@ -2569,23 +2599,6 @@ fn accept_all_core(
                         .map_err(|_| {
                             StateError::new("mail_db", "Could not restore mail state.")
                         })?;
-                    }
-                    let closed = conn
-                        .execute(
-                            "UPDATE mail_actions SET phase = 'closed', receipt = 'completed', prior_row_json = NULL WHERE id = ?1 AND phase = 'accepted'",
-                            [&action.id],
-                        )
-                        .map_err(|_| StateError::new("mail_db", "Could not close mail action."))?;
-                    if closed == 0 {
-                        outcomes.push(json!({
-                            "id": action.message_id,
-                            "actionId": action.id,
-                            "generation": action.generation,
-                            "status": "failed",
-                            "error": "This message is moving or being deleted. Wait for server confirmation, then try again.",
-                            "kind": "undo",
-                        }));
-                        continue;
                     }
                     if let Some(ref op_id) = saved_undo_op_id {
                         let _ = conn.execute(
@@ -7262,8 +7275,11 @@ mod tests {
         }
 
         let engine = Arc::new(
-            MailDbEngine::open(morrow_storage_core::StorageConfig::for_profile(&dir))
-                .expect("open MailDbEngine"),
+            MailDbEngine::open(
+                morrow_storage_core::MailDbConfig::new(&dir, "mail.sqlite")
+                    .with_policy(morrow_storage_core::JournalPolicy::LiveWal),
+            )
+            .expect("open MailDbEngine"),
         );
 
         let before_ms = now_millis();
@@ -7662,6 +7678,269 @@ mod tests {
             assert!(!labels.contains(&"Label_Work".to_owned()));
             assert!(labels.contains(&"UNREAD".to_owned()));
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p3_w1b_local_undo_preserves_concurrent_read_and_star_flags() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("morrow-p3-w1b-undo-flags-{unique}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        {
+            let conn = Connection::open(dir.join("mail.sqlite")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE accounts (id TEXT PRIMARY KEY, mail_transport TEXT DEFAULT 'imap');
+                 CREATE TABLE folders (
+                     account_id TEXT, path TEXT, well_known TEXT DEFAULT '',
+                     provider_id TEXT DEFAULT '', unread INTEGER DEFAULT 0, total INTEGER DEFAULT 0
+                 );
+                 CREATE TABLE messages (
+                     id TEXT PRIMARY KEY, account_id TEXT, folder_path TEXT, uid INTEGER,
+                     uid_validity INTEGER, thread_id TEXT, rfc_message_id TEXT DEFAULT '',
+                     gmail_id TEXT DEFAULT '', unread INTEGER, starred INTEGER, is_draft INTEGER,
+                     subject TEXT DEFAULT ''
+                 );
+                 INSERT INTO accounts (id, mail_transport) VALUES ('im1', 'imap');
+                 INSERT INTO folders VALUES
+                     ('im1', 'INBOX', 'inbox', '', 1, 1),
+                     ('im1', 'Archive', 'archive', '', 0, 0);
+                 INSERT INTO messages VALUES
+                     ('m99', 'im1', 'INBOX', 99, 7, 't99', '<99@x>', '', 1, 0, 0, 'Original Subject');",
+            )
+            .unwrap();
+        }
+
+        let archived = handle_action(
+            &dir,
+            "mail:archive",
+            &json!({ "accountId": "im1", "emailId": "m99" }),
+            &mut |_, _| {},
+        )
+        .expect("archive m99");
+        let act_archive = archived["pending"][0]["actionId"]
+            .as_str()
+            .expect("archive actionId")
+            .to_owned();
+
+        // Simulate concurrent read/star/body update arriving during the 4s grace window.
+        {
+            let conn = Connection::open(dir.join("mail.sqlite")).unwrap();
+            conn.execute(
+                "UPDATE messages SET unread = 0, starred = 1, subject = 'Updated Subject' WHERE id = 'm99'",
+                [],
+            )
+            .unwrap();
+        }
+
+        // 0ms local Undo must restore folder/uid without clobbering concurrent unread/starred/body updates.
+        let undone = handle_action(
+            &dir,
+            "mail:undoRemoval",
+            &json!({ "actionIds": [&act_archive] }),
+            &mut |_, _| {},
+        )
+        .expect("local undo m99");
+        assert_eq!(undone["outcomes"][0]["status"], "completed");
+        assert_eq!(undone["outcomes"][0]["localFastPath"], true);
+        assert_eq!(undone["outcomes"][0]["remoteCalls"], 0);
+
+        let conn = Connection::open(dir.join("mail.sqlite")).unwrap();
+        let (fp, uid, unread, starred, subj): (String, i64, i64, i64, String) = conn
+            .query_row(
+                "SELECT folder_path, uid, unread, starred, subject FROM messages WHERE id = 'm99'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (fp.as_str(), uid, unread, starred, subj.as_str()),
+            ("INBOX", 99, 0, 1, "Updated Subject")
+        );
+
+        let (phase, receipt, prior_cleared): (String, Option<String>, bool) = conn
+            .query_row(
+                "SELECT phase, receipt, prior_row_json IS NULL FROM mail_actions WHERE id = ?1",
+                [&act_archive],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(phase, "closed");
+        assert_eq!(receipt.as_deref(), Some("completed"));
+        assert!(prior_cleared);
+
+        let (inbox_unread, inbox_total): (i64, i64) = conn
+            .query_row(
+                "SELECT unread, total FROM folders WHERE account_id = 'im1' AND path = 'INBOX'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((inbox_unread, inbox_total), (0, 1));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p3_w1b_local_undo_rejects_accepted_undo_action_id() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("morrow-p3-w1b-reject-undo-kind-{unique}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        {
+            let conn = Connection::open(dir.join("mail.sqlite")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE accounts (id TEXT PRIMARY KEY, mail_transport TEXT DEFAULT 'imap');
+                 CREATE TABLE folders (
+                     account_id TEXT, path TEXT, well_known TEXT DEFAULT '',
+                     unread INTEGER DEFAULT 0, total INTEGER DEFAULT 0
+                 );
+                 CREATE TABLE messages (
+                     id TEXT PRIMARY KEY, account_id TEXT, folder_path TEXT, uid INTEGER,
+                     uid_validity INTEGER, thread_id TEXT, rfc_message_id TEXT DEFAULT '',
+                     gmail_id TEXT DEFAULT '', unread INTEGER, starred INTEGER, is_draft INTEGER
+                 );
+                 INSERT INTO accounts (id, mail_transport) VALUES ('im1', 'imap');
+                 INSERT INTO folders VALUES ('im1', 'INBOX', 'inbox', 1, 1), ('im1', 'Archive', 'archive', 0, 0);
+                 INSERT INTO messages VALUES ('m66', 'im1', 'INBOX', 66, 7, 't66', '<66@x>', '', 1, 0, 0);",
+            )
+            .unwrap();
+        }
+
+        let moved = handle_action(
+            &dir,
+            "mail:archive",
+            &json!({ "accountId": "im1", "emailId": "m66" }),
+            &mut |_, _| {},
+        )
+        .unwrap();
+        let act1 = moved["pending"][0]["actionId"].as_str().unwrap().to_owned();
+        let claimed = claim_pending_action(&dir, &act1, &mut |_, _| {}).unwrap();
+        assert!(matches!(claimed, ClaimActionOutcome::Claimed(_)));
+        settle_claimed_action(
+            &dir,
+            &act1,
+            MailActionSettlementKind::Completed {
+                new_uid: Some(966),
+                new_uid_validity: Some(7),
+                gmail_labels: None,
+            },
+            &mut |_, _| {},
+        )
+        .unwrap();
+
+        // Post-settlement undo enqueues a pending kind == "undo" action in phase == "accepted".
+        let undo_res = handle_action(
+            &dir,
+            "mail:undoRemoval",
+            &json!({ "actionIds": [&act1] }),
+            &mut |_, _| {},
+        )
+        .unwrap();
+        let act_undo = undo_res["pending"][0]["actionId"]
+            .as_str()
+            .expect("reverse undo actionId")
+            .to_owned();
+
+        // Passing a kind == "undo" actionId must NOT take local fast-path or fake completed.
+        let nested_undo = handle_action(
+            &dir,
+            "mail:undoRemoval",
+            &json!({ "actionIds": [&act_undo] }),
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert!(nested_undo["pending"].as_array().unwrap().is_empty());
+        assert_eq!(nested_undo["outcomes"][0]["status"], "failed");
+        assert!(nested_undo["outcomes"][0].get("localFastPath").is_none());
+
+        let conn = Connection::open(dir.join("mail.sqlite")).unwrap();
+        let (phase, receipt): (String, Option<String>) = conn
+            .query_row(
+                "SELECT phase, receipt FROM mail_actions WHERE id = ?1",
+                [&act_undo],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(phase, "accepted");
+        assert_eq!(receipt, None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p3_w1b_outlook_legacy_target_folder_id_move_stays_backward_compatible() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("morrow-p3-w1b-outlook-legacy-{unique}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        {
+            let conn = Connection::open(dir.join("mail.sqlite")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE accounts (id TEXT PRIMARY KEY, mail_transport TEXT DEFAULT 'imap');
+                 CREATE TABLE folders (
+                     account_id TEXT, path TEXT, well_known TEXT DEFAULT '',
+                     provider_id TEXT DEFAULT '', unread INTEGER DEFAULT 0, total INTEGER DEFAULT 0
+                 );
+                 CREATE TABLE messages (
+                     id TEXT PRIMARY KEY, account_id TEXT, folder_path TEXT, uid INTEGER,
+                     uid_validity INTEGER, thread_id TEXT, rfc_message_id TEXT DEFAULT '',
+                     gmail_id TEXT DEFAULT '', unread INTEGER, starred INTEGER, is_draft INTEGER
+                 );
+                 INSERT INTO accounts (id, mail_transport) VALUES ('o1', 'graph');
+                 INSERT INTO folders VALUES
+                     ('o1', 'INBOX', 'inbox', 'AAMk_Inbox', 1, 1),
+                     ('o1', 'Projects', '', 'AAMk_Projects', 0, 0);
+                 INSERT INTO messages VALUES
+                     ('om_legacy', 'o1', 'INBOX', 0, 0, 'to_leg', '<om_leg@x>', 'graph_msg_legacy', 1, 0, 0);",
+            )
+            .unwrap();
+        }
+
+        // Legacy Outlook moveToFolder with only targetFolderId (no destinationProviderId / moveProvider)
+        // must keep kind == "remove" instead of prematurely emitting "move_provider".
+        let legacy_move = handle_action(
+            &dir,
+            "mail:moveToFolder",
+            &json!({
+                "accountId": "o1",
+                "emailId": "om_legacy",
+                "targetFolderId": "Projects"
+            }),
+            &mut |_, _| {},
+        )
+        .expect("legacy outlook move");
+        assert!(
+            legacy_move["pending"].as_array().unwrap().is_empty(),
+            "legacy targetFolderId-only Outlook move must not enqueue move_provider pending action"
+        );
+        assert_eq!(legacy_move["outcomes"][0]["status"], "completed");
+
+        let conn = Connection::open(dir.join("mail.sqlite")).unwrap();
+        let (intent_raw, fp): (String, String) = conn
+            .query_row(
+                "SELECT a.intent_json, m.folder_path
+                 FROM mail_actions a
+                 JOIN messages m ON m.id = a.message_id
+                 WHERE a.message_id = 'om_legacy'
+                 ORDER BY a.generation DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let intent: Value = serde_json::from_str(&intent_raw).unwrap();
+        assert_eq!(intent["kind"], "remove");
+        assert_eq!(fp, "Projects");
 
         let _ = fs::remove_dir_all(&dir);
     }

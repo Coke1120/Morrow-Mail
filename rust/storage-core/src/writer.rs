@@ -220,12 +220,12 @@ impl SingleWriterActor {
                                 if elapsed >= cfg.idle_checkpoint_delay {
                                     drop(guard);
                                     let est_frames = estimate_wal_frames(&db_path, page_size);
-                                    if est_frames > cfg.idle_checkpoint_frame_threshold {
-                                        if run_passive_wal_checkpoint(&conn).is_ok() {
-                                            q_clone
-                                                .passive_checkpoints
-                                                .fetch_add(1, Ordering::Relaxed);
-                                        }
+                                    if est_frames > cfg.idle_checkpoint_frame_threshold
+                                        && run_passive_wal_checkpoint(&conn).is_ok()
+                                    {
+                                        q_clone
+                                            .passive_checkpoints
+                                            .fetch_add(1, Ordering::Relaxed);
                                     }
                                     dirty_since_checkpoint = false;
                                     guard =
