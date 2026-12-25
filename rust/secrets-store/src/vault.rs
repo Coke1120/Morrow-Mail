@@ -9,9 +9,10 @@
 
 use crate::{
     create_safe_dir_all, decode_utf8_record, read_regular_file_bounded, validate_dir_shape,
-    validate_service, verify_safe_existing_dir, verify_safe_target_for_write_or_delete,
-    write_atomic_secret_file, FileSecretStore, SealCodec, SecretKey, SecretStore, StoreError,
-    StoreErrorKind, VaultRecord, MAX_SECRET_BYTES,
+    validate_service, verify_safe_dir_metadata, verify_safe_existing_dir,
+    verify_safe_target_for_write_or_delete, write_atomic_secret_file, FileSecretStore, SealCodec,
+    SecretKey, SecretStore, StoreError, StoreErrorKind, VaultRecord, MAX_CIPHERTEXT_BYTES,
+    MAX_SECRET_BYTES,
 };
 use aes_gcm::{
     aead::{Aead, KeyInit, Payload},
@@ -163,8 +164,8 @@ impl<B: VaultKeyBackend> MasterKeyVaultStore<B> {
         validate_service(&self.service)?;
         validate_dir_shape(&self.dir)?;
         match fs::symlink_metadata(&self.dir) {
-            Ok(_) => {
-                verify_safe_existing_dir(&self.dir)?;
+            Ok(meta) => {
+                verify_safe_dir_metadata(&meta)?;
                 Ok(true)
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -177,7 +178,7 @@ impl<B: VaultKeyBackend> MasterKeyVaultStore<B> {
 
     fn has_existing_vault_records(&self) -> Result<bool, StoreError> {
         match fs::symlink_metadata(&self.dir) {
-            Ok(_) => verify_safe_existing_dir(&self.dir)?,
+            Ok(meta) => verify_safe_dir_metadata(&meta)?,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(_) => {
                 return Err(StoreError::new(
@@ -206,7 +207,7 @@ impl<B: VaultKeyBackend> MasterKeyVaultStore<B> {
 
     fn v2_file_exists(&self, key: &SecretKey) -> Result<bool, StoreError> {
         match fs::symlink_metadata(&self.dir) {
-            Ok(_) => verify_safe_existing_dir(&self.dir)?,
+            Ok(meta) => verify_safe_dir_metadata(&meta)?,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(_) => {
                 return Err(StoreError::new(
@@ -217,6 +218,23 @@ impl<B: VaultKeyBackend> MasterKeyVaultStore<B> {
         }
         let dest = self.dir.join(key.dpapi_filename_for(&self.service));
         verify_safe_target_for_write_or_delete(&dest)
+    }
+
+    fn read_v2_record_unlocked(
+        &self,
+        key: &SecretKey,
+        master_key: Zeroizing<[u8; MASTER_KEY_BYTES]>,
+    ) -> Result<Option<VaultRecord>, StoreError> {
+        validate_service(&self.service)?;
+        verify_safe_existing_dir(&self.dir)?;
+        let v2_name = key.dpapi_filename_for(&self.service);
+        let Some(sealed) = read_regular_file_bounded(&self.dir, &v2_name, MAX_CIPHERTEXT_BYTES)?
+        else {
+            return Ok(None);
+        };
+        let codec = Mmv1Codec::new(master_key);
+        let plaintext = codec.unseal_for(&self.service, key.account(), &sealed)?;
+        decode_utf8_record(plaintext).map(Some)
     }
 
     fn ensure_master_key_for_write(
@@ -516,30 +534,51 @@ impl<B: VaultKeyBackend> SecretStore for MasterKeyVaultStore<B> {
     }
 
     fn get(&self, key: &SecretKey) -> Result<Option<VaultRecord>, StoreError> {
-        let mut guard = self.state.lock().map_err(|_| {
-            StoreError::new(StoreErrorKind::Unavailable, "Vault runtime lock poisoned")
-        })?;
-        let dir_exists = self.validate_store_context()?;
+        let master_key = {
+            let mut guard = self.state.lock().map_err(|_| {
+                StoreError::new(StoreErrorKind::Unavailable, "Vault runtime lock poisoned")
+            })?;
 
-        if let Some(mut mig) = self.load_or_discover_migration_state(&mut guard, dir_exists)? {
-            if guard.legacy_batch_paused {
-                self.migrate_single_pending_for_get(&mut guard, &mut mig, key)?;
+            // Steady-state fast path: migration is done and master key is cached.
+            // Release the state Mutex before directory/file I/O and AEAD decryption.
+            if guard.migration_completed {
+                if let Some(ref key_bytes) = guard.master_key {
+                    key_bytes.clone()
+                } else {
+                    let dir_exists = self.validate_store_context()?;
+                    if dir_exists {
+                        let dest = self.dir.join(key.dpapi_filename_for(&self.service));
+                        let _ = verify_safe_target_for_write_or_delete(&dest)?;
+                    }
+                    let Some(key_bytes) = self.ensure_master_key_read_only(&mut guard)? else {
+                        return Ok(None);
+                    };
+                    key_bytes
+                }
             } else {
-                self.drain_pending_for_get(&mut guard, &mut mig, key)?;
-            }
-        }
+                let dir_exists = self.validate_store_context()?;
 
-        // Check target path safety early (rejects symlinks even before Master Key lookup).
-        let _ = self.v2_file_exists(key)?;
-        let Some(master_key) = self.ensure_master_key_read_only(&mut guard)? else {
-            return Ok(None);
+                if let Some(mut mig) =
+                    self.load_or_discover_migration_state(&mut guard, dir_exists)?
+                {
+                    if guard.legacy_batch_paused {
+                        self.migrate_single_pending_for_get(&mut guard, &mut mig, key)?;
+                    } else {
+                        self.drain_pending_for_get(&mut guard, &mut mig, key)?;
+                    }
+                }
+
+                // Check target path safety early (rejects symlinks even before Master Key lookup).
+                let dest = self.dir.join(key.dpapi_filename_for(&self.service));
+                let _ = verify_safe_target_for_write_or_delete(&dest)?;
+                let Some(key_bytes) = self.ensure_master_key_read_only(&mut guard)? else {
+                    return Ok(None);
+                };
+                key_bytes
+            }
         };
-        let file_store = FileSecretStore::open_existing_strict(
-            &self.dir,
-            &self.service,
-            Mmv1Codec::new(master_key),
-        )?;
-        file_store.get(key)
+
+        self.read_v2_record_unlocked(key, master_key)
     }
 
     fn set(&self, key: &SecretKey, record: &VaultRecord) -> Result<(), StoreError> {
@@ -1778,6 +1817,117 @@ mod tests {
                 MasterKeyVaultStore::with_backend(&linked_dir, SERVICE, backend.clone());
             assert_eq!(
                 store_sym_dir.get(&k_a).unwrap_err().kind(),
+                StoreErrorKind::UnsafePath
+            );
+        }
+    }
+
+    #[test]
+    fn vault_steady_state_get_behavior_concurrency_and_dir_hardening() {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets_dir = dir.path().join("secrets");
+        let backend = MockVaultKeyBackend::default();
+        let store = MasterKeyVaultStore::with_backend(&secrets_dir, SERVICE, backend.clone());
+
+        let k1 = SecretKey::new("steady-1".into()).unwrap();
+        let k2 = SecretKey::new("steady-2".into()).unwrap();
+        let k_missing = SecretKey::new("steady-missing".into()).unwrap();
+
+        store
+            .set(&k1, &VaultRecord::from_storage("val-1".into()))
+            .unwrap();
+        store
+            .set(&k2, &VaultRecord::from_storage("val-2".into()))
+            .unwrap();
+
+        {
+            let state = store.state.lock().unwrap();
+            assert!(state.migration_completed);
+            assert!(state.master_key.is_some());
+        }
+        let baseline_master_calls = backend.inner.lock().unwrap().get_master_key_calls;
+        let baseline_legacy_calls = backend.inner.lock().unwrap().list_legacy_calls;
+
+        // Concurrent steady-state reads execute without additional Keychain calls.
+        let barrier = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for idx in 0..4 {
+                let s = store.clone();
+                let b = &barrier;
+                let k1 = &k1;
+                let k2 = &k2;
+                let k_missing = &k_missing;
+                scope.spawn(move || {
+                    b.wait();
+                    for _ in 0..8 {
+                        if idx % 2 == 0 {
+                            assert_eq!(s.get(k1).unwrap().unwrap().as_storage(), "val-1");
+                        } else {
+                            assert_eq!(s.get(k2).unwrap().unwrap().as_storage(), "val-2");
+                        }
+                        assert!(s.get(k_missing).unwrap().is_none());
+                    }
+                });
+            }
+        });
+        {
+            let guard = backend.inner.lock().unwrap();
+            assert_eq!(guard.get_master_key_calls, baseline_master_calls);
+            assert_eq!(guard.list_legacy_calls, baseline_legacy_calls);
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{symlink, PermissionsExt as _};
+
+            // Steady-state fast path still fails closed when directory permissions loosen to 0o777.
+            fs::set_permissions(&secrets_dir, fs::Permissions::from_mode(0o777)).unwrap();
+            assert_eq!(
+                store.get(&k1).unwrap_err().kind(),
+                StoreErrorKind::UnsafePath
+            );
+            assert_eq!(
+                store
+                    .set(&k1, &VaultRecord::from_storage("blocked".into()))
+                    .unwrap_err()
+                    .kind(),
+                StoreErrorKind::UnsafePath
+            );
+            assert_eq!(
+                store.delete(&k1).unwrap_err().kind(),
+                StoreErrorKind::UnsafePath
+            );
+            fs::set_permissions(&secrets_dir, fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(store.get(&k1).unwrap().unwrap().as_storage(), "val-1");
+
+            // Steady-state fast path still rejects symlink targets.
+            let k_sym = SecretKey::new("steady-sym".into()).unwrap();
+            let path_1 = secrets_dir.join(k1.dpapi_filename_for(SERVICE));
+            symlink(&path_1, secrets_dir.join(k_sym.dpapi_filename_for(SERVICE))).unwrap();
+            assert_eq!(
+                store.get(&k_sym).unwrap_err().kind(),
+                StoreErrorKind::UnsafePath
+            );
+
+            // Fresh store on an existing 0o777 directory fails closed on get/set/delete.
+            let loose_dir = dir.path().join("loose-vault-dir");
+            fs::create_dir(&loose_dir).unwrap();
+            fs::set_permissions(&loose_dir, fs::Permissions::from_mode(0o777)).unwrap();
+            let loose_store =
+                MasterKeyVaultStore::with_backend(&loose_dir, SERVICE, backend.clone());
+            assert_eq!(
+                loose_store.get(&k1).unwrap_err().kind(),
+                StoreErrorKind::UnsafePath
+            );
+            assert_eq!(
+                loose_store
+                    .set(&k1, &VaultRecord::from_storage("blocked".into()))
+                    .unwrap_err()
+                    .kind(),
+                StoreErrorKind::UnsafePath
+            );
+            assert_eq!(
+                loose_store.delete(&k1).unwrap_err().kind(),
                 StoreErrorKind::UnsafePath
             );
         }

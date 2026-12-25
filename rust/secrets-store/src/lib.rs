@@ -387,6 +387,73 @@ pub(crate) fn validate_dir_shape(dir: &Path) -> Result<(), StoreError> {
     Ok(())
 }
 
+#[cfg(unix)]
+fn current_uid() -> Result<u32, StoreError> {
+    static CURRENT_UID: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    if let Some(&uid) = CURRENT_UID.get() {
+        return Ok(uid);
+    }
+    let (sock, _peer) = std::os::unix::net::UnixStream::pair().map_err(|_| {
+        StoreError::new(
+            StoreErrorKind::Io,
+            "Unable to determine current user identifier",
+        )
+    })?;
+    let stat = rustix::fs::fstat(&sock).map_err(|_| {
+        StoreError::new(
+            StoreErrorKind::Io,
+            "Unable to inspect current user identifier",
+        )
+    })?;
+    let uid = stat.st_uid;
+    let _ = CURRENT_UID.set(uid);
+    Ok(uid)
+}
+
+#[cfg(unix)]
+fn sync_parent_dir(dir: &Path) -> Result<(), StoreError> {
+    use rustix::fs::{open, Mode, OFlags};
+
+    let dir_fd = open(
+        dir,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::DIRECTORY,
+        Mode::empty(),
+    )
+    .map_err(|_| {
+        StoreError::new(
+            StoreErrorKind::Io,
+            "Unable to open secret store directory for durability sync",
+        )
+    })?;
+    File::from(dir_fd).sync_all().map_err(|_| {
+        StoreError::new(
+            StoreErrorKind::Io,
+            "Unable to sync secret store directory",
+        )
+    })
+}
+
+pub(crate) fn verify_safe_dir_metadata(meta: &fs::Metadata) -> Result<(), StoreError> {
+    if !meta.is_dir() || meta.file_type().is_symlink() || is_reparse_point(meta) {
+        return Err(StoreError::new(
+            StoreErrorKind::UnsafePath,
+            "Secret store directory must be a regular non-symlink directory",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let uid = current_uid()?;
+        if meta.uid() != uid || (meta.mode() & 0o077) != 0 {
+            return Err(StoreError::new(
+                StoreErrorKind::UnsafePath,
+                "Secret store directory failed ownership or permission invariants",
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn verify_safe_existing_dir(dir: &Path) -> Result<(), StoreError> {
     validate_dir_shape(dir)?;
     let meta = fs::symlink_metadata(dir).map_err(|err| {
@@ -402,25 +469,14 @@ pub(crate) fn verify_safe_existing_dir(dir: &Path) -> Result<(), StoreError> {
             )
         }
     })?;
-    if !meta.is_dir() || meta.file_type().is_symlink() || is_reparse_point(&meta) {
-        return Err(StoreError::new(
-            StoreErrorKind::UnsafePath,
-            "Secret store directory must be a regular non-symlink directory",
-        ));
-    }
-    Ok(())
+    verify_safe_dir_metadata(&meta)
 }
 
 pub(crate) fn create_safe_dir_all(dir: &Path) -> Result<(), StoreError> {
     validate_dir_shape(dir)?;
     match fs::symlink_metadata(dir) {
         Ok(meta) => {
-            if !meta.is_dir() || meta.file_type().is_symlink() || is_reparse_point(&meta) {
-                return Err(StoreError::new(
-                    StoreErrorKind::UnsafePath,
-                    "Secret store directory must be a regular non-symlink directory",
-                ));
-            }
+            verify_safe_dir_metadata(&meta)?;
             return Ok(());
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
@@ -465,21 +521,15 @@ pub(crate) fn create_safe_dir_all(dir: &Path) -> Result<(), StoreError> {
     }
 
     for part in missing.into_iter().rev() {
-        match fs::create_dir(&part) {
-            Ok(()) => {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt as _;
-                    fs::set_permissions(&part, fs::Permissions::from_mode(0o700)).map_err(
-                        |_| {
-                            StoreError::new(
-                                StoreErrorKind::Io,
-                                "Unable to restrict secret store directory permissions",
-                            )
-                        },
-                    )?;
-                }
-            }
+        #[cfg(unix)]
+        let create_res = {
+            use std::os::unix::fs::DirBuilderExt as _;
+            fs::DirBuilder::new().mode(0o700).create(&part)
+        };
+        #[cfg(not(unix))]
+        let create_res = fs::DirBuilder::new().create(&part);
+        match create_res {
+            Ok(()) => {}
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
             Err(_) => {
                 return Err(StoreError::new(
@@ -535,6 +585,19 @@ fn open_regular_file_for_read_bounded(
             "Unable to open secret store directory safely",
         )
     })?;
+    let uid = current_uid()?;
+    let dir_stat = rustix::fs::fstat(&dir_fd).map_err(|_| {
+        StoreError::new(
+            StoreErrorKind::UnsafePath,
+            "Unable to inspect secret store directory",
+        )
+    })?;
+    if dir_stat.st_uid != uid || (dir_stat.st_mode & 0o077) != 0 {
+        return Err(StoreError::new(
+            StoreErrorKind::UnsafePath,
+            "Secret store directory failed ownership or permission invariants",
+        ));
+    }
     let owned = match openat(
         &dir_fd,
         filename,
@@ -560,10 +623,10 @@ fn open_regular_file_for_read_bounded(
     let meta = file
         .metadata()
         .map_err(|_| StoreError::new(StoreErrorKind::Io, "Unable to read secret file metadata"))?;
-    if !meta.is_file() || meta.nlink() != 1 || (meta.mode() & 0o077) != 0 {
+    if !meta.is_file() || meta.nlink() != 1 || meta.uid() != uid || (meta.mode() & 0o077) != 0 {
         return Err(StoreError::new(
             StoreErrorKind::UnsafePath,
-            "Secret file failed regular-file or permission invariants",
+            "Secret file failed regular-file, ownership, or permission invariants",
         ));
     }
     if meta.len() == 0 || meta.len() > max_bytes as u64 {
@@ -972,7 +1035,19 @@ pub(crate) fn write_atomic_secret_file(
                 "Unable to inspect temporary sealed secret file",
             ));
         };
-        if !meta.is_file() || meta.nlink() != 1 || (meta.mode() & 0o777) != 0o600 {
+        let Ok(uid) = current_uid() else {
+            drop(file);
+            let _ = fs::remove_file(&tmp);
+            return Err(StoreError::new(
+                StoreErrorKind::Io,
+                "Unable to determine current user identifier",
+            ));
+        };
+        if !meta.is_file()
+            || meta.nlink() != 1
+            || meta.uid() != uid
+            || (meta.mode() & 0o777) != 0o600
+        {
             drop(file);
             let _ = fs::remove_file(&tmp);
             return Err(StoreError::new(
@@ -1017,6 +1092,8 @@ pub(crate) fn write_atomic_secret_file(
         let _ = fs::remove_file(&tmp);
         return Err(err);
     }
+    #[cfg(unix)]
+    sync_parent_dir(dir)?;
     Ok(())
 }
 
@@ -1558,6 +1635,16 @@ mod tests {
         f.write_all(bytes).unwrap();
     }
 
+    fn private_tempdir() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        dir
+    }
+
     #[test]
     fn legacy_collision_does_not_alias_memory_records() {
         let mut store = MemoryStore::default();
@@ -1627,7 +1714,7 @@ mod tests {
 
     #[test]
     fn file_store_legacy_fallback_migration_and_guards() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_tempdir();
         let store =
             FileSecretStore::open_or_create(dir.path(), SERVICE, SyntheticXorCodec).unwrap();
 
@@ -1693,7 +1780,7 @@ mod tests {
 
     #[test]
     fn file_store_long_account_legacy_lookup_returns_ok_none_without_enametoolong() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_tempdir();
         let store =
             FileSecretStore::open_or_create(dir.path(), SERVICE, SyntheticXorCodec).unwrap();
 
@@ -1731,7 +1818,7 @@ mod tests {
     fn file_store_rejects_symlinks_and_loose_permissions() {
         use std::os::unix::fs::{symlink, PermissionsExt as _};
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_tempdir();
         let store =
             FileSecretStore::open_or_create(dir.path(), SERVICE, SyntheticXorCodec).unwrap();
 
@@ -1754,6 +1841,73 @@ mod tests {
         assert_eq!(
             store.get(&loose_key).unwrap_err().kind(),
             StoreErrorKind::UnsafePath
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_store_rejects_loose_existing_directory_and_creates_private_0700_dirs() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        let root = tempfile::tempdir().unwrap();
+        let loose_dir = root.path().join("loose-existing");
+        fs::create_dir(&loose_dir).unwrap();
+        fs::set_permissions(&loose_dir, fs::Permissions::from_mode(0o777)).unwrap();
+
+        assert_eq!(
+            FileSecretStore::open_existing(&loose_dir, SERVICE, SyntheticXorCodec)
+                .unwrap_err()
+                .kind(),
+            StoreErrorKind::UnsafePath
+        );
+        assert_eq!(
+            FileSecretStore::open_or_create(&loose_dir, SERVICE, SyntheticXorCodec)
+                .unwrap_err()
+                .kind(),
+            StoreErrorKind::UnsafePath
+        );
+
+        let nested_parent = root.path().join("nested-parent");
+        let nested_leaf = nested_parent.join("secrets");
+        let store =
+            FileSecretStore::open_or_create(&nested_leaf, SERVICE, SyntheticXorCodec).unwrap();
+        let expected_uid = current_uid().unwrap();
+        for created in [&nested_parent, &nested_leaf] {
+            let meta = fs::symlink_metadata(created).unwrap();
+            assert_eq!(meta.uid(), expected_uid);
+            assert_eq!(meta.mode() & 0o777, 0o700);
+        }
+
+        let key = SecretKey::new("dir-mode-guard".into()).unwrap();
+        store
+            .set(&key, &VaultRecord::from_storage("dir-secret".into()))
+            .unwrap();
+        assert_eq!(
+            store.get(&key).unwrap().unwrap().as_storage(),
+            "dir-secret"
+        );
+
+        // Loosening an existing store directory to 0o777 must fail closed across operations.
+        fs::set_permissions(&nested_leaf, fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(
+            store.get(&key).unwrap_err().kind(),
+            StoreErrorKind::UnsafePath
+        );
+        assert_eq!(
+            store
+                .set(&key, &VaultRecord::from_storage("blocked".into()))
+                .unwrap_err()
+                .kind(),
+            StoreErrorKind::UnsafePath
+        );
+        assert_eq!(
+            store.delete(&key).unwrap_err().kind(),
+            StoreErrorKind::UnsafePath
+        );
+        fs::set_permissions(&nested_leaf, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            store.get(&key).unwrap().unwrap().as_storage(),
+            "dir-secret"
         );
     }
 
@@ -1917,7 +2071,7 @@ mod tests {
     #[test]
     fn file_store_delete_blocks_legacy_resurrection_and_allows_recreate() {
         // T1: migrate_legacy / set -> delete -> get == None (read-only legacy preserved).
-        let dir_t1 = tempfile::tempdir().unwrap();
+        let dir_t1 = private_tempdir();
         let store_t1 =
             FileSecretStore::open_or_create(dir_t1.path(), SERVICE, SyntheticXorCodec).unwrap();
         let key_t1 = SecretKey::new("t1:user@example.com".into()).unwrap();
@@ -1979,7 +2133,7 @@ mod tests {
         assert!(store_t1.get(&key_t1).unwrap().is_none());
 
         // T2: pure legacy account deleted directly without prior set/migrate_legacy.
-        let dir_t2 = tempfile::tempdir().unwrap();
+        let dir_t2 = private_tempdir();
         let store_t2 =
             FileSecretStore::open_or_create(dir_t2.path(), SERVICE, SyntheticXorCodec).unwrap();
         let key_t2 = SecretKey::new("t2:only-legacy".into()).unwrap();
@@ -2002,7 +2156,7 @@ mod tests {
     #[test]
     fn file_store_tombstone_isolates_colliding_keys_and_skips_non_legacy() {
         // T4 Scenario A: set -> delete on colliding key preserves shared legacy file for peer.
-        let dir_a = tempfile::tempdir().unwrap();
+        let dir_a = private_tempdir();
         let store_a =
             FileSecretStore::open_or_create(dir_a.path(), SERVICE, SyntheticXorCodec).unwrap();
         let colon = SecretKey::new("id:calendar".into()).unwrap();
@@ -2037,7 +2191,7 @@ mod tests {
         );
 
         // T4 Scenario B: direct delete on colliding key without prior set/migrate.
-        let dir_b = tempfile::tempdir().unwrap();
+        let dir_b = private_tempdir();
         let store_b =
             FileSecretStore::open_or_create(dir_b.path(), SERVICE, SyntheticXorCodec).unwrap();
         let acc_colon = SecretKey::new("acc:gmail".into()).unwrap();
@@ -2062,7 +2216,7 @@ mod tests {
         );
 
         // T5: deleting keys without a legacy file writes zero tombstone files.
-        let dir_t5 = tempfile::tempdir().unwrap();
+        let dir_t5 = private_tempdir();
         let store_t5 =
             FileSecretStore::open_or_create(dir_t5.path(), SERVICE, SyntheticXorCodec).unwrap();
         let plain = SecretKey::new("plain-no-legacy".into()).unwrap();
@@ -2090,7 +2244,7 @@ mod tests {
         // T7: interrupted delete() -> Tombstone-Wins (Ok(None)) for both MMTOMB2 retiring
         // tombstones and legacy MMTOMB1 tombstones, and retry delete() cleans up v2 and
         // converges tombstone to MMTOMB2(LEGACY_ONLY).
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_tempdir();
         let store =
             FileSecretStore::open_or_create(dir.path(), SERVICE, SyntheticXorCodec).unwrap();
         let key = SecretKey::new("t7:crashed-delete".into()).unwrap();
@@ -2169,7 +2323,7 @@ mod tests {
         use std::os::unix::fs::{symlink, MetadataExt as _, PermissionsExt as _};
 
         // T6: mode 0o600, nlink == 1, reject symlink/hardlink/0o644, fail-closed on swap/corrupt.
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_tempdir();
         let store =
             FileSecretStore::open_or_create(dir.path(), SERVICE, SyntheticXorCodec).unwrap();
         let key_a = SecretKey::new("t6:a".into()).unwrap();
@@ -2301,7 +2455,7 @@ mod tests {
 
     #[test]
     fn file_store_interrupted_set_does_not_mask_new_v2_or_misreport_delete() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_tempdir();
         let store =
             FileSecretStore::open_or_create(dir.path(), SERVICE, SyntheticXorCodec).unwrap();
         let key = SecretKey::new("t9:interrupted-set".into()).unwrap();
