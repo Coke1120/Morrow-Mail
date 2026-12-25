@@ -61,6 +61,7 @@ use super::{
 const OFFICIAL_RELEASES_URL: &str = "https://github.com/Coke1120/Morrow-Mail/releases/latest";
 const MAX_DEBUG_EXPORT_BYTES: usize = 256 * 1024;
 static DEBUG_EXPORT_SEQ: AtomicU64 = AtomicU64::new(1);
+static CANCEL_REQUEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub(super) struct CoreSpokeHost<'a, E: PlatformEffects> {
     pub(super) core: &'a LiveCore<E>,
@@ -647,6 +648,29 @@ fn search_interrupted_result(include_interrupt_meta: bool) -> Value {
     }
 }
 
+fn register_ingress_cancel_token<E: PlatformEffects>(
+    core: &LiveCore<E>,
+    cancel_account: &str,
+    window_key: WindowKey,
+    meta: ParsedCancelMeta,
+) -> CancelToken {
+    core.app_runtime.cancel_tree().cancel_surface_before_epoch(
+        None,
+        window_key,
+        &meta.surface,
+        meta.epoch,
+    );
+    let seq = CANCEL_REQUEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let scoped_request_id = format!("{window_key:?}:{seq}:{}", meta.request_id);
+    core.app_runtime.cancel_tree().request(
+        cancel_account,
+        window_key,
+        meta.surface,
+        meta.epoch,
+        scoped_request_id,
+    )
+}
+
 pub fn reply_with_key_with_shell_save_auth<E: PlatformEffects>(
     core: &LiveCore<E>,
     window_key: WindowKey,
@@ -694,19 +718,7 @@ pub fn reply_with_key_with_shell_save_auth<E: PlatformEffects>(
         .filter(|s| !s.is_empty())
         .unwrap_or("*");
     let request_token = if let Some(meta) = parsed_cancel {
-        core.app_runtime.cancel_tree().cancel_surface_before_epoch(
-            None,
-            window_key,
-            &meta.surface,
-            meta.epoch,
-        );
-        core.app_runtime.cancel_tree().request(
-            cancel_account,
-            window_key,
-            meta.surface,
-            meta.epoch,
-            meta.request_id,
-        )
+        register_ingress_cancel_token(core, cancel_account, window_key, meta)
     } else {
         core.app_runtime
             .cancel_tree()
@@ -20331,5 +20343,212 @@ mod bg_body_2_tests {
         assert!(main_tok.is_cancelled());
         assert!(reader2_tok.is_cancelled());
         assert!(!other_acct_tok.is_cancelled());
+    }
+
+    #[test]
+    fn p2_w4a_request_id_scoped_per_window_and_concurrent_same_epoch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let effects = BgTestEffects::new();
+        super::super::mail_schema::ensure_live_mail_db(&effects, &dir).unwrap();
+        let core = LiveCore::new(dir, effects).unwrap();
+
+        // Cross-window collision guard: Main and Reader(1) both start client requestSeq at 0
+        // and send identical requestId ("req-1") at epoch 1. Neither may cancel the other.
+        let main_tok = register_ingress_cancel_token(
+            &core,
+            "acct-a",
+            WindowKey::Main,
+            ParsedCancelMeta {
+                surface: CancelSurface::MailList,
+                epoch: 1,
+                request_id: "req-1".to_owned(),
+            },
+        );
+        let reader_tok = register_ingress_cancel_token(
+            &core,
+            "acct-a",
+            WindowKey::Reader(1),
+            ParsedCancelMeta {
+                surface: CancelSurface::MailList,
+                epoch: 1,
+                request_id: "req-1".to_owned(),
+            },
+        );
+        assert!(
+            !main_tok.is_cancelled(),
+            "Reader(1) reusing requestId must NOT cancel Main"
+        );
+        assert!(
+            !reader_tok.is_cancelled(),
+            "Reader(1) token should remain live"
+        );
+
+        // Same-window same-epoch multi-account concurrent prefetch reusing identical requestId
+        // must also NOT cancel an active sibling token.
+        let main_acct_b_tok = register_ingress_cancel_token(
+            &core,
+            "acct-b",
+            WindowKey::Main,
+            ParsedCancelMeta {
+                surface: CancelSurface::MailList,
+                epoch: 1,
+                request_id: "req-1".to_owned(),
+            },
+        );
+        assert!(
+            !main_tok.is_cancelled(),
+            "same-window same-epoch concurrent request reusing requestId must NOT cancel sibling"
+        );
+        assert!(!main_acct_b_tok.is_cancelled());
+
+        // End-to-end ingress dispatch from Reader(1) and Main with the same requestId at epoch 1
+        // must leave all live epoch-1 tokens intact.
+        core.with_state(|state| {
+            state.reader_seed = Some(json!({ "emailId": "m-1" }));
+        });
+        let reader_reply = core.reply_for_key(
+            WindowKey::Reader(1),
+            &json!({
+                "channel": "reader:pullSeed",
+                "payload": {
+                    "accountId": "acct-a",
+                    "cancel": { "surface": "list", "epoch": 1, "requestId": "req-1" }
+                }
+            }),
+        );
+        assert!(reader_reply.get("error").is_none(), "{reader_reply}");
+        assert!(
+            !main_tok.is_cancelled() && !main_acct_b_tok.is_cancelled() && !reader_tok.is_cancelled(),
+            "Reader(1) ingress with identical requestId must not cancel Main or sibling Reader(1)"
+        );
+
+        let main_same_epoch_reply = core.reply_for_key(
+            WindowKey::Main,
+            &json!({
+                "channel": "mail:listAccounts",
+                "payload": {
+                    "accountId": "acct-c",
+                    "cancel": { "surface": "list", "epoch": 1, "requestId": "req-1" }
+                }
+            }),
+        );
+        assert_eq!(
+            main_same_epoch_reply["value"]["success"],
+            true,
+            "{main_same_epoch_reply}"
+        );
+        assert!(
+            !main_tok.is_cancelled() && !main_acct_b_tok.is_cancelled() && !reader_tok.is_cancelled(),
+            "Main same-epoch ingress with identical requestId must not cancel active Main tokens"
+        );
+
+        // Epoch 2 on Main still cancels Main's epoch-1 tokens while leaving Reader(1) untouched.
+        let _main_e2 = core.reply_for_key(
+            WindowKey::Main,
+            &json!({
+                "channel": "mail:listAccounts",
+                "payload": {
+                    "accountId": "acct-a",
+                    "cancel": { "surface": "list", "epoch": 2, "requestId": "req-1" }
+                }
+            }),
+        );
+        assert!(main_tok.is_cancelled());
+        assert!(main_acct_b_tok.is_cancelled());
+        assert!(!reader_tok.is_cancelled());
+    }
+
+    #[test]
+    fn p2_w4a_with_mail_db_short_circuits_cancelled_token_and_reveal_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let core = LiveCore::new(dir.clone(), BgTestEffects::new()).unwrap();
+
+        // 1. Pre-cancelled token short-circuits with_mail_db before acquiring/opening DB.
+        let pre_cancelled = core.app_runtime.cancel_tree().request(
+            "acct-p2",
+            WindowKey::Main,
+            CancelSurface::OpenEmail,
+            1,
+            "r-pre-cancel",
+        );
+        pre_cancelled.cancel();
+        {
+            let _scope = super::super::RequestCancelScope::enter(Some(pre_cancelled.clone()));
+            let err = core
+                .with_mail_db::<Value>(|_cached| {
+                    panic!("cancelled token must short-circuit with_mail_db before touching DB")
+                })
+                .expect_err("pre-cancelled token must return query_interrupted error");
+            assert!(
+                db::is_query_interrupted_envelope(&err),
+                "expected query_interrupted envelope, got {err}"
+            );
+            assert!(
+                !core.has_cached_mail(),
+                "short-circuited with_mail_db must not open or cache mail.db"
+            );
+
+            // 2. mail:listFromCache revealId path uses with_mail_db and must map the
+            //    short-circuited error to { interrupted: true } without touching DB.
+            let reveal_reply = reply_main(
+                &core,
+                "mail:listFromCache",
+                &json!({
+                    "accountId": "acct-p2",
+                    "folderId": "INBOX",
+                    "revealId": "m-needle"
+                }),
+                false,
+            );
+            assert_eq!(reveal_reply["value"]["success"], true, "{reveal_reply}");
+            assert_eq!(reveal_reply["value"]["data"]["interrupted"], true);
+            assert_eq!(
+                reveal_reply["value"]["data"]["emails"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                0
+            );
+            assert!(
+                !core.has_cached_mail(),
+                "short-circuited revealId path must not open or cache mail.db"
+            );
+        }
+
+        // 3. Cancellation occurring during with_mail_db drains SELECT 1 and returns
+        //    query_interrupted, leaving the cached connection clean for the next query.
+        super::super::mail_schema::ensure_live_mail_db(&BgTestEffects::new(), &dir).unwrap();
+        let mid_cancel = core.app_runtime.cancel_tree().request(
+            "acct-p2",
+            WindowKey::Main,
+            CancelSurface::OpenEmail,
+            2,
+            "r-mid-cancel",
+        );
+        {
+            let _scope = super::super::RequestCancelScope::enter(Some(mid_cancel.clone()));
+            let err = core
+                .with_mail_db(|cached| {
+                    let _: i64 = cached.conn.query_row("SELECT 1", [], |r| r.get(0)).unwrap();
+                    mid_cancel.cancel();
+                    Ok(json!({ "ok": true }))
+                })
+                .expect_err("mid-query cancellation must return query_interrupted");
+            assert!(
+                db::is_query_interrupted_envelope(&err),
+                "expected query_interrupted envelope, got {err}"
+            );
+        }
+        let follow_up: i64 = core
+            .with_mail_db(|cached| {
+                cached
+                    .conn
+                    .query_row("SELECT 42", [], |r| r.get(0))
+                    .map_err(|e| error_envelope("db_err", &e.to_string()))
+            })
+            .expect("cached connection must remain clean after drained interrupt");
+        assert_eq!(follow_up, 42);
     }
 }

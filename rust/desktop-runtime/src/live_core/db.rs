@@ -6927,7 +6927,7 @@ pub(crate) fn handle_list_from_cache_with_db_and_dirty(
                             map_db_err(err.into(), "mail_db", "Message list query failed.")
                         })?;
                     let is_unread = row.get::<_, i64>(1).unwrap_or(0) != 0;
-                    if idx % limit_usize == 0 {
+                    if idx.is_multiple_of(limit_usize) {
                         current_window.clear();
                     }
                     let id_owned = id_str.to_owned();
@@ -7008,7 +7008,7 @@ pub(crate) fn handle_list_from_cache_with_db_and_dirty(
                         .map_err(|err| {
                             map_db_err(err.into(), "mail_db", "Message list query failed.")
                         })?;
-                    if idx % limit_usize == 0 {
+                    if idx.is_multiple_of(limit_usize) {
                         current_window.clear();
                     }
                     let id_owned = id_str.to_owned();

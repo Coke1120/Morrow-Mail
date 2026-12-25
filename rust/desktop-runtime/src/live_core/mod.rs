@@ -2234,7 +2234,20 @@ impl<E: PlatformEffects> LiveCore<E> {
             ));
         }
         let cancel_token = Self::current_request_cancel_token();
+        let is_cancelled = || cancel_token.as_ref().is_some_and(CancelToken::is_cancelled);
+        if is_cancelled() {
+            return Err(error_envelope(
+                db::QUERY_INTERRUPTED_CODE,
+                "Query interrupted",
+            ));
+        }
         let mut guard = self.lock_fast_cache();
+        if is_cancelled() {
+            return Err(error_envelope(
+                db::QUERY_INTERRUPTED_CODE,
+                "Query interrupted",
+            ));
+        }
         let current_epoch = self.db_cache_epoch.load(Ordering::SeqCst);
         let open_file = |dir: &Path, name: &str| {
             self.with_effects(|effects| effects.open_regular_profile_file(dir, name))
@@ -2245,14 +2258,24 @@ impl<E: PlatformEffects> LiveCore<E> {
             &self.directory,
             current_epoch,
             |cached| {
+                if is_cancelled() {
+                    return Err(error_envelope(
+                        db::QUERY_INTERRUPTED_CODE,
+                        "Query interrupted",
+                    ));
+                }
                 let _cancel_cb = cancel_token.as_ref().map(|tok| {
                     let handle = cached.conn.get_interrupt_handle();
                     tok.on_cancel(move || handle.interrupt())
                 });
                 let res = f(cached);
                 drop(_cancel_cb);
-                if cancel_token.as_ref().is_some_and(CancelToken::is_cancelled) {
+                if is_cancelled() {
                     let _ = cached.conn.query_row("SELECT 1", [], |_| Ok(()));
+                    return Err(error_envelope(
+                        db::QUERY_INTERRUPTED_CODE,
+                        "Query interrupted",
+                    ));
                 }
                 res
             },
