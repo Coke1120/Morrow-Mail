@@ -1,6 +1,8 @@
 use std::{
+    collections::HashMap,
     fs,
     path::{Component, Path},
+    time::{Duration, Instant},
 };
 
 pub const MAIN_RENDERER_ASSET_PATH: &str = "/renderer/index.html";
@@ -73,6 +75,88 @@ impl ShellLifecycle {
 pub const READER_OPEN_SUPERSEDED_ERROR: &str = "Superseded by a newer reader request.";
 #[cfg_attr(not(windows), allow(dead_code))]
 pub const READER_OPEN_CLOSED_ERROR: &str = "Window closed";
+
+/// Validate a WebView2 `NewWindowRequested` target URL before delegating to the
+/// host external browser launcher. `ReceiptPdf` preview windows and non-`http(s)`
+/// schemes (or invalid/userinfo URLs) are strictly rejected.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn classify_new_window_external_url(url: &str, is_receipt_preview: bool) -> Option<&str> {
+    if is_receipt_preview {
+        return None;
+    }
+    morrow_ipc_dispatcher::spoke::validate_external_url(url).ok()
+}
+
+/// WebView2 `COREWEBVIEW2_PROCESS_FAILED_KIND` values that represent a full
+/// view/browser crash requiring in-place recovery (matching WebView2 SDK enum):
+/// - `0`: `BROWSER_PROCESS_EXITED`
+/// - `1`: `RENDER_PROCESS_EXITED`
+/// - `2`: `RENDER_PROCESS_UNRESPONSIVE`
+/// - `3`: `FRAME_RENDER_PROCESS_EXITED` (subframe only; ignore top-level reload)
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const MAX_WEBVIEW_RECOVERY_ATTEMPTS: u8 = 3;
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const WEBVIEW_RECOVERY_WINDOW: Duration = Duration::from_secs(60);
+
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveryDecision {
+    Ignore,
+    ReloadAfter { attempt: u8, delay: Duration },
+    Exhausted,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RecoveryWindowState {
+    window_start: Instant,
+    attempts: u8,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Default)]
+pub struct WebViewRecoveryTracker {
+    per_window: HashMap<morrow_ipc_dispatcher::session::WindowKey, RecoveryWindowState>,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl WebViewRecoveryTracker {
+    pub fn record_failure(
+        &mut self,
+        key: morrow_ipc_dispatcher::session::WindowKey,
+        process_failed_kind: i32,
+        now: Instant,
+    ) -> RecoveryDecision {
+        // Only recover top-level browser/renderer process exits or hangs; subframe/utility exits recover independently.
+        if !matches!(process_failed_kind, 0 | 1 | 2) {
+            return RecoveryDecision::Ignore;
+        }
+        let state = self.per_window.entry(key).or_insert(RecoveryWindowState {
+            window_start: now,
+            attempts: 0,
+        });
+        if now.saturating_duration_since(state.window_start) >= WEBVIEW_RECOVERY_WINDOW {
+            state.window_start = now;
+            state.attempts = 0;
+        }
+        if state.attempts >= MAX_WEBVIEW_RECOVERY_ATTEMPTS {
+            return RecoveryDecision::Exhausted;
+        }
+        state.attempts += 1;
+        let delay = match state.attempts {
+            1 => Duration::from_millis(250),
+            2 => Duration::from_millis(750),
+            _ => Duration::from_millis(1500),
+        };
+        RecoveryDecision::ReloadAfter {
+            attempt: state.attempts,
+            delay,
+        }
+    }
+
+    pub fn clear(&mut self, key: morrow_ipc_dispatcher::session::WindowKey) {
+        self.per_window.remove(&key);
+    }
+}
 
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn replace_pending_slot<T>(slot: &mut Option<T>, next: T) -> Option<T> {
@@ -378,5 +462,90 @@ mod tests {
             MainClosePlan::CloseMain
         );
         assert!(!pending_main_close);
+    }
+
+    #[test]
+    fn new_window_external_url_allows_valid_https_and_denies_receipt_or_unsafe_schemes() {
+        assert_eq!(
+            classify_new_window_external_url("https://example.com/path?a=1", false),
+            Some("https://example.com/path?a=1")
+        );
+        assert_eq!(
+            classify_new_window_external_url("http://127.0.0.1:4321/callback", false),
+            Some("http://127.0.0.1:4321/callback")
+        );
+        assert_eq!(
+            classify_new_window_external_url("https://example.com/path", true),
+            None,
+            "ReceiptPdf preview must always deny NewWindowRequested"
+        );
+        for blocked in [
+            "javascript:alert(1)",
+            "file:///C:/Windows/System32/cmd.exe",
+            "data:text/html,<script>alert(1)</script>",
+            "ms-msdt:/id%20PCWDiagnostic",
+            "http://example.com/plain",
+            "https://user:pass@example.com/",
+            "",
+        ] {
+            assert_eq!(
+                classify_new_window_external_url(blocked, false),
+                None,
+                "blocked URL must be denied: {blocked}"
+            );
+        }
+    }
+
+    #[test]
+    fn webview_recovery_tracker_bounds_retries_with_backoff_and_resets_after_window() {
+        use morrow_ipc_dispatcher::session::WindowKey;
+        let mut tracker = WebViewRecoveryTracker::default();
+        let start = Instant::now();
+        // Subframe/utility process exits are ignored for top-level reload.
+        assert_eq!(
+            tracker.record_failure(WindowKey::Main, 3, start),
+            RecoveryDecision::Ignore
+        );
+        assert_eq!(
+            tracker.record_failure(WindowKey::Main, 1, start),
+            RecoveryDecision::ReloadAfter {
+                attempt: 1,
+                delay: Duration::from_millis(250),
+            }
+        );
+        assert_eq!(
+            tracker.record_failure(WindowKey::Main, 1, start + Duration::from_secs(5)),
+            RecoveryDecision::ReloadAfter {
+                attempt: 2,
+                delay: Duration::from_millis(750),
+            }
+        );
+        assert_eq!(
+            tracker.record_failure(WindowKey::Main, 2, start + Duration::from_secs(10)),
+            RecoveryDecision::ReloadAfter {
+                attempt: 3,
+                delay: Duration::from_millis(1500),
+            }
+        );
+        assert_eq!(
+            tracker.record_failure(WindowKey::Main, 1, start + Duration::from_secs(15)),
+            RecoveryDecision::Exhausted
+        );
+        // After 60s healthy window, counter resets.
+        assert_eq!(
+            tracker.record_failure(WindowKey::Main, 1, start + Duration::from_secs(61)),
+            RecoveryDecision::ReloadAfter {
+                attempt: 1,
+                delay: Duration::from_millis(250),
+            }
+        );
+        // Independent per-window tracking (Compose does not share Main budget).
+        assert_eq!(
+            tracker.record_failure(WindowKey::Compose(1), 1, start + Duration::from_secs(15)),
+            RecoveryDecision::ReloadAfter {
+                attempt: 1,
+                delay: Duration::from_millis(250),
+            }
+        );
     }
 }

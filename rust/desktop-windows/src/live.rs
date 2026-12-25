@@ -1017,6 +1017,11 @@ impl LiveProfile {
             .with_effects(|effects| effects.external_urls = sink);
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn open_external_url(&self, url: &str) -> Result<ExternalUrlOutput, String> {
+        self.core.open_external_url(url)
+    }
+
     #[cfg(test)]
     pub fn open_external_url_for_test(&self, url: &str) -> Result<ExternalUrlOutput, String> {
         self.core.open_external_url(url)

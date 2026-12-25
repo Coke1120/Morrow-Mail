@@ -33,7 +33,7 @@ const ALLOWED_UNSAFE_FFI_MODULE = "rust/secrets-store/src/os_ffi.rs";
 const ALLOWED_DENY_UNSAFE_ENTRYPOINT = "rust/secrets-store/src/lib.rs";
 const ALLOWED_WINDOWS_DIALOGS_FFI_MODULE = "rust/desktop-windows/src/os_dialogs_ffi.rs";
 const ALLOWED_WINDOWS_ENTRYPOINT = "rust/desktop-windows/src/main.rs";
-const MAX_WINDOWS_DIALOGS_FFI_LINES = 150;
+const MAX_WINDOWS_DIALOGS_FFI_LINES = 280;
 
 /** Verify every Rust crate entrypoint enforces #![forbid(unsafe_code)] (except audited OS FFI boundaries) and contains no unauthorized unsafe blocks. */
 function checkNoUnsafeRust(rustFiles, load = readText) {
@@ -396,10 +396,10 @@ function runSelfTests(rustFiles) {
   assert.throws(
     () => checkNoUnsafeRust(rustFiles, (rel) => (
       rel === ALLOWED_WINDOWS_DIALOGS_FFI_MODULE
-        ? `${readText(rel)}${"\n// extra line".repeat(160)}`
+        ? `${readText(rel)}${"\n// extra line".repeat(290)}`
         : readText(rel)
     )),
-    /exceeds 150 lines/,
+    /exceeds 280 lines/,
   );
   for (const [snippet, pattern] of [
     [`\nfn bad() { let _ = Command::new("cmd.exe"); }\n`, /Forbidden process spawn in audited Windows dialog FFI module/],

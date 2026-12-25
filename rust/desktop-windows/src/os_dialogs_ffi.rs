@@ -2,9 +2,15 @@
 
 use crate::native_shell::{NativeDialogKind, NativeDialogOutcome};
 use std::path::PathBuf;
-use windows::core::{w, Error, Result, HRESULT, HSTRING, PWSTR};
+use std::sync::{Arc, Mutex};
+use webview2_com::Microsoft::Web::WebView2::Win32::{
+    ICoreWebView2PrintSettings, ICoreWebView2_7, COREWEBVIEW2_PROCESS_FAILED_KIND,
+};
+use webview2_com::{PrintToPdfStreamCompletedHandler, ProcessFailedEventHandler};
+use windows::core::{w, Error, Interface, Result, HRESULT, HSTRING, PWSTR};
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::{Foundation::*, System::Com::*, UI::Shell::*, UI::WindowsAndMessaging::*};
+use wry::WebViewExtWindows;
 
 const BASE_FOS: u32 = FOS_FORCEFILESYSTEM.0
     | FOS_NOCHANGEDIR.0
@@ -139,4 +145,134 @@ pub fn cancel_owned_dialog(owner_hwnd: isize) -> bool {
 pub fn pump_sent_messages() {
     // SAFETY: `PM_NOREMOVE` delivers incoming cross-thread `SendMessage`s without dispatching queued loop messages.
     let _ = unsafe { PeekMessageW(&mut MSG::default(), None, 0, 0, PM_NOREMOVE) };
+}
+
+const READER_MENU_SUBCLASS_ID: usize = 0x4D52_5044;
+const IDM_SAVE_MESSAGE_PDF: usize = 0x4101;
+const MAX_RECEIPT_PDF_BYTES: usize = 8 * 1024 * 1024;
+
+// SAFETY: Installed exclusively via `SetWindowSubclass` with `dw_ref_data` pointing to a boxed callback freed on `WM_NCDESTROY`.
+unsafe extern "system" fn reader_menu_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    uid_subclass: usize,
+    dw_ref_data: usize,
+) -> LRESULT {
+    if msg == WM_COMMAND && (wparam.0 & 0xffff) == IDM_SAVE_MESSAGE_PDF && dw_ref_data != 0 {
+        let cb = unsafe { &*(dw_ref_data as *const Box<dyn Fn() + Send + 'static>) };
+        cb();
+        return LRESULT(0);
+    }
+    if msg == WM_NCDESTROY {
+        let _ = unsafe { RemoveWindowSubclass(hwnd, Some(reader_menu_subclass_proc), uid_subclass) };
+        if dw_ref_data != 0 {
+            let _ = unsafe { Box::from_raw(dw_ref_data as *mut Box<dyn Fn() + Send + 'static>) };
+        }
+    }
+    unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+}
+
+pub fn install_reader_pdf_menu(hwnd: isize, on_save_pdf: Box<dyn Fn() + Send + 'static>) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    let owner = HWND(hwnd as *mut core::ffi::c_void);
+    // SAFETY: Creates a Win32 menu bar (`File -> Save message as PDF...`) and attaches it to a live Reader HWND.
+    unsafe {
+        let Ok(bar) = CreateMenu() else { return false; };
+        let Ok(file_menu) = CreatePopupMenu() else {
+            let _ = DestroyMenu(bar);
+            return false;
+        };
+        let added = AppendMenuW(
+            file_menu,
+            MF_STRING,
+            IDM_SAVE_MESSAGE_PDF,
+            w!("Save message as PDF\u{2026}"),
+        )
+        .and_then(|()| AppendMenuW(bar, MF_POPUP, file_menu.0 as usize, w!("&File")))
+        .and_then(|()| SetMenu(owner, Some(bar)));
+        if added.is_err() {
+            let _ = DestroyMenu(file_menu);
+            let _ = DestroyMenu(bar);
+            return false;
+        }
+        let raw_cb = Box::into_raw(Box::new(on_save_pdf)) as usize;
+        if !SetWindowSubclass(owner, Some(reader_menu_subclass_proc), READER_MENU_SUBCLASS_ID, raw_cb)
+            .as_bool()
+        {
+            let _ = Box::from_raw(raw_cb as *mut Box<dyn Fn() + Send + 'static>);
+            return false;
+        }
+        true
+    }
+}
+
+pub fn attach_process_failed_handler(
+    webview: &wry::WebView,
+    on_failed: Box<dyn Fn(i32) + Send + 'static>,
+) -> bool {
+    let core = webview.webview();
+    let handler = ProcessFailedEventHandler::create(Box::new(move |_sender, args| {
+        let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
+        if let Some(args) = args {
+            // SAFETY: `args` is a valid COM event-args pointer during the callback.
+            let _ = unsafe { args.ProcessFailedKind(&mut kind) };
+        }
+        on_failed(kind.0);
+        Ok(())
+    }));
+    let mut token: i64 = 0;
+    // SAFETY: `core` is a valid `ICoreWebView2` on the STA UI thread; `token` is a valid out-pointer.
+    unsafe { core.add_ProcessFailed(&handler, &mut token) }.is_ok()
+}
+
+pub fn print_webview_to_pdf_bytes(
+    webview: &wry::WebView,
+    on_complete: Box<dyn FnOnce(std::result::Result<Vec<u8>, String>) + Send + 'static>,
+) {
+    let core = webview.webview();
+    let Ok(wv7) = core.cast::<ICoreWebView2_7>() else {
+        on_complete(Err("WebView2 runtime does not support PDF printing.".to_owned()));
+        return;
+    };
+    let slot = Arc::new(Mutex::new(Some(on_complete)));
+    let cb_slot = Arc::clone(&slot);
+    let handler = PrintToPdfStreamCompletedHandler::create(Box::new(move |status, stream| {
+        let outcome = match (status, stream) {
+            (Ok(()), Some(stream)) => {
+                let mut out = Vec::new();
+                let mut buf = [0u8; 16384];
+                loop {
+                    let mut read: u32 = 0;
+                    // SAFETY: `stream` is valid for this callback; `buf` and `read` are valid pointers.
+                    let hr = unsafe { stream.Read(buf.as_mut_ptr().cast(), buf.len() as u32, Some(&mut read)) };
+                    if hr.is_err() {
+                        break Err("Could not read generated PDF stream.".to_owned());
+                    }
+                    if read == 0 {
+                        break if out.is_empty() { Err("Generated PDF was empty.".to_owned()) } else { Ok(out) };
+                    }
+                    if out.len().saturating_add(read as usize) > MAX_RECEIPT_PDF_BYTES {
+                        break Err("Generated PDF exceeds the 8 MiB limit.".to_owned());
+                    }
+                    out.extend_from_slice(&buf[..read as usize]);
+                }
+            }
+            (Err(err), _) => Err(err.to_string()),
+            (Ok(()), None) => Err("PDF stream unavailable.".to_owned()),
+        };
+        if let Some(done) = cb_slot.lock().ok().and_then(|mut guard| guard.take()) {
+            done(outcome);
+        }
+        Ok(())
+    }));
+    // SAFETY: `wv7` is a valid `ICoreWebView2_7` on the STA UI thread.
+    if let Err(err) = unsafe { wv7.PrintToPdfStream(None::<&ICoreWebView2PrintSettings>, &handler) } {
+        if let Some(done) = slot.lock().ok().and_then(|mut guard| guard.take()) {
+            done(Err(err.to_string()));
+        }
+    }
 }

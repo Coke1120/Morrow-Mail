@@ -327,6 +327,7 @@ static NSString *attachmentPanelKey(BOOL isReader, id rawRequestId) {
 @property(nonatomic, strong) NSDictionary *smokeLastShellAction;
 @property(nonatomic) BOOL smokeFailNextShellAction;
 @property(nonatomic, copy) NSString *smokeScratchDir;
+@property(nonatomic, strong) NSMutableDictionary<NSValue *, NSMutableDictionary *> *webViewRecoveryState;
 - (void)startStdinReaderThread;
 - (void)fail:(NSString *)message;
 - (NSDictionary *)rustReply:(NSDictionary *)request;
@@ -349,6 +350,7 @@ static NSString *attachmentPanelKey(BOOL isReader, id rawRequestId) {
         _smokeOpenPanelQueue = [NSMutableArray new];
         _smokeNativePanelQueue = [NSMutableArray new];
         _activeSavePanels = [NSMutableDictionary new];
+        _webViewRecoveryState = [NSMutableDictionary new];
     }
     return self;
 }
@@ -1229,6 +1231,9 @@ static NSString *attachmentPanelKey(BOOL isReader, id rawRequestId) {
 }
 
 - (void)releaseView:(WKWebView *)view fromWindow:(NSWindow *)window {
+    if (view) {
+        [self.webViewRecoveryState removeObjectForKey:[NSValue valueWithNonretainedObject:view]];
+    }
     [self cancelPendingRepliesForWebView:view reason:@"Window closed"];
     [view.configuration.userContentController removeScriptMessageHandlerForName:@"morrow"
         contentWorld:WKContentWorld.pageWorld];
@@ -3658,7 +3663,28 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
         self.mainLoaded = YES;
         [self consumePendingMessageLinks];
     }
-    if (!self.smoke.length) return;
+    if (!self.smoke.length) {
+        NSValue *viewKey = [NSValue valueWithNonretainedObject:webView];
+        NSMutableDictionary *recState = self.webViewRecoveryState[viewKey];
+        if ([recState[@"showToast"] boolValue]) {
+            recState[@"showToast"] = @NO;
+            NSString *toastJs =
+                @"(() => {"
+                "  if (!document.body || document.getElementById('morrow-webview-recovered-toast')) return;"
+                "  const el = document.createElement('div');"
+                "  el.id = 'morrow-webview-recovered-toast';"
+                "  el.setAttribute('role', 'status');"
+                "  el.textContent = 'View reloaded after an unexpected interruption.';"
+                "  el.style.cssText = 'position:fixed;bottom:16px;right:16px;z-index:2147483647;"
+                "    padding:8px 14px;border-radius:8px;background:rgba(28,28,30,0.92);color:#fff;"
+                "    font:12px/1.4 -apple-system,BlinkMacSystemFont,sans-serif;box-shadow:0 4px 12px rgba(0,0,0,0.25);';"
+                "  document.body.appendChild(el);"
+                "  setTimeout(() => el.remove(), 4500);"
+                "})();";
+            [webView evaluateJavaScript:toastJs completionHandler:nil];
+        }
+        return;
+    }
     if (webView == self.pdfView) {
         [self checkPdf:webView];
         return;
@@ -3779,8 +3805,107 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
     }
 }
 
+- (void)reloadRecoveredWebView:(WKWebView *)webView {
+    NSURL *entry = [self entryForView:webView];
+    if (!entry || self.terminating) return;
+    if (webView.URL && [webView.URL isEqual:entry]) {
+        [webView reload];
+    } else {
+        [webView loadRequest:[NSURLRequest requestWithURL:entry]];
+    }
+}
+
+- (void)showWebViewRecoveryExhaustedAlert:(WKWebView *)webView {
+    NSWindow *hostWindow = webView.window;
+    NSAlert *alert = [NSAlert new];
+    alert.alertStyle = NSAlertStyleWarning;
+    alert.messageText = @"This view stopped responding repeatedly.";
+    alert.informativeText = @"Automatic reload was paused to preserve your open windows and drafts. You can retry reloading now or dismiss this notice.";
+    [alert addButtonWithTitle:@"Reload View"];
+    [alert addButtonWithTitle:@"Dismiss"];
+    __weak MorrowWebView *weakSelf = self;
+    __weak WKWebView *weakView = webView;
+    void (^handleResp)(NSModalResponse) = ^(NSModalResponse resp) {
+        MorrowWebView *strongSelf = weakSelf;
+        WKWebView *strongView = weakView;
+        if (!strongSelf || !strongView) return;
+        NSValue *key = [NSValue valueWithNonretainedObject:strongView];
+        NSMutableDictionary *state = strongSelf.webViewRecoveryState[key];
+        state[@"alertOpen"] = @NO;
+        if (resp == NSAlertFirstButtonReturn) {
+            state[@"count"] = @0;
+            state[@"windowStart"] = @(NSProcessInfo.processInfo.systemUptime);
+            state[@"showToast"] = @YES;
+            [strongSelf reloadRecoveredWebView:strongView];
+        }
+    };
+    if (hostWindow && hostWindow.isVisible && !hostWindow.attachedSheet) {
+        [alert beginSheetModalForWindow:hostWindow completionHandler:handleResp];
+    } else {
+        handleResp([alert runModal]);
+    }
+}
+
 - (void)webViewWebContentProcessDidTerminate:(WKWebView *)webView {
-    [self view:webView failed:@"WKWebView content process exited"];
+    if (self.smoke.length) {
+        [self view:webView failed:@"WKWebView content process exited"];
+        return;
+    }
+    if (webView == self.receiptRenderView) {
+        [self clearReceiptRenderView];
+        fprintf(stderr, "WKWebView receipt render process exited; cleaned up\n");
+        NSBeep();
+        return;
+    }
+    if (webView == self.pdfView) {
+        fprintf(stderr, "WKWebView PDF preview process exited; closing preview\n");
+        [self.pdfWindow close];
+        return;
+    }
+    if (![self entryForView:webView] || self.terminating) return;
+
+    NSValue *viewKey = [NSValue valueWithNonretainedObject:webView];
+    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+    NSMutableDictionary *state = self.webViewRecoveryState[viewKey];
+    if (!state) {
+        state = [@{ @"count": @0, @"windowStart": @(now), @"recovering": @NO, @"alertOpen": @NO, @"showToast": @NO } mutableCopy];
+        self.webViewRecoveryState[viewKey] = state;
+    }
+    NSTimeInterval windowStart = [state[@"windowStart"] doubleValue];
+    if (now - windowStart >= 60.0) {
+        state[@"windowStart"] = @(now);
+        state[@"count"] = @0;
+    }
+    if ([state[@"recovering"] boolValue]) return;
+
+    NSUInteger count = [state[@"count"] unsignedIntegerValue];
+    if (count < 3) {
+        count += 1;
+        state[@"count"] = @(count);
+        state[@"recovering"] = @YES;
+        state[@"showToast"] = @YES;
+        uint64_t delayMs = (count == 1) ? 250 : ((count == 2) ? 750 : 1500);
+        fprintf(stderr, "WKWebView content process exited; reloading in-place (attempt %lu/3 after %llums)\n",
+            (unsigned long)count, delayMs);
+        __weak MorrowWebView *weakSelf = self;
+        __weak WKWebView *weakView = webView;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delayMs * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+            MorrowWebView *strongSelf = weakSelf;
+            WKWebView *strongView = weakView;
+            if (!strongSelf || !strongView) return;
+            NSValue *k = [NSValue valueWithNonretainedObject:strongView];
+            NSMutableDictionary *st = strongSelf.webViewRecoveryState[k];
+            st[@"recovering"] = @NO;
+            [strongSelf reloadRecoveredWebView:strongView];
+        });
+        return;
+    }
+
+    fprintf(stderr, "WKWebView content process exited repeatedly; auto-reload paused without closing window\n");
+    if (![state[@"alertOpen"] boolValue]) {
+        state[@"alertOpen"] = @YES;
+        [self showWebViewRecoveryExhaustedAlert:webView];
+    }
 }
 
 @end
