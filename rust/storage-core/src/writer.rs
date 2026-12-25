@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use morrow_fs_guard::sqlite::{open_sqlite_guarded, SqliteOpenOptions};
 use morrow_ipc_dispatcher::runtime_seam::{DomainMutation, DomainMutationSink};
-use rusqlite::{Connection, Transaction};
+use rusqlite::{Connection, Transaction, TransactionBehavior};
 
 use crate::policy::{
     apply_writer_journal_pragmas, estimate_wal_frames, run_passive_wal_checkpoint,
@@ -220,12 +220,12 @@ impl SingleWriterActor {
                                 if elapsed >= cfg.idle_checkpoint_delay {
                                     drop(guard);
                                     let est_frames = estimate_wal_frames(&db_path, page_size);
-                                    if est_frames > cfg.idle_checkpoint_frame_threshold {
-                                        if run_passive_wal_checkpoint(&conn).is_ok() {
-                                            q_clone
-                                                .passive_checkpoints
-                                                .fetch_add(1, Ordering::Relaxed);
-                                        }
+                                    if est_frames > cfg.idle_checkpoint_frame_threshold
+                                        && run_passive_wal_checkpoint(&conn).is_ok()
+                                    {
+                                        q_clone
+                                            .passive_checkpoints
+                                            .fetch_add(1, Ordering::Relaxed);
                                     }
                                     dirty_since_checkpoint = false;
                                     guard =
@@ -329,7 +329,7 @@ impl SingleWriterActor {
         let (reply_tx, reply_rx) = mpsc::sync_channel::<Result<T, StorageError>>(1);
         let task: WriteTask = Box::new(move |conn, hub| {
             let outcome = (|| -> Result<(T, Vec<DomainMutation>), StorageError> {
-                let mut tx = conn.transaction()?;
+                let mut tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let (value, mutations) = f(&mut tx)?;
                 tx.commit()?;
                 Ok((value, mutations))
@@ -434,5 +434,98 @@ impl SingleWriterActor {
             })?,
             None => Ok(WriterShutdownOutcome::default()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::OpenFlags;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn write_with_mutations_uses_immediate_transaction_behavior() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("morrow-writer-immediate-{unique}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let canon_dir = fs::canonicalize(&dir).unwrap();
+
+        let actor = SingleWriterActor::spawn(WriterLaunchConfig {
+            canon_dir: canon_dir.clone(),
+            filename: "mail.sqlite".to_string(),
+            mode: EffectiveJournalMode::LiveWal,
+            busy_timeout_ms: 5_000,
+            writer_cache_kib: 4096,
+            foreground_capacity: 16,
+            background_capacity: 16,
+            wal_autocheckpoint_pages: 1000,
+            journal_size_limit_bytes: 32 * 1024 * 1024,
+            idle_checkpoint_delay: Duration::from_secs(60),
+            idle_checkpoint_frame_threshold: 1000,
+            initial_sinks: Vec::new(),
+        })
+        .unwrap();
+
+        actor
+            .write_raw(WritePriority::Foreground, |conn| {
+                conn.execute_batch("CREATE TABLE items (id INTEGER PRIMARY KEY);")
+                    .map_err(|e| StorageError::new("mail_db", e.to_string()))
+            })
+            .unwrap();
+
+        let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+
+        let actor = Arc::new(actor);
+        let actor_bg = Arc::clone(&actor);
+        let writer_handle = thread::spawn(move || {
+            actor_bg
+                .write_with_mutations(WritePriority::Foreground, move |tx| {
+                    // Signal BEFORE issuing any INSERT/UPDATE: with TransactionBehavior::Immediate,
+                    // SQLite already holds the reserved write lock on entry.
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                    tx.execute("INSERT INTO items (id) VALUES (1)", [])
+                        .map_err(|e| StorageError::new("mail_db", e.to_string()))?;
+                    Ok(((), Vec::new()))
+                })
+                .unwrap();
+        });
+
+        entered_rx.recv().unwrap();
+
+        let db_path = canon_dir.join("mail.sqlite");
+        let contender = Connection::open_with_flags(
+            &db_path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .unwrap();
+        contender.busy_timeout(Duration::from_millis(0)).unwrap();
+
+        // A second writer's BEGIN IMMEDIATE must fail immediately with SQLITE_BUSY because
+        // write_with_mutations started with TransactionBehavior::Immediate (not DEFERRED).
+        let busy_err = contender
+            .execute_batch("BEGIN IMMEDIATE")
+            .expect_err("expected SQLITE_BUSY while Immediate writer transaction is active");
+        assert_eq!(
+            busy_err.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy),
+            "expected DatabaseBusy, got {busy_err:?}"
+        );
+
+        let _ = release_tx.send(());
+        writer_handle.join().unwrap();
+
+        // Once committed, contender can acquire BEGIN IMMEDIATE cleanly.
+        contender.execute_batch("BEGIN IMMEDIATE; COMMIT;").unwrap();
+        drop(contender);
+
+        actor.shutdown().unwrap();
+        let _ = fs::remove_dir_all(&dir);
     }
 }
