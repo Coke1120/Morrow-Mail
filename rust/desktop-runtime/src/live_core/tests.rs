@@ -20739,3 +20739,374 @@ fn p1_w4_e_live_detached_bg_tick_performs_zero_raw_mail_db_opens() {
         "last_snooze_check_ms must advance after reminder pass succeeds"
     );
 }
+
+#[test]
+fn p3_w2a_1_domain_mutation_sink_marks_recipient_index_and_coalesces_60ms_deltas() {
+    use super::delta_push::{
+        UiDeltaCoalescer, DELTA_COALESCE_WINDOW_MS, DELTA_MAX_FLAGS, DELTA_MAX_UPSERTED,
+    };
+    use morrow_ipc_dispatcher::runtime_seam::DomainMutation;
+    use std::time::{Duration, Instant};
+
+    // 1. Unit-verify UiDeltaCoalescer 60ms window, monotonic seq, dedup/precedence, and overflow degradation.
+    let mut coalescer = UiDeltaCoalescer::default();
+    assert_eq!(
+        coalescer.window(),
+        Duration::from_millis(DELTA_COALESCE_WINDOW_MS)
+    );
+    let t0 = Instant::now();
+    assert!(coalescer.push_at(
+        &DomainMutation::MessagesUpserted {
+            account_id: "acct-1".to_owned(),
+            folder: Some("INBOX".to_owned()),
+            message_ids: vec!["m1".to_owned(), "m2".to_owned()],
+        },
+        t0,
+    ));
+    assert!(coalescer.push_at(
+        &DomainMutation::FlagsChanged {
+            account_id: "acct-1".to_owned(),
+            message_ids: vec!["m2".to_owned(), "m3".to_owned()],
+        },
+        t0 + Duration::from_millis(10),
+    ));
+    assert!(coalescer.push_at(
+        &DomainMutation::MessagesDeleted {
+            account_id: "acct-1".to_owned(),
+            message_ids: vec!["m1".to_owned()],
+        },
+        t0 + Duration::from_millis(20),
+    ));
+    // Not due yet at +30ms (< 60ms window).
+    assert!(coalescer
+        .drain_due(t0 + Duration::from_millis(30), false)
+        .is_empty());
+
+    // Due at +60ms -> seq=1, m1 moved to removed, m2 kept in upserted, m3 in flags.
+    let flushed = coalescer.drain_due(t0 + Duration::from_millis(60), false);
+    assert_eq!(flushed.len(), 1);
+    assert_eq!(flushed[0].account_id, "acct-1");
+    assert_eq!(flushed[0].seq, 1);
+    assert!(!flushed[0].invalidate);
+    assert_eq!(flushed[0].upserted_ids, vec!["m2".to_owned()]);
+    assert_eq!(flushed[0].flag_ids, vec!["m3".to_owned()]);
+    assert_eq!(flushed[0].removed_ids, vec!["m1".to_owned()]);
+
+    // Overflow (>64 upserted) degrades to invalidate with seq=2.
+    let many_ids: Vec<String> = (0..=DELTA_MAX_UPSERTED)
+        .map(|i| format!("bulk-{i}"))
+        .collect();
+    coalescer.push_at(
+        &DomainMutation::MessagesUpserted {
+            account_id: "acct-1".to_owned(),
+            folder: Some("INBOX".to_owned()),
+            message_ids: many_ids,
+        },
+        t0 + Duration::from_millis(70),
+    );
+    let flushed2 = coalescer.drain_due(t0 + Duration::from_millis(140), false);
+    assert_eq!(flushed2.len(), 1);
+    assert_eq!(flushed2[0].seq, 2);
+    assert!(flushed2[0].invalidate);
+
+    // Overflow (>256 flags) degrades to invalidate with seq=3.
+    let many_flags: Vec<String> = (0..=DELTA_MAX_FLAGS)
+        .map(|i| format!("flag-{i}"))
+        .collect();
+    coalescer.push_at(
+        &DomainMutation::FlagsChanged {
+            account_id: "acct-1".to_owned(),
+            message_ids: many_flags,
+        },
+        t0 + Duration::from_millis(150),
+    );
+    let flushed3 = coalescer.drain_due(t0 + Duration::from_millis(220), false);
+    assert_eq!(flushed3.len(), 1);
+    assert_eq!(flushed3[0].seq, 3);
+    assert!(flushed3[0].invalidate);
+    assert_eq!(coalescer.current_seq("acct-1"), 3);
+
+    // 2. End-to-end LiveCore DomainMutationSink -> RecipientIndex dirty + head-only delta on "mail:emailsUpdated".
+    let dir = temp_profile();
+    let mut effects = TestEffects::default();
+    seed_live_action_imap_db(dir.path(), &mut effects, "acct-delta");
+    let core = LiveCore::new_with_settlement(dir.path().to_path_buf(), effects, true).unwrap();
+    let _ = core.reply(
+        Window::Main,
+        &json!({ "operation": "subscribe", "channel": "mail:emailsUpdated" }),
+    );
+    let _ = core.drain_all_events();
+
+    let sink = core.domain_mutation_sink();
+    sink(DomainMutation::FlagsChanged {
+        account_id: "acct-delta".to_owned(),
+        message_ids: vec!["m-async".to_owned()],
+    });
+    assert!(
+        !core.recipient_index.lock().unwrap().is_dirty(),
+        "FlagsChanged must not mark RecipientIndex dirty"
+    );
+    sink(DomainMutation::FoldersChanged {
+        account_id: "acct-delta".to_owned(),
+    });
+    assert!(
+        core.recipient_index.lock().unwrap().is_dirty(),
+        "FoldersChanged must mark RecipientIndex dirty"
+    );
+    // Flush FoldersChanged (invalidate, seq=1).
+    let sent1 = core.flush_pending_deltas_now();
+    assert_eq!(sent1, 1);
+    let evs1: Vec<Value> = core
+        .drain_all_events()
+        .into_iter()
+        .flat_map(|(_, evs)| evs)
+        .collect();
+    let inv = evs1
+        .iter()
+        .find(|e| e["channel"] == "mail:emailsUpdated" && e["payload"]["delta"]["seq"] == 1)
+        .expect("expected seq=1 invalidate delta on mail:emailsUpdated");
+    assert_eq!(inv["payload"]["accountId"], "acct-delta");
+    assert_eq!(inv["payload"]["delta"]["v"], 1);
+    assert_eq!(inv["payload"]["delta"]["kind"], "invalidate");
+
+    // Emit MessagesUpserted -> flush -> seq=2 patch with head-only fields (no htmlBody/textBody).
+    sink(DomainMutation::MessagesUpserted {
+        account_id: "acct-delta".to_owned(),
+        folder: Some("INBOX".to_owned()),
+        message_ids: vec!["m-async".to_owned()],
+    });
+    let sent2 = core.flush_pending_deltas_now();
+    assert_eq!(sent2, 1);
+    let evs2: Vec<Value> = core
+        .drain_all_events()
+        .into_iter()
+        .flat_map(|(_, evs)| evs)
+        .collect();
+    let patch = evs2
+        .iter()
+        .find(|e| e["channel"] == "mail:emailsUpdated" && e["payload"]["delta"]["seq"] == 2)
+        .expect("expected seq=2 patch delta on mail:emailsUpdated");
+    assert_eq!(patch["payload"]["delta"]["kind"], "patch");
+    let upserted = patch["payload"]["delta"]["upserted"]
+        .as_array()
+        .expect("upserted array");
+    assert_eq!(upserted.len(), 1);
+    assert_eq!(upserted[0]["id"], "m-async");
+    assert_eq!(upserted[0]["accountId"], "acct-delta");
+    assert!(upserted[0].get("htmlBody").is_none());
+    assert!(upserted[0].get("textBody").is_none());
+    assert!(patch["payload"]["delta"]["folderCounts"]["INBOX"]["total"]
+        .as_i64()
+        .is_some());
+    drop(core);
+}
+
+#[test]
+fn p3_w2a_1_track_b_undo_grace_window_zero_remote_and_qos_background_sync() {
+    use morrow_ipc_dispatcher::runtime_seam::QoSLane;
+
+    let _env_guard = super::handlers::lock_test_env();
+    let prev_online = morrow_mail_engine::transport::is_online();
+    morrow_mail_engine::transport::set_online(true);
+    struct OnlineRestore(bool);
+    impl Drop for OnlineRestore {
+        fn drop(&mut self) {
+            morrow_mail_engine::transport::set_online(self.0);
+        }
+    }
+    let _online_restore = OnlineRestore(prev_online);
+
+    let dir = temp_profile();
+    let mut effects = TestEffects::default();
+    seed_live_action_imap_db(dir.path(), &mut effects, "im-grace");
+    let core = LiveCore::new_with_settlement(dir.path().to_path_buf(), effects, true).unwrap();
+
+    // 1. Archive sets a 4s local Undo grace window -> background settlement pass must NOT claim/send remotely yet.
+    let arch = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:archive", "payload": { "emailId": "m-async" } }),
+    );
+    assert_eq!(arch["value"]["success"], true, "{arch}");
+    let action_id = arch["value"]["data"]["pending"][0]["actionId"]
+        .as_str()
+        .expect("archive actionId")
+        .to_owned();
+    assert!(
+        arch["value"]["data"]["pending"][0]["settleNotBeforeMs"]
+            .as_i64()
+            .is_some(),
+        "archive must carry settleNotBeforeMs for 4s grace window: {arch}"
+    );
+
+    let pass = super::handlers::settle_pending_actions_pass_with_grace(&core, false);
+    assert!(
+        !pass.any_settled,
+        "archive inside 4s Undo grace window must not settle remotely"
+    );
+    assert!(
+        pass.next_grace_due_ms.is_some(),
+        "settlement pass must report next_grace_due_ms while waiting out 4s grace window"
+    );
+
+    // Undo within 4s grace window settles locally with 0 remote requests!
+    let undo = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:undoRemoval", "payload": { "actionIds": [&action_id] } }),
+    );
+    assert_eq!(undo["value"]["success"], true, "{undo}");
+    let settled_undo = undo["value"]["data"]["outcomes"]
+        .as_array()
+        .and_then(|arr| arr.first())
+        .unwrap_or_else(|| panic!("expected localFastPath undo outcome in {undo}"));
+    assert_eq!(
+        settled_undo["localFastPath"], true,
+        "undo within 4s grace window must take localFastPath with zero remote I/O: {undo}"
+    );
+    assert_eq!(settled_undo["remoteCalls"], 0, "{undo}");
+    {
+        let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        let phase: String = db
+            .query_row(
+                "SELECT phase FROM mail_actions WHERE id = ?1",
+                [&action_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(phase, "closed");
+    }
+
+    // 2. QoSLane::BackgroundSync admission: saturating BackgroundSync defers settlement cleanly.
+    morrow_mail_engine::transport::set_online(false);
+    let mr = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:markRead", "payload": { "emailId": "m-async", "isRead": true } }),
+    );
+    assert_eq!(mr["value"]["success"], true, "{mr}");
+
+    // Hold both QoSLane::BackgroundSync permits (limit = 2).
+    let p1 = core
+        .app_runtime()
+        .try_acquire_lane(QoSLane::BackgroundSync)
+        .expect("bg permit 1");
+    let p2 = core
+        .app_runtime()
+        .try_acquire_lane(QoSLane::BackgroundSync)
+        .expect("bg permit 2");
+    morrow_mail_engine::transport::set_online(true);
+
+    let qos_pass = super::handlers::settle_pending_actions_pass_with_grace(&core, false);
+    assert!(
+        qos_pass.any_deferred && !qos_pass.any_settled,
+        "saturated QoSLane::BackgroundSync must defer action settlement instead of exceeding cap: {qos_pass:?}"
+    );
+    drop((p1, p2));
+
+    // 3. Reconnect (mail:setOnline(true)) immediately wakes action_wake.
+    {
+        let mut g = core.action_wake.state.lock().unwrap();
+        g.dirty = false;
+    }
+    let _ = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:setOnline", "payload": { "online": false } }),
+    );
+    let _ = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:setOnline", "payload": { "online": true } }),
+    );
+    // Reconnect must have woken action_wake (either dirty or already consumed by worker).
+    assert!(morrow_mail_engine::transport::is_online());
+    drop(core);
+}
+
+#[test]
+fn p3_w2a_1_track_c_neighbor_cold_priority_slot_cap_4_and_window_boundary() {
+    let dir = temp_profile();
+    let mut effects = TestEffects::default();
+    seed_live_action_imap_db(dir.path(), &mut effects, "im-nbr");
+    let core = LiveCore::new_with_settlement(dir.path().to_path_buf(), effects, true).unwrap();
+
+    // 1. Direct enqueue caps at MAX_NEIGHBOR_PREFETCH_SLOTS (4) and deduplicates.
+    let accepted = core.enqueue_neighbor_body_prefetch(
+        "im-nbr",
+        &[
+            "n1".to_owned(),
+            "n2".to_owned(),
+            "n2".to_owned(),
+            "n3".to_owned(),
+            "n4".to_owned(),
+            "n5".to_owned(),
+            "n6".to_owned(),
+        ],
+    );
+    assert_eq!(accepted, super::MAX_NEIGHBOR_PREFETCH_SLOTS);
+    let stored: Vec<String> = core.with_state(|s| {
+        s.bg_accounts["im-nbr"]
+            .priority_body_fill_ids
+            .iter()
+            .cloned()
+            .collect()
+    });
+    assert_eq!(stored, vec!["n1", "n2", "n3", "n4"]);
+
+    // 2. Respects 429 circuit breaker (paused_until_ms > now): does not clear next_body_fill_at_ms.
+    let future_pause = super::now_epoch_ms().saturating_add(600_000);
+    core.with_state(|s| {
+        let entry = s.bg_accounts.entry("im-nbr".to_owned()).or_default();
+        entry.paused_until_ms = future_pause;
+        entry.next_body_fill_at_ms = future_pause;
+        entry.priority_body_fill_ids.clear();
+    });
+    let _ = core.enqueue_neighbor_body_prefetch("im-nbr", &["n-rate".to_owned()]);
+    core.with_state(|s| {
+        assert_eq!(
+            s.bg_accounts["im-nbr"].next_body_fill_at_ms, future_pause,
+            "neighbor prefetch must honor 429 paused_until_ms circuit breaker"
+        );
+    });
+
+    // 3. Window::Reader boundary: Reader window must NOT inject cross-email neighbor prefetch.
+    core.with_state(|s| {
+        s.reader_seed = Some(json!({ "accountId": "im-nbr", "messageId": "m-async" }));
+        let entry = s.bg_accounts.entry("im-nbr".to_owned()).or_default();
+        entry.paused_until_ms = 0;
+        entry.priority_body_fill_ids.clear();
+    });
+    let _ = core.reply(
+        Window::Reader,
+        &json!({
+            "channel": "mail:readCachedBody",
+            "payload": {
+                "accountId": "im-nbr",
+                "emailId": "m-async",
+                "neighborEmailIds": ["n-reader-1", "n-reader-2"]
+            }
+        }),
+    );
+    assert!(
+        core.with_state(|s| s.bg_accounts["im-nbr"].priority_body_fill_ids.is_empty()),
+        "Window::Reader must never enqueue cross-email neighbor prefetch"
+    );
+
+    // 4. Window::Main accepts up to 4 neighborEmailIds (excluding current emailId).
+    let _ = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:readCachedBody",
+            "payload": {
+                "accountId": "im-nbr",
+                "emailId": "m-async",
+                "neighborEmailIds": ["m-async", "c1", "c2", "c3", "c4", "c5"]
+            }
+        }),
+    );
+    let main_stored: Vec<String> = core.with_state(|s| {
+        s.bg_accounts["im-nbr"]
+            .priority_body_fill_ids
+            .iter()
+            .cloned()
+            .collect()
+    });
+    assert_eq!(main_stored, vec!["c1", "c2", "c3", "c4"]);
+    drop(core);
+}

@@ -4,6 +4,7 @@ pub mod app_runtime;
 pub mod async_ipc;
 pub(crate) mod bot_backend;
 pub mod db;
+pub mod delta_push;
 pub mod fts_sync;
 pub mod handlers;
 pub mod html;
@@ -182,6 +183,10 @@ pub(crate) struct NotificationTarget {
     pub(crate) message_id: Option<String>,
 }
 
+/// Hard cap on neighbor cold `emailId` priority slots injected per account into
+/// `run_background_body_fill_batch` (`P3-W2A-1` Track C).
+pub(crate) const MAX_NEIGHBOR_PREFETCH_SLOTS: usize = 4;
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct BgAccountSyncState {
     pub(crate) last_poll_at_ms: u64,
@@ -195,6 +200,7 @@ pub(crate) struct BgAccountSyncState {
     pub(crate) body_caught_up: bool,
     pub(crate) next_body_fill_at_ms: u64,
     pub(crate) transient_body_failures: HashMap<String, u64>,
+    pub(crate) priority_body_fill_ids: VecDeque<String>,
 }
 
 /// RAII guard tracking active foreground mail operations so background full-body
@@ -1289,6 +1295,9 @@ pub struct LiveCore<E: PlatformEffects> {
     pub(crate) action_publish: Arc<ActionPublishCoordinator>,
     pub(crate) action_wake: Arc<ScheduledWake>,
     action_thread: Arc<Option<ScheduledThreadGuard>>,
+    pub(crate) delta_coalescer: Arc<Mutex<delta_push::UiDeltaCoalescer>>,
+    pub(crate) delta_push_wake: Arc<ScheduledWake>,
+    delta_push_thread: Arc<Option<ScheduledThreadGuard>>,
     pub(crate) bg_sync_wake: Arc<ScheduledWake>,
     pub(crate) idle_signal: IdleSignal,
     pub(crate) idle_cancel: ImapIdleCancelHandle,
@@ -1342,6 +1351,9 @@ impl<E: PlatformEffects> Clone for LiveCore<E> {
             action_publish: Arc::clone(&self.action_publish),
             action_wake: Arc::clone(&self.action_wake),
             action_thread: Arc::clone(&self.action_thread),
+            delta_coalescer: Arc::clone(&self.delta_coalescer),
+            delta_push_wake: Arc::clone(&self.delta_push_wake),
+            delta_push_thread: Arc::clone(&self.delta_push_thread),
             bg_sync_wake: Arc::clone(&self.bg_sync_wake),
             idle_signal: self.idle_signal.clone(),
             idle_cancel: self.idle_cancel.clone(),
@@ -1440,41 +1452,24 @@ impl<E: PlatformEffects> LiveCore<E> {
         let app_runtime = Arc::new(app_runtime::AppRuntime::new()?);
         let cancel_on_drop = Arc::new(Some(AppRuntimeCancelGuard(Arc::clone(&app_runtime))));
         let db_cache_epoch = Arc::new(AtomicU64::new(0));
+        let recipient_index = Arc::new(Mutex::new(recipient_index::RecipientIndex::default()));
         let fts_catch_up_clean = Arc::new(AtomicBool::new(false));
         let fts_resync_needed = Arc::new(AtomicBool::new(false));
         let fts_dirty_ids = Arc::new(Mutex::new(Vec::new()));
         let bg_sync_wake = Arc::new(ScheduledWake::default());
+        let delta_coalescer = Arc::new(Mutex::new(delta_push::UiDeltaCoalescer::default()));
+        let delta_push_wake = Arc::new(ScheduledWake::default());
         let (mail_db_engine, engine_note) = if live_sqlite {
-            let sink_epoch = Arc::clone(&db_cache_epoch);
-            let sink_clean = Arc::clone(&fts_catch_up_clean);
-            let sink_resync = Arc::clone(&fts_resync_needed);
-            let sink_dirty = Arc::clone(&fts_dirty_ids);
-            let sink_bg_wake = Arc::clone(&bg_sync_wake);
-            let mutation_sink: DomainMutationSink = Arc::new(move |mutation: DomainMutation| {
-                // Runs strictly AFTER tx.commit() releases SQLite locks. Never triggers UI observers under a DB lock.
-                sink_epoch.fetch_add(1, Ordering::SeqCst);
-                let dirty_ids: &[String] = match &mutation {
-                    DomainMutation::MessagesUpserted { message_ids, .. }
-                    | DomainMutation::FlagsChanged { message_ids, .. }
-                    | DomainMutation::MessagesDeleted { message_ids, .. } => message_ids,
-                    DomainMutation::DraftChanged { .. } | DomainMutation::FoldersChanged { .. } => &[],
-                };
-                if !dirty_ids.is_empty() {
-                    let mut guard = match sink_dirty.lock() {
-                        Ok(g) => g,
-                        Err(p) => p.into_inner(),
-                    };
-                    for id in dirty_ids {
-                        if !id.is_empty() && !guard.contains(id) {
-                            guard.push(id.clone());
-                        }
-                    }
-                    drop(guard);
-                    sink_resync.store(true, Ordering::SeqCst);
-                    sink_clean.store(false, Ordering::SeqCst);
-                    sink_bg_wake.notify();
-                }
-            });
+            let mutation_sink = Self::build_domain_mutation_sink(
+                Arc::clone(&db_cache_epoch),
+                Arc::clone(&recipient_index),
+                Arc::clone(&fts_catch_up_clean),
+                Arc::clone(&fts_resync_needed),
+                Arc::clone(&fts_dirty_ids),
+                Arc::clone(&bg_sync_wake),
+                Arc::clone(&delta_coalescer),
+                Arc::clone(&delta_push_wake),
+            );
             let cfg = MailDbConfig::new(&directory, MAIL_DB)
                 .with_policy(JournalPolicy::LiveDeleteFallback)
                 .with_mutation_sink(mutation_sink);
@@ -1528,7 +1523,7 @@ impl<E: PlatformEffects> LiveCore<E> {
             fast_db_cache: Arc::new(Mutex::new(fast_db_cache)),
             slow_db_pool: Arc::new(slow_db_pool),
             db_cache_epoch,
-            recipient_index: Arc::new(Mutex::new(recipient_index::RecipientIndex::default())),
+            recipient_index,
             query_interrupts: Arc::new(QueryInterrupts::default()),
             active_spokes: Arc::new(AtomicUsize::new(0)),
             foreground_mail_activity: Arc::new(AtomicUsize::new(0)),
@@ -1549,6 +1544,9 @@ impl<E: PlatformEffects> LiveCore<E> {
             action_publish: Arc::new(ActionPublishCoordinator::default()),
             action_wake: Arc::new(ScheduledWake::default()),
             action_thread: Arc::new(None),
+            delta_coalescer,
+            delta_push_wake,
+            delta_push_thread: Arc::new(None),
             bg_sync_wake,
             idle_signal: IdleSignal::new(),
             idle_cancel: ImapIdleCancelHandle::default(),
@@ -1644,6 +1642,18 @@ impl<E: PlatformEffects> LiveCore<E> {
                 }));
             }
 
+            let delta_core = core.clone_without_scheduler();
+            let delta_wake_ref = Arc::clone(&core.delta_push_wake);
+            if let Ok(handle) = thread::Builder::new()
+                .name("morrow-delta-push".to_owned())
+                .spawn(move || delta_push::delta_push_loop(delta_core))
+            {
+                core.delta_push_thread = Arc::new(Some(ScheduledThreadGuard {
+                    wake: delta_wake_ref,
+                    handle: Mutex::new(Some(handle)),
+                }));
+            }
+
             let bg_core = core.clone_without_scheduler();
             let bg_wake_ref = Arc::clone(&core.bg_sync_wake);
             if let Ok(handle) = thread::Builder::new()
@@ -1717,6 +1727,9 @@ impl<E: PlatformEffects> LiveCore<E> {
             action_publish: Arc::clone(&self.action_publish),
             action_wake: Arc::clone(&self.action_wake),
             action_thread: Arc::new(None),
+            delta_coalescer: Arc::clone(&self.delta_coalescer),
+            delta_push_wake: Arc::clone(&self.delta_push_wake),
+            delta_push_thread: Arc::new(None),
             bg_sync_wake: Arc::clone(&self.bg_sync_wake),
             idle_signal: self.idle_signal.clone(),
             idle_cancel: self.idle_cancel.clone(),
@@ -1890,28 +1903,53 @@ impl<E: PlatformEffects> LiveCore<E> {
             .map(MailDbEngine::into_storage_handle)
     }
 
-    /// Returns a post-commit [`DomainMutationSink`] that invalidates read caches and queues
-    /// FTS updates strictly outside SQLite write locks.
-    pub fn domain_mutation_sink(&self) -> DomainMutationSink {
-        let sink_epoch = Arc::clone(&self.db_cache_epoch);
-        let sink_clean = Arc::clone(&self.fts_catch_up_clean);
-        let sink_resync = Arc::clone(&self.fts_resync_needed);
-        let sink_dirty = Arc::clone(&self.fts_dirty_ids);
-        let sink_bg_wake = Arc::clone(&self.bg_sync_wake);
+    /// Builds a post-commit [`DomainMutationSink`] that invalidates read caches,
+    /// marks `RecipientIndex` dirty, queues `fts_sync` updates, and feeds
+    /// `UiDeltaCoalescer` strictly outside SQLite write locks (never holding a DB
+    /// lock across `.await` or UI observers).
+    #[allow(clippy::too_many_arguments)]
+    fn build_domain_mutation_sink(
+        sink_epoch: Arc<AtomicU64>,
+        sink_recipients: Arc<Mutex<recipient_index::RecipientIndex>>,
+        sink_clean: Arc<AtomicBool>,
+        sink_resync: Arc<AtomicBool>,
+        sink_dirty: Arc<Mutex<Vec<String>>>,
+        sink_bg_wake: Arc<ScheduledWake>,
+        sink_delta: Arc<Mutex<delta_push::UiDeltaCoalescer>>,
+        sink_delta_wake: Arc<ScheduledWake>,
+    ) -> DomainMutationSink {
         Arc::new(move |mutation: DomainMutation| {
+            // Runs strictly AFTER tx.commit() releases SQLite locks.
+            // Never triggers UI observers or awaits under a DB lock.
             sink_epoch.fetch_add(1, Ordering::SeqCst);
-            let dirty_ids: &[String] = match &mutation {
+            {
+                let mut idx = match sink_recipients.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                idx.on_domain_mutation(&mutation);
+            }
+            let (dirty_ids, needs_full_resync): (Vec<String>, bool) = match &mutation {
                 DomainMutation::MessagesUpserted { message_ids, .. }
                 | DomainMutation::FlagsChanged { message_ids, .. }
-                | DomainMutation::MessagesDeleted { message_ids, .. } => message_ids,
-                DomainMutation::DraftChanged { .. } | DomainMutation::FoldersChanged { .. } => &[],
+                | DomainMutation::MessagesDeleted { message_ids, .. } => {
+                    (message_ids.clone(), message_ids.is_empty())
+                }
+                DomainMutation::DraftChanged { draft_id, .. } => {
+                    if draft_id.is_empty() {
+                        (Vec::new(), true)
+                    } else {
+                        (vec![draft_id.clone()], false)
+                    }
+                }
+                DomainMutation::FoldersChanged { .. } => (Vec::new(), true),
             };
             if !dirty_ids.is_empty() {
                 let mut guard = match sink_dirty.lock() {
                     Ok(g) => g,
                     Err(p) => p.into_inner(),
                 };
-                for id in dirty_ids {
+                for id in &dirty_ids {
                     if !id.is_empty() && !guard.contains(id) {
                         guard.push(id.clone());
                     }
@@ -1920,8 +1958,95 @@ impl<E: PlatformEffects> LiveCore<E> {
                 sink_resync.store(true, Ordering::SeqCst);
                 sink_clean.store(false, Ordering::SeqCst);
                 sink_bg_wake.notify();
+            } else if needs_full_resync {
+                sink_resync.store(true, Ordering::SeqCst);
+                sink_clean.store(false, Ordering::SeqCst);
+                sink_bg_wake.notify();
             }
+            delta_push::record_mutation_for_delta_push(&sink_delta, &sink_delta_wake, &mutation);
         })
+    }
+
+    /// Returns a post-commit [`DomainMutationSink`] that invalidates read caches,
+    /// notifies `RecipientIndex`, queues FTS updates, and feeds `UiDeltaCoalescer`
+    /// strictly outside SQLite write locks.
+    pub fn domain_mutation_sink(&self) -> DomainMutationSink {
+        Self::build_domain_mutation_sink(
+            Arc::clone(&self.db_cache_epoch),
+            Arc::clone(&self.recipient_index),
+            Arc::clone(&self.fts_catch_up_clean),
+            Arc::clone(&self.fts_resync_needed),
+            Arc::clone(&self.fts_dirty_ids),
+            Arc::clone(&self.bg_sync_wake),
+            Arc::clone(&self.delta_coalescer),
+            Arc::clone(&self.delta_push_wake),
+        )
+    }
+
+    /// Injects up to [`MAX_NEIGHBOR_PREFETCH_SLOTS`] (`4`) cold neighbor `emailId`s
+    /// for `account_id` into the background `BODY.PEEK[]` priority slot.
+    pub(crate) fn enqueue_neighbor_body_prefetch(
+        &self,
+        account_id: &str,
+        email_ids: &[String],
+    ) -> usize {
+        let acct = account_id.trim();
+        if acct.is_empty() || acct == local_archive_read::LOCAL_ACCOUNT_ID || email_ids.is_empty() {
+            return 0;
+        }
+        let mut bounded: Vec<String> = Vec::with_capacity(MAX_NEIGHBOR_PREFETCH_SLOTS);
+        for raw in email_ids {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || bounded.iter().any(|existing| existing == trimmed) {
+                continue;
+            }
+            bounded.push(trimmed.to_owned());
+            if bounded.len() >= MAX_NEIGHBOR_PREFETCH_SLOTS {
+                break;
+            }
+        }
+        if bounded.is_empty() {
+            return 0;
+        }
+        let accepted = bounded.len();
+        let now_ms = now_epoch_ms();
+        let should_wake = self.with_state(|state| {
+            let entry = state.bg_accounts.entry(acct.to_owned()).or_default();
+            entry.priority_body_fill_ids.clear();
+            for id in bounded {
+                entry.priority_body_fill_ids.push_back(id);
+            }
+            if entry.needs_auth || entry.paused_until_ms > now_ms {
+                return false;
+            }
+            entry.body_caught_up = false;
+            entry.next_body_fill_at_ms = 0;
+            true
+        });
+        if should_wake && morrow_mail_engine::transport::is_online() {
+            self.notify_bg_sync_wake();
+        }
+        accepted
+    }
+
+    /// Immediately flushes all pending `UiDeltaCoalescer` batches (outside SQLite
+    /// write locks) and broadcasts them on `"mail:emailsUpdated"`.
+    #[cfg(test)]
+    pub(crate) fn flush_pending_deltas_now(&self) -> usize {
+        let batches = {
+            let mut guard = match self.delta_coalescer.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            guard.drain_due(Instant::now(), true)
+        };
+        let mut sent = 0usize;
+        for batch in &batches {
+            if delta_push::broadcast_flushed_delta(self, batch) {
+                sent += 1;
+            }
+        }
+        sent
     }
 
     pub(crate) fn ensure_updater_thread(&self) {

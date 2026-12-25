@@ -3,6 +3,7 @@ use std::{
     hash::{Hash, Hasher},
 };
 
+use morrow_ipc_dispatcher::runtime_seam::DomainMutation;
 use rusqlite::{params, Connection, ErrorCode};
 use serde_json::{json, Value};
 
@@ -115,6 +116,7 @@ impl MessageHeaderColumns {
 #[derive(Default)]
 pub struct RecipientIndex {
     warmed: bool,
+    dirty: bool,
     db_identity: Option<DbIdentity>,
     has_revision_tables: bool,
     indexed_revision: i64,
@@ -127,6 +129,27 @@ pub struct RecipientIndex {
 impl RecipientIndex {
     pub(crate) fn reset(&mut self) {
         *self = Self::default();
+    }
+
+    /// Post-commit notification wired from `MailDbEngine` / `SpokeHost` `DomainMutationSink`.
+    /// Executes strictly outside SQLite write locks with zero I/O.
+    pub(crate) fn on_domain_mutation(&mut self, mutation: &DomainMutation) {
+        match mutation {
+            DomainMutation::MessagesUpserted { .. }
+            | DomainMutation::MessagesDeleted { .. }
+            | DomainMutation::FoldersChanged { .. } => {
+                self.dirty = true;
+                if !self.has_revision_tables {
+                    self.indexed_data_version = -1;
+                }
+            }
+            DomainMutation::FlagsChanged { .. } | DomainMutation::DraftChanged { .. } => {}
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_dirty(&self) -> bool {
+        self.dirty
     }
 
     /// Ensures the in-memory recipient index is warmed and synchronized with `db`,
@@ -144,10 +167,14 @@ impl RecipientIndex {
         }
 
         if self.has_revision_tables {
-            return self.apply_incremental(db, db_identity, data_version);
+            let res = self.apply_incremental(db, db_identity, data_version);
+            if res.is_ok() {
+                self.dirty = false;
+            }
+            return res;
         }
 
-        if data_version != self.indexed_data_version {
+        if self.dirty || data_version != self.indexed_data_version {
             return self.rebuild(db, db_identity, data_version);
         }
         Ok(())
@@ -246,6 +273,7 @@ impl RecipientIndex {
         self.seen_messages = next_seen;
         self.stats = next_stats;
         self.rebuild_ranked();
+        self.dirty = false;
         self.warmed = true;
         Ok(())
     }
