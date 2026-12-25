@@ -91,6 +91,141 @@ async function check(decide) {
     "translate:update",
     "mail:translate:event",
   ]);
+  const readerAllowedEvents = new Set([
+    "mail:translate:event",
+    "mail:bodyUpdated",
+    "mail:emailsUpdated",
+    "mail:actionsSettled",
+    "mail:accountsUpdated",
+    "mail:localFoldersUpdated",
+    "mail:attachmentProgress",
+    "timeline:progress",
+  ]);
+  const composeAllowedEvents = new Set([
+    "compose:requestClose",
+    "aiDraftWrite:event",
+    "mail:accountsUpdated",
+    "mail:attachmentProgress",
+  ]);
+  const readerAllowedBusInvokes = new Set([
+    "mail:listAccounts",
+    "config:getTheme",
+    "morrow:configGetAccent",
+    "morrow:configGetAutoLoadRemoteImages",
+    "morrow:configGetTranslateTargetLanguage",
+    "morrow:configGetTimeFormat",
+    "morrow:configGetDateFormat",
+    "morrow:configGetConversationViewEnabled",
+    "morrow:configGetSnoozeEffective",
+    "mail:openEmail",
+    "mail:readCachedBody",
+    "mail:previewAttachmentData",
+    "mail:prepareSummary",
+    "mail:summarizeEmail",
+    "mail:cancelSummary",
+    "mail:translateStart",
+    "mail:translateCancel",
+    "mail:markRead",
+    "mail:markReadBatch",
+    "mail:toggleStar",
+    "mail:archive",
+    "mail:delete",
+    "mail:moveToFolder",
+    "mail:snoozeThread",
+    "mail:unsnoozeThread",
+    "mail:listProviderFolders",
+    "mail:modifyMessageLabels",
+    "mail:moveProviderMessage",
+    "mail:unsubscribe",
+    "mail:grantRules",
+    "mail:listInboxRules",
+    "mail:saveInboxRule",
+    "mail:deleteInboxRule",
+    "mail:localFolders",
+    "mail:moveLocalMessage",
+    "mail:exportLocalMessage",
+    "mail:listSnoozed",
+    "mail:downloadAttachment",
+    "mail:revealSavedAttachment",
+    "mail:downloadAttachmentsZip",
+    "mail:attachmentSaveList",
+    "mail:fetchAttachmentBytes",
+    "mail:previewAttachedMessage",
+    "mail:cancelAttachmentRequest",
+    "mail:openAttachmentExternally",
+    "mail:prepareForward",
+    "mail:reviewForwardOriginals",
+    "mail:stageForwardOriginals",
+    "mail:prepareDraft",
+    "mail:readDraftWording",
+    "mail:getComposeContext",
+    "mail:dsnRedraft",
+    "mail:sentFollowups",
+    "aiDraftWrite:replySuggestions",
+    "timeline:check",
+    "timeline:search",
+    "timeline:source",
+    "timeline:prepare",
+    "timeline:generate",
+    "timeline:cancel",
+    "timeline:list",
+    "timeline:get",
+    "timeline:export",
+  ]);
+  const composeAllowedBusInvokes = new Set([
+    "mail:listAccounts",
+    "config:getTheme",
+    "morrow:configGetAccent",
+    "morrow:configGetAiWriteAutoOpenOnReply",
+    "morrow:configGetAutoLoadRemoteImages",
+    "morrow:configGetMarkReadCompletesAgentTodos",
+    "morrow:configGetTranslateTargetLanguage",
+    "morrow:configGetUndoSendDelaySeconds",
+    "morrow:configGetComposeQuoteWidth",
+    "morrow:configGetDefaultScheduleDelayMinutes",
+    "morrow:configGetTimeFormat",
+    "morrow:configGetDateFormat",
+    "mail:send",
+    "mail:getComposeContext",
+    "mail:prepareDraft",
+    "mail:prepareForward",
+    "mail:reviewForwardOriginals",
+    "mail:stageForwardOriginals",
+    "mail:dsnRedraft",
+    "mail:upsertDraft",
+    "mail:readDraftWording",
+    "mail:scheduleSend",
+    "mail:listScheduled",
+    "mail:cancelScheduled",
+    "mail:restoreScheduled",
+    "mail:editScheduled",
+    "mail:listTemplates",
+    "mail:listSignatures",
+    "mail:upsertSignature",
+    "mail:deleteSignature",
+    "mail:suggestRecipients",
+    "mail:listFromCache",
+    "mail:listThreadMessages",
+    "mail:readCachedBody",
+    "mail:openEmail",
+    "mail:previewAttachmentData",
+    "emailBrain:getComposeSettings",
+    "aiDraftWrite:start",
+    "aiDraftWrite:cancel",
+    "aiDraftWrite:replySuggestions",
+    "calendar:list",
+    "nativeAgent:home:replyTarget",
+    "nativeAgent:home:todoUpdate",
+    "mail:uploadAttachment",
+    "mail:downloadAttachment",
+    "mail:revealSavedAttachment",
+    "mail:downloadAttachmentsZip",
+    "mail:attachmentSaveList",
+    "mail:fetchAttachmentBytes",
+    "mail:previewAttachedMessage",
+    "mail:cancelAttachmentRequest",
+    "mail:openAttachmentExternally",
+  ]);
   const mainBlockedInvokes = new Set([
     "reader:pullSeed",
   ]);
@@ -107,7 +242,9 @@ async function check(decide) {
   function isWindowAllowed(window, operation, channel) {
     if (operation === "subscribe") {
       if (window === "translate") return translateAllowedEvents.has(channel);
-      return window === "main" || window === "reader" || window === "compose";
+      if (window === "reader") return readerAllowedEvents.has(channel);
+      if (window === "compose") return composeAllowedEvents.has(channel);
+      return window === "main";
     }
     if (operation === "send") {
       if (channel === "compose:allowClose") return window === "compose";
@@ -119,7 +256,7 @@ async function check(decide) {
     if (window === "reader") {
       return (
         chOwner === "reader"
-        || chOwner === "bus"
+        || (chOwner === "bus" && readerAllowedBusInvokes.has(channel))
         || chOwner === "translate"
         || channel === "compose:open"
         || channel === "compose:pullSeed"
@@ -129,7 +266,7 @@ async function check(decide) {
     if (window === "compose") {
       return (
         chOwner === "compose"
-        || chOwner === "bus"
+        || (chOwner === "bus" && composeAllowedBusInvokes.has(channel))
         || channel === "reader:open"
         || channel === "translate:pullSeed"
       );

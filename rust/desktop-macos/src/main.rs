@@ -192,10 +192,8 @@ fn dispatch_subscription(
         BackendRef::Fixture(_) => match op {
             "subscribe" => {
                 let channel = body.get("channel").and_then(Value::as_str).unwrap_or("");
-                if matches!(
-                    window,
-                    Window::Main | Window::Reader | Window::Compose | Window::Translate
-                ) && EventChannel::try_from(channel).is_ok()
+                if EventChannel::try_from(channel)
+                    .is_ok_and(|ev| morrow_ipc_dispatcher::subscribe_allowed(window, ev))
                 {
                     json!({ "value": { "subscriptionId": 1 } })
                 } else {
@@ -3630,6 +3628,40 @@ mod tests {
         let r302 = lines.iter().find(|v| v["requestId"] == 302).unwrap();
         assert_eq!(r301["error"], "Invalid bridge request");
         assert_eq!(r302["error"], "Invalid bridge request");
+
+        // Medium-tier channels accept >4KB payloads (e.g. 6KB) and reject >256KiB payloads.
+        for (idx, ch) in [
+            "calendar:list",
+            "emailBrain:fixCategory",
+            "emailBrain:fixItem",
+            "mail:listFromCache",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let within_medium = json!({
+                "operation": "invoke",
+                "channel": ch,
+                "payload": { "pad": "a".repeat(6000) }
+            });
+            let ok = dispatch(Window::Main, &within_medium, |_, _| {
+                json!({ "value": { "ok": true } })
+            });
+            assert_eq!(ok["value"]["ok"], true, "expected >4KB allowed for {ch} (#{idx})");
+
+            let over_medium = json!({
+                "operation": "invoke",
+                "channel": ch,
+                "payload": { "pad": "a".repeat(morrow_ipc_dispatcher::MEDIUM_MAX_PAYLOAD_BYTES + 128) }
+            });
+            let rejected = dispatch(Window::Main, &over_medium, |_, _| {
+                json!({ "value": { "ok": true } })
+            });
+            assert_eq!(
+                rejected["error"], "Invalid bridge request",
+                "expected >256KiB rejected for {ch}"
+            );
+        }
     }
 
     #[test]

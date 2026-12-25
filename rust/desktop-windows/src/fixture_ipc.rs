@@ -12,10 +12,8 @@ pub fn admit(window: Window, id: Option<u64>, request: &Value) -> Result<Owner, 
             let channel = request["channel"]
                 .as_str()
                 .ok_or("Invalid bridge request")?;
-            if matches!(
-                window,
-                Window::Main | Window::Reader | Window::Compose | Window::Translate
-            ) && EventChannel::try_from(channel).is_ok()
+            if EventChannel::try_from(channel)
+                .is_ok_and(|ev| morrow_ipc_dispatcher::subscribe_allowed(window, ev))
             {
                 return Ok(Owner::Bus);
             }
@@ -88,7 +86,9 @@ pub fn max_payload_bytes(channel: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use morrow_ipc_dispatcher::{DEFAULT_MAX_PAYLOAD_BYTES, LARGE_MAX_PAYLOAD_BYTES};
+    use morrow_ipc_dispatcher::{
+        DEFAULT_MAX_PAYLOAD_BYTES, LARGE_MAX_PAYLOAD_BYTES, MEDIUM_MAX_PAYLOAD_BYTES,
+    };
     use serde_json::json;
 
     #[test]
@@ -130,6 +130,39 @@ mod tests {
             admit(Main, Some(1), &request("subscribe", "unknown:event")),
             Err("Unsupported channel")
         );
+        // Secondary windows enforce explicit subscribe & invoke whitelists through admit().
+        assert_eq!(
+            admit(Reader, Some(1), &request("subscribe", "mail:bodyUpdated")),
+            Ok(Owner::Bus)
+        );
+        assert_eq!(
+            admit(Reader, Some(1), &request("subscribe", "compose:requestClose")),
+            Err("Unsupported channel")
+        );
+        assert_eq!(
+            admit(Compose, Some(1), &request("subscribe", "compose:requestClose")),
+            Ok(Owner::Bus)
+        );
+        assert_eq!(
+            admit(Compose, Some(1), &request("subscribe", "mail:bodyUpdated")),
+            Err("Unsupported channel")
+        );
+        assert_eq!(
+            admit(Reader, Some(1), &request("invoke", "mail:send")),
+            Err("Unsupported channel")
+        );
+        assert_eq!(
+            admit(Compose, Some(1), &request("invoke", "mail:delete")),
+            Err("Unsupported channel")
+        );
+        for ch in [
+            "calendar:list",
+            "emailBrain:fixCategory",
+            "emailBrain:fixItem",
+            "mail:listFromCache",
+        ] {
+            assert_eq!(max_payload_bytes(ch), MEDIUM_MAX_PAYLOAD_BYTES, "{ch}");
+        }
         assert_eq!(
             max_payload_bytes("translate:report"),
             LARGE_MAX_PAYLOAD_BYTES

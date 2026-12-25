@@ -199,8 +199,12 @@ mod tests {
             .subscribe(WindowKey::Main, "mail:emailsUpdated")
             .expect("valid event channel");
         let sub_reader = session
-            .subscribe(WindowKey::Reader(1), "host:updateState")
+            .subscribe(WindowKey::Reader(1), "mail:bodyUpdated")
             .expect("valid event channel");
+        assert_eq!(
+            session.subscribe(WindowKey::Reader(1), "host:updateState"),
+            Err(Rejection::UnsupportedChannel)
+        );
         assert_eq!(session.subscription_count(WindowKey::Main), 1);
         assert_eq!(session.subscription_count(WindowKey::Reader(1)), 1);
 
@@ -210,7 +214,7 @@ mod tests {
         session
             .publish_to_window(
                 WindowKey::Reader(1),
-                "host:updateState",
+                "mail:bodyUpdated",
                 json!({ "ok": true }),
             )
             .expect("publish");
