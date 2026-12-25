@@ -1,19 +1,22 @@
 #![forbid(unsafe_code)]
 
 use crate::confirmed_writes::{ManageSieveOp, ManageSieveSnapshot, MANAGESIEVE_SCRIPT_NAME};
+use crate::imap::CompiledRule;
 use crate::net::{
     api_json, gate_account, now_ms, run_managesieve, AccountRow, ApiError, TestLoopbackEndpoints,
 };
 use crate::rules_store::{
-    account_by_id, annotate_rule_kinds, assert_not_self_block, backend_for, clean_rule_id,
+    account_by_id, annotate_rule_kinds, apply_gmail_message_action, apply_graph_message_action,
+    apply_rule_action_local_tx, assert_not_self_block, backend_for, clean_rule_id,
     create_graph_rule_with_sequence, delete_blocked_sender_rule, delete_gmail_rule,
-    delete_graph_rule, delete_local_rule, enable_local_rule, folders_for,
-    is_equivalent_block_sender_rule, list_blocked_sender_rules_map, list_gmail_destinations,
-    list_gmail_rules, list_graph_folders, list_graph_rules, list_local_rules,
-    normalize_block_sender_email, normalize_draft, prune_stale_blocked_sender_rules,
+    delete_graph_rule, delete_local_rule, enable_local_rule, folders_for, inbox_folder_paths,
+    is_equivalent_block_sender_rule, list_blocked_sender_rules_map, list_downloaded_inbox_headers,
+    list_gmail_destinations, list_gmail_rules, list_graph_folders, list_graph_rules,
+    list_local_rules, local_rule_by_id, normalize_block_sender_email, normalize_draft,
+    prune_stale_blocked_sender_rules, reject_permanent_delete, resolve_batch_apply_action,
     rules_message, save_gmail_rule, save_graph_rule, save_local_rule, upsert_blocked_sender_rule,
-    vacation_identity, with_mail_db_read, with_mail_db_write, NormalizedRule,
-    BLOCKED_SENDER_PREFIX,
+    vacation_identity, with_mail_db_read, with_mail_db_write, LocalApplyOutcome, NormalizedRule,
+    BLOCKED_SENDER_PREFIX, MAX_BATCH_APPLY_LIMIT,
 };
 use crate::vacation::{
     build_payload, build_sieve, describe_provider_vacation, parse_sieve_script, revision_of,
@@ -24,6 +27,7 @@ use morrow_ipc_dispatcher::Window;
 use morrow_storage_core::WritePriority;
 use serde_json::{json, Value};
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex};
 
 static VACATION_BUSY: LazyLock<Mutex<HashSet<String>>> =
@@ -587,6 +591,12 @@ fn imap_vacation(
 }
 
 fn handle_list_inbox_rules(host: &mut dyn SpokeHost, payload: &Value) -> Value {
+    if payload.get("action").and_then(Value::as_str) == Some("preview_apply_rule") {
+        return match preview_apply_rule(host, payload, None) {
+            Ok(data) => ok(data),
+            Err(err) => fail_api(err),
+        };
+    }
     let acct_id = account_id_param(payload).to_owned();
     let account = match with_mail_db_read(host, |db| Ok(account_by_id(db, &acct_id))) {
         Ok(Some(a)) => a,
@@ -1044,6 +1054,12 @@ fn cleanup_blocked_sender_rule_best_effort(
 }
 
 fn handle_save_inbox_rule(host: &mut dyn SpokeHost, payload: &Value) -> Value {
+    if payload.get("action").and_then(Value::as_str) == Some("apply_rule_to_inbox") {
+        return match apply_rule_to_inbox(host, payload, None) {
+            Ok(data) => ok(data),
+            Err(err) => fail_api(err),
+        };
+    }
     let acct_id = account_id_param(payload).to_owned();
     let account = match with_mail_db_read(host, |db| Ok(account_by_id(db, &acct_id))) {
         Ok(Some(a)) => a,
@@ -1193,6 +1209,423 @@ fn handle_delete_inbox_rule(host: &mut dyn SpokeHost, payload: &Value) -> Value 
     }
 }
 
+fn is_cancelled(host: &dyn SpokeHost, cancel: Option<&AtomicBool>) -> bool {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return true;
+    }
+    if host
+        .active_request_cancellation()
+        .is_some_and(|flag| flag.load(Ordering::Acquire))
+    {
+        return true;
+    }
+    host.request_cancel_token()
+        .is_some_and(|token| token.is_cancelled())
+}
+
+fn parse_batch_limit(payload: &Value) -> Result<usize, ApiError> {
+    let Some(raw) = payload
+        .get("limit")
+        .or_else(|| payload.get("batchLimit"))
+        .filter(|v| !v.is_null())
+    else {
+        return Ok(MAX_BATCH_APPLY_LIMIT);
+    };
+    let Some(n) = raw.as_u64() else {
+        return Err(ApiError::new(
+            "invalid",
+            "Batch limit must be a positive integer.",
+        ));
+    };
+    if n == 0 {
+        return Err(ApiError::new(
+            "invalid",
+            "Batch limit must be at least 1.",
+        ));
+    }
+    Ok(usize::try_from(n).unwrap_or(MAX_BATCH_APPLY_LIMIT).min(MAX_BATCH_APPLY_LIMIT))
+}
+
+fn parse_confirmed_email_ids(payload: &Value) -> Result<Option<Vec<String>>, ApiError> {
+    let Some(raw) = payload
+        .get("emailIds")
+        .or_else(|| payload.get("email_ids"))
+        .filter(|v| !v.is_null())
+    else {
+        return Ok(None);
+    };
+    let Some(arr) = raw.as_array() else {
+        return Err(ApiError::new(
+            "invalid",
+            "emailIds must be a list of message ids.",
+        ));
+    };
+    if arr.is_empty() {
+        return Err(ApiError::new(
+            "invalid",
+            "Choose at least one Inbox message to apply this rule.",
+        ));
+    }
+    if arr.len() > MAX_BATCH_APPLY_LIMIT {
+        return Err(ApiError::new(
+            "invalid",
+            "At most 200 messages can be applied in a single batch.",
+        ));
+    }
+    let mut ids = Vec::with_capacity(arr.len());
+    let mut seen = HashSet::with_capacity(arr.len());
+    for item in arr {
+        let Some(id) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err(ApiError::new(
+                "invalid",
+                "Each emailId must be a non-empty string.",
+            ));
+        };
+        if seen.insert(id.to_owned()) {
+            ids.push(id.to_owned());
+        }
+    }
+    Ok(Some(ids))
+}
+
+fn has_any_match_condition(rule: &Value) -> bool {
+    let m = &rule["match"];
+    let non_empty = |key: &str| {
+        m.get(key)
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+    };
+    if rule["kind"].as_str() == Some("block_sender") {
+        return m
+            .get("from")
+            .and_then(Value::as_str)
+            .and_then(|s| normalize_block_sender_email(s).ok())
+            .is_some();
+    }
+    non_empty("from")
+        || non_empty("to")
+        || non_empty("subject")
+        || non_empty("text")
+        || m.get("hasAttachment").and_then(Value::as_bool).is_some()
+}
+
+fn resolve_rule_for_inbox_op(
+    host: &mut dyn SpokeHost,
+    account: &AccountRow,
+    backend: &str,
+    payload: &Value,
+) -> Result<(Option<String>, Value), ApiError> {
+    let raw_rule_id = payload
+        .get("ruleId")
+        .or_else(|| payload.get("rule_id"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let rule_id = if raw_rule_id.is_empty() {
+        None
+    } else {
+        let cleaned = clean_rule_id(raw_rule_id);
+        if cleaned.is_empty() {
+            return Err(ApiError::new("invalid", "That rule id is not valid."));
+        }
+        Some(cleaned)
+    };
+
+    if let Some(inline_rule) = payload.get("rule").filter(|v| v.is_object()) {
+        reject_permanent_delete(inline_rule)?;
+        if !has_any_match_condition(inline_rule) {
+            return Err(ApiError::new(
+                "invalid",
+                "Add something for the rule to match.",
+            ));
+        }
+        let effective_id = rule_id.or_else(|| {
+            inline_rule
+                .get("id")
+                .and_then(Value::as_str)
+                .map(clean_rule_id)
+                .filter(|s| !s.is_empty())
+        });
+        return Ok((effective_id, inline_rule.clone()));
+    }
+
+    let Some(rid) = rule_id else {
+        return Err(ApiError::new("invalid", "Choose a rule."));
+    };
+
+    let found = if backend == "imap" {
+        with_mail_db_read(host, |db| Ok(local_rule_by_id(db, &account.id, &rid)))?
+    } else {
+        let (gate_ok, reason, _prov, _scopes, message) = gate_account(host, account, "rules");
+        if !gate_ok {
+            return Err(ApiError::new(reason, &message));
+        }
+        let check_current = |h: &dyn SpokeHost| -> Result<(), ApiError> {
+            check_account_current(
+                h,
+                account,
+                "This mailbox connection changed. Refresh settings.",
+            )
+        };
+        let mut rules = if backend == "gmail" {
+            list_gmail_rules(host, account, check_current)?
+        } else {
+            let folders = list_graph_folders(host, account, check_current)?;
+            let archive_id = folders
+                .iter()
+                .find(|f| f["wellKnown"].as_str() == Some("archive"))
+                .and_then(|f| f["id"].as_str())
+                .unwrap_or("")
+                .to_owned();
+            list_graph_rules(host, account, &archive_id, check_current)?
+        };
+        let blocked_map =
+            with_mail_db_read(host, |db| list_blocked_sender_rules_map(db, &account.id))?;
+        annotate_rule_kinds(&mut rules, backend, &blocked_map);
+        rules
+            .into_iter()
+            .find(|r| r["id"].as_str() == Some(rid.as_str()))
+    };
+
+    let Some(rule) = found else {
+        return Err(ApiError::new(
+            "not-found",
+            "That inbox rule could not be found.",
+        ));
+    };
+    reject_permanent_delete(&rule)?;
+    if !has_any_match_condition(&rule) {
+        return Err(ApiError::new(
+            "invalid",
+            "Add something for the rule to match.",
+        ));
+    }
+    Ok((Some(rid), rule))
+}
+
+/// Strictly read-only preview of downloaded `INBOX` headers matching a rule.
+/// Never scans `Sent`, `Archive`, `Trash`, or any other non-`INBOX` folder, and performs zero DB/remote writes.
+pub fn preview_apply_rule(
+    host: &mut dyn SpokeHost,
+    payload: &Value,
+    cancel: Option<&AtomicBool>,
+) -> Result<Value, ApiError> {
+    reject_permanent_delete(payload)?;
+    let batch_limit = parse_batch_limit(payload)?;
+    let acct_id = account_id_param(payload).to_owned();
+    let account = with_mail_db_read(host, |db| Ok(account_by_id(db, &acct_id)))?
+        .ok_or_else(|| ApiError::new("no_account", "Connect the mailbox first."))?;
+    let backend = backend_for(&account);
+    let (rule_id, rule) = resolve_rule_for_inbox_op(host, &account, backend, payload)?;
+
+    let headers = with_mail_db_read(host, |db| {
+        let inbox_paths = inbox_folder_paths(db, &account.id);
+        list_downloaded_inbox_headers(db, &account.id, &inbox_paths, None)
+    })?;
+
+    let compiled = CompiledRule::compile(&rule);
+    let scanned_count = headers.len();
+    let mut total_matched: usize = 0;
+    let mut matches = Vec::new();
+    let mut cancelled = false;
+
+    for msg in &headers {
+        if is_cancelled(host, cancel) {
+            cancelled = true;
+            break;
+        }
+        if compiled.matches_message(&msg.to_matcher_value()) {
+            total_matched += 1;
+            if matches.len() < batch_limit {
+                matches.push(msg.to_preview_json());
+            }
+        }
+    }
+
+    let capped = total_matched > batch_limit;
+    Ok(json!({
+        "accountId": account.id,
+        "ruleId": rule_id,
+        "folder": "INBOX",
+        "scannedCount": scanned_count,
+        "totalMatched": total_matched,
+        "returnedCount": matches.len(),
+        "batchLimit": batch_limit,
+        "capped": capped,
+        "truncated": capped,
+        "cancelled": cancelled,
+        "readOnly": true,
+        "matches": matches,
+    }))
+}
+
+/// Bounded batch application of a rule to downloaded `INBOX` messages (hard cap `<= 200`).
+/// Requires explicit `ruleId` or explicit confirmed `emailIds` (`<= 200`), rejects permanent delete,
+/// executes all remote I/O strictly outside DB locks, uses `TransactionBehavior::Immediate` for local
+/// SQLite writes, and supports mid-run cancellation with safe partial settlement.
+pub fn apply_rule_to_inbox(
+    host: &mut dyn SpokeHost,
+    payload: &Value,
+    cancel: Option<&AtomicBool>,
+) -> Result<Value, ApiError> {
+    reject_permanent_delete(payload)?;
+    if payload.get("confirmed").and_then(Value::as_bool) == Some(false) {
+        return Err(ApiError::new(
+            "invalid",
+            "Confirmation is required before applying a rule to Inbox messages.",
+        ));
+    }
+    let batch_limit = parse_batch_limit(payload)?;
+    let confirmed_email_ids = parse_confirmed_email_ids(payload)?;
+
+    let has_explicit_rule_id = payload
+        .get("ruleId")
+        .or_else(|| payload.get("rule_id"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    if !has_explicit_rule_id && confirmed_email_ids.is_none() {
+        return Err(ApiError::new(
+            "invalid",
+            "Provide a ruleId or confirmed emailIds list before applying to Inbox.",
+        ));
+    }
+
+    let acct_id = account_id_param(payload).to_owned();
+    let account = with_mail_db_read(host, |db| Ok(account_by_id(db, &acct_id)))?
+        .ok_or_else(|| ApiError::new("no_account", "Connect the mailbox first."))?;
+    let backend = backend_for(&account);
+
+    if backend != "imap" {
+        let (gate_ok, reason, _prov, _scopes, message) = gate_account(host, &account, "rules");
+        if !gate_ok {
+            return Err(ApiError::new(reason, &message));
+        }
+    }
+
+    let (rule_id, rule) = resolve_rule_for_inbox_op(host, &account, backend, payload)?;
+
+    // Read-only SQLite phase: resolve action, INBOX paths, and candidate headers; release lock before any remote I/O.
+    let (inbox_paths, action, candidates) = with_mail_db_read(host, |db| {
+        let action = resolve_batch_apply_action(db, &account.id, backend, &rule)?;
+        let inbox_paths = inbox_folder_paths(db, &account.id);
+        let candidates = list_downloaded_inbox_headers(
+            db,
+            &account.id,
+            &inbox_paths,
+            confirmed_email_ids.as_deref(),
+        )?;
+        Ok((inbox_paths, action, candidates))
+    })?;
+
+    let compiled = CompiledRule::compile(&rule);
+    let mut matched = Vec::new();
+    let mut skipped_ids: Vec<String> = Vec::new();
+    let mut matched_id_set = HashSet::new();
+
+    for msg in candidates {
+        if compiled.matches_message(&msg.to_matcher_value()) {
+            matched_id_set.insert(msg.id.clone());
+            matched.push(msg);
+        } else if confirmed_email_ids.is_some() {
+            skipped_ids.push(msg.id);
+        }
+    }
+
+    if let Some(ref requested_ids) = confirmed_email_ids {
+        for req_id in requested_ids {
+            if !matched_id_set.contains(req_id) && !skipped_ids.contains(req_id) {
+                // Requested id was not in downloaded INBOX (e.g., Sent/Archive/missing/draft).
+                skipped_ids.push(req_id.clone());
+            }
+        }
+    }
+
+    let total_matched = matched.len();
+    let capped = total_matched > batch_limit;
+    let batch: Vec<_> = matched.into_iter().take(batch_limit).collect();
+
+    let check_current = |h: &dyn SpokeHost| -> Result<(), ApiError> {
+        check_account_current(
+            h,
+            &account,
+            "This mailbox connection changed. Refresh settings.",
+        )
+    };
+
+    let mut applied_ids: Vec<String> = Vec::new();
+    let mut cancelled = false;
+    let mut remaining_count: usize = 0;
+
+    for (idx, msg) in batch.iter().enumerate() {
+        if is_cancelled(host, cancel) {
+            cancelled = true;
+            remaining_count = batch.len().saturating_sub(idx);
+            break;
+        }
+
+        // All remote I/O executes strictly outside any SQLite lock.
+        if backend == "gmail" && !msg.gmail_id.is_empty() {
+            match apply_gmail_message_action(host, &account, &msg.gmail_id, &action, check_current) {
+                Ok(()) => {}
+                Err(err) if err.code == "conflict" || err.code == "scope_missing" => {
+                    return Err(err);
+                }
+                Err(_) => {
+                    skipped_ids.push(msg.id.clone());
+                    continue;
+                }
+            }
+        } else if backend == "microsoft" && !msg.gmail_id.is_empty() {
+            match apply_graph_message_action(host, &account, &msg.gmail_id, &action, check_current) {
+                Ok(()) => {}
+                Err(err) if err.code == "conflict" || err.code == "scope_missing" => {
+                    return Err(err);
+                }
+                Err(_) => {
+                    skipped_ids.push(msg.id.clone());
+                    continue;
+                }
+            }
+        }
+
+        // Local SQLite write uses explicit TransactionBehavior::Immediate with zero remote I/O inside.
+        let acct_owned = account.id.clone();
+        let msg_id_owned = msg.id.clone();
+        let gmail_id_owned = msg.gmail_id.clone();
+        let inbox_paths_owned = inbox_paths.clone();
+        let action_owned = action.clone();
+        let outcome = with_mail_db_write(host, WritePriority::Foreground, move |db| {
+            apply_rule_action_local_tx(
+                db,
+                &acct_owned,
+                &msg_id_owned,
+                &gmail_id_owned,
+                &inbox_paths_owned,
+                &action_owned,
+            )
+        })?;
+        match outcome {
+            LocalApplyOutcome::Applied => applied_ids.push(msg.id.clone()),
+            LocalApplyOutcome::Skipped => skipped_ids.push(msg.id.clone()),
+        }
+    }
+
+    Ok(json!({
+        "accountId": account.id,
+        "ruleId": rule_id,
+        "folder": "INBOX",
+        "batchLimit": batch_limit,
+        "totalMatched": total_matched,
+        "capped": capped,
+        "cancelled": cancelled,
+        "appliedCount": applied_ids.len(),
+        "skippedCount": skipped_ids.len(),
+        "remainingCount": remaining_count,
+        "appliedIds": applied_ids,
+        "skippedIds": skipped_ids,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1213,6 +1646,7 @@ mod tests {
         events: Vec<(String, Value)>,
         diagnostics: Vec<(String, String)>,
         window: Window,
+        cancel: Option<Arc<AtomicBool>>,
     }
 
     impl TestHost {
@@ -1265,6 +1699,7 @@ mod tests {
                 events: Vec::new(),
                 diagnostics: Vec::new(),
                 window: Window::Main,
+                cancel: None,
             }
         }
     }
@@ -1303,6 +1738,9 @@ mod tests {
         }
         fn diagnostics_note(&mut self, stage: &str, message: &str) {
             self.diagnostics.push((stage.to_owned(), message.to_owned()));
+        }
+        fn active_request_cancellation(&self) -> Option<Arc<AtomicBool>> {
+            self.cancel.clone()
         }
     }
 
@@ -3158,5 +3596,559 @@ mod tests {
             assert!(msg.contains("warning:"), "{msg}");
             assert!(msg.contains("mail_db"), "{msg}");
         }
+    }
+
+    fn seed_messages_table(db: &Connection) {
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS messages (
+                id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL,
+                folder_path TEXT NOT NULL,
+                uid INTEGER NOT NULL DEFAULT 0,
+                subject TEXT NOT NULL DEFAULT '',
+                snippet TEXT NOT NULL DEFAULT '',
+                from_addr TEXT NOT NULL DEFAULT '',
+                from_address TEXT,
+                from_display_name TEXT,
+                to_json TEXT NOT NULL DEFAULT '[]',
+                cc_json TEXT NOT NULL DEFAULT '[]',
+                date_iso TEXT NOT NULL DEFAULT '',
+                list_sort_ts INTEGER NOT NULL DEFAULT 0,
+                unread INTEGER NOT NULL DEFAULT 1,
+                starred INTEGER NOT NULL DEFAULT 0,
+                is_draft INTEGER NOT NULL DEFAULT 0,
+                draft_pending INTEGER NOT NULL DEFAULT 0,
+                has_attachments INTEGER NOT NULL DEFAULT 0,
+                gmail_id TEXT,
+                text_body TEXT
+            );
+            CREATE TABLE IF NOT EXISTS gmail_messages (
+                account_id TEXT NOT NULL,
+                provider_id TEXT NOT NULL,
+                labels_json TEXT NOT NULL DEFAULT '[]',
+                PRIMARY KEY (account_id, provider_id)
+            );",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn preview_apply_rule_isolates_inbox_from_same_domain_and_other_folders_and_is_read_only() {
+        let mut host = TestHost::new("preview-inbox-isolation");
+        let db = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        seed_messages_table(&db);
+        db.execute(
+            "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, created_at)
+             VALUES
+             ('imap-p1', 'me@example.test', 'me@example.test', 'custom', 'imap.example.test', 993, 1, 'smtp.example.test', 465, 1, 100),
+             ('imap-p2', 'other@example.test', 'other@example.test', 'custom', 'imap.example.test', 993, 1, 'smtp.example.test', 465, 1, 101)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO folders (account_id, path, name, well_known, unread, total, uid_cursor) VALUES
+             ('imap-p1', 'INBOX', 'Inbox', 'inbox', 4, 4, 100),
+             ('imap-p1', 'Sent', 'Sent', 'sentitems', 0, 1, 0),
+             ('imap-p1', 'Archive', 'Archive', 'archive', 0, 1, 0),
+             ('imap-p1', 'Bills', 'Bills', NULL, 0, 0, 0),
+             ('imap-p1', 'Trash', 'Trash', 'deleteditems', 0, 0, 0)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO messages (id, account_id, folder_path, uid, subject, snippet, from_addr, from_address, from_display_name, list_sort_ts, unread, is_draft) VALUES
+             ('m-hit-1', 'imap-p1', 'INBOX', 10, '[Build] Nightly #1', 'ok', 'CI Bot <noreply@tracker.example>', 'noreply@tracker.example', 'CI Bot', 1001, 1, 0),
+             ('m-hit-2', 'imap-p1', 'INBOX', 11, '[Build] Nightly #2', 'ok', 'CI Bot <noreply@tracker.example>', 'noreply@tracker.example', 'CI Bot', 1002, 1, 0),
+             ('m-same-domain-miss', 'imap-p1', 'INBOX', 12, 'Human reply on issue', 'hi', 'Alice <alice@tracker.example>', 'alice@tracker.example', 'Alice', 1003, 1, 0),
+             ('m-same-sender-miss', 'imap-p1', 'INBOX', 13, 'Account notice', 'info', 'CI Bot <noreply@tracker.example>', 'noreply@tracker.example', 'CI Bot', 1004, 1, 0),
+             ('m-draft', 'imap-p1', 'INBOX', 14, '[Build] Draft', 'draft', 'CI Bot <noreply@tracker.example>', 'noreply@tracker.example', 'CI Bot', 1005, 1, 1),
+             ('m-sent', 'imap-p1', 'Sent', 15, '[Build] Sent copy', 'sent', 'CI Bot <noreply@tracker.example>', 'noreply@tracker.example', 'CI Bot', 1006, 0, 0),
+             ('m-archive', 'imap-p1', 'Archive', 16, '[Build] Archived', 'arch', 'CI Bot <noreply@tracker.example>', 'noreply@tracker.example', 'CI Bot', 1007, 0, 0),
+             ('m-other-acct', 'imap-p2', 'INBOX', 17, '[Build] Other acct', 'other', 'CI Bot <noreply@tracker.example>', 'noreply@tracker.example', 'CI Bot', 1008, 1, 0)",
+            [],
+        )
+        .unwrap();
+
+        // Snapshot DB state and data_version before preview.
+        let version_before: i64 = db
+            .pragma_query_value(None, "data_version", |r| r.get(0))
+            .unwrap();
+        let rows_before: Vec<(String, String, i64, i64)> = db
+            .prepare("SELECT id, folder_path, unread, starred FROM messages ORDER BY id ASC")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+
+        let preview = dispatch(
+            &mut host,
+            "mail:listInboxRules",
+            &json!({
+                "action": "preview_apply_rule",
+                "accountId": "imap-p1",
+                "rule": {
+                    "name": "Build alerts",
+                    "match": {
+                        "from": "noreply@tracker.example",
+                        "subject": "[Build]"
+                    },
+                    "actions": {
+                        "markRead": true,
+                        "moveToId": "Bills"
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(preview["value"]["success"], true, "{preview}");
+        let data = &preview["value"]["data"];
+        assert_eq!(data["readOnly"], true);
+        assert_eq!(data["folder"], "INBOX");
+        assert_eq!(data["scannedCount"], 4);
+        assert_eq!(data["totalMatched"], 2);
+        assert_eq!(data["returnedCount"], 2);
+        assert_eq!(data["capped"], false);
+        assert_eq!(data["truncated"], false);
+        let matched_ids: Vec<&str> = data["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["id"].as_str())
+            .collect();
+        assert_eq!(matched_ids, vec!["m-hit-2", "m-hit-1"]);
+
+        // Verify 100% read-only: zero DB writes occurred.
+        let version_after: i64 = db
+            .pragma_query_value(None, "data_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            version_before, version_after,
+            "preview_apply_rule must perform zero SQLite writes"
+        );
+        let rows_after: Vec<(String, String, i64, i64)> = db
+            .prepare("SELECT id, folder_path, unread, starred FROM messages ORDER BY id ASC")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(rows_before, rows_after);
+    }
+
+    #[test]
+    fn preview_and_apply_enforce_200_message_batch_cap() {
+        let mut host = TestHost::new("batch-cap-200");
+        let db = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        seed_messages_table(&db);
+        db.execute(
+            "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, created_at)
+             VALUES ('imap-cap', 'me@example.test', 'me@example.test', 'custom', 'imap.example.test', 993, 1, 'smtp.example.test', 465, 1, 100)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO folders (account_id, path, name, well_known, unread, total, uid_cursor) VALUES
+             ('imap-cap', 'INBOX', 'Inbox', 'inbox', 235, 235, 300),
+             ('imap-cap', 'Bills', 'Bills', NULL, 0, 0, 0)",
+            [],
+        )
+        .unwrap();
+        {
+            let mut stmt = db
+                .prepare(
+                    "INSERT INTO messages (id, account_id, folder_path, uid, subject, from_addr, from_address, list_sort_ts, unread)
+                     VALUES (?1, 'imap-cap', 'INBOX', ?2, 'Monthly Bill', 'billing@power-co.example', 'billing@power-co.example', ?3, 1)",
+                )
+                .unwrap();
+            for i in 1..=235i64 {
+                stmt.execute(rusqlite::params![format!("bill-{i:03}"), i, 10_000 + i])
+                    .unwrap();
+            }
+        }
+        drop(db);
+
+        let saved = dispatch(
+            &mut host,
+            "mail:saveInboxRule",
+            &json!({
+                "accountId": "imap-cap",
+                "rule": {
+                    "name": "Power Bills",
+                    "match": { "from": "billing@power-co.example" },
+                    "actions": { "markRead": true, "moveToId": "Bills" }
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(saved["value"]["success"], true, "{saved}");
+        let rule_id = saved["value"]["data"]["id"].as_str().unwrap().to_owned();
+
+        // Preview truncates to 200 and flags capped/truncated.
+        let preview = dispatch(
+            &mut host,
+            "mail:listInboxRules",
+            &json!({
+                "action": "preview_apply_rule",
+                "accountId": "imap-cap",
+                "ruleId": rule_id,
+                "limit": 500
+            }),
+        )
+        .unwrap();
+        assert_eq!(preview["value"]["success"], true, "{preview}");
+        assert_eq!(preview["value"]["data"]["totalMatched"], 235);
+        assert_eq!(preview["value"]["data"]["returnedCount"], 200);
+        assert_eq!(preview["value"]["data"]["batchLimit"], 200);
+        assert_eq!(preview["value"]["data"]["capped"], true);
+        assert_eq!(preview["value"]["data"]["truncated"], true);
+        assert_eq!(
+            preview["value"]["data"]["matches"]
+                .as_array()
+                .unwrap()
+                .len(),
+            200
+        );
+
+        // Explicit emailIds > 200 is rejected.
+        let too_many_ids: Vec<String> = (1..=201).map(|i| format!("bill-{i:03}")).collect();
+        let rejected = dispatch(
+            &mut host,
+            "mail:saveInboxRule",
+            &json!({
+                "action": "apply_rule_to_inbox",
+                "accountId": "imap-cap",
+                "ruleId": rule_id,
+                "emailIds": too_many_ids
+            }),
+        )
+        .unwrap();
+        assert_eq!(rejected["value"]["success"], false);
+        assert_eq!(rejected["value"]["error"]["code"], "invalid");
+
+        // Bounded apply by ruleId processes at most 200 and leaves 35 in INBOX.
+        let applied = dispatch(
+            &mut host,
+            "mail:saveInboxRule",
+            &json!({
+                "action": "apply_rule_to_inbox",
+                "accountId": "imap-cap",
+                "ruleId": rule_id,
+                "confirmed": true
+            }),
+        )
+        .unwrap();
+        assert_eq!(applied["value"]["success"], true, "{applied}");
+        assert_eq!(applied["value"]["data"]["totalMatched"], 235);
+        assert_eq!(applied["value"]["data"]["batchLimit"], 200);
+        assert_eq!(applied["value"]["data"]["capped"], true);
+        assert_eq!(applied["value"]["data"]["appliedCount"], 200);
+        assert_eq!(applied["value"]["data"]["skippedCount"], 0);
+        assert_eq!(applied["value"]["data"]["cancelled"], false);
+
+        let db = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        let inbox_left: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE account_id = 'imap-cap' AND folder_path = 'INBOX'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let bills_moved: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE account_id = 'imap-cap' AND folder_path = 'Bills' AND unread = 0",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(inbox_left, 35);
+        assert_eq!(bills_moved, 200);
+    }
+
+    #[test]
+    fn apply_rule_to_inbox_succeeds_rejects_permanent_delete_and_cancels_safely() {
+        let mut host = TestHost::new("apply-and-cancel");
+        let db = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        seed_messages_table(&db);
+        db.execute(
+            "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, created_at)
+             VALUES ('imap-a1', 'me@example.test', 'me@example.test', 'custom', 'imap.example.test', 993, 1, 'smtp.example.test', 465, 1, 100)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO folders (account_id, path, name, well_known, unread, total, uid_cursor) VALUES
+             ('imap-a1', 'INBOX', 'Inbox', 'inbox', 3, 3, 50),
+             ('imap-a1', 'Sent', 'Sent', 'sentitems', 0, 1, 0),
+             ('imap-a1', 'Archive', 'Archive', 'archive', 0, 0, 0),
+             ('imap-a1', 'Bills', 'Bills', NULL, 0, 0, 0)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO messages (id, account_id, folder_path, uid, subject, from_addr, from_address, list_sort_ts, unread) VALUES
+             ('m1', 'imap-a1', 'INBOX', 1, 'Bill #1', 'billing@power-co.example', 'billing@power-co.example', 101, 1),
+             ('m2', 'imap-a1', 'INBOX', 2, 'Bill #2', 'billing@power-co.example', 'billing@power-co.example', 102, 1),
+             ('m3', 'imap-a1', 'INBOX', 3, 'Hello', 'friend@power-co.example', 'friend@power-co.example', 103, 1),
+             ('m-sent', 'imap-a1', 'Sent', 4, 'Bill Sent', 'billing@power-co.example', 'billing@power-co.example', 104, 0)",
+            [],
+        )
+        .unwrap();
+        drop(db);
+
+        // 1) Reject permanent delete in rule.actions and in top-level payload.
+        for bad_payload in [
+            json!({
+                "action": "apply_rule_to_inbox",
+                "accountId": "imap-a1",
+                "emailIds": ["m1"],
+                "rule": {
+                    "match": { "from": "billing@power-co.example" },
+                    "actions": { "permanentDelete": true }
+                }
+            }),
+            json!({
+                "action": "apply_rule_to_inbox",
+                "accountId": "imap-a1",
+                "emailIds": ["m1"],
+                "hardDelete": true,
+                "rule": {
+                    "match": { "from": "billing@power-co.example" },
+                    "actions": { "archive": true }
+                }
+            }),
+            json!({
+                "action": "apply_rule_to_inbox",
+                "accountId": "imap-a1",
+                "emailIds": ["m1"],
+                "rule": {
+                    "match": { "from": "billing@power-co.example" },
+                    "actions": { "expunge": true }
+                }
+            }),
+        ] {
+            let resp = dispatch(&mut host, "mail:saveInboxRule", &bad_payload).unwrap();
+            assert_eq!(resp["value"]["success"], false, "{resp}");
+            assert_eq!(resp["value"]["error"]["code"], "invalid");
+        }
+
+        // 2) Pre-cancelled flag returns safe partial settlement with 0 writes.
+        let cancel_flag = Arc::new(AtomicBool::new(true));
+        host.cancel = Some(Arc::clone(&cancel_flag));
+        let cancelled_resp = dispatch(
+            &mut host,
+            "mail:saveInboxRule",
+            &json!({
+                "action": "apply_rule_to_inbox",
+                "accountId": "imap-a1",
+                "emailIds": ["m1", "m2"],
+                "rule": {
+                    "match": { "from": "billing@power-co.example" },
+                    "actions": { "markRead": true, "moveToId": "Bills" }
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(cancelled_resp["value"]["success"], true, "{cancelled_resp}");
+        assert_eq!(cancelled_resp["value"]["data"]["cancelled"], true);
+        assert_eq!(cancelled_resp["value"]["data"]["appliedCount"], 0);
+        assert_eq!(cancelled_resp["value"]["data"]["remainingCount"], 2);
+
+        // 3) Clear cancellation and apply with confirmed emailIds including a non-INBOX Sent ID.
+        cancel_flag.store(false, Ordering::Release);
+        let ok_resp = dispatch(
+            &mut host,
+            "mail:saveInboxRule",
+            &json!({
+                "action": "apply_rule_to_inbox",
+                "accountId": "imap-a1",
+                "emailIds": ["m1", "m2", "m-sent"],
+                "rule": {
+                    "match": { "from": "billing@power-co.example" },
+                    "actions": { "markRead": true, "moveToId": "Bills" }
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(ok_resp["value"]["success"], true, "{ok_resp}");
+        assert_eq!(ok_resp["value"]["data"]["cancelled"], false);
+        assert_eq!(ok_resp["value"]["data"]["appliedCount"], 2);
+        assert_eq!(ok_resp["value"]["data"]["skippedCount"], 1);
+        assert_eq!(ok_resp["value"]["data"]["skippedIds"], json!(["m-sent"]));
+
+        let db = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        let m1: (String, i64) = db
+            .query_row("SELECT folder_path, unread FROM messages WHERE id = 'm1'", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        let m3_folder: String = db
+            .query_row("SELECT folder_path FROM messages WHERE id = 'm3'", [], |r| r.get(0))
+            .unwrap();
+        let sent_folder: String = db
+            .query_row("SELECT folder_path FROM messages WHERE id = 'm-sent'", [], |r| r.get(0))
+            .unwrap();
+        let bills_total: i64 = db
+            .query_row("SELECT total FROM folders WHERE account_id = 'imap-a1' AND path = 'Bills'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(m1, ("Bills".to_owned(), 0));
+        assert_eq!(m3_folder, "INBOX");
+        assert_eq!(sent_folder, "Sent");
+        assert_eq!(bills_total, 2);
+    }
+
+    #[test]
+    fn apply_rule_to_inbox_gmail_loopback_mid_run_cancellation_settles_partially() {
+        let _env_guard = ENV_LOCK.lock().unwrap();
+        let mut host = TestHost::new("gmail-mid-cancel");
+        let db = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        seed_messages_table(&db);
+        db.execute(
+            "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, created_at, auth_kind, mail_transport)
+             VALUES ('g-batch', 'ada@gmail.com', 'ada@gmail.com', 'gmail', 'imap.gmail.com', 993, 1, 'smtp.gmail.com', 465, 1, 100, 'oauth2', 'gmail_api')",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO folders (account_id, path, name, well_known, unread, total, uid_cursor) VALUES
+             ('g-batch', 'INBOX', 'Inbox', 'inbox', 2, 2, 10),
+             ('g-batch', 'Archive', 'All Mail', 'archive', 0, 0, 0)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO messages (id, account_id, folder_path, uid, subject, from_addr, from_address, list_sort_ts, unread, gmail_id) VALUES
+             ('gm-1', 'g-batch', 'INBOX', 1, 'Receipt 1', 'billing@shop.example', 'billing@shop.example', 201, 1, 'gmsg-1'),
+             ('gm-2', 'g-batch', 'INBOX', 2, 'Receipt 2', 'billing@shop.example', 'billing@shop.example', 202, 1, 'gmsg-2')",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO gmail_messages (account_id, provider_id, labels_json) VALUES
+             ('g-batch', 'gmsg-1', '[\"INBOX\",\"UNREAD\"]'),
+             ('g-batch', 'gmsg-2', '[\"INBOX\",\"UNREAD\"]')",
+            [],
+        )
+        .unwrap();
+        drop(db);
+
+        let cid = "test-client.apps.googleusercontent.com";
+        let g_grant = json!({
+            "provider": "google",
+            "purpose": "imap",
+            "accessToken": "fresh-g",
+            "refreshToken": "rt-g",
+            "expiresAtMs": 9_999_999_999_999i64,
+            "grantedScopes": "openid email https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/gmail.settings.basic",
+            "googleClientId": cid,
+        });
+        host.write_secret("g-batch", &g_grant.to_string()).unwrap();
+        std::fs::write(
+            host.dir.join("google-oauth.json"),
+            json!({ "installed": { "client_id": cid, "client_secret": "g-sec" } }).to_string(),
+        )
+        .unwrap();
+
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_for_srv = Arc::clone(&cancel_flag);
+        let api_srv = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let api_port = api_srv.local_addr().unwrap().port();
+        let srv_handle = thread::spawn(move || {
+            // Serve the first modify request, then flip cancel_flag so the second message is never sent.
+            let (mut s, _) = api_srv.accept().unwrap();
+            let mut reader = BufReader::new(s.try_clone().unwrap());
+            let mut req_line = String::new();
+            reader.read_line(&mut req_line).unwrap();
+            assert!(
+                req_line.starts_with("POST /gmail/v1/users/me/messages/gmsg-2/modify "),
+                "unexpected request: {req_line}"
+            );
+            let mut content_len = 0usize;
+            loop {
+                let mut h = String::new();
+                reader.read_line(&mut h).unwrap();
+                if h == "\r\n" || h.is_empty() {
+                    break;
+                }
+                if let Some(rest) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                    content_len = rest.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body_bytes = vec![0u8; content_len];
+            if content_len > 0 {
+                reader.read_exact(&mut body_bytes).unwrap();
+            }
+            let body_json: Value = serde_json::from_slice(&body_bytes).unwrap();
+            assert_eq!(body_json["addLabelIds"], json!(["Label_Receipts"]));
+            assert_eq!(body_json["removeLabelIds"], json!(["UNREAD", "INBOX"]));
+            // Flip cancellation mid-run after remote call #1!
+            cancel_for_srv.store(true, Ordering::Release);
+            let resp = r#"{"id":"gmsg-2","labelIds":["Label_Receipts"]}"#;
+            s.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{resp}",
+                    resp.len()
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        });
+
+        std::env::set_var(
+            "MORROW_MAIL_TEST_LOOPBACK_JSON",
+            json!({ "gmailPort": api_port, "nowMs": 10_000 }).to_string(),
+        );
+        host.cancel = Some(Arc::clone(&cancel_flag));
+
+        let resp = dispatch(
+            &mut host,
+            "mail:saveInboxRule",
+            &json!({
+                "action": "apply_rule_to_inbox",
+                "accountId": "g-batch",
+                "emailIds": ["gm-2", "gm-1"],
+                "rule": {
+                    "match": { "from": "billing@shop.example" },
+                    "actions": {
+                        "markRead": true,
+                        "archive": true,
+                        "addLabelIds": ["Label_Receipts"]
+                    }
+                }
+            }),
+        )
+        .unwrap();
+
+        std::env::remove_var("MORROW_MAIL_TEST_LOOPBACK_JSON");
+        srv_handle.join().unwrap();
+
+        assert_eq!(resp["value"]["success"], true, "{resp}");
+        assert_eq!(resp["value"]["data"]["cancelled"], true);
+        assert_eq!(resp["value"]["data"]["appliedCount"], 1);
+        assert_eq!(resp["value"]["data"]["remainingCount"], 1);
+        assert_eq!(resp["value"]["data"]["appliedIds"], json!(["gm-2"]));
+
+        // Verify gm-2 committed locally and gm-1 remained untouched in INBOX.
+        let db = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        let gm2: (String, i64) = db
+            .query_row("SELECT folder_path, unread FROM messages WHERE id = 'gm-2'", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        let gm1: (String, i64) = db
+            .query_row("SELECT folder_path, unread FROM messages WHERE id = 'gm-1'", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        let gm2_labels: String = db
+            .query_row(
+                "SELECT labels_json FROM gmail_messages WHERE account_id = 'g-batch' AND provider_id = 'gmsg-2'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(gm2, ("Archive".to_owned(), 0));
+        assert_eq!(gm1, ("INBOX".to_owned(), 1));
+        assert_eq!(gm2_labels, "[\"Label_Receipts\"]");
     }
 }
