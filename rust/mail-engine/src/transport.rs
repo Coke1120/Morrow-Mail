@@ -15649,7 +15649,7 @@ pub fn sync_saved_draft_remote(
             Ok(())
         })
         .map_err(|err| {
-            err["error"]["message"]
+            err["value"]["error"]["message"]
                 .as_str()
                 .unwrap_or("db unavailable")
                 .to_owned()
@@ -15871,7 +15871,7 @@ pub fn sync_saved_draft_remote(
         Ok(())
     })
     .map_err(|err| {
-        err["error"]["message"]
+        err["value"]["error"]["message"]
             .as_str()
             .unwrap_or("db unavailable")
             .to_owned()
@@ -20902,7 +20902,7 @@ fn execute_imap_on_sync_rules_with_prev_uv(
         Err(err) => {
             host.diagnostics_note(
                 "imap.rules",
-                err["error"]["message"]
+                err["value"]["error"]["message"]
                     .as_str()
                     .unwrap_or("Could not commit IMAP rule changes."),
             );
@@ -40740,9 +40740,17 @@ mod tests {
             })
             .unwrap();
         let gm_err = sync_saved_draft_remote(&mut host, "gm-race", "d-gm-race");
-        assert!(gm_err.is_err(), "Gmail draft DB write error must propagate: {gm_err:?}");
+        let gm_msg = gm_err.expect_err("Gmail draft DB write error must propagate");
+        assert!(
+            gm_msg.contains("Could not persist synced draft state."),
+            "Gmail draft DB write error must preserve diagnostic message: {gm_msg}"
+        );
         let im_err = sync_saved_draft_remote(&mut host, "im-race", "d-im-race");
-        assert!(im_err.is_err(), "IMAP draft DB write error must propagate: {im_err:?}");
+        let im_msg = im_err.expect_err("IMAP draft DB write error must propagate");
+        assert!(
+            im_msg.contains("Could not persist synced draft state."),
+            "IMAP draft DB write error must preserve diagnostic message: {im_msg}"
+        );
 
         stop.store(true, Ordering::SeqCst);
         let _ = gm_srv.join();
@@ -40980,8 +40988,10 @@ mod tests {
             "UID 12 mark_read update must be rolled back atomically with the failed move"
         );
         assert!(
-            host.notes.iter().any(|(tag, _)| tag == "imap.rules"),
-            "failed rule commit must record imap.rules diagnostics note: {:?}",
+            host.notes.iter().any(|(tag, msg)| {
+                tag == "imap.rules" && msg.contains("Could not update moved message for IMAP rule.")
+            }),
+            "failed rule commit must record imap.rules diagnostics note with specific error: {:?}",
             host.notes
         );
 
