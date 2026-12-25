@@ -972,6 +972,7 @@ pub fn resolve_reveal_saved_reply(
 pub enum DialogSlot {
     Main,
     Reader,
+    ReceiptPdf,
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -1953,5 +1954,41 @@ mod tests {
             shell_action_error_message("mail:openAttachmentExternally"),
             ATTACHMENT_OPEN_FAILED_ERROR
         );
+    }
+
+    #[test]
+    fn active_dialog_tracker_manages_receipt_pdf_slot_and_cancels_on_close_or_exit() {
+        let mut tracker = ActiveDialogTracker::default();
+        let cancel_requested = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(false));
+        tracker.insert(
+            DialogSlot::ReceiptPdf,
+            ActiveDialogEntry {
+                token: 77,
+                owner_hwnd: 0x3333,
+                request_id: None,
+                cancel_requested: Arc::clone(&cancel_requested),
+                finished: Arc::clone(&finished),
+                handle: None,
+            },
+        );
+        assert!(tracker.is_slot_occupied(DialogSlot::ReceiptPdf));
+        assert!(tracker.any_active());
+
+        let mut cancelled_hwnds = Vec::new();
+        assert!(tracker.cancel_slot(DialogSlot::ReceiptPdf, |hwnd| {
+            cancelled_hwnds.push(hwnd);
+            true
+        }));
+        assert_eq!(cancelled_hwnds, vec![0x3333]);
+        assert!(cancel_requested.load(Ordering::Acquire));
+
+        finished.store(true, Ordering::Release);
+        let completed = tracker
+            .complete(DialogSlot::ReceiptPdf, 77)
+            .expect("receipt dialog entry");
+        assert!(completed.cancel_requested.load(Ordering::Acquire));
+        assert!(!tracker.is_slot_occupied(DialogSlot::ReceiptPdf));
+        assert!(!tracker.any_active());
     }
 }

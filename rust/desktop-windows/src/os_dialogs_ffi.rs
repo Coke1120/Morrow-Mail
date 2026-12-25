@@ -4,7 +4,7 @@ use crate::native_shell::{NativeDialogKind, NativeDialogOutcome};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
-    ICoreWebView2PrintSettings, ICoreWebView2_7, COREWEBVIEW2_PROCESS_FAILED_KIND,
+    ICoreWebView2PrintSettings, ICoreWebView2_16, COREWEBVIEW2_PROCESS_FAILED_KIND,
 };
 use webview2_com::{PrintToPdfStreamCompletedHandler, ProcessFailedEventHandler};
 use windows::core::{w, Error, Interface, Result, HRESULT, HSTRING, PWSTR};
@@ -186,26 +186,26 @@ pub fn install_reader_pdf_menu(hwnd: isize, on_save_pdf: Box<dyn Fn() + Send + '
             let _ = DestroyMenu(bar);
             return false;
         };
-        let added = AppendMenuW(
-            file_menu,
-            MF_STRING,
-            IDM_SAVE_MESSAGE_PDF,
-            w!("Save message as PDF\u{2026}"),
-        )
-        .and_then(|()| AppendMenuW(bar, MF_POPUP, file_menu.0 as usize, w!("&File")))
-        .and_then(|()| SetMenu(owner, Some(bar)));
-        if added.is_err() {
+        let label = w!("Save message as PDF\u{2026}");
+        if AppendMenuW(file_menu, MF_STRING, IDM_SAVE_MESSAGE_PDF, label).is_err()
+            || AppendMenuW(bar, MF_POPUP, file_menu.0 as usize, w!("&File")).is_err()
+        {
             let _ = DestroyMenu(file_menu);
             let _ = DestroyMenu(bar);
             return false;
         }
-        let raw_cb = Box::into_raw(Box::new(on_save_pdf)) as usize;
-        if !SetWindowSubclass(owner, Some(reader_menu_subclass_proc), READER_MENU_SUBCLASS_ID, raw_cb)
-            .as_bool()
-        {
-            let _ = Box::from_raw(raw_cb as *mut Box<dyn Fn() + Send + 'static>);
+        if SetMenu(owner, Some(bar)).is_err() {
+            let _ = DestroyMenu(bar);
             return false;
         }
+        let raw_cb = Box::into_raw(Box::new(on_save_pdf)) as usize;
+        if !SetWindowSubclass(owner, Some(reader_menu_subclass_proc), READER_MENU_SUBCLASS_ID, raw_cb).as_bool() {
+            let _ = Box::from_raw(raw_cb as *mut Box<dyn Fn() + Send + 'static>);
+            let _ = SetMenu(owner, None);
+            let _ = DestroyMenu(bar);
+            return false;
+        }
+        let _ = DrawMenuBar(owner);
         true
     }
 }
@@ -234,7 +234,7 @@ pub fn print_webview_to_pdf_bytes(
     on_complete: Box<dyn FnOnce(std::result::Result<Vec<u8>, String>) + Send + 'static>,
 ) {
     let core = webview.webview();
-    let Ok(wv7) = core.cast::<ICoreWebView2_7>() else {
+    let Ok(wv16) = core.cast::<ICoreWebView2_16>() else {
         on_complete(Err("WebView2 runtime does not support PDF printing.".to_owned()));
         return;
     };
@@ -249,7 +249,7 @@ pub fn print_webview_to_pdf_bytes(
                     let mut read: u32 = 0;
                     // SAFETY: `stream` is valid for this callback; `buf` and `read` are valid pointers.
                     let hr = unsafe { stream.Read(buf.as_mut_ptr().cast(), buf.len() as u32, Some(&mut read)) };
-                    if hr.is_err() {
+                    if hr.is_err() || (read as usize) > buf.len() {
                         break Err("Could not read generated PDF stream.".to_owned());
                     }
                     if read == 0 {
@@ -269,8 +269,8 @@ pub fn print_webview_to_pdf_bytes(
         }
         Ok(())
     }));
-    // SAFETY: `wv7` is a valid `ICoreWebView2_7` on the STA UI thread.
-    if let Err(err) = unsafe { wv7.PrintToPdfStream(None::<&ICoreWebView2PrintSettings>, &handler) } {
+    // SAFETY: `wv16` is a valid `ICoreWebView2_16` on the STA UI thread.
+    if let Err(err) = unsafe { wv16.PrintToPdfStream(None::<&ICoreWebView2PrintSettings>, &handler) } {
         if let Some(done) = slot.lock().ok().and_then(|mut guard| guard.take()) {
             done(Err(err.to_string()));
         }

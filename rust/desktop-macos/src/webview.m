@@ -3675,9 +3675,18 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
                 "  el.id = 'morrow-webview-recovered-toast';"
                 "  el.setAttribute('role', 'status');"
                 "  el.textContent = 'View reloaded after an unexpected interruption.';"
-                "  el.style.cssText = 'position:fixed;bottom:16px;right:16px;z-index:2147483647;"
-                "    padding:8px 14px;border-radius:8px;background:rgba(28,28,30,0.92);color:#fff;"
-                "    font:12px/1.4 -apple-system,BlinkMacSystemFont,sans-serif;box-shadow:0 4px 12px rgba(0,0,0,0.25);';"
+                "  el.style.position = 'fixed';"
+                "  el.style.bottom = '16px';"
+                "  el.style.right = '16px';"
+                "  el.style.zIndex = '2147483647';"
+                "  el.style.padding = '8px 14px';"
+                "  el.style.borderRadius = '8px';"
+                "  el.style.backgroundColor = 'rgba(28,28,30,0.92)';"
+                "  el.style.color = '#fff';"
+                "  el.style.fontFamily = '-apple-system,BlinkMacSystemFont,sans-serif';"
+                "  el.style.fontSize = '12px';"
+                "  el.style.lineHeight = '1.4';"
+                "  el.style.boxShadow = '0 4px 12px rgba(0,0,0,0.25)';"
                 "  document.body.appendChild(el);"
                 "  setTimeout(() => el.remove(), 4500);"
                 "})();";
@@ -3863,6 +3872,7 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
         return;
     }
     if (![self entryForView:webView] || self.terminating) return;
+    [self cancelPendingRepliesForWebView:webView reason:@"WebView content process restarted"];
 
     NSValue *viewKey = [NSValue valueWithNonretainedObject:webView];
     NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
