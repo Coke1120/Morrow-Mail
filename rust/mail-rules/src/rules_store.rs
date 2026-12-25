@@ -1279,7 +1279,7 @@ pub fn save_local_rule(
                 [account_id],
                 |r| r.get(0),
             )
-            .unwrap_or(0);
+            .map_err(|_| ApiError::new("mail_db", "Inbox rules count query failed."))?;
         if count >= MAX_LOCAL_RULES {
             return Err(ApiError::new(
                 "too_many",
@@ -2449,5 +2449,58 @@ mod tests {
             mode_after.eq_ignore_ascii_case("wal"),
             "WAL mail.sqlite must stay WAL (managed by MailDbEngine), got {mode_after}"
         );
+    }
+
+    #[test]
+    fn save_local_rule_propagates_count_query_error_instead_of_bypassing_limit() {
+        let db = Connection::open_in_memory().expect("in-memory sqlite");
+        // Pre-create a corrupted inbox_rules schema lacking account_id so
+        // ensure_inbox_rules_table succeeds as a no-op while SELECT COUNT(*) fails.
+        db.execute_batch("CREATE TABLE inbox_rules (id TEXT PRIMARY KEY);")
+            .expect("create malformed inbox_rules");
+
+        let rule = NormalizedRule {
+            id: String::new(),
+            name: "Should fail on count query".to_owned(),
+            enabled: true,
+            from: "sender@example.test".to_owned(),
+            to: String::new(),
+            subject: String::new(),
+            text: String::new(),
+            has_attachment: None,
+            mark_read: true,
+            star: false,
+            archive: false,
+            trash: false,
+            // Invalid move destination proves we failed at COUNT(*) with mail_db
+            // rather than swallowing the error and reaching assert_local_destination.
+            move_to_id: "NonExistentFolder".to_owned(),
+            add_label_ids: Vec::new(),
+            stop_processing: false,
+        };
+
+        let err = save_local_rule(&db, "acc-1", &rule)
+            .expect_err("COUNT(*) DB error must propagate instead of bypassing MAX_LOCAL_RULES");
+        assert_eq!(err.code, "mail_db", "got unexpected error: {}: {}", err.code, err.message);
+
+        // Verify MAX_LOCAL_RULES enforcement still rejects the 101st rule on a valid table.
+        let valid_db = Connection::open_in_memory().expect("in-memory sqlite");
+        ensure_inbox_rules_table(&valid_db).expect("ensure table");
+        for i in 0..MAX_LOCAL_RULES {
+            valid_db
+                .execute(
+                    "INSERT INTO inbox_rules (account_id, id, name, enabled, match_json, actions_json, since_uid, position, updated_at)
+                     VALUES ('acc-1', ?1, 'r', 1, '{}', '{}', 0, ?2, '2026-01-01T00:00:00Z')",
+                    params![format!("r-{i}"), i + 1],
+                )
+                .expect("seed rule");
+        }
+        let valid_rule = NormalizedRule {
+            move_to_id: String::new(),
+            ..rule
+        };
+        let limit_err = save_local_rule(&valid_db, "acc-1", &valid_rule)
+            .expect_err("101st local rule must fail with too_many");
+        assert_eq!(limit_err.code, "too_many");
     }
 }
