@@ -312,20 +312,71 @@ mod tests {
         }
         assert_eq!(bus.subscription_count(translate), 2);
 
-        for (doc, label) in [(main, "Main"), (reader, "Reader"), (compose, "Compose")] {
-            for ch in [
-                "translate:update",
-                "mail:translate:event",
-                "mail:bodyUpdated",
-                "mail:emailsUpdated",
-                "aiDraftWrite:event",
-                "emailBrain:updated",
-            ] {
-                assert!(
-                    bus.subscribe(doc, ch).is_ok(),
-                    "{label} must preserve EventBus subscribe permission for {ch}"
-                );
-            }
+        for ch in [
+            "translate:update",
+            "mail:translate:event",
+            "mail:bodyUpdated",
+            "mail:emailsUpdated",
+            "aiDraftWrite:event",
+            "emailBrain:updated",
+        ] {
+            assert!(
+                bus.subscribe(main, ch).is_ok(),
+                "Main must preserve EventBus subscribe permission for {ch}"
+            );
+        }
+        for allowed in [
+            "mail:translate:event",
+            "mail:bodyUpdated",
+            "mail:emailsUpdated",
+            "mail:actionsSettled",
+            "mail:accountsUpdated",
+            "mail:localFoldersUpdated",
+            "mail:attachmentProgress",
+            "timeline:progress",
+        ] {
+            assert!(
+                bus.subscribe(reader, allowed).is_ok(),
+                "Reader must allow EventBus subscribe for {allowed}"
+            );
+        }
+        for blocked in [
+            "translate:update",
+            "aiDraftWrite:event",
+            "emailBrain:updated",
+            "host:updateState",
+            "compose:requestClose",
+        ] {
+            assert_eq!(
+                bus.subscribe(reader, blocked),
+                Err(Rejection::UnsupportedChannel),
+                "Reader must reject EventBus subscribe for {blocked}"
+            );
+        }
+        for allowed in [
+            "compose:requestClose",
+            "aiDraftWrite:event",
+            "mail:accountsUpdated",
+            "mail:attachmentProgress",
+        ] {
+            assert!(
+                bus.subscribe(compose, allowed).is_ok(),
+                "Compose must allow EventBus subscribe for {allowed}"
+            );
+        }
+        for blocked in [
+            "translate:update",
+            "mail:translate:event",
+            "mail:bodyUpdated",
+            "mail:emailsUpdated",
+            "emailBrain:updated",
+            "host:updateState",
+        ] {
+            assert_eq!(
+                bus.subscribe(compose, blocked),
+                Err(Rejection::UnsupportedChannel),
+                "Compose must reject EventBus subscribe for {blocked}"
+            );
         }
 
         bus.broadcast("translate:update", json!({ "text": "ok" }))

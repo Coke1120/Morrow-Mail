@@ -333,6 +333,13 @@ const SMOKE_INVOKE_SET = new Set([
   "live:smokeWindowAction",
 ]);
 const DEFAULT_MAX_PAYLOAD_BYTES = 4096;
+const MEDIUM_MAX_PAYLOAD_BYTES = 262_144;
+const MEDIUM_PAYLOAD_CHANNELS = new Set([
+  "calendar:list",
+  "emailBrain:fixCategory",
+  "emailBrain:fixItem",
+  "mail:listFromCache",
+]);
 const LARGE_MAX_PAYLOAD_BYTES = 38_000_000;
 const LARGE_PAYLOAD_CHANNELS = new Set([
   "compose:open",
@@ -676,7 +683,11 @@ if (window === window.top && [mainEntry, readerEntry, composeEntry, translateEnt
       if (channel !== undefined) bodyObj.channel = channel;
       if (payload !== undefined) bodyObj.payload = encodeBridgeValue(payload);
       const message = JSON.stringify([id, bodyObj]);
-      const cap = LARGE_PAYLOAD_CHANNELS.has(channel) ? LARGE_MAX_PAYLOAD_BYTES : DEFAULT_MAX_PAYLOAD_BYTES;
+      const cap = LARGE_PAYLOAD_CHANNELS.has(channel)
+        ? LARGE_MAX_PAYLOAD_BYTES
+        : MEDIUM_PAYLOAD_CHANNELS.has(channel)
+          ? MEDIUM_MAX_PAYLOAD_BYTES
+          : DEFAULT_MAX_PAYLOAD_BYTES;
       if (bridgeRequestExceedsLimit(message, cap)) {
         reject(new Error("Invalid bridge request"));
         return;

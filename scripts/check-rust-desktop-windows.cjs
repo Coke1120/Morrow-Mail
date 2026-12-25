@@ -286,6 +286,24 @@ async function checkPreload() {
   const largeChannels = [...preloadSrc.matchAll(/const LARGE_PAYLOAD_CHANNELS = new Set\(\[([\s\S]*?)\]\);/g)]
     .flatMap(m => [...m[1].matchAll(/"([^"]+)"/g)].map(x => x[1]));
   assert.equal(largeChannels.length, 66, "Expected 66 LARGE_PAYLOAD_CHANNELS matching ipc-dispatcher");
+  const mediumChannels = [...preloadSrc.matchAll(/const MEDIUM_PAYLOAD_CHANNELS = new Set\(\[([\s\S]*?)\]\);/g)]
+    .flatMap(m => [...m[1].matchAll(/"([^"]+)"/g)].map(x => x[1]));
+  assert.deepEqual(
+    mediumChannels,
+    ["calendar:list", "emailBrain:fixCategory", "emailBrain:fixItem", "mail:listFromCache"],
+    "Expected 4 MEDIUM_PAYLOAD_CHANNELS matching ipc-dispatcher",
+  );
+  const mediumPayload = { pad: "m".repeat(6000) };
+  const overMediumPayload = { pad: "m".repeat(262_144 + 128) };
+  for (const ch of mediumChannels) {
+    await assert.doesNotReject(window.morrow.invoke(ch, mediumPayload), `${ch} must admit >4KB`);
+    assert.equal(calls.pop().channel, ch);
+    await assert.rejects(
+      window.morrow.invoke(ch, overMediumPayload),
+      { message: "Invalid bridge request" },
+      `${ch} must reject >256KiB`,
+    );
+  }
   for (const expectedReal of [
     "mail:markReadBatch", "mail:toggleStarBatch", "mail:archiveBatch", "mail:deleteBatch",
     "mail:moveLocalMessage", "mail:moveToFolder", "mail:reviewForwardOriginals", "mail:stageForwardOriginals",

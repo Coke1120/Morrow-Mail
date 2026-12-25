@@ -35,6 +35,13 @@ const EVENT_CHANNELS = [
 ];
 const EVENT_SET = new Set(EVENT_CHANNELS);
 const DEFAULT_MAX_PAYLOAD_BYTES = 4096;
+const MEDIUM_MAX_PAYLOAD_BYTES = 262_144;
+const MEDIUM_PAYLOAD_CHANNELS = new Set([
+  "calendar:list",
+  "emailBrain:fixCategory",
+  "emailBrain:fixItem",
+  "mail:listFromCache",
+]);
 const LARGE_MAX_PAYLOAD_BYTES = 38_000_000;
 const LARGE_PAYLOAD_CHANNELS = new Set([
   "compose:open",
@@ -656,7 +663,11 @@ function request(operation, channel, args = []) {
   if (args.length > 1) return Promise.reject(new TypeError("Invalid payload"));
   const body = { operation, channel };
   if (args.length) body.payload = encodeBridgeValue(args[0] ?? null);
-  const cap = LARGE_PAYLOAD_CHANNELS.has(channel) ? LARGE_MAX_PAYLOAD_BYTES : DEFAULT_MAX_PAYLOAD_BYTES;
+  const cap = LARGE_PAYLOAD_CHANNELS.has(channel)
+    ? LARGE_MAX_PAYLOAD_BYTES
+    : MEDIUM_PAYLOAD_CHANNELS.has(channel)
+      ? MEDIUM_MAX_PAYLOAD_BYTES
+      : DEFAULT_MAX_PAYLOAD_BYTES;
   let serialized;
   try {
     serialized = JSON.stringify(body);
