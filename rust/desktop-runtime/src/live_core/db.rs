@@ -17,11 +17,17 @@ use morrow_attachment_store::{
     body_progress::Identity as BodyIdentity,
     preview::{self as att_preview, Preview as AttPreview},
 };
-use morrow_ipc_dispatcher::domain::{self, BotAccountEntry};
+use morrow_ipc_dispatcher::{
+    cancel::CancelToken,
+    domain::{self, BotAccountEntry},
+};
 use morrow_mail_engine::transport::TestLoopbackEndpoints;
 use morrow_mail_protocol_parse::list::project_action as project_unsubscribe_action;
 use morrow_receipt_pdf::document;
-use morrow_sqlite_fts::{build_query, inspect_terms, Search, SortField};
+use morrow_sqlite_fts::{
+    build_query_cancellable, inspect_terms, Search, SearchExecutionError, SortField,
+};
+use morrow_storage_core::{MailDbEngine, ReadLane};
 use rusqlite::{
     functions::FunctionFlags, params, params_from_iter, Connection, OpenFlags, OptionalExtension,
     Row,
@@ -64,6 +70,8 @@ const ATT_KIND_IMAGES: u8 = 1 << 3;
 const ATT_KIND_ZIP: u8 = 1 << 4;
 const ATT_KIND_DOCUMENTS: u8 = 1 << 5;
 pub(crate) const QUERY_INTERRUPTED_CODE: &str = "__query_interrupted__";
+pub(crate) const READ_CACHED_BODY_BATCH_MAX_ITEMS: usize = 4;
+pub(crate) const READ_CACHED_BODY_MAX_BYTES_PER_ITEM: usize = 512 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SidecarMode {
@@ -7467,9 +7475,20 @@ fn handle_search_inner(
                 row.get::<_, i64>(0).map(|n| n as u64)
             })
         };
-        if let Some(mut planned) = build_query(&options, count)
-            .map_err(|err| map_db_err(err, "search_index", "Search index query failed."))?
-        {
+        let planned_opt = match build_query_cancellable(&options, || false, count) {
+            Ok(planned) => planned,
+            Err(SearchExecutionError::Cancelled) => {
+                return Err(error_envelope(QUERY_INTERRUPTED_CODE, "Search cancelled."));
+            }
+            Err(SearchExecutionError::Backend(err)) => {
+                return Err(map_db_err(
+                    err,
+                    "search_index",
+                    "Search index query failed.",
+                ));
+            }
+        };
+        if let Some(mut planned) = planned_opt {
             let fts_att_filtered = inject_attachment_filter_into_fts_query(
                 &mut planned,
                 cols,
@@ -9698,6 +9717,145 @@ pub(crate) fn email_remote_fetch_target(
     (row.1 > 0 && has_imap_target).then(|| (account_id.to_owned(), false))
 }
 
+pub(crate) fn is_batch_read_cached_body_payload(payload: &Value) -> bool {
+    let has_single_id = payload["emailId"]
+        .as_str()
+        .is_some_and(|s| !s.trim().is_empty());
+    !has_single_id
+        && payload
+            .get("emailIds")
+            .and_then(Value::as_array)
+            .is_some()
+}
+
+fn measure_cached_body_bytes(
+    db: &Connection,
+    account_id: &str,
+    email_id: &str,
+) -> Result<Option<usize>, Value> {
+    let total_bytes: Option<i64> = db
+        .prepare_cached(
+            "SELECT COALESCE(LENGTH(CAST(html_body AS BLOB)), 0)
+                  + COALESCE(LENGTH(CAST(text_body AS BLOB)), 0)
+             FROM main.messages
+             WHERE id COLLATE BINARY = ?1 AND account_id COLLATE BINARY = ?2",
+        )
+        .map_err(|err| map_db_err(err, "mail_db", "Cached body size lookup failed."))?
+        .query_row(params![email_id, account_id], |row| row.get(0))
+        .optional()
+        .map_err(|err| map_db_err(err, "mail_db", "Cached body size lookup failed."))?;
+    Ok(total_bytes.map(|n| usize::try_from(n.max(0)).unwrap_or(usize::MAX)))
+}
+
+fn warm_oversize_body_page_cache(
+    db: &Connection,
+    account_id: &str,
+    email_id: &str,
+) -> Result<(), Value> {
+    // Touch the tail character of each body column so SQLite traverses overflow pages into the
+    // page cache without allocating multi-megabyte strings in Rust or JS.
+    let _tail: Option<(String, String)> = db
+        .prepare_cached(
+            "SELECT substr(COALESCE(html_body, ''), -1, 1),
+                    substr(COALESCE(text_body, ''), -1, 1)
+             FROM main.messages
+             WHERE id COLLATE BINARY = ?1 AND account_id COLLATE BINARY = ?2",
+        )
+        .map_err(|err| map_db_err(err, "mail_db", "Oversize body page-cache warm failed."))?
+        .query_row(params![email_id, account_id], |row| {
+            Ok((
+                row.get::<_, String>(0).unwrap_or_default(),
+                row.get::<_, String>(1).unwrap_or_default(),
+            ))
+        })
+        .optional()
+        .map_err(|err| map_db_err(err, "mail_db", "Oversize body page-cache warm failed."))?;
+    Ok(())
+}
+
+fn read_cached_body_batch_with_db(
+    db: &Connection,
+    payload: &Value,
+    cancel_token: Option<&CancelToken>,
+) -> Result<Value, Value> {
+    if cancel_token.is_some_and(CancelToken::is_cancelled) {
+        return Err(error_envelope(QUERY_INTERRUPTED_CODE, "Read cancelled."));
+    }
+    if let Some(epoch) = payload.get("bodyEpoch").and_then(Value::as_i64) {
+        if epoch != 0 {
+            return Err(error_envelope(
+                "message_changed",
+                "The mailbox connection changed. Reopen the message.",
+            ));
+        }
+    }
+    let Some(account_id) = payload["accountId"].as_str().filter(|s| !s.is_empty()) else {
+        return Err(error_envelope(
+            "email-gone",
+            "That message is no longer in this mailbox.",
+        ));
+    };
+    let raw_ids = payload
+        .get("emailIds")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut selected_ids: Vec<&str> = Vec::with_capacity(READ_CACHED_BODY_BATCH_MAX_ITEMS);
+    let mut truncated = false;
+    for raw in raw_ids {
+        let Some(id) = raw.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if !seen.insert(id) {
+            continue;
+        }
+        if selected_ids.len() >= READ_CACHED_BODY_BATCH_MAX_ITEMS {
+            truncated = true;
+            break;
+        }
+        selected_ids.push(id);
+    }
+
+    let mut bodies: Vec<Value> = Vec::with_capacity(selected_ids.len());
+    for email_id in selected_ids {
+        if cancel_token.is_some_and(CancelToken::is_cancelled) {
+            return Err(error_envelope(QUERY_INTERRUPTED_CODE, "Read cancelled."));
+        }
+        let Some(total_bytes) = measure_cached_body_bytes(db, account_id, email_id)? else {
+            continue;
+        };
+        if total_bytes > READ_CACHED_BODY_MAX_BYTES_PER_ITEM {
+            warm_oversize_body_page_cache(db, account_id, email_id)?;
+            bodies.push(json!({
+                "id": email_id,
+                "accountId": account_id,
+                "oversizeSkipped": true,
+                "byteLength": total_bytes,
+                "pageCacheWarmed": true,
+            }));
+            continue;
+        }
+        let Some(mut email) = read_full_email(db, Some(account_id), email_id)? else {
+            continue;
+        };
+        if let Some(obj) = email.as_object_mut() {
+            obj.insert("byteLength".to_owned(), json!(total_bytes));
+            obj.insert("oversizeSkipped".to_owned(), json!(false));
+        }
+        bodies.push(email);
+    }
+
+    Ok(json!({
+        "accountId": account_id,
+        "bodies": bodies,
+        "batchLimit": READ_CACHED_BODY_BATCH_MAX_ITEMS,
+        "maxBytesPerItem": READ_CACHED_BODY_MAX_BYTES_PER_ITEM,
+        "truncated": truncated,
+    }))
+}
+
 pub fn handle_read_cached_body(
     effects: &dyn PlatformEffects,
     directory: &Path,
@@ -9717,11 +9875,25 @@ pub(crate) fn handle_read_cached_body_with_db(
     db: &Connection,
     payload: &Value,
 ) -> Result<Value, Value> {
+    handle_read_cached_body_with_db_cancellable(db, payload, None)
+}
+
+pub(crate) fn handle_read_cached_body_with_db_cancellable(
+    db: &Connection,
+    payload: &Value,
+    cancel_token: Option<&CancelToken>,
+) -> Result<Value, Value> {
     if payload.get("contextOwners").is_some() {
         return Err(error_envelope(
             "invalid_context",
             "This reviewed message action is invalid. Close it and review the messages again.",
         ));
+    }
+    if is_batch_read_cached_body_payload(payload) {
+        return read_cached_body_batch_with_db(db, payload, cancel_token);
+    }
+    if cancel_token.is_some_and(CancelToken::is_cancelled) {
+        return Err(error_envelope(QUERY_INTERRUPTED_CODE, "Read cancelled."));
     }
     let account_id = payload["accountId"].as_str().filter(|s| !s.is_empty());
     let email_id = payload["emailId"].as_str().filter(|s| !s.is_empty());
@@ -9744,6 +9916,45 @@ pub(crate) fn handle_read_cached_body_with_db(
         ));
     }
     Ok(json!({ "email": email }))
+}
+
+/// Executes `mail:readCachedBody` against [`MailDbEngine`], routing optional `emailIds`
+/// neighbor prefetch batches exclusively to [`ReadLane::Pooled`] with cooperative cancellation
+/// so prefetching never contends with [`ReadLane::Fast`].
+#[allow(dead_code)]
+pub(crate) fn handle_read_cached_body_with_engine(
+    engine: &MailDbEngine,
+    cancel_token: Option<&CancelToken>,
+    payload: &Value,
+) -> Result<Value, Value> {
+    if payload.get("contextOwners").is_some() {
+        return Err(error_envelope(
+            "invalid_context",
+            "This reviewed message action is invalid. Close it and review the messages again.",
+        ));
+    }
+    if cancel_token.is_some_and(CancelToken::is_cancelled) {
+        return Err(error_envelope(QUERY_INTERRUPTED_CODE, "Read cancelled."));
+    }
+    let lane = if is_batch_read_cached_body_payload(payload) {
+        ReadLane::Pooled
+    } else {
+        ReadLane::Fast
+    };
+    let engine_res = engine.read(lane, cancel_token, |conn| {
+        Ok(handle_read_cached_body_with_db_cancellable(
+            conn,
+            payload,
+            cancel_token,
+        ))
+    });
+    match engine_res {
+        Ok(inner) => inner,
+        Err(err) if err.code == "mail_cancelled" => {
+            Err(error_envelope(QUERY_INTERRUPTED_CODE, "Read cancelled."))
+        }
+        Err(err) => Err(error_envelope(err.code, &err.message)),
+    }
 }
 
 pub fn handle_list_thread_messages(
@@ -13307,5 +13518,248 @@ mod w8_rust_3_tests {
         assert!(
             subj_res["nextUnreadId"] == "m-00100" || subj_res["nextUnreadId"] == "m-19450"
         );
+    }
+}
+
+#[cfg(test)]
+mod p3_w2a_2_pooled_prefetch_tests {
+    use super::*;
+    use morrow_storage_core::{JournalPolicy, MailDbConfig, MailDbEngine, WritePriority};
+
+    fn open_seeded_engine() -> (tempfile::TempDir, MailDbEngine) {
+        let dir = tempfile::tempdir().unwrap();
+        let config =
+            MailDbConfig::new(dir.path(), "mail.db").with_policy(JournalPolicy::LiveDeleteFallback);
+        let engine = MailDbEngine::open(config).unwrap();
+        engine
+            .write_raw(WritePriority::Foreground, |conn| {
+                conn.execute_batch(
+                    "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT NOT NULL, username TEXT NOT NULL, profile TEXT NOT NULL,
+                        imap_host TEXT NOT NULL, imap_port INTEGER NOT NULL, imap_tls INTEGER NOT NULL,
+                        smtp_host TEXT NOT NULL, smtp_port INTEGER NOT NULL, smtp_tls INTEGER NOT NULL,
+                        delimiter TEXT NOT NULL DEFAULT '/', auth_error TEXT, created_at INTEGER NOT NULL,
+                        display_name TEXT, label TEXT, send_as_json TEXT, mail_transport TEXT NOT NULL DEFAULT 'imap',
+                        auth_kind TEXT NOT NULL DEFAULT 'password', gmail_generation INTEGER);
+                     CREATE TABLE folders (account_id TEXT NOT NULL, path TEXT NOT NULL, name TEXT NOT NULL, well_known TEXT,
+                        uid_validity INTEGER, unread INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0,
+                        synced_at INTEGER, provider_id TEXT, PRIMARY KEY (account_id, path));
+                     CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+                        uid INTEGER NOT NULL, uid_validity INTEGER NOT NULL, thread_id TEXT NOT NULL,
+                        rfc_message_id TEXT, in_reply_to TEXT, subject TEXT NOT NULL DEFAULT '',
+                        snippet TEXT NOT NULL DEFAULT '', from_addr TEXT NOT NULL DEFAULT '',
+                        from_address TEXT, from_display_name TEXT, to_json TEXT NOT NULL DEFAULT '[]',
+                        cc_json TEXT NOT NULL DEFAULT '[]', bcc_json TEXT NOT NULL DEFAULT '[]',
+                        date_iso TEXT NOT NULL, date_source TEXT, list_sort_ts INTEGER NOT NULL,
+                        unread INTEGER NOT NULL DEFAULT 0, starred INTEGER NOT NULL DEFAULT 0,
+                        is_draft INTEGER NOT NULL DEFAULT 0, draft_pending INTEGER NOT NULL DEFAULT 0,
+                        has_attachments INTEGER NOT NULL DEFAULT 0, has_body INTEGER NOT NULL DEFAULT 1,
+                        html_body TEXT, text_body TEXT,
+                        attachments_json TEXT NOT NULL DEFAULT '[]', body_complete INTEGER NOT NULL DEFAULT 1,
+                        body_warning TEXT, recipient_headers_json TEXT, dsn_redraft_json TEXT,
+                        disposition_json TEXT, gmail_id TEXT);
+                     INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, created_at)
+                     VALUES ('acct-1', 'me@example.invalid', 'me@example.invalid', 'custom', 'imap', 993, 1, 'smtp', 587, 1, 1);
+                     INSERT INTO folders (account_id, path, name, well_known, total)
+                     VALUES ('acct-1', 'INBOX', 'Inbox', 'inbox', 6);",
+                )?;
+                for i in 1..=6_i64 {
+                    let id = format!("m-{i}");
+                    let text = format!("hello neighbor body {i}");
+                    conn.execute(
+                        "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, date_iso, list_sort_ts, text_body, html_body)
+                         VALUES (?1, 'acct-1', 'INBOX', ?2, 1, ?1, ?3, '', 'a@example.invalid', '2026-12-25T05:00:00Z', ?4, ?5, NULL)",
+                        params![id, i, format!("Subject {i}"), 1000 + i, text],
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        (dir, engine)
+    }
+
+    #[test]
+    fn p3_w2a_2_batch_read_cached_body_uses_pooled_lane_not_fast_and_caps_at_4() {
+        let (_dir, engine) = open_seeded_engine();
+        let before = engine.stats().readers;
+        assert!(!before.fast_open);
+
+        let res = handle_read_cached_body_with_engine(
+            &engine,
+            None,
+            &json!({
+                "accountId": "acct-1",
+                "emailIds": ["m-1", "", "m-2", "m-2", "m-3", "m-4", "m-5", "m-6"]
+            }),
+        )
+        .unwrap();
+
+        let after = engine.stats().readers;
+        assert!(
+            !after.fast_open && !after.fast_in_use,
+            "batch readCachedBody must never touch ReadLane::Fast: {after:?}"
+        );
+        assert!(
+            after.pooled_idle >= 1 && after.pooled_in_use == 0,
+            "batch readCachedBody must run on ReadLane::Pooled and release cleanly: {after:?}"
+        );
+
+        assert_eq!(res["accountId"], "acct-1");
+        assert_eq!(res["batchLimit"], READ_CACHED_BODY_BATCH_MAX_ITEMS);
+        assert_eq!(res["maxBytesPerItem"], READ_CACHED_BODY_MAX_BYTES_PER_ITEM);
+        assert_eq!(res["truncated"], true);
+
+        let bodies = res["bodies"].as_array().unwrap();
+        assert_eq!(bodies.len(), 4);
+        let ids: Vec<&str> = bodies.iter().map(|b| b["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, vec!["m-1", "m-2", "m-3", "m-4"]);
+        assert_eq!(bodies[0]["textBody"], "hello neighbor body 1");
+        assert_eq!(bodies[0]["oversizeSkipped"], false);
+        assert_eq!(bodies[0]["byteLength"], "hello neighbor body 1".len());
+    }
+
+    #[test]
+    fn p3_w2a_2_batch_read_cached_body_oversize_warms_page_cache_without_large_string() {
+        let (_dir, engine) = open_seeded_engine();
+        let exact_512k = "a".repeat(READ_CACHED_BODY_MAX_BYTES_PER_ITEM);
+        let over_512k = "b".repeat(READ_CACHED_BODY_MAX_BYTES_PER_ITEM + 1);
+        engine
+            .write_raw(WritePriority::Foreground, move |conn| {
+                conn.execute(
+                    "UPDATE messages SET text_body = ?1, html_body = NULL WHERE id = 'm-1'",
+                    params![exact_512k],
+                )?;
+                conn.execute(
+                    "UPDATE messages SET text_body = NULL, html_body = ?1 WHERE id = 'm-2'",
+                    params![over_512k],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let res = handle_read_cached_body_with_engine(
+            &engine,
+            None,
+            &json!({
+                "accountId": "acct-1",
+                "emailIds": ["m-1", "m-2", "m-missing"]
+            }),
+        )
+        .unwrap();
+
+        let bodies = res["bodies"].as_array().unwrap();
+        assert_eq!(bodies.len(), 2);
+
+        // Exact 512 KiB boundary is returned in full.
+        assert_eq!(bodies[0]["id"], "m-1");
+        assert_eq!(bodies[0]["oversizeSkipped"], false);
+        assert_eq!(bodies[0]["byteLength"], READ_CACHED_BODY_MAX_BYTES_PER_ITEM);
+        assert_eq!(
+            bodies[0]["textBody"].as_str().unwrap().len(),
+            READ_CACHED_BODY_MAX_BYTES_PER_ITEM
+        );
+
+        // > 512 KiB warms page cache and returns oversizeSkipped without large htmlBody/textBody.
+        assert_eq!(bodies[1]["id"], "m-2");
+        assert_eq!(bodies[1]["oversizeSkipped"], true);
+        assert_eq!(bodies[1]["pageCacheWarmed"], true);
+        assert_eq!(
+            bodies[1]["byteLength"],
+            READ_CACHED_BODY_MAX_BYTES_PER_ITEM + 1
+        );
+        assert!(bodies[1].get("htmlBody").is_none());
+        assert!(bodies[1].get("textBody").is_none());
+    }
+
+    #[test]
+    fn p3_w2a_2_batch_read_cached_body_respects_cancel_token_and_releases_pooled_reader() {
+        let (_dir, engine) = open_seeded_engine();
+        let token = CancelToken::new_root();
+        token.cancel();
+
+        let err = handle_read_cached_body_with_engine(
+            &engine,
+            Some(&token),
+            &json!({
+                "accountId": "acct-1",
+                "emailIds": ["m-1", "m-2"]
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(err["error"]["code"], QUERY_INTERRUPTED_CODE);
+        assert_eq!(engine.stats().readers.pooled_in_use, 0);
+
+        // Subsequent uncancelled batch succeeds on Pooled lane.
+        let ok = handle_read_cached_body_with_engine(
+            &engine,
+            None,
+            &json!({
+                "accountId": "acct-1",
+                "emailIds": ["m-1"]
+            }),
+        )
+        .unwrap();
+        assert_eq!(ok["bodies"].as_array().unwrap().len(), 1);
+        assert_eq!(engine.stats().readers.pooled_in_use, 0);
+        assert!(!engine.stats().readers.fast_open);
+    }
+
+    #[test]
+    fn p3_w2a_2_read_cached_body_backward_compat_and_reader_isolation() {
+        let (_dir, engine) = open_seeded_engine();
+
+        // 1. Standard single-email payload returns legacy { email } envelope.
+        let single = handle_read_cached_body_with_engine(
+            &engine,
+            None,
+            &json!({
+                "accountId": "acct-1",
+                "emailId": "m-1",
+                "bodyEpoch": 0
+            }),
+        )
+        .unwrap();
+        assert_eq!(single["email"]["id"], "m-1");
+        assert!(single.get("bodies").is_none());
+
+        // 2. If both emailId and emailIds are supplied (e.g. Reader window seed bypass attempt),
+        // single-email mode wins and emailIds is strictly ignored.
+        let mixed = handle_read_cached_body_with_engine(
+            &engine,
+            None,
+            &json!({
+                "accountId": "acct-1",
+                "emailId": "m-1",
+                "emailIds": ["m-2", "m-3"],
+                "bodyEpoch": 0
+            }),
+        )
+        .unwrap();
+        assert_eq!(mixed["email"]["id"], "m-1");
+        assert!(mixed.get("bodies").is_none());
+
+        // 3. Stale bodyEpoch and contextOwners remain rejected.
+        let stale = handle_read_cached_body_with_engine(
+            &engine,
+            None,
+            &json!({
+                "accountId": "acct-1",
+                "emailIds": ["m-1"],
+                "bodyEpoch": 1
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(stale["error"]["code"], "message_changed");
+
+        let bad_ctx = handle_read_cached_body_with_engine(
+            &engine,
+            None,
+            &json!({
+                "accountId": "acct-1",
+                "emailIds": ["m-1"],
+                "contextOwners": ["x"]
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(bad_ctx["error"]["code"], "invalid_context");
     }
 }
