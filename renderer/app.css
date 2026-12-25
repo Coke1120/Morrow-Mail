@@ -1043,7 +1043,7 @@ button.is-syncing svg { animation: sync-spin 0.9s linear infinite; }
 .cli-guide h3 { margin: 0 0 8px; color: var(--ink); }
 .cli-guide p { margin: 8px 0; }
 .cli-guide summary { cursor: pointer; color: var(--ink); font-weight: 650; }
-.cli-guide summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; }
+.cli-guide summary:focus-visible { outline: 2px solid var(--accent-ink); outline-offset: 4px; }
 .cli-guide code { overflow-wrap: anywhere; color: var(--ink); }
 .cli-guide pre { white-space: pre-wrap; overflow-wrap: anywhere; padding: 10px; background: var(--hover); border-radius: 8px; }
 .cli-guide ol { padding-left: 20px; }
@@ -3021,7 +3021,7 @@ button.agent-action:disabled { opacity: 0.55; }
 }
 
 .agent-card-face:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--accent-ink);
   outline-offset: 2px;
 }
 
@@ -3436,7 +3436,7 @@ button.calendar-search-result {
 button.calendar-search-result:hover,
 button.calendar-search-result:focus-visible {
   background: var(--selected);
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--accent-ink);
   outline-offset: -2px;
 }
 
@@ -3488,7 +3488,7 @@ button.calendar-search-result.is-selected {
 }
 
 #calendar-detail:focus {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--accent-ink);
   outline-offset: 2px;
 }
 
@@ -3537,7 +3537,7 @@ button.calendar-search-result.is-selected {
 .calendar-day.pad { background: var(--hover); }
 
 .calendar-day.is-focus { background: #f8fbff; }
-.calendar-day:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
+.calendar-day:focus { outline: 2px solid var(--accent-ink); outline-offset: -2px; }
 #calendar-overlap-status:empty, #calendar-date-error:empty { display: none; }
 
 .calendar-num {
@@ -3798,7 +3798,36 @@ button.agenda-item {
 
 [data-theme="dark"] .calendar-day.is-focus { background: rgba(26, 115, 232, 0.12); }
 [data-theme="dark"] button.calendar-event.is-selected,
-[data-theme="dark"] button.agenda-item.is-selected { color: #d2e3fc; }
+[data-theme="dark"] button.agenda-item.is-selected {
+  background: var(--selected);
+  color: #d2e3fc;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent-ink) 45%, var(--line));
+}
+[data-theme="dark"] button.calendar-event.is-all-day.is-selected {
+  background: var(--event-color, #188038);
+  outline-color: var(--accent-ink);
+  color: #fff;
+  box-shadow: none;
+}
+@media (forced-colors: active) {
+  button.calendar-event.is-selected,
+  button.agenda-item.is-selected {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+    box-shadow: none;
+  }
+  button.calendar-event.is-all-day.is-selected {
+    outline-color: Highlight;
+    outline-offset: 1px;
+  }
+  .cli-guide summary:focus-visible,
+  .agent-card-face:focus-visible,
+  button.calendar-search-result:focus-visible,
+  #calendar-detail:focus,
+  .calendar-day:focus {
+    outline-color: Highlight;
+  }
+}
 
 #agent-contact { max-width: 360px; }
 
