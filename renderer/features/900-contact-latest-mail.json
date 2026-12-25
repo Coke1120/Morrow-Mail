@@ -1,0 +1,6 @@
+{
+  "id": "contact-latest-mail",
+  "title": "Contact latest incoming and sent summary",
+  "category": "Mail",
+  "blurb": "Open Previous emails from a header address in the main window to view a two-card Latest downloaded summary showing the latest downloaded incoming and Sent message for that exact address in the selected mailbox, with dates, subjects, empty-direction notes, mailbox scope switching, inline unavailable-source notices, and click-to-open without changing unread status."
+}
