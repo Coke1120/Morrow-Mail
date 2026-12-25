@@ -15597,32 +15597,63 @@ pub fn sync_saved_draft_remote(
         }
         let acc_w = account_id.to_owned();
         let eid_w = email_id.to_owned();
+        let snapshot_rfc_id = row.rfc_message_id.clone();
         let priority = host_write_priority(host, true);
         with_host_mail_db_write(host, priority, move |db| {
             ensure_messages_sync_columns(db);
             let mcols = table_columns(db, "messages");
+            let has_rfc = mcols.contains("rfc_message_id");
             if mcols.contains("draft_pending")
                 && mcols.contains("gmail_id")
                 && mcols.contains("gmail_draft_id")
             {
-                let _ = db.execute(
-                    "UPDATE messages SET draft_pending = 0, gmail_id = ?1, gmail_draft_id = ?2 WHERE id COLLATE BINARY = ?3 AND account_id COLLATE BINARY = ?4 AND COALESCE(is_draft, 0) = 1",
-                    params![remote_msg_id, remote_draft_id, eid_w, acc_w],
-                );
+                if has_rfc {
+                    db.execute(
+                        "UPDATE messages SET draft_pending = 0, gmail_id = ?1, gmail_draft_id = ?2 WHERE id COLLATE BINARY = ?3 AND account_id COLLATE BINARY = ?4 AND COALESCE(is_draft, 0) = 1 AND COALESCE(rfc_message_id, '') COLLATE BINARY = ?5",
+                        params![remote_msg_id, remote_draft_id, eid_w, acc_w, snapshot_rfc_id],
+                    )
+                } else {
+                    db.execute(
+                        "UPDATE messages SET draft_pending = 0, gmail_id = ?1, gmail_draft_id = ?2 WHERE id COLLATE BINARY = ?3 AND account_id COLLATE BINARY = ?4 AND COALESCE(is_draft, 0) = 1",
+                        params![remote_msg_id, remote_draft_id, eid_w, acc_w],
+                    )
+                }
+                .map_err(|_| fail("mail_db", "Could not persist synced draft state."))?;
             } else if mcols.contains("draft_pending") && mcols.contains("gmail_id") {
-                let _ = db.execute(
-                    "UPDATE messages SET draft_pending = 0, gmail_id = ?1 WHERE id COLLATE BINARY = ?2 AND account_id COLLATE BINARY = ?3 AND COALESCE(is_draft, 0) = 1",
-                    params![remote_msg_id, eid_w, acc_w],
-                );
+                if has_rfc {
+                    db.execute(
+                        "UPDATE messages SET draft_pending = 0, gmail_id = ?1 WHERE id COLLATE BINARY = ?2 AND account_id COLLATE BINARY = ?3 AND COALESCE(is_draft, 0) = 1 AND COALESCE(rfc_message_id, '') COLLATE BINARY = ?4",
+                        params![remote_msg_id, eid_w, acc_w, snapshot_rfc_id],
+                    )
+                } else {
+                    db.execute(
+                        "UPDATE messages SET draft_pending = 0, gmail_id = ?1 WHERE id COLLATE BINARY = ?2 AND account_id COLLATE BINARY = ?3 AND COALESCE(is_draft, 0) = 1",
+                        params![remote_msg_id, eid_w, acc_w],
+                    )
+                }
+                .map_err(|_| fail("mail_db", "Could not persist synced draft state."))?;
             } else if mcols.contains("draft_pending") {
-                let _ = db.execute(
-                    "UPDATE messages SET draft_pending = 0 WHERE id COLLATE BINARY = ?1 AND account_id COLLATE BINARY = ?2 AND COALESCE(is_draft, 0) = 1",
-                    params![eid_w, acc_w],
-                );
+                if has_rfc {
+                    db.execute(
+                        "UPDATE messages SET draft_pending = 0 WHERE id COLLATE BINARY = ?1 AND account_id COLLATE BINARY = ?2 AND COALESCE(is_draft, 0) = 1 AND COALESCE(rfc_message_id, '') COLLATE BINARY = ?3",
+                        params![eid_w, acc_w, snapshot_rfc_id],
+                    )
+                } else {
+                    db.execute(
+                        "UPDATE messages SET draft_pending = 0 WHERE id COLLATE BINARY = ?1 AND account_id COLLATE BINARY = ?2 AND COALESCE(is_draft, 0) = 1",
+                        params![eid_w, acc_w],
+                    )
+                }
+                .map_err(|_| fail("mail_db", "Could not persist synced draft state."))?;
             }
             Ok(())
         })
-        .map_err(|_| "db unavailable".to_owned())?;
+        .map_err(|err| {
+            err["value"]["error"]["message"]
+                .as_str()
+                .unwrap_or("db unavailable")
+                .to_owned()
+        })?;
         return Ok(());
     }
 
@@ -15790,30 +15821,61 @@ pub fn sync_saved_draft_remote(
     let acc_w = account_id.to_owned();
     let eid_w = email_id.to_owned();
     let target_folder_w = target_folder.to_owned();
+    let snapshot_rfc_id = row.rfc_message_id.clone();
     let priority = host_write_priority(host, true);
     with_host_mail_db_write(host, priority, move |db| {
         let mcols = table_columns(db, "messages");
+        let has_rfc = mcols.contains("rfc_message_id");
         if mcols.contains("draft_pending") {
             if let Some((uv, new_uid)) = append_uid {
-                let _ = db.execute(
-                    "UPDATE messages SET draft_pending = 0, uid = ?1, uid_validity = ?2, folder_path = ?3 WHERE id COLLATE BINARY = ?4 AND account_id COLLATE BINARY = ?5 AND COALESCE(is_draft, 0) = 1",
-                    params![new_uid, uv, target_folder_w, eid_w, acc_w],
-                );
+                if has_rfc {
+                    db.execute(
+                        "UPDATE messages SET draft_pending = 0, uid = ?1, uid_validity = ?2, folder_path = ?3 WHERE id COLLATE BINARY = ?4 AND account_id COLLATE BINARY = ?5 AND COALESCE(is_draft, 0) = 1 AND COALESCE(rfc_message_id, '') COLLATE BINARY = ?6",
+                        params![new_uid, uv, target_folder_w, eid_w, acc_w, snapshot_rfc_id],
+                    )
+                } else {
+                    db.execute(
+                        "UPDATE messages SET draft_pending = 0, uid = ?1, uid_validity = ?2, folder_path = ?3 WHERE id COLLATE BINARY = ?4 AND account_id COLLATE BINARY = ?5 AND COALESCE(is_draft, 0) = 1",
+                        params![new_uid, uv, target_folder_w, eid_w, acc_w],
+                    )
+                }
+                .map_err(|_| fail("mail_db", "Could not persist synced draft state."))?;
             } else if old_uid_deleted {
-                let _ = db.execute(
-                    "UPDATE messages SET draft_pending = 0, uid = 0, uid_validity = 0, folder_path = ?1 WHERE id COLLATE BINARY = ?2 AND account_id COLLATE BINARY = ?3 AND COALESCE(is_draft, 0) = 1",
-                    params![target_folder_w, eid_w, acc_w],
-                );
+                if has_rfc {
+                    db.execute(
+                        "UPDATE messages SET draft_pending = 0, uid = 0, uid_validity = 0, folder_path = ?1 WHERE id COLLATE BINARY = ?2 AND account_id COLLATE BINARY = ?3 AND COALESCE(is_draft, 0) = 1 AND COALESCE(rfc_message_id, '') COLLATE BINARY = ?4",
+                        params![target_folder_w, eid_w, acc_w, snapshot_rfc_id],
+                    )
+                } else {
+                    db.execute(
+                        "UPDATE messages SET draft_pending = 0, uid = 0, uid_validity = 0, folder_path = ?1 WHERE id COLLATE BINARY = ?2 AND account_id COLLATE BINARY = ?3 AND COALESCE(is_draft, 0) = 1",
+                        params![target_folder_w, eid_w, acc_w],
+                    )
+                }
+                .map_err(|_| fail("mail_db", "Could not persist synced draft state."))?;
             } else {
-                let _ = db.execute(
-                    "UPDATE messages SET draft_pending = 0 WHERE id COLLATE BINARY = ?1 AND account_id COLLATE BINARY = ?2 AND COALESCE(is_draft, 0) = 1",
-                    params![eid_w, acc_w],
-                );
+                if has_rfc {
+                    db.execute(
+                        "UPDATE messages SET draft_pending = 0 WHERE id COLLATE BINARY = ?1 AND account_id COLLATE BINARY = ?2 AND COALESCE(is_draft, 0) = 1 AND COALESCE(rfc_message_id, '') COLLATE BINARY = ?3",
+                        params![eid_w, acc_w, snapshot_rfc_id],
+                    )
+                } else {
+                    db.execute(
+                        "UPDATE messages SET draft_pending = 0 WHERE id COLLATE BINARY = ?1 AND account_id COLLATE BINARY = ?2 AND COALESCE(is_draft, 0) = 1",
+                        params![eid_w, acc_w],
+                    )
+                }
+                .map_err(|_| fail("mail_db", "Could not persist synced draft state."))?;
             }
         }
         Ok(())
     })
-    .map_err(|_| "db unavailable".to_owned())?;
+    .map_err(|err| {
+        err["value"]["error"]["message"]
+            .as_str()
+            .unwrap_or("db unavailable")
+            .to_owned()
+    })?;
     Ok(())
 }
 
@@ -20684,22 +20746,24 @@ fn execute_imap_on_sync_rules_with_prev_uv(
     let fid_w = folder_id.to_owned();
     let has_applied = !applied.is_empty();
     let commit_res = with_host_mail_db_write(host, write_priority, move |db| {
-        let Ok(tx) = db.transaction() else {
-            return Ok(None);
-        };
+        let tx = db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|_| fail("mail_db", "Could not start IMAP rule commit transaction."))?;
         let mut touched_folders = vec![fid_w.clone()];
         for step in &applied {
             if step.mark_read {
-                let _ = tx.execute(
+                tx.execute(
                     "UPDATE messages SET unread = 0 WHERE account_id = ?1 AND folder_path = ?2 AND uid = ?3 AND uid_validity = ?4",
                     params![acc_id_w, fid_w, step.uid, eff_uv],
-                );
+                )
+                .map_err(|_| fail("mail_db", "Could not update read state for IMAP rule."))?;
             }
             if step.star && has_starred {
-                let _ = tx.execute(
+                tx.execute(
                     "UPDATE messages SET starred = 1 WHERE account_id = ?1 AND folder_path = ?2 AND uid = ?3 AND uid_validity = ?4",
                     params![acc_id_w, fid_w, step.uid, eff_uv],
-                );
+                )
+                .map_err(|_| fail("mail_db", "Could not update starred state for IMAP rule."))?;
             }
             if let Some((ref dest, new_uid, new_uv)) = step.moved {
                 if new_uid > 0 {
@@ -20714,11 +20778,12 @@ fn execute_imap_on_sync_rules_with_prev_uv(
                     } else {
                         eff_uv
                     };
-                    let _ = tx.execute(
+                    tx.execute(
                         "UPDATE messages SET folder_path = ?1, uid = ?2, uid_validity = ?3
                          WHERE account_id = ?4 AND folder_path = ?5 AND uid = ?6 AND uid_validity = ?7",
                         params![dest, new_uid, final_uv, acc_id_w, fid_w, step.uid, eff_uv],
-                    );
+                    )
+                    .map_err(|_| fail("mail_db", "Could not update moved message for IMAP rule."))?;
                 } else {
                     // Server omitted COPYUID: drop the moved source row instead of leaving an
                     // unreconcilable uid=0 orphan, and force the destination folder to resync.
@@ -20726,7 +20791,8 @@ fn execute_imap_on_sync_rules_with_prev_uv(
                         "DELETE FROM messages
                          WHERE account_id = ?1 AND folder_path = ?2 AND uid = ?3 AND uid_validity = ?4 AND {not_pending}"
                     );
-                    let _ = tx.execute(&del_sql, params![acc_id_w, fid_w, step.uid, eff_uv]);
+                    tx.execute(&del_sql, params![acc_id_w, fid_w, step.uid, eff_uv])
+                        .map_err(|_| fail("mail_db", "Could not delete moved source message for IMAP rule."))?;
                     if table_exists(&tx, "folders") {
                         let fcols = table_columns(&tx, "folders");
                         let mut fsets = Vec::new();
@@ -20744,7 +20810,8 @@ fn execute_imap_on_sync_rules_with_prev_uv(
                                 "UPDATE folders SET {} WHERE account_id = ?1 AND path = ?2",
                                 fsets.join(", ")
                             );
-                            let _ = tx.execute(&resync_sql, params![acc_id_w, dest]);
+                            tx.execute(&resync_sql, params![acc_id_w, dest])
+                                .map_err(|_| fail("mail_db", "Could not reset destination folder sync cursor for IMAP rule."))?;
                         }
                     }
                 }
@@ -20764,25 +20831,29 @@ fn execute_imap_on_sync_rules_with_prev_uv(
                         "SELECT COUNT(*), COALESCE(SUM(CASE WHEN unread != 0 THEN 1 ELSE 0 END), 0)
                          FROM messages WHERE account_id = ?1 AND folder_path = ?2 AND {not_pending}"
                     );
-                    if let Ok((tot, unr)) = tx.query_row(&sql, params![acc_id_w, fp], |r| {
-                        Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
-                    }) {
-                        if has_total && has_unread {
-                            let _ = tx.execute(
-                                "UPDATE folders SET total = ?1, unread = ?2 WHERE account_id = ?3 AND path = ?4",
-                                params![tot, unr, acc_id_w, fp],
-                            );
-                        } else if has_unread {
-                            let _ = tx.execute(
-                                "UPDATE folders SET unread = ?1 WHERE account_id = ?2 AND path = ?3",
-                                params![unr, acc_id_w, fp],
-                            );
-                        } else {
-                            let _ = tx.execute(
-                                "UPDATE folders SET total = ?1 WHERE account_id = ?2 AND path = ?3",
-                                params![tot, acc_id_w, fp],
-                            );
-                        }
+                    let (tot, unr) = tx
+                        .query_row(&sql, params![acc_id_w, fp], |r| {
+                            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+                        })
+                        .map_err(|_| fail("mail_db", "Could not recompute folder counts for IMAP rules."))?;
+                    if has_total && has_unread {
+                        tx.execute(
+                            "UPDATE folders SET total = ?1, unread = ?2 WHERE account_id = ?3 AND path = ?4",
+                            params![tot, unr, acc_id_w, fp],
+                        )
+                        .map_err(|_| fail("mail_db", "Could not update folder counts for IMAP rules."))?;
+                    } else if has_unread {
+                        tx.execute(
+                            "UPDATE folders SET unread = ?1 WHERE account_id = ?2 AND path = ?3",
+                            params![unr, acc_id_w, fp],
+                        )
+                        .map_err(|_| fail("mail_db", "Could not update folder unread count for IMAP rules."))?;
+                    } else {
+                        tx.execute(
+                            "UPDATE folders SET total = ?1 WHERE account_id = ?2 AND path = ?3",
+                            params![tot, acc_id_w, fp],
+                        )
+                        .map_err(|_| fail("mail_db", "Could not update folder total count for IMAP rules."))?;
                     }
                 }
             }
@@ -20808,23 +20879,32 @@ fn execute_imap_on_sync_rules_with_prev_uv(
                 max_inbox_uid
             };
             if target_uid > *old_since {
-                let _ = tx.execute(
+                tx.execute(
                     "UPDATE inbox_rules SET since_uid = MAX(since_uid, ?1) WHERE account_id = ?2 AND id = ?3",
                     params![target_uid, acc_id_w, rule_id],
+                )
+                .map_err(|_| fail("mail_db", "Could not advance IMAP rule cursor."))?;
+            }
+        }
+        tx.commit()
+            .map_err(|_| fail("mail_db", "Could not commit IMAP rule transaction."))?;
+        Ok(touched_folders)
+    });
+    match commit_res {
+        Ok(touched_folders) => {
+            if has_applied {
+                host.emit_event(
+                    "mail:emailsUpdated",
+                    json!({ "accountId": account.id, "folderId": folder_id, "folderIds": touched_folders }),
                 );
             }
         }
-        if tx.commit().is_ok() {
-            Ok(Some(touched_folders))
-        } else {
-            Ok(None)
-        }
-    });
-    if let Ok(Some(touched_folders)) = commit_res {
-        if has_applied {
-            host.emit_event(
-                "mail:emailsUpdated",
-                json!({ "accountId": account.id, "folderId": folder_id, "folderIds": touched_folders }),
+        Err(err) => {
+            host.diagnostics_note(
+                "imap.rules",
+                err["value"]["error"]["message"]
+                    .as_str()
+                    .unwrap_or("Could not commit IMAP rule changes."),
             );
         }
     }
@@ -40373,6 +40453,546 @@ mod tests {
             0,
             "non-INBOX rule preflight must not hit Single-Writer Actor: {:?}",
             stats.writer
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p1_sync_saved_draft_remote_preserves_draft_pending_on_concurrent_revision_and_propagates_db_error() {
+        use morrow_storage_core::{JournalPolicy, MailDbConfig, MailDbEngine, WritePriority};
+        use std::io::{BufRead as _, Read as _, Write as _};
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("morrow-p1-draft-toctou-{nanos}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("google-oauth.json"),
+            r#"{"installed":{"client_id":"123.apps.googleusercontent.com","client_secret":"sec"}}"#,
+        )
+        .unwrap();
+
+        {
+            let db = init_test_mail_db(&dir);
+            ensure_messages_sync_columns(&db);
+            db.execute(
+                "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, delimiter, auth_error, created_at, display_name, label, auth_kind, mail_transport, gmail_generation)
+                 VALUES
+                   ('gm-race','gm@example.test','gm@example.test','gmail','imap.gmail.com',993,1,'smtp.gmail.com',465,1,'/',NULL,1000,'GM',NULL,'oauth2','gmail_api',1),
+                   ('im-race','im@example.test','im@example.test','custom','127.0.0.1',993,0,'127.0.0.1',465,0,'/',NULL,1000,'IM',NULL,'password','imap',0)",
+                [],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO folders (account_id, path, name, well_known)
+                 VALUES ('gm-race','[Gmail]/Drafts','Drafts','drafts'),
+                        ('im-race','Drafts','Drafts','drafts')",
+                [],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, rfc_message_id, subject, from_addr, to_json, date_iso, list_sort_ts, unread, is_draft, has_attachments, attachments_json, html_body, text_body, body_complete, draft_pending)
+                 VALUES
+                   ('d-gm-race','gm-race','[Gmail]/Drafts',0,0,'t-gm','<rev-1@example.test>','v1','gm@example.test','[\"to@example.test\"]','2026-12-25T00:00:00Z',1000,0,1,0,'[]','<p>v1</p>','v1',1,1),
+                   ('d-im-race','im-race','Drafts',0,0,'t-im','<im-rev-1@example.test>','v1','im@example.test','[\"to@example.test\"]','2026-12-25T00:00:00Z',1000,0,1,0,'[]','<p>v1</p>','v1',1,1)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let engine = Arc::new(
+            MailDbEngine::open(
+                MailDbConfig::new(&dir, "mail.sqlite").with_policy(JournalPolicy::LiveWal),
+            )
+            .expect("open MailDbEngine"),
+        );
+
+        let gmail_listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let gmail_port = gmail_listener.local_addr().unwrap().port();
+        gmail_listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_gm = Arc::clone(&stop);
+        let mutate_gm = Arc::new(AtomicBool::new(true));
+        let mutate_gm_srv = Arc::clone(&mutate_gm);
+        let eng_gm = Arc::clone(&engine);
+
+        let gm_srv = std::thread::spawn(move || {
+            while !stop_gm.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = gmail_listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let mut rdr = std::io::BufReader::new(s.try_clone().unwrap());
+                let mut req_line = String::new();
+                if rdr.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let mut content_len = 0usize;
+                loop {
+                    let mut h = String::new();
+                    if rdr.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" || h == "\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = h.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                if content_len > 0 {
+                    let mut body = vec![0u8; content_len];
+                    let _ = rdr.read_exact(&mut body);
+                }
+                if mutate_gm_srv.swap(false, Ordering::SeqCst) {
+                    let _ = eng_gm.write_raw(WritePriority::Foreground, |db| {
+                        db.execute(
+                            "UPDATE messages SET rfc_message_id = '<rev-2@example.test>', text_body = 'v2', html_body = '<p>v2</p>', draft_pending = 1 WHERE id = 'd-gm-race'",
+                            [],
+                        )
+                        .expect("simulate concurrent local draft save");
+                        Ok(())
+                    });
+                }
+                let resp_body = r#"{"id":"gdraft-stale","message":{"id":"gm-stale"}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.flush();
+            }
+        });
+
+        let imap_listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let imap_port = imap_listener.local_addr().unwrap().port();
+        imap_listener.set_nonblocking(true).unwrap();
+        let stop_im = Arc::clone(&stop);
+        let mutate_im = Arc::new(AtomicBool::new(true));
+        let mutate_im_srv = Arc::clone(&mutate_im);
+        let eng_im = Arc::clone(&engine);
+
+        let im_srv = std::thread::spawn(move || {
+            while !stop_im.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = imap_listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let mut rdr = std::io::BufReader::new(s.try_clone().unwrap());
+                let _ = s.write_all(b"* OK [CAPABILITY IMAP4rev1 UIDPLUS] ready\r\n");
+                let _ = s.flush();
+                loop {
+                    let mut line = String::new();
+                    if rdr.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let cmd = line.trim_end_matches(['\r', '\n']).to_owned();
+                    let tag = cmd.split_whitespace().next().unwrap_or("");
+                    let upper = cmd.to_ascii_uppercase();
+                    if upper.contains(" LOGIN ") {
+                        let _ = s.write_all(format!("{tag} OK [CAPABILITY IMAP4rev1 UIDPLUS] login\r\n").as_bytes());
+                    } else if upper.contains(" APPEND ") {
+                        let lit_len: usize = cmd
+                            .rsplit_once('{')
+                            .and_then(|(_, rest)| rest.trim_end_matches('}').trim_end_matches('+').parse().ok())
+                            .unwrap_or(0);
+                        let _ = s.write_all(b"+ ready\r\n");
+                        let _ = s.flush();
+                        let mut lit = vec![0u8; lit_len];
+                        let _ = rdr.read_exact(&mut lit);
+                        let mut crlf = String::new();
+                        let _ = rdr.read_line(&mut crlf);
+                        if mutate_im_srv.swap(false, Ordering::SeqCst) {
+                            let _ = eng_im.write_raw(WritePriority::Foreground, |db| {
+                                db.execute(
+                                    "UPDATE messages SET rfc_message_id = '<im-rev-2@example.test>', text_body = 'v2', html_body = '<p>v2</p>', draft_pending = 1 WHERE id = 'd-im-race'",
+                                    [],
+                                )
+                                .expect("simulate concurrent local IMAP draft save");
+                                Ok(())
+                            });
+                        }
+                        let _ = s.write_all(format!("{tag} OK [APPENDUID 10 99] APPEND done\r\n").as_bytes());
+                    } else if upper.ends_with(" LOGOUT") {
+                        let _ = s.write_all(format!("{tag} OK LOGOUT\r\n").as_bytes());
+                        break;
+                    } else {
+                        let _ = s.write_all(format!("{tag} OK\r\n").as_bytes());
+                    }
+                    let _ = s.flush();
+                }
+            }
+        });
+
+        struct DraftRaceHost {
+            dir: std::path::PathBuf,
+            engine: Arc<MailDbEngine>,
+            secrets: HashMap<String, String>,
+        }
+        impl morrow_ipc_dispatcher::spoke::SpokeHost for DraftRaceHost {
+            fn profile_dir(&self) -> Option<&std::path::Path> {
+                Some(&self.dir)
+            }
+            fn window(&self) -> morrow_ipc_dispatcher::Window {
+                morrow_ipc_dispatcher::Window::Main
+            }
+            fn reader_seed(&self) -> Option<&Value> {
+                None
+            }
+            fn emit_event(&mut self, _channel: &str, _payload: Value) {}
+            fn read_secret(&self, account: &str) -> Result<Option<String>, String> {
+                Ok(self.secrets.get(account).cloned())
+            }
+            fn write_secret(&mut self, account: &str, secret_json: &str) -> Result<(), String> {
+                self.secrets.insert(account.to_owned(), secret_json.to_owned());
+                Ok(())
+            }
+            fn delete_secret(&mut self, account: &str) -> Result<bool, String> {
+                Ok(self.secrets.remove(account).is_some())
+            }
+            fn diagnostics_note(&mut self, _tag: &str, _message: &str) {}
+            fn storage_handle(&self) -> Option<morrow_ipc_dispatcher::runtime_seam::StorageHandle> {
+                Some(Arc::clone(&self.engine).into_storage_handle())
+            }
+        }
+
+        let cfg = json!({
+            "gmailPort": gmail_port,
+            "imapPort": imap_port,
+        })
+        .to_string();
+        let _env = EnvVarGuard::set("MORROW_MAIL_TEST_LOOPBACK_JSON", Some(&cfg));
+        let mut host = DraftRaceHost {
+            dir: dir.clone(),
+            engine: Arc::clone(&engine),
+            secrets: HashMap::from([
+                (
+                    "gm-race".to_owned(),
+                    serde_json::to_string(&StoredGrantBlob {
+                        provider: "google".to_owned(),
+                        purpose: "bundle".to_owned(),
+                        refresh_token: "ref-gm".to_owned(),
+                        access_token: "tok-gm".to_owned(),
+                        expires_at: now_ms() + 3_600_000,
+                        expires_at_ms: now_ms() + 3_600_000,
+                        granted_scopes: "https://www.googleapis.com/auth/gmail.modify".to_owned(),
+                        requested_scopes: "https://www.googleapis.com/auth/gmail.modify".to_owned(),
+                        google_client_id: Some("123.apps.googleusercontent.com".to_owned()),
+                    })
+                    .unwrap(),
+                ),
+                ("im-race".to_owned(), "pw".to_owned()),
+            ]),
+        };
+        set_online(true);
+
+        // 1. Gmail: concurrent revision saved during upload must retain draft_pending=1 and not overwrite remote IDs.
+        sync_saved_draft_remote(&mut host, "gm-race", "d-gm-race").unwrap();
+        let (gm_pend, gm_gid, gm_gdid, gm_body): (i64, Option<String>, Option<String>, String) =
+            engine
+                .read(ReadLane::Fast, None, |db| {
+                    Ok(db
+                        .query_row(
+                            "SELECT draft_pending, gmail_id, gmail_draft_id, text_body FROM messages WHERE id = 'd-gm-race'",
+                            [],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                        )
+                        .unwrap())
+                })
+                .unwrap();
+        assert_eq!(gm_pend, 1, "Gmail draft_pending must stay 1 when a newer revision was saved mid-upload");
+        assert_eq!(gm_gid.as_deref(), None, "stale Gmail message id must not overwrite newer draft revision");
+        assert_eq!(gm_gdid.as_deref(), None, "stale Gmail draft id must not overwrite newer draft revision");
+        assert_eq!(gm_body, "v2");
+
+        // 2. IMAP: concurrent revision saved during APPEND must retain draft_pending=1 and uid=0.
+        sync_saved_draft_remote(&mut host, "im-race", "d-im-race").unwrap();
+        let (im_pend, im_uid, im_body): (i64, i64, String) = engine
+            .read(ReadLane::Fast, None, |db| {
+                Ok(db
+                    .query_row(
+                        "SELECT draft_pending, uid, text_body FROM messages WHERE id = 'd-im-race'",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .unwrap())
+            })
+            .unwrap();
+        assert_eq!(im_pend, 1, "IMAP draft_pending must stay 1 when a newer revision was saved mid-upload");
+        assert_eq!(im_uid, 0, "stale IMAP APPENDUID must not overwrite newer draft revision");
+        assert_eq!(im_body, "v2");
+
+        // 3. DB write failure must propagate Err instead of silently returning Ok(()).
+        engine
+            .write_raw(WritePriority::Foreground, |db| {
+                db.execute_batch(
+                    "CREATE TRIGGER fail_draft_sync_update BEFORE UPDATE ON messages
+                     BEGIN SELECT RAISE(ABORT, 'inject_draft_write_fail'); END;",
+                )
+                .unwrap();
+                Ok(())
+            })
+            .unwrap();
+        let gm_err = sync_saved_draft_remote(&mut host, "gm-race", "d-gm-race");
+        let gm_msg = gm_err.expect_err("Gmail draft DB write error must propagate");
+        assert!(
+            gm_msg.contains("Could not persist synced draft state."),
+            "Gmail draft DB write error must preserve diagnostic message: {gm_msg}"
+        );
+        let im_err = sync_saved_draft_remote(&mut host, "im-race", "d-im-race");
+        let im_msg = im_err.expect_err("IMAP draft DB write error must propagate");
+        assert!(
+            im_msg.contains("Could not persist synced draft state."),
+            "IMAP draft DB write error must preserve diagnostic message: {im_msg}"
+        );
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = gm_srv.join();
+        let _ = im_srv.join();
+        engine.shutdown().expect("shutdown engine");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p1_imap_rules_commit_rolls_back_atomically_without_advancing_since_uid_on_db_error() {
+        use morrow_storage_core::{JournalPolicy, MailDbConfig, MailDbEngine, WritePriority};
+        use std::io::{BufRead as _, Write as _};
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("morrow-p1-rules-rollback-{nanos}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        {
+            let db = init_test_mail_db(&dir);
+            db.execute(
+                "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, delimiter, auth_error, created_at, display_name, label, auth_kind, mail_transport, gmail_generation)
+                 VALUES ('im-rb','rb@example.test','rb@example.test','custom','127.0.0.1',993,0,'127.0.0.1',465,0,'/',NULL,1000,'RB',NULL,'password','imap',0)",
+                [],
+            )
+            .unwrap();
+            ensure_folder_sync_columns(&db);
+            db.execute(
+                "INSERT INTO folders (account_id, path, name, well_known, uid_validity, uid_cursor, synced_at, initial_sync_done)
+                 VALUES ('im-rb','INBOX','Inbox','inbox',10,10,1000,1),
+                        ('im-rb','Archive','Archive','archive',10,0,1000,1)",
+                [],
+            )
+            .unwrap();
+            db.execute_batch(
+                "CREATE TABLE IF NOT EXISTS inbox_rules (
+                    id TEXT PRIMARY KEY,
+                    account_id TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    match_json TEXT NOT NULL DEFAULT '{}',
+                    actions_json TEXT NOT NULL DEFAULT '{}',
+                    since_uid INTEGER NOT NULL DEFAULT 0,
+                    position INTEGER NOT NULL DEFAULT 0,
+                    uid_validity INTEGER NOT NULL DEFAULT 0
+                 );
+                 INSERT INTO inbox_rules (id, account_id, name, enabled, match_json, actions_json, since_uid, position, uid_validity)
+                 VALUES ('r-rb', 'im-rb', 'Rollback test', 1, '{}', '{}', 10, 0, 10);",
+            )
+            .unwrap();
+        }
+
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+
+        let srv = std::thread::spawn(move || {
+            let hdr12 = "From: Bob <bob@example.test>\r\nSubject: Auto Read\r\nMessage-ID: <rb12@example.test>\r\nDate: Wed, 09 Dec 2026 08:01:00 +0000\r\n\r\n";
+            let hdr13 = "From: Carol <carol@example.test>\r\nSubject: Auto Archive\r\nMessage-ID: <rb13@example.test>\r\nDate: Wed, 09 Dec 2026 08:02:00 +0000\r\n\r\n";
+            let body = "hello";
+            while !stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let mut rdr = std::io::BufReader::new(s.try_clone().unwrap());
+                let _ = s.write_all(b"* OK [CAPABILITY IMAP4rev1 MOVE UIDPLUS] ready\r\n");
+                let _ = s.flush();
+                loop {
+                    let mut line = String::new();
+                    if rdr.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let cmd = line.trim_end_matches(['\r', '\n']).to_owned();
+                    let tag = cmd.split_whitespace().next().unwrap_or("");
+                    let upper = cmd.to_ascii_uppercase();
+                    if upper.contains(" LOGIN ") {
+                        let _ = s.write_all(
+                            format!("{tag} OK [CAPABILITY IMAP4rev1 MOVE UIDPLUS] login ok\r\n")
+                                .as_bytes(),
+                        );
+                    } else if upper.ends_with(" CAPABILITY") {
+                        let _ = s.write_all(
+                            format!("* CAPABILITY IMAP4rev1 MOVE UIDPLUS\r\n{tag} OK CAPABILITY\r\n")
+                                .as_bytes(),
+                        );
+                    } else if upper.contains(" SELECT ") {
+                        let _ = s.write_all(
+                            format!("* 2 EXISTS\r\n* OK [UIDVALIDITY 10]\r\n{tag} OK SELECT\r\n")
+                                .as_bytes(),
+                        );
+                    } else if upper.contains(" UID SEARCH ") {
+                        let _ = s.write_all(
+                            format!("* SEARCH 12 13\r\n{tag} OK SEARCH\r\n").as_bytes(),
+                        );
+                    } else if upper.contains(" UID FETCH ") {
+                        let resp = format!(
+                            "* 1 FETCH (UID 12 FLAGS () INTERNALDATE \"09-Dec-2026 08:01:00 +0000\" RFC822.SIZE 120 BODY[HEADER] {{{}}}\r\n{hdr12} BODY[TEXT]<0> {{{}}}\r\n{body})\r\n\
+                             * 2 FETCH (UID 13 FLAGS () INTERNALDATE \"09-Dec-2026 08:02:00 +0000\" RFC822.SIZE 120 BODY[HEADER] {{{}}}\r\n{hdr13} BODY[TEXT]<0> {{{}}}\r\n{body})\r\n\
+                             {tag} OK FETCH\r\n",
+                            hdr12.len(),
+                            body.len(),
+                            hdr13.len(),
+                            body.len(),
+                        );
+                        let _ = s.write_all(resp.as_bytes());
+                    } else if upper.contains(" UID STORE ") {
+                        let _ = s.write_all(format!("{tag} OK STORE\r\n").as_bytes());
+                    } else if upper.contains(" UID MOVE ") {
+                        let _ = s.write_all(format!("{tag} OK [COPYUID 10 13 101] MOVE\r\n").as_bytes());
+                    } else if upper.ends_with(" LOGOUT") {
+                        let _ = s.write_all(format!("{tag} OK LOGOUT\r\n").as_bytes());
+                        break;
+                    } else {
+                        let _ = s.write_all(format!("{tag} OK\r\n").as_bytes());
+                    }
+                    let _ = s.flush();
+                }
+            }
+        });
+
+        let engine = Arc::new(
+            MailDbEngine::open(
+                MailDbConfig::new(&dir, "mail.sqlite").with_policy(JournalPolicy::LiveWal),
+            )
+            .expect("open MailDbEngine"),
+        );
+        // Inject a trigger that fails only on the Archive move update (after UID 12 unread=0 succeeds).
+        engine
+            .write_raw(WritePriority::Foreground, |db| {
+                db.execute_batch(
+                    "CREATE TRIGGER fail_rule_archive_move BEFORE UPDATE OF folder_path ON messages
+                     WHEN NEW.folder_path = 'Archive'
+                     BEGIN SELECT RAISE(ABORT, 'inject_rule_commit_fail'); END;",
+                )
+                .unwrap();
+                Ok(())
+            })
+            .unwrap();
+
+        struct RollbackHost {
+            dir: std::path::PathBuf,
+            engine: Arc<MailDbEngine>,
+            secrets: HashMap<String, String>,
+            notes: Vec<(String, String)>,
+            events: Vec<String>,
+        }
+        impl morrow_ipc_dispatcher::spoke::SpokeHost for RollbackHost {
+            fn profile_dir(&self) -> Option<&std::path::Path> {
+                Some(&self.dir)
+            }
+            fn window(&self) -> morrow_ipc_dispatcher::Window {
+                morrow_ipc_dispatcher::Window::Main
+            }
+            fn reader_seed(&self) -> Option<&Value> {
+                None
+            }
+            fn emit_event(&mut self, channel: &str, _payload: Value) {
+                self.events.push(channel.to_owned());
+            }
+            fn read_secret(&self, account: &str) -> Result<Option<String>, String> {
+                Ok(self.secrets.get(account).cloned())
+            }
+            fn write_secret(&mut self, account: &str, secret_json: &str) -> Result<(), String> {
+                self.secrets.insert(account.to_owned(), secret_json.to_owned());
+                Ok(())
+            }
+            fn delete_secret(&mut self, account: &str) -> Result<bool, String> {
+                Ok(self.secrets.remove(account).is_some())
+            }
+            fn diagnostics_note(&mut self, tag: &str, message: &str) {
+                self.notes.push((tag.to_owned(), message.to_owned()));
+            }
+            fn storage_handle(&self) -> Option<morrow_ipc_dispatcher::runtime_seam::StorageHandle> {
+                Some(Arc::clone(&self.engine).into_storage_handle())
+            }
+        }
+
+        let cfg = json!({ "imapPort": port }).to_string();
+        let _env = EnvVarGuard::set("MORROW_MAIL_TEST_LOOPBACK_JSON", Some(&cfg));
+        let mut host = RollbackHost {
+            dir: dir.clone(),
+            engine: Arc::clone(&engine),
+            secrets: HashMap::from([("im-rb".to_owned(), "pw".to_owned())]),
+            notes: Vec::new(),
+            events: Vec::new(),
+        };
+        set_online(true);
+
+        let planner: ImapRulePlanner = |_rules, _msgs| {
+            json!([
+                { "uid": 12, "ruleId": "r-rb", "markRead": true },
+                { "uid": 13, "ruleId": "r-rb", "archive": true }
+            ])
+        };
+
+        let res = list_from_network_with_imap_rule_planner(
+            &mut host,
+            &json!({ "accountId": "im-rb", "folderId": "INBOX" }),
+            Some(planner),
+        );
+        assert_eq!(res["value"]["data"]["sync"]["state"], "done", "{res}");
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = srv.join();
+        engine.shutdown().expect("shutdown engine");
+
+        let db = rusqlite::Connection::open(dir.join("mail.sqlite")).unwrap();
+        let since_uid: i64 = db
+            .query_row(
+                "SELECT since_uid FROM inbox_rules WHERE id = 'r-rb'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            since_uid, 10,
+            "inbox_rules.since_uid must NOT advance when rule commit fails and rolls back"
+        );
+        let unread_12: i64 = db
+            .query_row(
+                "SELECT unread FROM messages WHERE account_id = 'im-rb' AND uid = 12",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            unread_12, 1,
+            "UID 12 mark_read update must be rolled back atomically with the failed move"
+        );
+        assert!(
+            host.notes.iter().any(|(tag, msg)| {
+                tag == "imap.rules" && msg.contains("Could not update moved message for IMAP rule.")
+            }),
+            "failed rule commit must record imap.rules diagnostics note with specific error: {:?}",
+            host.notes
         );
 
         let _ = std::fs::remove_dir_all(&dir);
