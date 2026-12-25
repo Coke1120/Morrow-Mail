@@ -2550,6 +2550,25 @@ pub fn reconcile_filing_store(
     }
 }
 
+const PROPOSAL_PREPARE_LEASE_MS: u64 = 60_000;
+
+fn is_active_prepare_claim(proposal: &Value, now: u64) -> bool {
+    let Some(expires_at) = proposal
+        .get("prepareClaim")
+        .and_then(|c| c.get("expiresAtMs"))
+        .and_then(Value::as_u64)
+    else {
+        return false;
+    };
+    now < expires_at && expires_at.saturating_sub(now) <= PROPOSAL_PREPARE_LEASE_MS
+}
+
+fn clear_prepare_claim(proposal: &mut Value) {
+    if let Some(map) = proposal.as_object_mut() {
+        map.remove("prepareClaim");
+    }
+}
+
 pub fn confirm_proposal(
     host: &mut dyn SpokeHost,
     ai_dir: &Path,
@@ -2620,6 +2639,24 @@ pub fn confirm_proposal(
     let target_folder =
         mailbox::find_folder_with_host(Some(host), profile_dir, &message.account_id, &label_name);
     if phase == "prepare" {
+        let now = now_ms();
+        if is_active_prepare_claim(&store.proposals[pos], now) {
+            return ok(json!({
+                "accepted": false,
+                "pending": true,
+                "proposalId": proposal_id,
+                "error": "This filing is already in progress. Wait for it to finish before retrying.",
+                "proposals": pending(&store),
+            }));
+        }
+        store.proposals[pos]["prepareClaim"] = json!({
+            "at": now_iso(),
+            "claimedAtMs": now,
+            "expiresAtMs": now.saturating_add(PROPOSAL_PREPARE_LEASE_MS),
+        });
+        if let Err(e) = store.save(ai_dir) {
+            return fail("ai-error", &e);
+        }
         return ok(json!({
             "accepted": true,
             "ready": true,
@@ -2659,6 +2696,7 @@ pub fn confirm_proposal(
             120,
         );
         let now = now_iso();
+        clear_prepare_claim(&mut store.proposals[pos]);
         return match status {
             "completed" => {
                 let detail = clip_str(
@@ -2777,6 +2815,7 @@ pub fn confirm_proposal(
     };
 
     let now = now_iso();
+    clear_prepare_claim(&mut store.proposals[pos]);
     if let Err(err_msg) = mailbox::move_message_local_with_host(
         Some(host),
         profile_dir,
@@ -2827,17 +2866,30 @@ pub fn dismiss_proposal(ai_dir: &Path, params: &Value) -> Value {
     let proposal_id = params["proposalId"].as_str().unwrap_or("").trim();
     let _guard = AgentStore::lock();
     let mut store = AgentStore::load(ai_dir);
-    let mut found = false;
-    for prop in &mut store.proposals {
-        if prop["id"].as_str() == Some(proposal_id) && prop["status"].as_str() == Some("pending") {
-            prop["status"] = json!("dismissed");
-            found = true;
-            break;
-        }
-    }
-    if !found {
+    let Some(pos) = store.proposals.iter().position(|p| {
+        p["id"].as_str() == Some(proposal_id) && p["status"].as_str() == Some("pending")
+    }) else {
         return fail("ai-error", "That proposal is not waiting for confirmation.");
+    };
+    if matches!(
+        store.proposals[pos]
+            .get("filing")
+            .and_then(|f| f["status"].as_str()),
+        Some("pending" | "unknown")
+    ) {
+        return fail(
+            "ai-error",
+            "This filing is waiting for mailbox confirmation or is uncertain. Check the mailbox before dismissing.",
+        );
     }
+    if is_active_prepare_claim(&store.proposals[pos], now_ms()) {
+        return fail(
+            "ai-error",
+            "This filing is currently in progress. Wait for it to finish before dismissing.",
+        );
+    }
+    clear_prepare_claim(&mut store.proposals[pos]);
+    store.proposals[pos]["status"] = json!("dismissed");
     if let Err(e) = store.save(ai_dir) {
         return fail("ai-error", &e);
     }
@@ -3988,5 +4040,171 @@ mod tests {
         assert_eq!(skipped.len(), 1);
         assert_eq!(skipped[0]["messageId"], json!("m-2"));
         assert_eq!(matched.len() + skipped.len(), scoped.len());
+    }
+
+    #[test]
+    fn confirm_proposal_prepare_leases_in_flight_and_dismiss_blocks_pending_unknown_or_active_claim() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("mail.sqlite");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT);
+             INSERT INTO accounts VALUES ('acc-1', 'owner@example.invalid');
+             CREATE TABLE folders (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, name TEXT NOT NULL, path TEXT NOT NULL);
+             INSERT INTO folders VALUES ('f-1', 'acc-1', 'Planning', 'Planning');
+             CREATE TABLE messages (
+                 id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+                 uid INTEGER NOT NULL, uid_validity INTEGER NOT NULL, thread_id TEXT NOT NULL,
+                 rfc_message_id TEXT, in_reply_to TEXT, subject TEXT NOT NULL DEFAULT '',
+                 snippet TEXT NOT NULL DEFAULT '', from_addr TEXT NOT NULL DEFAULT '',
+                 to_json TEXT NOT NULL DEFAULT '[]', cc_json TEXT NOT NULL DEFAULT '[]',
+                 bcc_json TEXT NOT NULL DEFAULT '[]', date_iso TEXT NOT NULL,
+                 list_sort_ts INTEGER NOT NULL, unread INTEGER NOT NULL DEFAULT 0,
+                 starred INTEGER NOT NULL DEFAULT 0, is_draft INTEGER NOT NULL DEFAULT 0,
+                 has_attachments INTEGER NOT NULL DEFAULT 0,
+                 html_body TEXT, text_body TEXT, attachments_json TEXT NOT NULL DEFAULT '[]',
+                 from_display_name TEXT, from_address TEXT
+             );
+             INSERT INTO messages VALUES (
+                 'm-1', 'acc-1', 'INBOX', 1, 1, 't-1', NULL, NULL, 'Plan', 'Body',
+                 'alice@example.invalid', '[]', '[]', '[]', '2026-12-20T00:00:00Z',
+                 1, 1, 0, 0, 0, NULL, 'Body', '[]', 'Alice', 'alice@example.invalid'
+             );",
+        )
+        .unwrap();
+        drop(conn);
+
+        let mut store = AgentStore::default();
+        store.proposals = vec![
+            json!({
+                "id": "p-race",
+                "kind": "move",
+                "messageId": "m-1",
+                "accountId": "acc-1",
+                "labelName": "Planning",
+                "status": "pending",
+            }),
+            json!({
+                "id": "p-pending",
+                "kind": "move",
+                "messageId": "m-1",
+                "accountId": "acc-1",
+                "labelName": "Planning",
+                "status": "pending",
+                "filing": { "status": "pending", "actionId": "act-1" },
+            }),
+            json!({
+                "id": "p-unknown",
+                "kind": "move",
+                "messageId": "m-1",
+                "accountId": "acc-1",
+                "labelName": "Planning",
+                "status": "pending",
+                "filing": { "status": "unknown", "actionId": "act-2" },
+            }),
+        ];
+        store.save(dir.path()).unwrap();
+
+        let mut host = StubHost(dir.path().to_path_buf());
+
+        // 1. First prepare acquires short-lived in-flight claim; second prepare is rejected.
+        let first_prep = confirm_proposal(
+            &mut host,
+            dir.path(),
+            dir.path(),
+            &json!({ "proposalId": "p-race", "phase": "prepare" }),
+        );
+        assert_eq!(first_prep["value"]["data"]["accepted"], json!(true));
+        assert_eq!(first_prep["value"]["data"]["ready"], json!(true));
+
+        let second_prep = confirm_proposal(
+            &mut host,
+            dir.path(),
+            dir.path(),
+            &json!({ "proposalId": "p-race", "phase": "prepare" }),
+        );
+        assert_eq!(second_prep["value"]["data"]["accepted"], json!(false));
+        assert_eq!(second_prep["value"]["data"]["pending"], json!(true));
+
+        // 2. Dismiss is blocked while prepareClaim is active, or when filing.status is pending/unknown.
+        let dismiss_active = dismiss_proposal(dir.path(), &json!({ "proposalId": "p-race" }));
+        assert_eq!(dismiss_active["value"]["success"], json!(false));
+        let dismiss_pending = dismiss_proposal(dir.path(), &json!({ "proposalId": "p-pending" }));
+        assert_eq!(dismiss_pending["value"]["success"], json!(false));
+        let dismiss_unknown = dismiss_proposal(dir.path(), &json!({ "proposalId": "p-unknown" }));
+        assert_eq!(dismiss_unknown["value"]["success"], json!(false));
+
+        let after_blocked_dismiss = AgentStore::load(dir.path());
+        for pid in ["p-race", "p-pending", "p-unknown"] {
+            let prop = after_blocked_dismiss
+                .proposals
+                .iter()
+                .find(|p| p["id"] == pid)
+                .unwrap();
+            assert_eq!(prop["status"], json!("pending"), "{pid} must stay pending");
+        }
+
+        // 3. Phase 2 commit succeeds even with active prepareClaim and clears the claim.
+        let committed = confirm_proposal(
+            &mut host,
+            dir.path(),
+            dir.path(),
+            &json!({
+                "proposalId": "p-race",
+                "messageId": "m-1",
+                "accountId": "acc-1",
+                "labelName": "Planning",
+                "filing": { "status": "completed", "actionId": "act-done" },
+            }),
+        );
+        assert_eq!(committed["value"]["data"]["accepted"], json!(true));
+        let after_commit = AgentStore::load(dir.path());
+        let p_race = after_commit
+            .proposals
+            .iter()
+            .find(|p| p["id"] == "p-race")
+            .unwrap();
+        assert_eq!(p_race["status"], json!("confirmed"));
+        assert!(p_race.get("prepareClaim").is_none());
+
+        // 4. Expired prepareClaim allows retry and dismiss.
+        let mut store = AgentStore::load(dir.path());
+        store.proposals.push(json!({
+            "id": "p-expired",
+            "kind": "move",
+            "messageId": "m-1",
+            "accountId": "acc-1",
+            "labelName": "Planning",
+            "status": "pending",
+            "prepareClaim": {
+                "at": "2026-12-01T00:00:00Z",
+                "claimedAtMs": 1_000,
+                "expiresAtMs": 2_000,
+            },
+        }));
+        store.save(dir.path()).unwrap();
+
+        let retry_expired = confirm_proposal(
+            &mut host,
+            dir.path(),
+            dir.path(),
+            &json!({ "proposalId": "p-expired", "phase": "prepare" }),
+        );
+        assert_eq!(retry_expired["value"]["data"]["accepted"], json!(true));
+        assert_eq!(retry_expired["value"]["data"]["ready"], json!(true));
+
+        // Expire it again and verify dismiss succeeds.
+        let mut store = AgentStore::load(dir.path());
+        let expired = store
+            .proposals
+            .iter_mut()
+            .find(|p| p["id"] == "p-expired")
+            .unwrap();
+        expired["prepareClaim"]["expiresAtMs"] = json!(1);
+        store.save(dir.path()).unwrap();
+
+        let dismiss_expired = dismiss_proposal(dir.path(), &json!({ "proposalId": "p-expired" }));
+        assert_eq!(dismiss_expired["value"]["success"], json!(true));
+        assert_eq!(dismiss_expired["value"]["data"]["accepted"], json!(true));
     }
 }
