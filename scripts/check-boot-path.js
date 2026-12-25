@@ -213,8 +213,17 @@ assert.throws(() => windowsFileVersion("alpha"), /numeric version/);
 function functionSource(source, name) {
   const start = source.indexOf(`function ${name}(`);
   assert.ok(start >= 0, `missing ${name}`);
+  let paren = 0;
+  let pos = source.indexOf("(", start);
+  for (; pos < source.length; pos++) {
+    if (source[pos] === "(") paren += 1;
+    else if (source[pos] === ")") {
+      paren -= 1;
+      if (paren === 0) break;
+    }
+  }
   let depth = 0;
-  for (let i = source.indexOf("{", start); i < source.length; i++) {
+  for (let i = source.indexOf("{", pos); i < source.length; i++) {
     const ch = source[i];
     if (ch === "{") depth += 1;
     else if (ch === "}") {
@@ -2874,7 +2883,8 @@ assert.ok(!appJs.includes("function showTidy") && !appJs.includes("function tidy
 assert.ok(html.includes('id="agent-panel"') && !html.includes('id="agent-open"') && html.includes('id="studio-home"') && html.includes('id="studio-library"'));
 assert.ok(html.includes('id="agent-peek"') && !html.includes('id="agent-open"') && !html.includes('id="agent-mail"'));
 assert.ok(!functionSource(appJs, "peekMessage").includes("showMail"));
-assert.ok(functionSource(appJs, "openPeekInMail").includes("showMail"));
+assert.ok(functionSource(appJs, "openPeekInMail").includes("openAccountMessageFromSurface"));
+assert.ok(functionSource(appJs, "openAccountMessageFromSurface").includes("showMail"));
 assert.ok(!appJs.includes("Done and Dismiss only update this local Agent list. They do not archive, delete, or reply."));
 assert.ok(!appJs.includes("Mark todo done and Dismiss only update this local Agent list. They do not archive, delete, mark read, or reply."));
 assert.ok(!appJs.includes('note.id = "agent-todo-note"'));

@@ -73,6 +73,13 @@ async function run() {
     assert.equal(ctx.statusDismissKey({ key: "Escape", isComposing: false, keyCode: 27 }), true);
     assert.equal(ctx.noteImeEscape({ key: "Escape", isComposing: true, keyCode: 229 }), true);
     assert.equal(ctx.wasRecentImeEscape(), true);
+    assert.equal(ctx.noteImeEscape({ key: "Process", code: "Escape", isComposing: false, keyCode: 229 }), true);
+    assert.equal(ctx.wasRecentImeEscape(), true);
+    assert.match(timelineJs, /\(event\.key === "Escape" \|\| event\.code === "Escape"\) && \(event\.isComposing \|\| event\.keyCode === 229\)/);
+    assert.ok(
+      appJs.indexOf('if (wasRecentImeEscape()) {\n        event.preventDefault();\n        return;\n      }\n      if (dialog.id === "compose-link"') > 0,
+      "dialog cancel listener must guard wasRecentImeEscape before sub-dialog early return",
+    );
 
     for (const rel of [
       "renderer/agent-workspace.js",
@@ -172,6 +179,7 @@ async function run() {
       composeSnapshot: () => snapshotVal,
       openDialog: (id) => { const d = nodes.get(id); if (d) d.open = true; },
       closeDialog: async (id) => { const d = nodes.get(id); if (d) d.open = false; },
+      wasRecentImeEscape: () => false,
       setComposeStatus: (msg, err) => statusCalls.push({ msg, err }),
       saveDraft: async (opts) => {
         saveCalls.push(opts || {});
@@ -399,7 +407,7 @@ async function run() {
       focus: true,
       full: false,
       keepUnread: true,
-      nav: { source: { id: "msg-99", accountId: "acct-1" } },
+      nav: { source: { id: "msg-99", accountId: "acct-1" }, history: false },
     });
 
     layoutMode = "window";
@@ -409,6 +417,26 @@ async function run() {
       row: { id: "msg-99", accountId: "acct-1" },
       keepUnread: true,
     });
+
+    // Empty accountId in window layout: resolves from listedMessage when available, else falls back to split-pane with history: false
+    const listedMap = new Map([["msg-listed", { id: "msg-listed", accountId: "acct-listed" }]]);
+    incCtx.listedMessage = (id) => listedMap.get(id) || null;
+    await incCtx.openAccountMessageFromSurface({ accountId: "", messageId: "msg-listed", keepUnread: false });
+    assert.deepEqual(JSON.parse(JSON.stringify(opened[2])), {
+      via: "window",
+      row: { id: "msg-listed", accountId: "acct-listed" },
+      keepUnread: false,
+    });
+    await incCtx.openAccountMessageFromSurface({ accountId: "", messageId: "msg-unlisted", keepUnread: false });
+    assert.deepEqual(JSON.parse(JSON.stringify(opened[3])), {
+      via: "pane",
+      id: "msg-unlisted",
+      focus: true,
+      full: false,
+      keepUnread: false,
+      nav: { source: { id: "msg-unlisted" }, history: false },
+    });
+    assert.match(extractFunction(appJs, "followButton"), /peekMessage\(source\.messageId \|\| "", false, source\.accountId \|\| ""\)/);
   }
 
   // -------------------------------------------------------------------------
@@ -457,7 +485,7 @@ async function run() {
     layoutMode = "right";
     await ctx.openPeekInMail();
     assert.equal(state.view, "mail");
-    assert.deepEqual(JSON.parse(JSON.stringify(opened[1].nav)), { source: { id: "INBOX:42", accountId: "acct-b" } });
+    assert.deepEqual(JSON.parse(JSON.stringify(opened[1].nav)), { source: { id: "INBOX:42", accountId: "acct-b" }, history: false });
 
     await ctx.openReplyCompose("INBOX:42", "acct-b");
     assert.equal(calls[0].ch, "mail:openEmail");
@@ -519,8 +547,18 @@ async function run() {
         `${fnName} must enable host cancel ingress strip at startup`,
       );
     }
-    assert.match(timelineJs, /cancelClient\.withCancel\("timeline", channel, payload\)/);
+    assert.match(timelineJs, /cancelClient\.begin\("timeline", \{ keepEpoch: true \}\)/);
+    assert.match(timelineJs, /cancelClient\.withCancel\("timeline", channel, payload, token\)/);
     assert.match(timelineJs, /morrowCancelClient\?\.bump\?\.\("timeline"\)/);
+    assert.match(extractFunction(appJs, "invokeComposePreviewAttachmentPromise"), /begin\("ai_translate", \{ keepEpoch: true \}\)/);
+    assert.match(appJs, /window\.morrowComposeTranslation\?\.mount\(\{[\s\S]*?begin\("ai_translate", \{ keepEpoch: true \}\)/);
+
+    // Concurrent keepEpoch: true calls share the same epoch without cancelling each other
+    const t1 = freshClient.begin("timeline", { keepEpoch: true });
+    const t2 = freshClient.begin("timeline", { keepEpoch: true });
+    assert.equal(t1.epoch, t2.epoch);
+    assert.equal(t1.isCurrent(), true);
+    assert.equal(t2.isCurrent(), true);
   }
 
   console.log("wave-d-c2-frontend-ux-ok: all 7 Wave D + C-2 frontend UX & cancel-token checks verified");

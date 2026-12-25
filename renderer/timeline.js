@@ -73,7 +73,10 @@
       let wirePayload = payload;
       const cancelClient = typeof window !== "undefined" ? window.morrowCancelClient : null;
       if (cancelClient && typeof cancelClient.withCancel === "function" && cancelClient.isAllowlistedChannel?.(channel)) {
-        wirePayload = cancelClient.withCancel("timeline", channel, payload);
+        const token = typeof cancelClient.begin === "function"
+          ? cancelClient.begin("timeline", { keepEpoch: true })
+          : null;
+        wirePayload = cancelClient.withCancel("timeline", channel, payload, token);
       }
       const result = await api.invoke(channel, wirePayload);
       if (!result?.success) throw Object.assign(new Error("Timeline operation failed"), { code: result?.error?.code, budget: result?.error?.budget, calls: result?.error?.calls, validation: result?.error?.validation });
@@ -558,7 +561,7 @@
     }
     let lastImeEscapeAt = 0;
     dialog.addEventListener("keydown", event => {
-      if (event.key === "Escape" && (event.isComposing || event.keyCode === 229)) {
+      if ((event.key === "Escape" || event.code === "Escape") && (event.isComposing || event.keyCode === 229)) {
         lastImeEscapeAt = Date.now();
       }
       event.stopPropagation();

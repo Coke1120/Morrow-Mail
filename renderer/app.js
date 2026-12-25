@@ -8,7 +8,7 @@ function isImeComposing(event) {
 
 let lastImeEscapeAt = 0;
 function noteImeEscape(event) {
-  if (event && event.key === "Escape" && isImeComposing(event)) {
+  if (event && (event.key === "Escape" || event.code === "Escape") && isImeComposing(event)) {
     lastImeEscapeAt = Date.now();
     return true;
   }
@@ -11048,13 +11048,15 @@ function bodySyncView(snapshot, accounts, unavailable = false) {
 async function openAccountMessageFromSurface({ accountId, messageId, keepUnread = false, focus = true } = {}) {
   if (!messageId) return;
   const normalizedAccountId = typeof accountId === "string" ? accountId.trim() : "";
-  if (effectiveMailViewLayout() === "window") {
-    await openSenderReader({ id: messageId, accountId: normalizedAccountId }, keepUnread);
+  const resolvedAccountId = normalizedAccountId
+    || (typeof listedMessage === "function" ? String(listedMessage(messageId)?.accountId || "").trim() : "");
+  if (effectiveMailViewLayout() === "window" && resolvedAccountId) {
+    await openSenderReader({ id: messageId, accountId: resolvedAccountId }, keepUnread);
     return;
   }
   if (state.view !== "mail") showMail();
-  const source = normalizedAccountId ? { id: messageId, accountId: normalizedAccountId } : { id: messageId };
-  await openMessage(messageId, focus, false, keepUnread, { source });
+  const source = resolvedAccountId ? { id: messageId, accountId: resolvedAccountId } : { id: messageId };
+  await openMessage(messageId, focus, false, keepUnread, { source, history: false });
 }
 
 async function openIncompleteBody(accountId) {
@@ -27850,7 +27852,7 @@ async function requestComposeClose() {
       }
       if (discardBtn) discardBtn.onclick = () => finish("discard");
       if (keepBtn) keepBtn.onclick = () => finish("keep");
-      dialog.oncancel = (event) => { event.preventDefault(); finish("keep"); };
+      dialog.oncancel = (event) => { event.preventDefault(); if (wasRecentImeEscape()) return; finish("keep"); };
       openDialog("compose-close-review");
       if (canSave && saveBtn && typeof saveBtn.focus === "function") saveBtn.focus();
     });
@@ -28605,8 +28607,12 @@ let composePreviewAttachmentPromise = null;
 
 function invokeComposePreviewAttachmentPromise(action, fields) {
   const params = { attachmentPromise: { action, ...fields } };
-  const wire = typeof window !== "undefined" && window.morrowCancelClient?.withCancel
-    ? window.morrowCancelClient.withCancel("ai_translate", "compose:translateSelection", params)
+  const cancelClient = typeof window !== "undefined" ? window.morrowCancelClient : null;
+  const token = typeof cancelClient?.begin === "function"
+    ? cancelClient.begin("ai_translate", { keepEpoch: true })
+    : null;
+  const wire = cancelClient?.withCancel
+    ? cancelClient.withCancel("ai_translate", "compose:translateSelection", params, token)
     : params;
   return api.invoke("compose:translateSelection", wire);
 }
@@ -35559,7 +35565,7 @@ function followButton(follow, draft) {
       ? reviewDraft(source)
       : draftFollow
         ? openReplyCompose(source.messageId || "", source.accountId || "")
-        : peekMessage(source.messageId || "");
+        : peekMessage(source.messageId || "", false, source.accountId || "");
     const begunAt = Date.now();
     Promise.resolve(run).then(() => {
       learnAgent({ kind: "suggestion", choice: "open", className: button.textContent, begunAt });
@@ -43389,8 +43395,12 @@ function wire() {
   });
   window.morrowComposeTranslation?.mount({
     editor: $("compose-editor"), invoke: params => {
-      const wire = typeof window !== "undefined" && window.morrowCancelClient?.withCancel
-        ? window.morrowCancelClient.withCancel("ai_translate", "compose:translateSelection", params)
+      const cancelClient = typeof window !== "undefined" ? window.morrowCancelClient : null;
+      const token = typeof cancelClient?.begin === "function"
+        ? cancelClient.begin("ai_translate", { keepEpoch: true })
+        : null;
+      const wire = cancelClient?.withCancel
+        ? cancelClient.withCancel("ai_translate", "compose:translateSelection", params, token)
         : params;
       return api.invoke("compose:translateSelection", wire);
     }, sync: syncComposePlainFromEditor,
@@ -43494,16 +43504,18 @@ function wire() {
         else closeDialog("quit-scheduled");
         return;
       }
+      if (wasRecentImeEscape()) {
+        event.preventDefault();
+        return;
+      }
       if (dialog.id === "compose-link" || dialog.id === "compose-paste-table" || dialog.id === "compose-recipient-paste" || dialog.id === "compose-close-review" || dialog.id === "compose-inbox-picker" || dialog.id === "compose-calendar-slots") return;
       if (dialog.id === "connect") {
         event.preventDefault();
-        if (wasRecentImeEscape()) return;
         dismissConnect();
         return;
       }
       if (dialog.id === "compose") {
         event.preventDefault();
-        if (wasRecentImeEscape()) return;
         if (state.composeInboxPicker) {
           closeComposeInboxPicker();
           return;
@@ -43522,7 +43534,6 @@ function wire() {
         return;
       }
       const apiMotion = motionApi();
-      if (wasRecentImeEscape()) { event.preventDefault(); return; }
       if (!apiMotion || !apiMotion.wantsCloseMotion()) return;
       event.preventDefault();
       closeDialog(dialog.id);
