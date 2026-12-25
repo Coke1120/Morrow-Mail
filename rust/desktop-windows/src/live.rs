@@ -1179,7 +1179,13 @@ impl LiveProfile {
     }
 
     #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn cancel_window(&self, key: WindowKey) -> usize {
+        self.core.cancel_window(key)
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn close_window(&self, key: WindowKey) -> bool {
+        self.core.cancel_window(key);
         self.core.close_window(key)
     }
 
@@ -2163,6 +2169,30 @@ mod tests {
         );
         assert!(live.close_window(WindowKey::AiSetup));
         assert!(!live.close_window(WindowKey::AiSetup));
+    }
+
+    #[test]
+    fn p2_w4a_windows_cancel_window_isolates_secondary_window_close() {
+        use morrow_ipc_dispatcher::cancel::CancelSurface;
+
+        let dir = temp_profile();
+        let live = LiveProfile::new(dir.path().to_owned()).unwrap();
+        let tree = live.core.app_runtime().cancel_tree();
+
+        let main_tok = tree.request("acct-1", WindowKey::Main, CancelSurface::MailList, 1, "r-m1");
+        let reader1_tok =
+            tree.request("acct-1", WindowKey::Reader(1), CancelSurface::OpenEmail, 1, "r-r1");
+        let compose1_tok =
+            tree.request("acct-1", WindowKey::Compose(1), CancelSurface::Compose, 1, "r-c1");
+
+        live.close_window(WindowKey::Reader(1));
+        assert!(reader1_tok.is_cancelled());
+        assert!(!compose1_tok.is_cancelled());
+        assert!(!main_tok.is_cancelled());
+
+        assert_eq!(live.cancel_window(WindowKey::Compose(1)), 1);
+        assert!(compose1_tok.is_cancelled());
+        assert!(!main_tok.is_cancelled());
     }
 }
 

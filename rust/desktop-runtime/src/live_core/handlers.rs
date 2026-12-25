@@ -24,7 +24,7 @@ use morrow_calendar_dates::dates::local_timezone;
 
 use morrow_compose_assist::translate::language;
 use morrow_ipc_dispatcher::{
-    cancel::CancelToken,
+    cancel::{CancelSurface, CancelToken},
     domain,
     event_bus::DocumentId,
     normalize_error,
@@ -61,6 +61,7 @@ use super::{
 const OFFICIAL_RELEASES_URL: &str = "https://github.com/Coke1120/Morrow-Mail/releases/latest";
 const MAX_DEBUG_EXPORT_BYTES: usize = 256 * 1024;
 static DEBUG_EXPORT_SEQ: AtomicU64 = AtomicU64::new(1);
+static CANCEL_REQUEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub(super) struct CoreSpokeHost<'a, E: PlatformEffects> {
     pub(super) core: &'a LiveCore<E>,
@@ -68,6 +69,7 @@ pub(super) struct CoreSpokeHost<'a, E: PlatformEffects> {
     pub(super) reader_seed: Option<Value>,
     pub(super) timeline_export_shell_authorized: bool,
     pub(super) cancellation: Option<Arc<AtomicBool>>,
+    pub(super) cancel_token: Option<CancelToken>,
 }
 
 impl<'a, E: PlatformEffects> CoreSpokeHost<'a, E> {
@@ -79,6 +81,7 @@ impl<'a, E: PlatformEffects> CoreSpokeHost<'a, E> {
             reader_seed,
             timeline_export_shell_authorized: false,
             cancellation: None,
+            cancel_token: LiveCore::<E>::current_request_cancel_token(),
         }
     }
 }
@@ -204,17 +207,21 @@ impl<E: PlatformEffects> SpokeHost for CoreSpokeHost<'_, E> {
     }
 
     fn active_request_cancellation(&self) -> Option<Arc<AtomicBool>> {
-        self.cancellation.clone()
+        self.cancellation
+            .clone()
+            .or_else(|| self.cancel_token.as_ref().map(CancelToken::cancelled_flag))
     }
 
     fn request_cancel_token(&self) -> Option<CancelToken> {
-        Some(
-            self.core
-                .app_runtime
-                .cancel_tree()
-                .window("*", self.window_key)
-                .child(),
-        )
+        self.cancel_token.clone().or_else(|| {
+            Some(
+                self.core
+                    .app_runtime
+                    .cancel_tree()
+                    .window("*", self.window_key)
+                    .child(),
+            )
+        })
     }
 
     fn qos_lane(&self) -> Option<QoSLane> {
@@ -523,6 +530,147 @@ pub fn reply_with_key<E: PlatformEffects>(
     reply_with_key_with_shell_save_auth(core, window_key, body, false)
 }
 
+const MAX_CANCEL_SURFACE_LEN: usize = 32;
+const MAX_CANCEL_REQUEST_ID_LEN: usize = 64;
+
+struct ParsedCancelMeta {
+    surface: CancelSurface,
+    epoch: u64,
+    request_id: String,
+}
+
+fn parse_cancel_surface(raw: &str) -> Option<CancelSurface> {
+    if raw.is_empty()
+        || raw.len() > MAX_CANCEL_SURFACE_LEN
+        || !raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return None;
+    }
+    Some(match raw {
+        "list" | "mailList" => CancelSurface::MailList,
+        "message_body" | "openEmail" => CancelSurface::OpenEmail,
+        "search" => CancelSurface::Search,
+        "compose" => CancelSurface::Compose,
+        "ai_translate" | "translate" => CancelSurface::Translate,
+        "timeline" => CancelSurface::Timeline,
+        "ai_summary" | "aiAssistant" => CancelSurface::AiAssistant,
+        "backgroundSync" => CancelSurface::BackgroundSync,
+        other => CancelSurface::from(other),
+    })
+}
+
+fn strip_and_parse_cancel_meta(
+    payload: &Value,
+) -> Result<(Option<ParsedCancelMeta>, Option<Value>), Value> {
+    let Some(obj) = payload.as_object() else {
+        return Ok((None, None));
+    };
+    let Some(cancel_val) = obj.get("cancel") else {
+        return Ok((None, None));
+    };
+    let Some(cancel_obj) = cancel_val.as_object() else {
+        return Err(error_envelope(
+            "invalid_cancel",
+            "Cancel metadata must be a JSON object.",
+        ));
+    };
+    for key in cancel_obj.keys() {
+        if !matches!(key.as_str(), "surface" | "epoch" | "requestId") {
+            return Err(error_envelope(
+                "invalid_cancel",
+                "Cancel metadata contains an unsupported field.",
+            ));
+        }
+    }
+    let surface = cancel_obj
+        .get("surface")
+        .and_then(Value::as_str)
+        .and_then(parse_cancel_surface)
+        .ok_or_else(|| {
+            error_envelope(
+                "invalid_cancel",
+                "Cancel metadata requires a valid ASCII surface (<= 32 chars).",
+            )
+        })?;
+    let epoch = cancel_obj
+        .get("epoch")
+        .and_then(Value::as_u64)
+        .filter(|&e| e >= 1)
+        .ok_or_else(|| {
+            error_envelope(
+                "invalid_cancel",
+                "Cancel metadata requires an integer epoch >= 1.",
+            )
+        })?;
+    let request_id = cancel_obj
+        .get("requestId")
+        .and_then(Value::as_str)
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= MAX_CANCEL_REQUEST_ID_LEN
+                && s.is_ascii()
+                && !s.bytes().any(|b| b.is_ascii_control())
+        })
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            error_envelope(
+                "invalid_cancel",
+                "Cancel metadata requires a valid ASCII requestId (<= 64 chars).",
+            )
+        })?;
+    let mut stripped = obj.clone();
+    stripped.remove("cancel");
+    Ok((
+        Some(ParsedCancelMeta {
+            surface,
+            epoch,
+            request_id,
+        }),
+        Some(Value::Object(stripped)),
+    ))
+}
+
+fn wrap_search_rows(rows: Value, include_interrupt_meta: bool) -> Value {
+    if include_interrupt_meta {
+        json!({ "emails": rows, "interrupted": false })
+    } else {
+        rows
+    }
+}
+
+fn search_interrupted_result(include_interrupt_meta: bool) -> Value {
+    if include_interrupt_meta {
+        json!({ "emails": [], "interrupted": true })
+    } else {
+        json!([])
+    }
+}
+
+fn register_ingress_cancel_token<E: PlatformEffects>(
+    core: &LiveCore<E>,
+    cancel_account: &str,
+    window_key: WindowKey,
+    meta: ParsedCancelMeta,
+) -> CancelToken {
+    core.app_runtime.cancel_tree().cancel_surface_before_epoch(
+        None,
+        window_key,
+        &meta.surface,
+        meta.epoch,
+    );
+    let seq = CANCEL_REQUEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let scoped_request_id = format!("{window_key:?}:{seq}:{}", meta.request_id);
+    core.app_runtime.cancel_tree().request(
+        cancel_account,
+        window_key,
+        meta.surface,
+        meta.epoch,
+        scoped_request_id,
+    )
+}
+
 pub fn reply_with_key_with_shell_save_auth<E: PlatformEffects>(
     core: &LiveCore<E>,
     window_key: WindowKey,
@@ -551,7 +699,33 @@ pub fn reply_with_key_with_shell_save_auth<E: PlatformEffects>(
     let Some(channel) = body["channel"].as_str() else {
         return json!({ "error": "Unsupported channel" });
     };
-    let payload = body.get("payload").unwrap_or(&Value::Null);
+    let raw_payload = body.get("payload").unwrap_or(&Value::Null);
+    let (parsed_cancel, stripped_payload) = match strip_and_parse_cancel_meta(raw_payload) {
+        Ok(res) => res,
+        Err(envelope) => {
+            let mut reply = core.wrap_result(Err(envelope));
+            if reply["value"]["success"] == false && reply["value"]["error"].is_object() {
+                reply["value"] = json!(normalize_error(&reply["value"]["error"]));
+            }
+            return reply;
+        }
+    };
+    let payload = stripped_payload.as_ref().unwrap_or(raw_payload);
+    let cancel_account = payload
+        .get("accountId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("*");
+    let request_token = if let Some(meta) = parsed_cancel {
+        register_ingress_cancel_token(core, cancel_account, window_key, meta)
+    } else {
+        core.app_runtime
+            .cancel_tree()
+            .window(cancel_account, window_key)
+            .child()
+    };
+    let _cancel_scope = super::RequestCancelScope::enter(Some(request_token));
     let mut reply = match window {
         Window::Main => reply_main(core, channel, payload, shell_save_authorized),
         Window::Reader => reply_reader(core, window_key, channel, payload, shell_save_authorized),
@@ -885,6 +1059,7 @@ fn reply_main<E: PlatformEffects>(
             if payload["accountId"].as_str() == Some(LOCAL_ACCOUNT_ID) {
                 let res = if list_gen
                     .is_some_and(|gen| core.query_interrupts.is_stale(QueryLane::List, gen))
+                    || core.is_active_request_cancelled()
                 {
                     Ok(json!({
                         "emails": [],
@@ -983,7 +1158,16 @@ fn reply_main<E: PlatformEffects>(
                     run_list_query,
                 )
             } else {
-                core.with_mail_db(run_list_query)
+                match core.with_mail_db(run_list_query) {
+                    Err(err) if db::is_query_interrupted_envelope(&err) => Ok(json!({
+                        "emails": [],
+                        "total": 0,
+                        "initialSyncDone": true,
+                        "hasMoreInCache": false,
+                        "interrupted": true,
+                    })),
+                    other => other,
+                }
             };
             if scope_changed
                 && has_recent_incomplete
@@ -1059,11 +1243,17 @@ fn reply_main<E: PlatformEffects>(
             reply
         }
         "mail:searchLocal" | "mail:search" => {
+            let include_interrupt_meta = payload
+                .get("includeInterruptMeta")
+                .and_then(Value::as_bool)
+                == Some(true);
             let _fg_guard = core.enter_foreground_mail_activity();
             let gen = core.begin_cancellable_query(QueryLane::Search);
             if payload["accountId"].as_str() == Some(LOCAL_ACCOUNT_ID) {
-                let res = if core.query_interrupts.is_stale(QueryLane::Search, gen) {
-                    Ok(json!([]))
+                let res = if core.query_interrupts.is_stale(QueryLane::Search, gen)
+                    || core.is_active_request_cancelled()
+                {
+                    Ok(search_interrupted_result(include_interrupt_meta))
                 } else {
                     let mail_engine = core.mail_db_engine();
                     core.with_effects(|effects| {
@@ -1075,13 +1265,14 @@ fn reply_main<E: PlatformEffects>(
                             payload,
                         )
                     })
+                    .map(|rows| wrap_search_rows(rows, include_interrupt_meta))
                 };
                 return core.wrap_result(res);
             }
             let res = core.with_cancellable_mail_db(
                 QueryLane::Search,
                 gen,
-                || json!([]),
+                || search_interrupted_result(include_interrupt_meta),
                 |cached| {
                     let pending_fts = core.has_pending_fts_resync();
                     let dirty_fts_ids = core.snapshot_fts_dirty_ids();
@@ -1099,6 +1290,7 @@ fn reply_main<E: PlatformEffects>(
                         &dirty_fts_ids,
                         payload,
                     )
+                    .map(|rows| wrap_search_rows(rows, include_interrupt_meta))
                 },
             );
             core.wrap_result(res)
@@ -19942,5 +20134,421 @@ mod bg_body_2_tests {
                 "cancellation must interrupt waiting promptly (elapsed={elapsed:?}, use_idle_cancel={use_idle_cancel})"
             );
         }
+    }
+
+    #[test]
+    fn p2_w4a_cancel_ingress_strips_metadata_and_rejects_malformed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let core = LiveCore::new(tmp.path().to_path_buf(), BgTestEffects::new()).unwrap();
+
+        // Malformed non-object cancel fails closed with structured validation error.
+        let bad_type = core.reply_for_key(
+            WindowKey::Main,
+            &json!({
+                "channel": "mail:listAccounts",
+                "payload": { "cancel": "bad" }
+            }),
+        );
+        assert_eq!(bad_type["value"]["success"], false);
+        assert_eq!(bad_type["value"]["error"]["code"], "invalid_cancel");
+
+        // Zero epoch, overlong surface (>32), overlong requestId (>64), unknown field all fail closed.
+        for bad_cancel in [
+            json!({ "surface": "list", "epoch": 0, "requestId": "r-1" }),
+            json!({ "surface": "a".repeat(33), "epoch": 1, "requestId": "r-1" }),
+            json!({ "surface": "list", "epoch": 1, "requestId": "r".repeat(65) }),
+            json!({ "surface": "list", "epoch": 1, "requestId": "r-1", "extra": true }),
+        ] {
+            let reply = core.reply_for_key(
+                WindowKey::Main,
+                &json!({
+                    "channel": "mail:listAccounts",
+                    "payload": { "cancel": bad_cancel }
+                }),
+            );
+            assert_eq!(reply["value"]["success"], false, "expected error for {bad_cancel}");
+            assert_eq!(reply["value"]["error"]["code"], "invalid_cancel");
+        }
+
+        // Valid cancel metadata is stripped before domain deserializers (including deny_unknown_fields).
+        let (parsed, stripped) = strip_and_parse_cancel_meta(&json!({
+            "accountId": "acc-1",
+            "query": "invoice",
+            "cancel": { "surface": "search", "epoch": 2, "requestId": "r-search-2" }
+        }))
+        .unwrap();
+        let meta = parsed.expect("parsed cancel meta");
+        assert_eq!(meta.surface, CancelSurface::Search);
+        assert_eq!(meta.epoch, 2);
+        assert_eq!(meta.request_id, "r-search-2");
+        let stripped = stripped.expect("stripped payload");
+        assert!(stripped.get("cancel").is_none());
+        assert_eq!(stripped["accountId"], "acc-1");
+        assert_eq!(stripped["query"], "invoice");
+    }
+
+    #[test]
+    fn p2_w4a_epoch_bump_cancels_inflight_query_and_search_include_interrupt_meta() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let effects = BgTestEffects::new();
+        super::super::mail_schema::ensure_live_mail_db(&effects, &dir).unwrap();
+        let core = LiveCore::new(dir.clone(), effects).unwrap();
+        {
+            let conn = Connection::open(dir.join(super::super::MAIL_DB)).unwrap();
+            conn.execute_batch(
+                "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, delimiter, auth_kind, mail_transport)
+                 VALUES ('acct-p2', 'p2@ex.test', 'p2@ex.test', 'custom', '127.0.0.1', 993, 0, '127.0.0.1', 465, 0, '/', 'password', 'imap');
+                 INSERT INTO folders (account_id, path, name, well_known, uid_validity)
+                 VALUES ('acct-p2', 'INBOX', 'Inbox', 'inbox', 1);
+                 INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, date_iso, list_sort_ts, unread)
+                 VALUES ('m-needle', 'acct-p2', 'INBOX', 1, 1, 't-1', 'Quarterly Invoice Needle', 'Invoice body', 'boss@ex.test', '2026-12-24T10:00:00Z', 1000, 1);",
+            )
+            .unwrap();
+        }
+
+        // Legacy bare array when includeInterruptMeta is omitted.
+        let bare = core.reply_for_key(
+            WindowKey::Main,
+            &json!({
+                "channel": "mail:searchLocal",
+                "payload": {
+                    "accountId": "acct-p2",
+                    "query": "Needle",
+                    "cancel": { "surface": "search", "epoch": 1, "requestId": "r-s1" }
+                }
+            }),
+        );
+        assert_eq!(bare["value"]["success"], true, "{bare}");
+        assert!(bare["value"]["data"].is_array(), "legacy search must return bare array: {bare}");
+        assert_eq!(bare["value"]["data"].as_array().unwrap().len(), 1);
+
+        // Wrapped { emails, interrupted: false } when includeInterruptMeta == true.
+        let wrapped = core.reply_for_key(
+            WindowKey::Main,
+            &json!({
+                "channel": "mail:searchLocal",
+                "payload": {
+                    "accountId": "acct-p2",
+                    "query": "Needle",
+                    "includeInterruptMeta": true,
+                    "cancel": { "surface": "search", "epoch": 2, "requestId": "r-s2" }
+                }
+            }),
+        );
+        assert_eq!(wrapped["value"]["success"], true, "{wrapped}");
+        assert_eq!(wrapped["value"]["data"]["interrupted"], false);
+        assert_eq!(wrapped["value"]["data"]["emails"].as_array().unwrap().len(), 1);
+
+        // Epoch 2 arrival cancels an in-flight Epoch 1 CancelToken on the same (window, surface),
+        // while leaving other windows' tokens untouched.
+        let main_e1 = core.app_runtime.cancel_tree().request(
+            "acct-p2",
+            WindowKey::Main,
+            CancelSurface::Search,
+            10,
+            "r-inflight-e10",
+        );
+        let reader_e1 = core.app_runtime.cancel_tree().request(
+            "acct-p2",
+            WindowKey::Reader(1),
+            CancelSurface::Search,
+            10,
+            "r-reader-e10",
+        );
+        assert!(!main_e1.is_cancelled());
+        assert!(!reader_e1.is_cancelled());
+
+        let _e11_reply = core.reply_for_key(
+            WindowKey::Main,
+            &json!({
+                "channel": "mail:searchLocal",
+                "payload": {
+                    "accountId": "acct-p2",
+                    "query": "Needle",
+                    "includeInterruptMeta": true,
+                    "cancel": { "surface": "search", "epoch": 11, "requestId": "r-s11" }
+                }
+            }),
+        );
+        assert!(main_e1.is_cancelled(), "epoch 11 on Main must cancel epoch 10 on Main");
+        assert!(!reader_e1.is_cancelled(), "epoch 11 on Main must NOT cancel Reader(1)");
+
+        // When an active CancelToken is already cancelled, mail:searchLocal with includeInterruptMeta
+        // returns { emails: [], interrupted: true } without touching the DB.
+        let cancelled_tok = core.app_runtime.cancel_tree().request(
+            "acct-p2",
+            WindowKey::Main,
+            CancelSurface::Search,
+            12,
+            "r-s12",
+        );
+        cancelled_tok.cancel();
+        let interrupted_reply = {
+            let _scope = super::super::RequestCancelScope::enter(Some(cancelled_tok));
+            let gen = core.begin_cancellable_query(QueryLane::Search);
+            core.with_cancellable_mail_db(
+                QueryLane::Search,
+                gen,
+                || search_interrupted_result(true),
+                |_cached| panic!("cancelled token must short-circuit before running query"),
+            )
+            .unwrap()
+        };
+        assert_eq!(interrupted_reply["interrupted"], true);
+        assert_eq!(interrupted_reply["emails"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn p2_w4a_cancel_window_and_cancel_account_isolate_subtrees() {
+        let tmp = tempfile::tempdir().unwrap();
+        let core = LiveCore::new(tmp.path().to_path_buf(), BgTestEffects::new()).unwrap();
+
+        let main_tok = core.app_runtime.cancel_tree().request(
+            "acct-a",
+            WindowKey::Main,
+            CancelSurface::MailList,
+            1,
+            "r-main-1",
+        );
+        let reader1_tok = core.app_runtime.cancel_tree().request(
+            "acct-a",
+            WindowKey::Reader(1),
+            CancelSurface::OpenEmail,
+            1,
+            "r-reader1-1",
+        );
+        let reader2_tok = core.app_runtime.cancel_tree().request(
+            "acct-a",
+            WindowKey::Reader(2),
+            CancelSurface::OpenEmail,
+            1,
+            "r-reader2-1",
+        );
+        let other_acct_tok = core.app_runtime.cancel_tree().request(
+            "acct-b",
+            WindowKey::Main,
+            CancelSurface::MailList,
+            1,
+            "r-acctb-1",
+        );
+
+        assert_eq!(core.cancel_window(WindowKey::Reader(1)), 1);
+        assert!(reader1_tok.is_cancelled());
+        assert!(!reader2_tok.is_cancelled());
+        assert!(!main_tok.is_cancelled());
+        assert!(!other_acct_tok.is_cancelled());
+
+        assert!(core.cancel_account("acct-a"));
+        assert!(main_tok.is_cancelled());
+        assert!(reader2_tok.is_cancelled());
+        assert!(!other_acct_tok.is_cancelled());
+    }
+
+    #[test]
+    fn p2_w4a_request_id_scoped_per_window_and_concurrent_same_epoch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let effects = BgTestEffects::new();
+        super::super::mail_schema::ensure_live_mail_db(&effects, &dir).unwrap();
+        let core = LiveCore::new(dir, effects).unwrap();
+
+        // Cross-window collision guard: Main and Reader(1) both start client requestSeq at 0
+        // and send identical requestId ("req-1") at epoch 1. Neither may cancel the other.
+        let main_tok = register_ingress_cancel_token(
+            &core,
+            "acct-a",
+            WindowKey::Main,
+            ParsedCancelMeta {
+                surface: CancelSurface::MailList,
+                epoch: 1,
+                request_id: "req-1".to_owned(),
+            },
+        );
+        let reader_tok = register_ingress_cancel_token(
+            &core,
+            "acct-a",
+            WindowKey::Reader(1),
+            ParsedCancelMeta {
+                surface: CancelSurface::MailList,
+                epoch: 1,
+                request_id: "req-1".to_owned(),
+            },
+        );
+        assert!(
+            !main_tok.is_cancelled(),
+            "Reader(1) reusing requestId must NOT cancel Main"
+        );
+        assert!(
+            !reader_tok.is_cancelled(),
+            "Reader(1) token should remain live"
+        );
+
+        // Same-window same-epoch multi-account concurrent prefetch reusing identical requestId
+        // must also NOT cancel an active sibling token.
+        let main_acct_b_tok = register_ingress_cancel_token(
+            &core,
+            "acct-b",
+            WindowKey::Main,
+            ParsedCancelMeta {
+                surface: CancelSurface::MailList,
+                epoch: 1,
+                request_id: "req-1".to_owned(),
+            },
+        );
+        assert!(
+            !main_tok.is_cancelled(),
+            "same-window same-epoch concurrent request reusing requestId must NOT cancel sibling"
+        );
+        assert!(!main_acct_b_tok.is_cancelled());
+
+        // End-to-end ingress dispatch from Reader(1) and Main with the same requestId at epoch 1
+        // must leave all live epoch-1 tokens intact.
+        core.with_state(|state| {
+            state.reader_seed = Some(json!({ "emailId": "m-1" }));
+        });
+        let reader_reply = core.reply_for_key(
+            WindowKey::Reader(1),
+            &json!({
+                "channel": "reader:pullSeed",
+                "payload": {
+                    "accountId": "acct-a",
+                    "cancel": { "surface": "list", "epoch": 1, "requestId": "req-1" }
+                }
+            }),
+        );
+        assert!(reader_reply.get("error").is_none(), "{reader_reply}");
+        assert!(
+            !main_tok.is_cancelled() && !main_acct_b_tok.is_cancelled() && !reader_tok.is_cancelled(),
+            "Reader(1) ingress with identical requestId must not cancel Main or sibling Reader(1)"
+        );
+
+        let main_same_epoch_reply = core.reply_for_key(
+            WindowKey::Main,
+            &json!({
+                "channel": "mail:listAccounts",
+                "payload": {
+                    "accountId": "acct-c",
+                    "cancel": { "surface": "list", "epoch": 1, "requestId": "req-1" }
+                }
+            }),
+        );
+        assert_eq!(
+            main_same_epoch_reply["value"]["success"],
+            true,
+            "{main_same_epoch_reply}"
+        );
+        assert!(
+            !main_tok.is_cancelled() && !main_acct_b_tok.is_cancelled() && !reader_tok.is_cancelled(),
+            "Main same-epoch ingress with identical requestId must not cancel active Main tokens"
+        );
+
+        // Epoch 2 on Main still cancels Main's epoch-1 tokens while leaving Reader(1) untouched.
+        let _main_e2 = core.reply_for_key(
+            WindowKey::Main,
+            &json!({
+                "channel": "mail:listAccounts",
+                "payload": {
+                    "accountId": "acct-a",
+                    "cancel": { "surface": "list", "epoch": 2, "requestId": "req-1" }
+                }
+            }),
+        );
+        assert!(main_tok.is_cancelled());
+        assert!(main_acct_b_tok.is_cancelled());
+        assert!(!reader_tok.is_cancelled());
+    }
+
+    #[test]
+    fn p2_w4a_with_mail_db_short_circuits_cancelled_token_and_reveal_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let core = LiveCore::new(dir.clone(), BgTestEffects::new()).unwrap();
+
+        // 1. Pre-cancelled token short-circuits with_mail_db before acquiring/opening DB.
+        let pre_cancelled = core.app_runtime.cancel_tree().request(
+            "acct-p2",
+            WindowKey::Main,
+            CancelSurface::OpenEmail,
+            1,
+            "r-pre-cancel",
+        );
+        pre_cancelled.cancel();
+        {
+            let _scope = super::super::RequestCancelScope::enter(Some(pre_cancelled.clone()));
+            let err = core
+                .with_mail_db::<Value>(|_cached| {
+                    panic!("cancelled token must short-circuit with_mail_db before touching DB")
+                })
+                .expect_err("pre-cancelled token must return query_interrupted error");
+            assert!(
+                db::is_query_interrupted_envelope(&err),
+                "expected query_interrupted envelope, got {err}"
+            );
+            assert!(
+                !core.has_cached_mail(),
+                "short-circuited with_mail_db must not open or cache mail.db"
+            );
+
+            // 2. mail:listFromCache revealId path uses with_mail_db and must map the
+            //    short-circuited error to { interrupted: true } without touching DB.
+            let reveal_reply = reply_main(
+                &core,
+                "mail:listFromCache",
+                &json!({
+                    "accountId": "acct-p2",
+                    "folderId": "INBOX",
+                    "revealId": "m-needle"
+                }),
+                false,
+            );
+            assert_eq!(reveal_reply["value"]["success"], true, "{reveal_reply}");
+            assert_eq!(reveal_reply["value"]["data"]["interrupted"], true);
+            assert_eq!(
+                reveal_reply["value"]["data"]["emails"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                0
+            );
+            assert!(
+                !core.has_cached_mail(),
+                "short-circuited revealId path must not open or cache mail.db"
+            );
+        }
+
+        // 3. Cancellation occurring during with_mail_db drains SELECT 1 and returns
+        //    query_interrupted, leaving the cached connection clean for the next query.
+        super::super::mail_schema::ensure_live_mail_db(&BgTestEffects::new(), &dir).unwrap();
+        let mid_cancel = core.app_runtime.cancel_tree().request(
+            "acct-p2",
+            WindowKey::Main,
+            CancelSurface::OpenEmail,
+            2,
+            "r-mid-cancel",
+        );
+        {
+            let _scope = super::super::RequestCancelScope::enter(Some(mid_cancel.clone()));
+            let err = core
+                .with_mail_db(|cached| {
+                    let _: i64 = cached.conn.query_row("SELECT 1", [], |r| r.get(0)).unwrap();
+                    mid_cancel.cancel();
+                    Ok(json!({ "ok": true }))
+                })
+                .expect_err("mid-query cancellation must return query_interrupted");
+            assert!(
+                db::is_query_interrupted_envelope(&err),
+                "expected query_interrupted envelope, got {err}"
+            );
+        }
+        let follow_up: i64 = core
+            .with_mail_db(|cached| {
+                cached
+                    .conn
+                    .query_row("SELECT 42", [], |r| r.get(0))
+                    .map_err(|e| error_envelope("db_err", &e.to_string()))
+            })
+            .expect("cached connection must remain clean after drained interrupt");
+        assert_eq!(follow_up, 42);
     }
 }
