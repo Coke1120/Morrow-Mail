@@ -304,6 +304,7 @@ fn reader_bus_allowed(invoke: InvokeChannel) -> bool {
             | MailMarkRead
             | MailMarkReadBatch
             | MailToggleStar
+            | MailToggleStarBatch
             | MailArchive
             | MailDelete
             | MailMoveToFolder
@@ -671,6 +672,8 @@ mod tests {
         for allowed in [
             "mail:openEmail",
             "mail:markRead",
+            "mail:markReadBatch",
+            "mail:toggleStarBatch",
             "mail:unsubscribe",
             "mail:downloadAttachment",
             "mail:prepareSummary",

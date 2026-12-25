@@ -128,6 +128,7 @@ async function check(decide) {
     "mail:markRead",
     "mail:markReadBatch",
     "mail:toggleStar",
+    "mail:toggleStarBatch",
     "mail:archive",
     "mail:delete",
     "mail:moveToFolder",
@@ -579,6 +580,15 @@ async function check(decide) {
   ]) {
     const cap = await decide({ request: "inspectMaxPayload", channel: largeCh });
     assert.equal(cap.maxBytes, 38_000_000, largeCh);
+  }
+  for (const mediumCh of [
+    "calendar:list",
+    "emailBrain:fixCategory",
+    "emailBrain:fixItem",
+    "mail:listFromCache",
+  ]) {
+    const cap = await decide({ request: "inspectMaxPayload", channel: mediumCh });
+    assert.equal(cap.maxBytes, 262_144, mediumCh);
   }
   for (const cappedCh of [
     "nativeAgent:sendChat",
