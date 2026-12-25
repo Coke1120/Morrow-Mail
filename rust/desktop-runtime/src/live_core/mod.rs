@@ -1984,6 +1984,26 @@ impl<E: PlatformEffects> LiveCore<E> {
         )
     }
 
+    /// Records a post-commit [`DomainMutation`] from a production write path whose
+    /// FTS synchronization has already been handled (e.g. `dispatch_spoke` after
+    /// `fts_sync::sync_after_write` or background sync/action settlement).
+    /// Runs strictly outside SQLite write locks with zero I/O.
+    pub(crate) fn emit_post_commit_domain_mutation(&self, mutation: DomainMutation) {
+        self.db_cache_epoch.fetch_add(1, Ordering::SeqCst);
+        {
+            let mut idx = match self.recipient_index.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            idx.on_domain_mutation(&mutation);
+        }
+        delta_push::record_mutation_for_delta_push(
+            &self.delta_coalescer,
+            &self.delta_push_wake,
+            &mutation,
+        );
+    }
+
     /// Injects up to [`MAX_NEIGHBOR_PREFETCH_SLOTS`] (`4`) cold neighbor `emailId`s
     /// for `account_id` into the background `BODY.PEEK[]` priority slot.
     pub(crate) fn enqueue_neighbor_body_prefetch(

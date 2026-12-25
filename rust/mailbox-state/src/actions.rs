@@ -61,7 +61,9 @@ CREATE TABLE IF NOT EXISTS mail_actions (
 CREATE INDEX IF NOT EXISTS idx_mail_actions_message_generation
     ON mail_actions(message_id, generation DESC);
 CREATE INDEX IF NOT EXISTS idx_mail_actions_message_open_phase
-    ON mail_actions(message_id, phase) WHERE phase <> 'closed';";
+    ON mail_actions(message_id, phase) WHERE phase <> 'closed';
+CREATE INDEX IF NOT EXISTS idx_mail_actions_open_phase_account
+    ON mail_actions(phase, account_id, created_at ASC, generation ASC) WHERE phase <> 'closed';";
 
 #[derive(Debug, Clone)]
 pub struct StateError {
@@ -2953,7 +2955,7 @@ fn accept_all_core(
                         {
                             let mut stmt = conn
                                 .prepare_cached(
-                                    "UPDATE mail_actions SET phase = 'closed', receipt = 'completed' WHERE id = ?1",
+                                    "UPDATE mail_actions SET phase = 'closed', receipt = 'completed', prior_row_json = NULL WHERE id = ?1",
                                 )
                                 .map_err(|_| {
                                     StateError::new("mail_db", "Could not close mail action.")
@@ -4253,7 +4255,7 @@ pub fn list_pending_action_ids_for_account_with_engine(
         let mut stmt = conn
             .prepare(
                 "SELECT id FROM mail_actions
-                 WHERE account_id = ?1 AND phase = 'accepted'
+                 WHERE account_id = ?1 AND phase = 'accepted' AND phase <> 'closed'
                  ORDER BY created_at ASC, generation ASC",
             )
             .map_err(|_| StateError::new("mail_db", "Could not query pending mail actions."))?;
@@ -4295,7 +4297,7 @@ pub fn list_due_pending_action_ids_for_account_with_engine(
         let mut stmt = conn
             .prepare(
                 "SELECT id, intent_json FROM mail_actions
-                 WHERE account_id = ?1 AND phase = 'accepted'
+                 WHERE account_id = ?1 AND phase = 'accepted' AND phase <> 'closed'
                  ORDER BY created_at ASC, generation ASC",
             )
             .map_err(|_| StateError::new("mail_db", "Could not query pending mail actions."))?;
@@ -4333,7 +4335,7 @@ pub fn next_pending_action_due_ms_with_engine(
         let mut stmt = conn
             .prepare(
                 "SELECT intent_json FROM mail_actions
-                 WHERE account_id = ?1 AND phase = 'accepted'",
+                 WHERE account_id = ?1 AND phase = 'accepted' AND phase <> 'closed'",
             )
             .map_err(|_| StateError::new("mail_db", "Could not query pending mail actions."))?;
         let mut earliest: Option<i64> = None;
@@ -4439,7 +4441,7 @@ pub fn claim_pending_action_with_engine(
 
             if has_newer_pending_in_family(conn, &message_id, generation, &kind) {
                 if let Err(err) = conn.execute(
-                    "UPDATE mail_actions SET phase = 'closed', receipt = 'superseded' WHERE id = ?1 AND phase = 'accepted'",
+                    "UPDATE mail_actions SET phase = 'closed', receipt = 'superseded', prior_row_json = NULL WHERE id = ?1 AND phase = 'accepted'",
                     [action_id],
                 ) {
                     if !conn.is_autocommit() {
@@ -4777,7 +4779,7 @@ fn settle_action_on_conn(
     let settled_outcome = match outcome {
         MailActionSettlementKind::Superseded => {
             conn.execute(
-                "UPDATE mail_actions SET phase = 'closed', receipt = 'superseded' WHERE id = ?1 AND phase IN ('accepted', 'publishing')",
+                "UPDATE mail_actions SET phase = 'closed', receipt = 'superseded', prior_row_json = NULL WHERE id = ?1 AND phase IN ('accepted', 'publishing')",
                 [&action.id],
             )
             .map_err(|_| StateError::new("mail_db", "Could not supersede mail action."))?;
@@ -4829,7 +4831,7 @@ fn settle_action_on_conn(
                     }
                 }
                 conn.execute(
-                    "UPDATE mail_actions SET phase = 'closed', receipt = 'completed' WHERE id = ?1 AND phase IN ('accepted', 'publishing')",
+                    "UPDATE mail_actions SET phase = 'closed', receipt = 'completed', prior_row_json = NULL WHERE id = ?1 AND phase IN ('accepted', 'publishing')",
                     [&action.id],
                 )
                 .map_err(|_| StateError::new("mail_db", "Could not close mail action."))?;
@@ -4928,7 +4930,7 @@ fn settle_action_on_conn(
                     );
                 }
                 conn.execute(
-                    "UPDATE mail_actions SET phase = 'closed', receipt = 'completed', undo_op_id = ?1 WHERE id = ?2 AND phase IN ('accepted', 'publishing')",
+                    "UPDATE mail_actions SET phase = 'closed', receipt = 'completed', undo_op_id = ?1, prior_row_json = NULL WHERE id = ?2 AND phase IN ('accepted', 'publishing')",
                     params![undo_op_id, action.id],
                 )
                 .map_err(|_| StateError::new("mail_db", "Could not close mail action."))?;
@@ -5113,7 +5115,7 @@ pub fn recover_interrupted_actions_with_engine(
                     .prepare(
                         "SELECT id, batch_id, message_id, account_id, generation, intent_json, prior_json, prior_row_json, source_json, phase, receipt
                          FROM mail_actions
-                         WHERE phase = 'publishing'
+                         WHERE phase = 'publishing' AND phase <> 'closed'
                          ORDER BY created_at ASC, generation ASC",
                     )
                     .map_err(|_| ())?;
@@ -7941,6 +7943,110 @@ mod tests {
         let intent: Value = serde_json::from_str(&intent_raw).unwrap();
         assert_eq!(intent["kind"], "remove");
         assert_eq!(fp, "Projects");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave_a_mail_actions_clears_prior_row_json_on_superseded_and_uses_open_phase_index() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("morrow-wave-a-prior-row-{unique}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        {
+            let conn = Connection::open(dir.join("mail.sqlite")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE accounts (id TEXT PRIMARY KEY, mail_transport TEXT DEFAULT 'imap');
+                 CREATE TABLE folders (
+                     account_id TEXT, path TEXT, well_known TEXT DEFAULT '',
+                     provider_id TEXT DEFAULT '', unread INTEGER DEFAULT 0, total INTEGER DEFAULT 0
+                 );
+                 CREATE TABLE messages (
+                     id TEXT PRIMARY KEY, account_id TEXT, folder_path TEXT, uid INTEGER,
+                     uid_validity INTEGER, thread_id TEXT, rfc_message_id TEXT DEFAULT '',
+                     gmail_id TEXT DEFAULT '', unread INTEGER, starred INTEGER, is_draft INTEGER,
+                     text_body TEXT DEFAULT ''
+                 );
+                 INSERT INTO accounts (id, mail_transport) VALUES ('a1', 'imap');
+                 INSERT INTO folders VALUES
+                     ('a1', 'INBOX', 'inbox', '', 1, 1),
+                     ('a1', 'Archive', 'archive', '', 0, 0),
+                     ('a1', 'Trash', 'trash', '', 0, 0);
+                 INSERT INTO messages VALUES
+                     ('m1', 'a1', 'INBOX', 42, 7, 't1', '<m1@x>', '', 1, 0, 0, 'large-body-payload');",
+            )
+            .unwrap();
+        }
+
+        // Enqueue an accepted remove action (captures prior_row_json).
+        let arch = handle_action(
+            &dir,
+            "mail:archive",
+            &json!({ "accountId": "a1", "emailId": "m1" }),
+            &mut |_, _| {},
+        )
+        .expect("archive");
+        let first_action_id = arch["pending"][0]["actionId"]
+            .as_str()
+            .expect("first action id")
+            .to_owned();
+
+        // Verify prior_row_json is populated while accepted, then supersede it.
+        {
+            let conn = Connection::open(dir.join("mail.sqlite")).unwrap();
+            let has_snap: bool = conn
+                .query_row(
+                    "SELECT prior_row_json IS NOT NULL FROM mail_actions WHERE id = ?1",
+                    [&first_action_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(has_snap, "accepted archive action must capture prior_row_json");
+        }
+
+        let settled = settle_claimed_action(
+            &dir,
+            &first_action_id,
+            MailActionSettlementKind::Superseded,
+            &mut |_, _| {},
+        )
+        .expect("supersede settle")
+        .expect("settled outcome");
+        assert_eq!(settled["status"], "superseded");
+
+        let conn = Connection::open(dir.join("mail.sqlite")).unwrap();
+        let (phase, receipt, snap_cleared): (String, String, bool) = conn
+            .query_row(
+                "SELECT phase, receipt, prior_row_json IS NULL FROM mail_actions WHERE id = ?1",
+                [&first_action_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(phase, "closed");
+        assert_eq!(receipt, "superseded");
+        assert!(
+            snap_cleared,
+            "superseded closed mail_actions row must clear prior_row_json to NULL"
+        );
+
+        let mut stmt = conn
+            .prepare(
+                "EXPLAIN QUERY PLAN SELECT id FROM mail_actions WHERE account_id = 'a1' AND phase = 'accepted' AND phase <> 'closed' ORDER BY created_at ASC, generation ASC",
+            )
+            .unwrap();
+        let plan: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert!(
+            plan.iter()
+                .any(|l| l.contains("idx_mail_actions_open_phase_account")),
+            "expected idx_mail_actions_open_phase_account in plan: {plan:?}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

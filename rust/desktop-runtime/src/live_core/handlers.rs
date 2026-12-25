@@ -29,7 +29,8 @@ use morrow_ipc_dispatcher::{
     event_bus::DocumentId,
     normalize_error,
     runtime_seam::{
-        DomainMutationSink, HttpClientHandle, HttpProfile, QoSLane, RuntimeHandle, StorageHandle,
+        DomainMutation, DomainMutationSink, HttpClientHandle, HttpProfile, QoSLane, RuntimeHandle,
+        StorageHandle,
     },
     session::{IpcSession, WindowKey},
     spoke::{validate_external_url, AsyncEventSink, HttpsProbeTransport, SpokeHost},
@@ -3594,6 +3595,7 @@ fn dispatch_spoke_with_shell_save_auth<E: PlatformEffects>(
     }
     if let Some(ref reply_val) = reply {
         fts_sync::sync_after_write(core, channel, payload, reply_val);
+        super::delta_push::emit_spoke_domain_mutations(core, channel, payload, reply_val);
         if reply_val["value"]["success"] == true {
             if matches!(channel, "mail:snoozeThread" | "mail:unsnoozeThread")
                 || (channel == "mail:sentFollowups"
@@ -4752,14 +4754,14 @@ pub(crate) fn list_pending_action_accounts_with_conn(
         "SELECT m.account_id
          FROM main.mail_actions m
          LEFT JOIN main.accounts a ON a.id = m.account_id
-         WHERE m.phase = 'accepted'
+         WHERE m.phase = 'accepted' AND m.phase <> 'closed'
            AND (a.id IS NULL OR COALESCE(a.auth_error, '') = '')
          GROUP BY m.account_id
          ORDER BY MIN(m.created_at) ASC, MIN(m.generation) ASC"
     } else {
         "SELECT account_id
          FROM main.mail_actions
-         WHERE phase = 'accepted'
+         WHERE phase = 'accepted' AND phase <> 'closed'
          GROUP BY account_id
          ORDER BY MIN(created_at) ASC, MIN(generation) ASC"
     };
@@ -4916,6 +4918,38 @@ pub(crate) fn settle_pending_actions_pass_with_grace<E: PlatformEffects>(
                 .collect();
             if !restored_ids.is_empty() {
                 fts_sync::index_restored_messages(core, &restored_ids);
+            }
+            let mut flag_ids: Vec<String> = Vec::new();
+            let mut upserted_ids: Vec<String> = Vec::new();
+            for item in &outcome.settled_outcomes {
+                let Some(id) = item["id"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                match item["kind"].as_str() {
+                    Some("read" | "star") => {
+                        if !flag_ids.iter().any(|s| s == id) {
+                            flag_ids.push(id.to_owned());
+                        }
+                    }
+                    _ => {
+                        if !upserted_ids.iter().any(|s| s == id) {
+                            upserted_ids.push(id.to_owned());
+                        }
+                    }
+                }
+            }
+            if !flag_ids.is_empty() {
+                core.emit_post_commit_domain_mutation(DomainMutation::FlagsChanged {
+                    account_id: account_id.clone(),
+                    message_ids: flag_ids,
+                });
+            }
+            if !upserted_ids.is_empty() {
+                core.emit_post_commit_domain_mutation(DomainMutation::MessagesUpserted {
+                    account_id: account_id.clone(),
+                    folder: None,
+                    message_ids: upserted_ids,
+                });
             }
             any_settled = true;
             core.with_session(|session| {
@@ -6586,7 +6620,7 @@ pub(super) fn recover_interrupted_mail_actions<E: PlatformEffects>(core: &LiveCo
         cached
             .conn
             .query_row(
-                "SELECT EXISTS (SELECT 1 FROM main.mail_actions WHERE phase = 'publishing' LIMIT 1)",
+                "SELECT EXISTS (SELECT 1 FROM main.mail_actions WHERE phase = 'publishing' AND phase <> 'closed' LIMIT 1)",
                 [],
                 |row| row.get::<_, bool>(0),
             )
@@ -6825,6 +6859,7 @@ fn settle_scheduled_send<E: PlatformEffects>(
 
     if success {
         fts_sync::sync_after_write(core, "mail:send", send_payload, send_reply);
+        super::delta_push::emit_spoke_domain_mutations(core, "mail:send", send_payload, send_reply);
     }
 
     core.with_session(|session| {
@@ -7931,6 +7966,11 @@ fn dispatch_reminder_pass_side_effects<E: PlatformEffects>(
     outcome: ReminderPassDbOutcome,
 ) -> Option<i64> {
     if !outcome.woke_accounts.is_empty() {
+        for account in &outcome.woke_accounts {
+            core.emit_post_commit_domain_mutation(DomainMutation::FoldersChanged {
+                account_id: account.clone(),
+            });
+        }
         core.with_session(|session| {
             let _ = session.broadcast("mail:accountsUpdated", json!({ "source": "local" }));
             for account in &outcome.woke_accounts {
@@ -8877,6 +8917,11 @@ fn run_background_body_fill_batch<E: PlatformEffects, F: Fn() -> bool>(
 
             if !completed_ids.is_empty() && !is_cancelled() {
                 index_completed_bodies_fts(core, &completed_ids);
+                core.emit_post_commit_domain_mutation(DomainMutation::MessagesUpserted {
+                    account_id: account_id.to_owned(),
+                    folder: None,
+                    message_ids: completed_ids.clone(),
+                });
                 core.with_session(|session| {
                     if is_cancelled() {
                         return;

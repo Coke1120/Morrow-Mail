@@ -7877,10 +7877,19 @@ fn local_first_rapid_toggle_convergence_offline_flush_and_quiescence_gate() {
     assert!(
         !offline_events.iter().any(|(_, evs)| {
             evs.iter().any(|ev| {
-                ev.get("channel").and_then(Value::as_str) == Some("mail:emailsUpdated")
+                ev.get("channel").and_then(Value::as_str) == Some("mail:actionsSettled")
             })
         }),
-        "deferred offline action must not emit mail:emailsUpdated: {offline_events:?}"
+        "deferred offline action must not emit mail:actionsSettled: {offline_events:?}"
+    );
+    assert!(
+        !offline_events.iter().any(|(_, evs)| {
+            evs.iter().any(|ev| {
+                ev.get("channel").and_then(Value::as_str) == Some("mail:emailsUpdated")
+                    && ev.pointer("/payload/delta/kind").and_then(Value::as_str) != Some("patch")
+            })
+        }),
+        "deferred offline action may only emit incremental patch mail:emailsUpdated: {offline_events:?}"
     );
 
     let _ = core.reply(
@@ -21500,4 +21509,343 @@ fn p3_w2a_1_regression_priority_body_fill_respects_safety_filters_and_next_body_
         "priority_body_fill_ids must not bypass next_body_fill_at_ms backoff"
     );
     drop(core);
+}
+
+#[test]
+fn wave_a_domain_mutation_production_spoke_writes_coalesce_and_mark_recipient_index() {
+    let dir = temp_profile();
+    let mut effects = TestEffects::default();
+    seed_live_action_imap_db(dir.path(), &mut effects, "acct-wa1");
+    let core = LiveCore::new_with_settlement(dir.path().to_path_buf(), effects, true).unwrap();
+
+    // 1. Flag write (mail:markRead) queues FlagsChanged without marking RecipientIndex dirty.
+    core.recipient_index.lock().unwrap().reset();
+    let _ = core.reply_for_key(
+        WindowKey::Main,
+        &json!({ "operation": "subscribe", "channel": "mail:emailsUpdated" }),
+    );
+    let mark_res = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:markRead",
+            "payload": { "accountId": "acct-wa1", "emailId": "m-async", "isRead": true }
+        }),
+    );
+    assert_eq!(mark_res["value"]["success"], true, "markRead failed: {mark_res}");
+    assert!(
+        core.delta_coalescer.lock().unwrap().has_pending(),
+        "mail:markRead must feed UiDeltaCoalescer"
+    );
+    assert!(
+        !core.recipient_index.lock().unwrap().is_dirty(),
+        "FlagsChanged from mail:markRead must not mark RecipientIndex dirty"
+    );
+    let flushed = core.flush_pending_deltas_now();
+    assert_eq!(flushed, 1, "expected 1 flushed delta after mail:markRead");
+    let events: Vec<Value> = core
+        .drain_all_events()
+        .into_iter()
+        .flat_map(|(_, evs)| evs)
+        .collect();
+    let patch_ev = events
+        .iter()
+        .find(|ev| ev["channel"] == "mail:emailsUpdated" && ev["payload"]["delta"]["kind"] == "patch")
+        .expect("expected patch mail:emailsUpdated after mail:markRead");
+    assert_eq!(patch_ev["payload"]["delta"]["accountId"], "acct-wa1");
+    assert!(
+        patch_ev["payload"]["delta"]["flags"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|r| r["id"] == "m-async")),
+        "expected m-async in delta flags: {patch_ev}"
+    );
+
+    // 2. Structural move write (mail:archive) queues MessagesUpserted and marks RecipientIndex dirty.
+    let archive_res = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:archive",
+            "payload": { "accountId": "acct-wa1", "emailId": "m-async" }
+        }),
+    );
+    assert_eq!(archive_res["value"]["success"], true, "archive failed: {archive_res}");
+    assert!(
+        core.recipient_index.lock().unwrap().is_dirty(),
+        "mail:archive must mark RecipientIndex dirty via DomainMutation::MessagesUpserted"
+    );
+    assert!(
+        core.delta_coalescer.lock().unwrap().has_pending(),
+        "mail:archive must feed UiDeltaCoalescer"
+    );
+    let flushed_arch = core.flush_pending_deltas_now();
+    assert_eq!(flushed_arch, 1);
+
+    // 3. Draft upsert emits DraftChanged without dirtying RecipientIndex.
+    core.mail_db_engine()
+        .unwrap()
+        .write_raw(morrow_storage_core::WritePriority::Foreground, |conn| {
+            conn.execute(
+                "INSERT OR IGNORE INTO folders (account_id, path, name, well_known) VALUES ('acct-wa1', 'Drafts', 'Drafts', 'drafts')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    core.recipient_index.lock().unwrap().reset();
+    let draft_res = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:upsertDraft",
+            "payload": {
+                "accountId": "acct-wa1",
+                "to": ["bob@example.com"],
+                "subject": "Wave A draft",
+                "text": "hello"
+            }
+        }),
+    );
+    assert_eq!(draft_res["value"]["success"], true, "upsertDraft failed: {draft_res}");
+    assert!(
+        core.delta_coalescer.lock().unwrap().has_pending(),
+        "mail:upsertDraft must feed UiDeltaCoalescer"
+    );
+    assert!(
+        !core.recipient_index.lock().unwrap().is_dirty(),
+        "DraftChanged must not mark RecipientIndex dirty"
+    );
+    assert_eq!(core.flush_pending_deltas_now(), 1);
+    drop(core);
+}
+
+#[test]
+fn wave_a_load_folder_counts_uses_dual_covering_indexes_and_pooled_lane() {
+    let dir = temp_profile();
+    let mut effects = TestEffects::default();
+    seed_live_action_imap_db(dir.path(), &mut effects, "acct-wa2");
+    let core = LiveCore::new_with_settlement(dir.path().to_path_buf(), effects, true).unwrap();
+
+    // Verify both covering-index query plans on live mail.sqlite.
+    let (total_plan, unread_plan) = core
+        .with_mail_db(|cached| {
+            let explain = |sql: &str| -> Vec<String> {
+                let mut stmt = cached.conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+                stmt.query_map([], |r| r.get::<_, String>(3))
+                    .unwrap()
+                    .map(Result::unwrap)
+                    .collect()
+            };
+            Ok((
+                explain(
+                    "SELECT folder_path, COUNT(*) FROM main.messages WHERE account_id = 'acct-wa2' GROUP BY folder_path",
+                ),
+                explain(
+                    "SELECT folder_path, COUNT(*) FROM main.messages WHERE account_id = 'acct-wa2' AND unread = 1 GROUP BY folder_path",
+                ),
+            ))
+        })
+        .unwrap();
+    assert!(
+        total_plan
+            .iter()
+            .any(|l| l.contains("USING COVERING INDEX idx_messages_account_folder_")),
+        "total folder_counts query must use COVERING INDEX on (account_id, folder_path): {total_plan:?}"
+    );
+    assert!(
+        unread_plan
+            .iter()
+            .any(|l| l.contains("COVERING INDEX messages_unread_counts")),
+        "unread folder_counts query must use COVERING INDEX messages_unread_counts: {unread_plan:?}"
+    );
+
+    // Verify broadcast_flushed_delta uses ReadLane::Pooled and never touches ReadLane::Fast.
+    let _ = core.reply_for_key(
+        WindowKey::Main,
+        &json!({ "operation": "subscribe", "channel": "mail:emailsUpdated" }),
+    );
+    let engine = core.mail_db_engine().expect("live MailDbEngine");
+    let before = engine.stats().readers;
+    core.emit_post_commit_domain_mutation(
+        morrow_ipc_dispatcher::runtime_seam::DomainMutation::FlagsChanged {
+            account_id: "acct-wa2".to_owned(),
+            message_ids: vec!["m-async".to_owned()],
+        },
+    );
+    assert_eq!(core.flush_pending_deltas_now(), 1);
+    let after = engine.stats().readers;
+    assert_eq!(
+        after.fast_open, before.fast_open,
+        "delta push hydration must not open ReadLane::Fast: before={before:?} after={after:?}"
+    );
+    assert!(
+        !after.fast_in_use && after.pooled_idle >= 1 && after.pooled_in_use == 0,
+        "delta push hydration must run on ReadLane::Pooled and release cleanly: after={after:?}"
+    );
+    let events: Vec<Value> = core
+        .drain_all_events()
+        .into_iter()
+        .flat_map(|(_, evs)| evs)
+        .collect();
+    let ev = events
+        .iter()
+        .find(|e| e["channel"] == "mail:emailsUpdated" && e["payload"]["delta"]["kind"] == "patch")
+        .expect("expected patch event");
+    assert!(
+        ev["payload"]["delta"]["folderCounts"]["INBOX"]["total"]
+            .as_i64()
+            .unwrap_or(0)
+            >= 1,
+        "expected INBOX total >= 1: {ev}"
+    );
+    assert!(
+        ev["payload"]["delta"]["folderCounts"]["INBOX"]["unread"]
+            .as_i64()
+            .unwrap_or(0)
+            >= 1,
+        "expected INBOX unread >= 1: {ev}"
+    );
+    drop(core);
+}
+
+#[test]
+fn wave_a_mail_actions_partial_index_and_prior_row_json_maintenance() {
+    let dir = temp_profile();
+    let effects = TestEffects::default();
+    super::mail_schema::ensure_live_mail_db(&effects, dir.path()).unwrap();
+    let db_path = dir.path().join(super::MAIL_DB);
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS mail_actions (
+                 id TEXT PRIMARY KEY,
+                 batch_id TEXT NOT NULL,
+                 message_id TEXT NOT NULL,
+                 account_id TEXT NOT NULL,
+                 generation INTEGER NOT NULL,
+                 intent_json TEXT NOT NULL,
+                 prior_json TEXT NOT NULL,
+                 prior_row_json TEXT,
+                 source_json TEXT NOT NULL,
+                 phase TEXT NOT NULL,
+                 receipt TEXT,
+                 error TEXT,
+                 undo_op_id TEXT,
+                 created_at INTEGER NOT NULL
+             );
+             DROP INDEX IF EXISTS idx_mail_actions_open_phase_account;
+             DELETE FROM mail_schema_state WHERE key = 'mail_actions_maint_v1';
+             INSERT INTO mail_actions VALUES
+                 ('act-closed', 'b1', 'm1', 'a1', 1, '{}', '{}', '{\"text_body\":\"leaked-blob\"}', '{}', 'closed', 'completed', NULL, NULL, 100),
+                 ('act-open', 'b2', 'm2', 'a1', 2, '{}', '{}', '{\"text_body\":\"keep-open\"}', '{}', 'accepted', NULL, NULL, NULL, 200);",
+        )
+        .unwrap();
+    }
+
+    super::mail_schema::ensure_live_mail_db(&effects, dir.path()).unwrap();
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let closed_prior: Option<String> = conn
+        .query_row(
+            "SELECT prior_row_json FROM mail_actions WHERE id = 'act-closed'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let open_prior: Option<String> = conn
+        .query_row(
+            "SELECT prior_row_json FROM mail_actions WHERE id = 'act-open'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        closed_prior.is_none(),
+        "closed mail_actions row must have prior_row_json cleared"
+    );
+    assert!(
+        open_prior.is_some(),
+        "open accepted mail_actions row must preserve prior_row_json"
+    );
+
+    let explain = |sql: &str| -> Vec<String> {
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        stmt.query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    let pending_plan = explain(
+        "SELECT id FROM mail_actions WHERE account_id = 'a1' AND phase = 'accepted' AND phase <> 'closed' ORDER BY created_at ASC, generation ASC",
+    );
+    assert!(
+        pending_plan
+            .iter()
+            .any(|l| l.contains("idx_mail_actions_open_phase_account")),
+        "expected idx_mail_actions_open_phase_account: {pending_plan:?}"
+    );
+    let pub_plan = explain("SELECT EXISTS (SELECT 1 FROM mail_actions WHERE phase = 'publishing' AND phase <> 'closed' LIMIT 1)");
+    assert!(
+        pub_plan
+            .iter()
+            .any(|l| l.contains("idx_mail_actions_open_phase_account")),
+        "expected idx_mail_actions_open_phase_account for publishing check: {pub_plan:?}"
+    );
+}
+
+#[test]
+fn wave_a_list_from_network_sync_error_emits_no_domain_mutation() {
+    let payload = json!({ "accountId": "acct-err" });
+    let err_reply_empty = json!({
+        "value": {
+            "success": true,
+            "data": {
+                "accountId": "acct-err",
+                "emails": [],
+                "sync": { "state": "error", "message": "offline" }
+            }
+        }
+    });
+    assert!(
+        super::delta_push::collect_spoke_domain_mutations(
+            "mail:listFromNetwork",
+            &payload,
+            &err_reply_empty,
+        )
+        .is_empty(),
+        "mail:listFromNetwork with sync.state == error must not emit DomainMutation"
+    );
+
+    let err_reply_with_cached = json!({
+        "value": {
+            "success": true,
+            "data": {
+                "accountId": "acct-err",
+                "emails": [{ "id": "m-cached", "accountId": "acct-err" }],
+                "sync": { "state": "error", "message": "timeout" }
+            }
+        }
+    });
+    assert!(
+        super::delta_push::collect_spoke_domain_mutations(
+            "mail:listFromNetwork",
+            &payload,
+            &err_reply_with_cached,
+        )
+        .is_empty(),
+        "mail:listFromNetwork with sync.state == error must not emit DomainMutation even with fallback emails"
+    );
+
+    let ok_reply = json!({
+        "value": {
+            "success": true,
+            "data": {
+                "accountId": "acct-err",
+                "emails": [{ "id": "m-fresh", "accountId": "acct-err" }],
+                "sync": { "state": "ok" }
+            }
+        }
+    });
+    let mutations = super::delta_push::collect_spoke_domain_mutations(
+        "mail:listFromNetwork",
+        &payload,
+        &ok_reply,
+    );
+    assert_eq!(mutations.len(), 1, "expected 1 DomainMutation on sync.state == ok: {mutations:?}");
 }
