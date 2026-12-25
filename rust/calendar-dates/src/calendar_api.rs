@@ -1138,7 +1138,7 @@ fn list_graph_events(
         .append_pair("$top", "100")
         .append_pair(
             "$select",
-            "id,subject,start,end,isAllDay,location,bodyPreview,showAs",
+            "id,subject,start,end,isAllDay,location,body,bodyPreview,showAs",
         );
     let mut next = url.to_string();
     let mut events = Vec::new();
@@ -2676,5 +2676,109 @@ mod tests {
             page.availability_incomplete,
             "list_google_events must flag availability_incomplete when malformed/floating event is dropped"
         );
+    }
+
+    #[test]
+    fn graph_list_selects_full_body_and_allows_long_description_update_without_conflict() {
+        let long_desc = "Detailed Outlook agenda item. ".repeat(15); // 450 chars (> 255 bodyPreview limit)
+        assert!(long_desc.len() > 255);
+        let preview_255: String = long_desc.chars().take(255).collect();
+        let long_desc_for_srv = long_desc.clone();
+        let preview_for_srv = preview_255.clone();
+
+        let (base, handle) = spawn_test_http(3, move |_base_url, method, path, body| {
+            if method == "GET" && path.starts_with("/graph/calendars/primary/calendarView?") {
+                assert!(
+                    path.contains("body%2CbodyPreview") || path.contains("body,bodyPreview"),
+                    "calendarView $select must request full body alongside bodyPreview, got: {path}"
+                );
+                return (
+                    200,
+                    json!({
+                        "value": [{
+                            "id": "ms-long-1",
+                            "subject": "Quarterly Planning",
+                            "isAllDay": false,
+                            "start": { "dateTime": "2026-05-01T10:00:00.0000000", "timeZone": "UTC" },
+                            "end": { "dateTime": "2026-05-01T11:00:00.0000000", "timeZone": "UTC" },
+                            "body": { "contentType": "text", "content": long_desc_for_srv },
+                            "bodyPreview": preview_for_srv,
+                            "showAs": "busy"
+                        }]
+                    })
+                    .to_string(),
+                );
+            }
+            if method == "GET" && path == "/graph/calendars/primary/events/ms-long-1" {
+                return (
+                    200,
+                    json!({
+                        "id": "ms-long-1",
+                        "@odata.etag": "W/\"etag-v1\"",
+                        "isOnlineMeeting": false,
+                        "body": { "contentType": "text", "content": long_desc_for_srv },
+                        "bodyPreview": preview_for_srv
+                    })
+                    .to_string(),
+                );
+            }
+            if method == "PATCH" && path == "/graph/calendars/primary/events/ms-long-1" {
+                let parsed: Value = serde_json::from_str(body).unwrap();
+                assert_eq!(parsed["body"]["content"], "Updated full agenda.");
+                return (
+                    200,
+                    json!({
+                        "id": "ms-long-1",
+                        "subject": "Quarterly Planning",
+                        "isAllDay": false,
+                        "start": { "dateTime": "2026-05-01T10:00:00.0000000", "timeZone": "UTC" },
+                        "end": { "dateTime": "2026-05-01T11:00:00.0000000", "timeZone": "UTC" },
+                        "body": { "contentType": "text", "content": "Updated full agenda." }
+                    })
+                    .to_string(),
+                );
+            }
+            (404, "{}".to_owned())
+        });
+
+        let http = build_http_client().unwrap();
+        let endpoints = CalendarEndpoints {
+            google_root: format!("{base}/google"),
+            graph_root: format!("{base}/graph"),
+            graph_next_origin: None,
+        };
+        let mut token = StaticToken;
+
+        let page = list_graph_events(
+            &http,
+            &endpoints,
+            &mut token,
+            "primary",
+            "2026-05-01T00:00:00Z",
+            "2026-05-02T00:00:00Z",
+        )
+        .expect("list_graph_events must succeed");
+        assert_eq!(page.events.len(), 1);
+        let listed_desc = page.events[0]["description"].as_str().unwrap();
+        assert_eq!(
+            listed_desc, long_desc,
+            "listed description must preserve full >255 char body, not 255-char bodyPreview"
+        );
+
+        let updated = update_event(
+            &http,
+            &endpoints,
+            Provider::Microsoft,
+            &mut token,
+            "primary",
+            "ms-long-1",
+            &json!({
+                "description": "Updated full agenda.",
+                "descriptionBase": listed_desc,
+            }),
+        )
+        .expect("update_event with full listed descriptionBase must not trigger conflict");
+        assert_eq!(updated["description"], "Updated full agenda.");
+        handle.join().unwrap();
     }
 }

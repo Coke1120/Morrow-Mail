@@ -138,9 +138,9 @@ pub fn dispatch(host: &mut dyn SpokeHost, channel: &str, payload: &Value) -> Opt
             brain_handlers::save_categories(&ai_dir, categories_param(payload))
         }
         "emailBrain:addCategoryViaPrompt" => {
-            brain_handlers::add_category_via_prompt(host, &cfg, params)
+            brain_handlers::add_category_via_prompt(host, &ai_dir, &cfg, params)
         }
-        "emailBrain:fixCategory" => brain_handlers::fix_category(host, &cfg, params),
+        "emailBrain:fixCategory" => brain_handlers::fix_category(host, &ai_dir, &cfg, params),
         "emailBrain:fixItem" => brain_handlers::fix_item(host, &ai_dir, &profile_dir, &cfg, params),
         "emailBrain:getSkills" => {
             let store = AgentStore::load(&ai_dir);

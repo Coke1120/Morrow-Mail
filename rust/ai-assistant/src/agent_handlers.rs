@@ -1,7 +1,8 @@
 use crate::{
     brain_handlers::{execute_skill, fail, ok},
     consent_client::{
-        chat_completions, extract_json, verify_automatic_consent, AiConfig, CONSENT_REQUIRED_CODE,
+        chat_completions, extract_json, load_ai_config, verify_automatic_consent,
+        verify_manual_skill_consent, AiConfig, CONSENT_REQUIRED_CODE,
     },
     learning, mailbox,
     store::{
@@ -578,7 +579,9 @@ pub fn execute_triage(
         None if automatic => verify_automatic_consent(host, ai_dir, cfg)
             .err()
             .map(|err| ("consent_required", err)),
-        None => None,
+        None => verify_manual_skill_consent(host, ai_dir, cfg)
+            .err()
+            .map(|err| ("consent_required", err)),
     };
     if let Some((reason, message)) = refusal {
         let guard = AgentStore::lock();
@@ -664,7 +667,33 @@ pub fn execute_triage(
         }),
     ];
 
-    match chat_completions(host, cfg, prompt, 0.2).and_then(|t| extract_json(&t)) {
+    let model_res = chat_completions(host, cfg, prompt, 0.2).and_then(|t| extract_json(&t));
+    let latest_cfg = load_ai_config(host, ai_dir);
+    let post_consent = if automatic {
+        verify_automatic_consent(host, ai_dir, &latest_cfg)
+    } else {
+        verify_manual_skill_consent(host, ai_dir, &latest_cfg)
+    };
+    if let Err(err) = post_consent {
+        let guard = AgentStore::lock();
+        let mut store = AgentStore::load(ai_dir);
+        remember_triage_precheck(&mut store, trigger_source, "consent_required", &err, &now_iso());
+        let save_error = store.save(ai_dir).err();
+        drop(guard);
+        let mut extra = Map::new();
+        extra.insert("accepted".into(), json!(false));
+        extra.insert("reason".into(), json!("consent_required"));
+        extra.insert("status".into(), json!("not_started"));
+        extra.insert("errorCode".into(), json!(CONSENT_REQUIRED_CODE));
+        let message = save_error.map_or_else(
+            || err.clone(),
+            |save_err| format!("{err} (failed to save triage run: {save_err})"),
+        );
+        extra.insert("error".into(), json!(message));
+        return project_home_payload(host, ai_dir, profile_dir, &latest_cfg, Some(extra));
+    }
+
+    match model_res {
         Ok(parsed) => {
             let mut sections = blank_sections(categories);
             let mut by_cat: HashMap<String, usize> = HashMap::new();
@@ -1425,6 +1454,27 @@ pub fn chat(
                     json!({ "intent": "draft", "turn": turn, "turns": turns, "result": { "accepted": false, "error": err, "drafts": [] } }),
                 );
             }
+            if let Err(err) = verify_manual_skill_consent(host, ai_dir, cfg) {
+                let (turn, turns) = match append_chat_turn(
+                    ai_dir,
+                    json!({ "role": "agent", "kind": "draft", "text": err, "error": true }),
+                ) {
+                    Ok(pair) => pair,
+                    Err(e) => return fail("ai-error", &e),
+                };
+                return ok(json!({
+                    "intent": "draft",
+                    "turn": turn,
+                    "turns": turns,
+                    "result": {
+                        "accepted": false,
+                        "reason": "consent_required",
+                        "errorCode": CONSENT_REQUIRED_CODE,
+                        "error": err,
+                        "drafts": []
+                    }
+                }));
+            }
             let preferred_account = params
                 .get("accountId")
                 .and_then(Value::as_str)
@@ -1494,7 +1544,30 @@ pub fn chat(
                     })).unwrap_or_default()
                 }),
             ];
-            let data = match chat_completions(host, cfg, prompt, 0.2).and_then(|t| extract_json(&t))
+            let raw_draft_res = chat_completions(host, cfg, prompt, 0.2).and_then(|t| extract_json(&t));
+            let latest_cfg = load_ai_config(host, ai_dir);
+            if let Err(err) = verify_manual_skill_consent(host, ai_dir, &latest_cfg) {
+                let (turn, turns) = match append_chat_turn(
+                    ai_dir,
+                    json!({ "role": "agent", "kind": "draft", "text": err, "error": true }),
+                ) {
+                    Ok(pair) => pair,
+                    Err(e) => return fail("ai-error", &e),
+                };
+                return ok(json!({
+                    "intent": "draft",
+                    "turn": turn,
+                    "turns": turns,
+                    "result": {
+                        "accepted": false,
+                        "reason": "consent_required",
+                        "errorCode": CONSENT_REQUIRED_CODE,
+                        "error": err,
+                        "drafts": []
+                    }
+                }));
+            }
+            let data = match raw_draft_res
             {
                 Ok(parsed) => {
                     let body = clip_str(parsed["body"].as_str().unwrap_or(""), 2000);
@@ -1586,6 +1659,22 @@ pub fn chat(
                 };
                 return ok(json!({ "intent": "chat", "turn": turn, "turns": turns }));
             }
+            if let Err(err) = verify_manual_skill_consent(host, ai_dir, cfg) {
+                let (turn, turns) = match append_chat_turn(
+                    ai_dir,
+                    json!({ "role": "agent", "kind": "chat", "text": err, "error": true }),
+                ) {
+                    Ok(pair) => pair,
+                    Err(e) => return fail("ai-error", &e),
+                };
+                return ok(json!({
+                    "intent": "chat",
+                    "turn": turn,
+                    "turns": turns,
+                    "reason": "consent_required",
+                    "errorCode": CONSENT_REQUIRED_CODE,
+                }));
+            }
             let preferred_account = params
                 .get("accountId")
                 .and_then(Value::as_str)
@@ -1621,7 +1710,25 @@ pub fn chat(
                     })).unwrap_or_default()
                 }),
             ];
-            let (reply_text, is_err) = match chat_completions(host, cfg, prompt, 0.2) {
+            let raw_chat_res = chat_completions(host, cfg, prompt, 0.2);
+            let latest_cfg = load_ai_config(host, ai_dir);
+            if let Err(err) = verify_manual_skill_consent(host, ai_dir, &latest_cfg) {
+                let (turn, turns) = match append_chat_turn(
+                    ai_dir,
+                    json!({ "role": "agent", "kind": "chat", "text": err, "error": true }),
+                ) {
+                    Ok(pair) => pair,
+                    Err(e) => return fail("ai-error", &e),
+                };
+                return ok(json!({
+                    "intent": "chat",
+                    "turn": turn,
+                    "turns": turns,
+                    "reason": "consent_required",
+                    "errorCode": CONSENT_REQUIRED_CODE,
+                }));
+            }
+            let (reply_text, is_err) = match raw_chat_res {
                 Ok(t) => {
                     let c = clip_str(&t, 4000);
                     if c.is_empty() {
