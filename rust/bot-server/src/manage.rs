@@ -1,6 +1,6 @@
 use crate::{is_known_error_code, runtime_bridge::ListenStatus, API_VERSION};
 use morrow_fs_guard::{
-    create_private_dir_nofollow, inspect_regular_dir, read_regular_file_bounded,
+    create_private_dir_nofollow, inspect_regular_dir, read_private_file_bounded,
     sqlite::{open_sqlite_guarded, SqliteOpenOptions, SqliteSidecarMode},
     strip_windows_verbatim, write_file_atomic_nofollow,
 };
@@ -179,26 +179,40 @@ pub(crate) fn check_dir_no_symlink(dir: &Path) -> Result<(), String> {
 }
 
 pub(crate) fn apply_nofollow_flags(opts: &mut OpenOptions) {
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))]
+    #[cfg(target_os = "macos")]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(0x0100); // O_NOFOLLOW
+        opts.custom_flags(0x0100 | 0x0004 | 0x0100_0000); // O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
+    }
+    #[cfg(target_os = "freebsd")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0x0100 | 0x0004 | 0x0010_0000); // O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
+    }
+    #[cfg(target_os = "openbsd")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0x0100 | 0x0004 | 0x0001_0000); // O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
+    }
+    #[cfg(target_os = "netbsd")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0x0100 | 0x0004 | 0x0040_0000); // O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
+    }
+    #[cfg(target_os = "dragonfly")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0x0100 | 0x0004 | 0x0002_0000); // O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
     }
     #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(0o400000); // O_NOFOLLOW
+        opts.custom_flags(0o400000 | 0o4000 | 0o2000000); // O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(0o100000); // O_NOFOLLOW
+        opts.custom_flags(0o100000 | 0o4000 | 0o2000000); // O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
     }
     #[cfg(windows)]
     {
@@ -221,7 +235,7 @@ pub(crate) fn read_private_file_nofollow(
         Err(err) => return Err(err.to_string()),
         Ok(_) => {}
     }
-    let bytes = read_regular_file_bounded(path, max_bytes).map_err(|e| e.message)?;
+    let bytes = read_private_file_bounded(path, max_bytes).map_err(|e| e.message)?;
     String::from_utf8(bytes)
         .map(Some)
         .map_err(|e| e.to_string())
@@ -2683,5 +2697,27 @@ mod tests {
             symlink(dir.0.join("real-db-dir"), &sym_db).unwrap();
             assert!(open_mail_db_readonly_guarded(&sym_db).is_err());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_file_read_rejects_permissive_bot_access_json() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDirGuard::new("perm-check");
+        let path = dir.0.join("bot-access.json");
+        let empty = empty_store();
+        write_private_atomic(&path, &empty.to_string()).unwrap();
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read_private_file_nofollow(&path, MAX_STORE_BYTES).is_err());
+        let loaded = load_store(&dir.0);
+        assert!(!loaded.ok);
+        assert!(loaded.store.is_none());
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let loaded_ok = load_store(&dir.0);
+        assert!(loaded_ok.ok);
+        assert!(loaded_ok.store.is_some());
     }
 }
