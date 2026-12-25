@@ -30,8 +30,28 @@ const MAX_JSON_FILE_BYTES: usize = 1024 * 1024;
 const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 
+const MAX_CANONICAL_CACHE_ENTRIES: usize = 256;
+
+struct RuntimeStore {
+    runtimes: HashMap<PathBuf, ProfileRuntime>,
+    canonical_paths: HashMap<PathBuf, PathBuf>,
+    #[cfg(test)]
+    canonicalize_calls_by_dir: HashMap<PathBuf, usize>,
+}
+
+impl RuntimeStore {
+    fn new() -> Self {
+        Self {
+            runtimes: HashMap::new(),
+            canonical_paths: HashMap::new(),
+            #[cfg(test)]
+            canonicalize_calls_by_dir: HashMap::new(),
+        }
+    }
+}
+
 static SEQ: AtomicU64 = AtomicU64::new(1);
-static RUNTIMES: OnceLock<Mutex<HashMap<PathBuf, ProfileRuntime>>> = OnceLock::new();
+static RUNTIMES: OnceLock<Mutex<RuntimeStore>> = OnceLock::new();
 
 pub(crate) fn next_seq() -> u64 {
     SEQ.fetch_add(1, Ordering::Relaxed)
@@ -74,6 +94,8 @@ pub(crate) struct ProfileRuntime {
     pub last_message: String,
     pub paused: HashSet<String>,
     pub ended: HashSet<String>,
+    pub canonical_key_verified: bool,
+    pub legacy_api_key_migrated: bool,
     #[cfg(test)]
     pub test_endpoints: Option<chatgpt::TestEndpoints>,
     #[cfg(test)]
@@ -101,6 +123,8 @@ impl ProfileRuntime {
             last_message: String::new(),
             paused: HashSet::new(),
             ended: HashSet::new(),
+            canonical_key_verified: false,
+            legacy_api_key_migrated: false,
             #[cfg(test)]
             test_endpoints: None,
             #[cfg(test)]
@@ -146,20 +170,68 @@ pub(crate) fn effective_now_ms(rt: &ProfileRuntime) -> i64 {
     }
 }
 
+fn is_regular_non_symlink_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
+}
+
+fn resolve_runtime_key(store: &mut RuntimeStore, profile_dir: &Path) -> (PathBuf, bool) {
+    let regular_dir = is_regular_non_symlink_dir(profile_dir);
+    if regular_dir {
+        if store
+            .runtimes
+            .get(profile_dir)
+            .is_some_and(|rt| rt.canonical_key_verified)
+        {
+            return (profile_dir.to_path_buf(), true);
+        }
+        if let Some(canonical) = store.canonical_paths.get(profile_dir) {
+            return (canonical.clone(), true);
+        }
+    } else {
+        store.canonical_paths.remove(profile_dir);
+    }
+
+    #[cfg(test)]
+    {
+        *store
+            .canonicalize_calls_by_dir
+            .entry(profile_dir.to_path_buf())
+            .or_insert(0) += 1;
+    }
+
+    match fs::canonicalize(profile_dir) {
+        Ok(canonical) => {
+            if regular_dir && canonical != profile_dir {
+                if store.canonical_paths.len() >= MAX_CANONICAL_CACHE_ENTRIES {
+                    store.canonical_paths.clear();
+                }
+                store
+                    .canonical_paths
+                    .insert(profile_dir.to_path_buf(), canonical.clone());
+            }
+            (canonical, true)
+        }
+        Err(_) => (profile_dir.to_path_buf(), false),
+    }
+}
+
 pub(crate) fn with_runtime<R>(
     profile_dir: &Path,
     f: impl FnOnce(&mut ProfileRuntime) -> R,
 ) -> Result<R, String> {
     use std::collections::hash_map::Entry;
-    let key = fs::canonicalize(profile_dir).unwrap_or_else(|_| profile_dir.to_path_buf());
-    let lock = RUNTIMES.get_or_init(|| Mutex::new(HashMap::new()));
+    let lock = RUNTIMES.get_or_init(|| Mutex::new(RuntimeStore::new()));
     let mut guard = lock
         .lock()
         .map_err(|_| "Agent policy runtime state poisoned".to_owned())?;
-    let entry = match guard.entry(key.clone()) {
+    let (key, canonical_verified) = resolve_runtime_key(&mut guard, profile_dir);
+    let entry = match guard.runtimes.entry(key.clone()) {
         Entry::Occupied(entry) => entry.into_mut(),
         Entry::Vacant(entry) => entry.insert(ProfileRuntime::try_new(&key)?),
     };
+    if canonical_verified {
+        entry.canonical_key_verified = true;
+    }
     let cur_now = effective_now_ms(entry);
     if let Some(pending) = &entry.pending_login {
         if cur_now >= pending.expires_at {
@@ -283,6 +355,11 @@ pub fn migrate_legacy_plaintext_api_key(
 ) -> Result<bool, String> {
     let ai_path = profile_dir.join("ai.json");
     let (parent, _) = ensure_safe_config_path_shape(&ai_path)?;
+    if is_regular_non_symlink_dir(profile_dir)
+        && with_runtime(profile_dir, |rt| rt.legacy_api_key_migrated)?
+    {
+        return Ok(false);
+    }
     match fs::symlink_metadata(&ai_path) {
         Ok(_) => {}
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -293,9 +370,15 @@ pub fn migrate_legacy_plaintext_api_key(
     let mut parsed: Value = serde_json::from_slice(&raw)
         .map_err(|_| "Could not parse legacy ai.json during credential migration.".to_owned())?;
     let Some(obj) = parsed.as_object_mut() else {
+        with_runtime(profile_dir, |rt| {
+            rt.legacy_api_key_migrated = true;
+        })?;
         return Ok(false);
     };
     if !obj.contains_key("apiKey") {
+        with_runtime(profile_dir, |rt| {
+            rt.legacy_api_key_migrated = true;
+        })?;
         return Ok(false);
     }
     let legacy_key = obj
@@ -319,6 +402,9 @@ pub fn migrate_legacy_plaintext_api_key(
     }
     obj.remove("apiKey");
     write_json_atomic(&ai_path, &Value::Object(obj.clone()))?;
+    with_runtime(profile_dir, |rt| {
+        rt.legacy_api_key_migrated = true;
+    })?;
     Ok(true)
 }
 
@@ -546,16 +632,17 @@ pub(crate) fn save_config_record(
         return Err(err);
     }
 
-    if prepared.invalidate_chatgpt_requests {
-        with_runtime(profile_dir, |rt| {
+    with_runtime(profile_dir, |rt| {
+        rt.legacy_api_key_migrated = true;
+        if prepared.invalidate_chatgpt_requests {
             rt.request_epoch += 1;
             if let Some(pending) = rt.pending_login.take() {
                 pending.cancel_flag.store(true, Ordering::Release);
                 pending.listener_stop.store(true, Ordering::Release);
             }
             rt.staged_login = None;
-        })?;
-    }
+        }
+    })?;
 
     let reloaded = load_config_record(host, profile_dir)?;
     Ok(public_config_json(&reloaded))
@@ -913,19 +1000,15 @@ fn spawn_chatgpt_callback_listener(
     expires_at: i64,
     cancel_flag: Arc<AtomicBool>,
     listener_stop: Arc<AtomicBool>,
-) {
+) -> Option<thread::JoinHandle<()>> {
     if listener.set_nonblocking(true).is_err() {
-        return;
+        return None;
     }
-    thread::spawn(move || {
+    Some(thread::spawn(move || {
         while !cancel_flag.load(Ordering::Acquire)
             && !listener_stop.load(Ordering::Acquire)
+            && now_ms() < expires_at
         {
-            let expired = with_runtime(&profile_dir, |rt| effective_now_ms(rt) >= expires_at)
-                .unwrap_or(true);
-            if expired {
-                break;
-            }
             match listener.accept() {
                 Ok((mut stream, _)) => {
                     if let Some(target) =
@@ -952,7 +1035,7 @@ fn spawn_chatgpt_callback_listener(
                 Err(_) => break,
             }
         }
-    });
+    }))
 }
 
 fn fail_pending_login(profile_dir: &Path, message: &str) -> Result<(), String> {
@@ -1100,7 +1183,7 @@ pub(crate) fn chatgpt_start(
         rt.last_message =
             "Complete ChatGPT sign-in in your browser. Waiting for the callback…".to_owned();
     })?;
-    spawn_chatgpt_callback_listener(
+    let _ = spawn_chatgpt_callback_listener(
         listener,
         profile_dir.to_path_buf(),
         addr.to_string(),
@@ -2919,5 +3002,109 @@ mod tests {
         let _ = srv.join();
         let _ = rt_stop_tx.send(());
         let _ = rt_thread.join();
+    }
+
+    #[test]
+    fn with_runtime_caches_canonical_key_and_preserves_symlink_retargeting() {
+        let profile_a = TempProfile::new("canon-cache-a");
+        let canonical_a = fs::canonicalize(&profile_a.0).unwrap();
+
+        let nonce_first = with_runtime(&profile_a.0, |rt| rt.nonce.clone()).unwrap();
+        let calls_for = |p: &Path| {
+            RUNTIMES
+                .get_or_init(|| Mutex::new(RuntimeStore::new()))
+                .lock()
+                .unwrap()
+                .canonicalize_calls_by_dir
+                .get(p)
+                .copied()
+                .unwrap_or(0)
+        };
+        assert_eq!(calls_for(&profile_a.0), 1);
+
+        // Repeated calls with either the original path or its canonical path must reuse the cache.
+        for _ in 0..5 {
+            assert_eq!(
+                with_runtime(&profile_a.0, |rt| rt.nonce.clone()).unwrap(),
+                nonce_first
+            );
+            assert_eq!(
+                with_runtime(&canonical_a, |rt| rt.nonce.clone()).unwrap(),
+                nonce_first
+            );
+        }
+        assert_eq!(
+            calls_for(&profile_a.0),
+            1,
+            "repeated with_runtime calls on regular profile dirs must not re-run fs::canonicalize"
+        );
+        if canonical_a != profile_a.0 {
+            assert_eq!(
+                calls_for(&canonical_a),
+                0,
+                "already-canonical profile key must hit runtimes map directly without fs::canonicalize"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let profile_b = TempProfile::new("canon-cache-b");
+            let nonce_b = with_runtime(&profile_b.0, |rt| rt.nonce.clone()).unwrap();
+            assert_ne!(nonce_first, nonce_b);
+
+            let sym_root = TempProfile::new("canon-cache-sym");
+            let sym_path = sym_root.0.join("profile-link");
+            symlink(&profile_a.0, &sym_path).unwrap();
+            assert_eq!(
+                with_runtime(&sym_path, |rt| rt.nonce.clone()).unwrap(),
+                nonce_first
+            );
+
+            // Retargeting the symlink must immediately resolve to profile_b without stale cache hits.
+            fs::remove_file(&sym_path).unwrap();
+            symlink(&profile_b.0, &sym_path).unwrap();
+            assert_eq!(
+                with_runtime(&sym_path, |rt| rt.nonce.clone()).unwrap(),
+                nonce_b
+            );
+        }
+    }
+
+    #[test]
+    fn callback_listener_expires_without_locking_global_runtimes() {
+        let profile = TempProfile::new("listener-no-global-lock");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let listener_stop = Arc::new(AtomicBool::new(false));
+
+        // Hold the global RUNTIMES mutex while the listener polls until expiry.
+        // If the listener tried to lock RUNTIMES to check expiry, joining would time out.
+        let lock = RUNTIMES.get_or_init(|| Mutex::new(RuntimeStore::new()));
+        let _guard = lock.lock().unwrap();
+        let handle = spawn_chatgpt_callback_listener(
+            listener,
+            profile.0.clone(),
+            addr.to_string(),
+            now_ms().saturating_add(45),
+            cancel_flag,
+            listener_stop,
+        )
+        .expect("listener thread should spawn");
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let joiner = thread::spawn(move || {
+            handle.join().unwrap();
+            let _ = done_tx.send(());
+        });
+
+        assert!(
+            done_rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "callback listener must exit on local now_ms() expiry without acquiring RUNTIMES"
+        );
+        drop(_guard);
+        joiner.join().unwrap();
     }
 }
