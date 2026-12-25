@@ -1326,6 +1326,7 @@ pub struct LiveCore<E: PlatformEffects> {
     pub(crate) ai_http_client: Arc<Mutex<Option<ai_draft_write::SharedAiHttp>>>,
     pub(crate) bot_controller: Option<Arc<morrow_bot_server::runtime_bridge::ListenerController>>,
     pub(crate) bg_db_gate: Arc<BgDbGate>,
+    pub(crate) mail_db_mount_lock: Arc<Mutex<()>>,
     pub(crate) mail_db_engine: Arc<Mutex<Option<Arc<MailDbEngine>>>>,
     pub(crate) app_runtime: Arc<app_runtime::AppRuntime>,
     wal_settle_on_drop: Arc<Option<WalSettleOnDrop>>,
@@ -1380,6 +1381,7 @@ impl<E: PlatformEffects> Clone for LiveCore<E> {
             ai_http_client: Arc::clone(&self.ai_http_client),
             bot_controller: self.bot_controller.clone(),
             bg_db_gate: Arc::clone(&self.bg_db_gate),
+            mail_db_mount_lock: Arc::clone(&self.mail_db_mount_lock),
             mail_db_engine: Arc::clone(&self.mail_db_engine),
             app_runtime: Arc::clone(&self.app_runtime),
             wal_settle_on_drop: Arc::clone(&self.wal_settle_on_drop),
@@ -1567,6 +1569,7 @@ impl<E: PlatformEffects> LiveCore<E> {
             ai_http_client: Arc::new(Mutex::new(None)),
             bot_controller,
             bg_db_gate: Arc::new(BgDbGate::default()),
+            mail_db_mount_lock: Arc::new(Mutex::new(())),
             mail_db_engine: Arc::new(Mutex::new(mail_db_engine)),
             app_runtime,
             wal_settle_on_drop: Arc::new(live_sqlite.then(|| WalSettleOnDrop {
@@ -1738,6 +1741,7 @@ impl<E: PlatformEffects> LiveCore<E> {
             ai_http_client: Arc::clone(&self.ai_http_client),
             bot_controller: None,
             bg_db_gate: Arc::clone(&self.bg_db_gate),
+            mail_db_mount_lock: Arc::clone(&self.mail_db_mount_lock),
             mail_db_engine: Arc::clone(&self.mail_db_engine),
             app_runtime: Arc::clone(&self.app_runtime),
             wal_settle_on_drop: Arc::new(None),
@@ -1795,6 +1799,9 @@ impl<E: PlatformEffects> LiveCore<E> {
         {
             return;
         }
+        if self.live_sqlite && self.mount_mail_db_engine_inner().is_none() {
+            return;
+        }
         if self.bg_db_gate.detached.swap(false, Ordering::SeqCst) {
             self.notify_scheduled_wake();
             self.notify_action_wake();
@@ -1804,10 +1811,10 @@ impl<E: PlatformEffects> LiveCore<E> {
         }
     }
 
-    /// Returns the mounted [`MailDbEngine`] (present when `live_sqlite` is enabled).
-    /// Lazily remounts after `close_cached_db()` once `mail.db` exists and the update
-    /// quiescence gate is open.
-    pub fn mail_db_engine(&self) -> Option<Arc<MailDbEngine>> {
+    /// Non-recursive internal helper that lazily mounts [`MailDbEngine`] in `LiveWal`
+    /// mode while serialized by `mail_db_mount_lock`. Never calls
+    /// `reattach_bg_db_if_needed()`, preventing re-entrancy or lock-order inversion.
+    fn mount_mail_db_engine_inner(&self) -> Option<Arc<MailDbEngine>> {
         if !self.live_sqlite || self.is_update_gate_closed() {
             return None;
         }
@@ -1832,6 +1839,43 @@ impl<E: PlatformEffects> LiveCore<E> {
         if Self::in_bg_db_tick() && self.is_bg_db_detached() {
             return None;
         }
+
+        // Serialize remounts so only one thread transitions a self-healed DELETE DB to
+        // LiveWal, avoiding concurrent PRAGMA journal_mode=WAL races and avoiding a
+        // loser calling opened.shutdown() (which would settle WAL back to DELETE).
+        let _mount_guard = match self.mail_db_mount_lock.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+
+        if self.with_state(|state| state.updater.gate_closed())
+            || (Self::in_bg_db_tick() && self.is_bg_db_detached())
+        {
+            return None;
+        }
+        {
+            let guard = match self.mail_db_engine.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            if let Some(engine) = guard.as_ref() {
+                return Some(Arc::clone(engine));
+            }
+        }
+        if !self.directory.join(MAIL_DB).exists() {
+            return None;
+        }
+
+        // Close idle read caches before switching a self-healed DELETE DB to LiveWal.
+        {
+            let mut guard = match self.fast_db_cache.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            guard.close_all();
+        }
+        self.slow_db_pool.try_close_idle();
+
         let cfg = MailDbConfig::new(&self.directory, MAIL_DB)
             .with_policy(JournalPolicy::LiveWal)
             .with_mutation_sink(self.domain_mutation_sink());
@@ -1848,26 +1892,33 @@ impl<E: PlatformEffects> LiveCore<E> {
                 return None;
             }
         };
-        if self.is_update_gate_closed() || (Self::in_bg_db_tick() && self.is_bg_db_detached()) {
+        if self.with_state(|state| state.updater.gate_closed())
+            || (Self::in_bg_db_tick() && self.is_bg_db_detached())
+        {
             let _ = opened.shutdown();
             return None;
         }
-        let mounted = {
-            let mut guard = match self.mail_db_engine.lock() {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
-            };
-            if let Some(existing) = guard.as_ref() {
-                let existing = Arc::clone(existing);
-                drop(guard);
-                let _ = opened.shutdown();
-                existing
-            } else {
-                *guard = Some(Arc::clone(&opened));
-                opened
-            }
+        let mut guard = match self.mail_db_engine.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
         };
-        if !Self::in_bg_db_tick() {
+        if let Some(existing) = guard.as_ref() {
+            let existing = Arc::clone(existing);
+            drop(guard);
+            let _ = opened.shutdown();
+            Some(existing)
+        } else {
+            *guard = Some(Arc::clone(&opened));
+            Some(opened)
+        }
+    }
+
+    /// Returns the mounted [`MailDbEngine`] (present when `live_sqlite` is enabled).
+    /// Lazily remounts after `close_cached_db()` once `mail.db` exists and the update
+    /// quiescence gate is open.
+    pub fn mail_db_engine(&self) -> Option<Arc<MailDbEngine>> {
+        let mounted = self.mount_mail_db_engine_inner()?;
+        if !Self::in_bg_db_tick() && self.is_bg_db_detached() {
             self.reattach_bg_db_if_needed();
         }
         Some(mounted)
@@ -2588,6 +2639,10 @@ impl<E: PlatformEffects> LiveCore<E> {
             }
         }
         self.db_cache_epoch.fetch_add(1, Ordering::SeqCst);
+        let _mount_guard = match self.mail_db_mount_lock.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
         {
             let mut guard = match self.fast_db_cache.lock() {
                 Ok(guard) => guard,

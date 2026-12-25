@@ -65,7 +65,12 @@ function runCargoTests(manifestPath, filter) {
     "--",
     "--nocapture",
   ];
-  const res = spawnCargo(args, { cwd: root, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
+  const res = spawnCargo(args, {
+    cwd: root,
+    encoding: "utf8",
+    maxBuffer: 16 * 1024 * 1024,
+    timeout: 300_000,
+  });
   assert.ifError(res.error);
   const combined = `${res.stdout || ""}\n${res.stderr || ""}`.replace(/\r?\n/g, "\n");
   assert.equal(res.status, 0, `cargo ${args.join(" ")} failed:\n${combined.slice(-2000)}`);

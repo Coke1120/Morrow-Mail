@@ -4232,6 +4232,7 @@ fn w1_hf1_live_sqlite_normalizes_wal_and_allows_regular_sidecar_while_rejecting_
     // Symlink -wal must fail closed in LiveSqlite mode as well.
     #[cfg(unix)]
     {
+        live.close_cached_db();
         let target = dir.path().join("wal-target");
         std::fs::write(&target, b"wal").unwrap();
         std::os::unix::fs::symlink(&target, dir.path().join("mail.sqlite-wal")).unwrap();
@@ -21417,4 +21418,100 @@ fn p1_w5_a_wal_settle_on_drop_settles_regular_wal_and_rejects_symlinks() {
             "WalSettleOnDrop must refuse settling when mail.sqlite-wal is a symlink"
         );
     }
+}
+
+#[test]
+fn p1_w5_a_concurrent_remount_after_self_heal_never_returns_none_or_downgrades_wal() {
+    use morrow_storage_core::{
+        read_sqlite_header_versions, EffectiveJournalMode, WritePriority,
+    };
+    use std::sync::{Arc, Barrier};
+
+    let live_dir = tempfile::tempdir().unwrap();
+    let core =
+        LiveCore::new_with_settlement(live_dir.path().to_path_buf(), TestEffects::default(), true)
+            .unwrap();
+    let db_path = live_dir.path().join(MAIL_DB);
+    assert!(db_path.exists());
+
+    for round in 0..3 {
+        core.close_cached_db();
+        assert!(core.is_bg_db_detached());
+        std::fs::remove_file(&db_path)
+            .unwrap_or_else(|e| panic!("round {round}: remove_file failed: {e}"));
+        assert!(!db_path.exists());
+
+        // Self-heal recreates mail.sqlite (DELETE mode) while mail_db_engine is still None.
+        let connect = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:connectImapSmtp", "payload": {} }),
+        );
+        assert_ne!(
+            connect["value"]["error"]["code"], "mail_not_ready",
+            "round {round}: {connect}"
+        );
+        assert!(db_path.exists(), "round {round}: self-heal must recreate mail.sqlite");
+
+        // Race 8 concurrent threads calling mail_db_engine() (and reattach_bg_db_if_needed())
+        // simultaneously on the freshly self-healed DB.
+        const THREADS: usize = 8;
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let mut handles = Vec::with_capacity(THREADS);
+        for idx in 0..THREADS {
+            let c = core.clone_without_scheduler();
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                if idx % 2 == 0 {
+                    c.reattach_bg_db_if_needed();
+                }
+                c.mail_db_engine()
+            }));
+        }
+
+        let mut engines = Vec::with_capacity(THREADS);
+        for (idx, h) in handles.into_iter().enumerate() {
+            let eng = h
+                .join()
+                .unwrap()
+                .unwrap_or_else(|| panic!("round {round} thread {idx}: mail_db_engine() returned None"));
+            assert_eq!(
+                eng.effective_mode(),
+                EffectiveJournalMode::LiveWal,
+                "round {round} thread {idx}: remounted engine must be LiveWal"
+            );
+            engines.push(eng);
+        }
+
+        // All threads must share the exact same mounted Arc<MailDbEngine>.
+        let first = &engines[0];
+        for (idx, eng) in engines.iter().enumerate().skip(1) {
+            assert!(
+                Arc::ptr_eq(first, eng),
+                "round {round} thread {idx}: concurrent remount must not open duplicate engines"
+            );
+        }
+
+        // SQLite journal_mode must remain WAL (never reverted to DELETE by a racing loser).
+        let jmode: String = first
+            .write_raw(WritePriority::Foreground, |conn| {
+                Ok(conn.pragma_query_value(None, "journal_mode", |r| r.get(0))?)
+            })
+            .unwrap();
+        assert!(
+            jmode.eq_ignore_ascii_case("wal"),
+            "round {round}: expected journal_mode=wal after concurrent remount, got {jmode}"
+        );
+        assert!(
+            !core.is_bg_db_detached(),
+            "round {round}: BgDbGate must be reattached after remount"
+        );
+        drop(engines);
+    }
+
+    // Clean shutdown settles WAL back to DELETE [1, 1] with zero sidecars.
+    drop(core);
+    assert_eq!(read_sqlite_header_versions(&db_path).unwrap(), [1, 1]);
+    assert!(!live_dir.path().join("mail.sqlite-wal").exists());
+    assert!(!live_dir.path().join("mail.sqlite-shm").exists());
 }
