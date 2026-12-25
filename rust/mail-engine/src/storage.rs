@@ -905,7 +905,7 @@ pub fn upsert_account_and_folders(
 ) -> Result<usize, Value> {
     let cols = table_columns(db, "accounts");
     let tx = db
-        .transaction()
+        .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| fail("storage", "Could not start account transaction."))?;
     if input.auth_kind == "password"
         && input.mail_transport == "imap"
@@ -1524,7 +1524,7 @@ pub fn gmail_migration_blockers(db: &Connection, account_id: &str) -> i64 {
 
 pub fn remove_account(db: &mut Connection, account_id: &str) -> Result<(), Value> {
     let tx = db
-        .transaction()
+        .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| fail("mail_db", "Could not start account removal transaction."))?;
     for table in [
         "folders",
@@ -6653,6 +6653,191 @@ mod tests {
         let stats = engine.stats();
         assert_eq!(stats.writer.foreground_completed, 1);
         assert_eq!(stats.writer.background_completed, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p2_account_upsert_and_remove_use_immediate_transactions_under_wal() {
+        let dir = std::env::temp_dir().join(format!(
+            "morrow-p2-immediate-storage-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("mail.sqlite");
+
+        let mut conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE accounts (
+                 id TEXT PRIMARY KEY,
+                 email TEXT NOT NULL,
+                 username TEXT NOT NULL,
+                 profile TEXT NOT NULL,
+                 imap_host TEXT NOT NULL,
+                 imap_port INTEGER NOT NULL,
+                 imap_tls INTEGER NOT NULL,
+                 smtp_host TEXT NOT NULL,
+                 smtp_port INTEGER NOT NULL,
+                 smtp_tls INTEGER NOT NULL,
+                 delimiter TEXT NOT NULL,
+                 auth_kind TEXT,
+                 mail_transport TEXT,
+                 auth_error TEXT,
+                 display_name TEXT,
+                 created_at INTEGER NOT NULL
+             );
+             CREATE TABLE folders (
+                 account_id TEXT NOT NULL,
+                 path TEXT NOT NULL,
+                 name TEXT NOT NULL,
+                 well_known TEXT,
+                 provider_id TEXT,
+                 PRIMARY KEY (account_id, path)
+             );
+             INSERT INTO accounts VALUES (
+                 'acc-oauth', 'user@example.com', 'user@example.com', 'gmail',
+                 'imap.gmail.com', 993, 1, 'smtp.gmail.com', 465, 1, '/',
+                 'oauth2', 'gmail_api', NULL, 'OAuth User', 1700000000
+             );",
+        )
+        .unwrap();
+
+        let input_conflict = UpsertAccountInput {
+            id: "acc-imap",
+            email: "user@example.com",
+            username: "user@example.com",
+            profile: "custom",
+            imap_host: "imap.example.com",
+            imap_port: 993,
+            imap_tls: true,
+            smtp_host: "smtp.example.com",
+            smtp_port: 465,
+            smtp_tls: true,
+            delimiter: "/",
+            auth_kind: "password",
+            mail_transport: "imap",
+            display_name: Some("IMAP User"),
+            created_at: 1700000001,
+        };
+
+        // Hold an IMMEDIATE write lock on a second connection in WAL mode.
+        // With DEFERRED transactions, upsert_account_and_folders would enter the
+        // transaction, run its conflict SELECT on the WAL snapshot, and return
+        // "conflict" instead of failing at BEGIN IMMEDIATE.
+        let blocker = Connection::open(&db_path).unwrap();
+        blocker.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+        conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let upsert_err =
+            upsert_account_and_folders(&mut conn, false, &input_conflict, None, false)
+                .expect_err("BEGIN IMMEDIATE must fail immediately while another writer holds lock");
+        assert_eq!(upsert_err["value"]["error"]["code"], "storage");
+        assert_eq!(
+            upsert_err["value"]["error"]["message"],
+            "Could not start account transaction."
+        );
+
+        let remove_err = remove_account(&mut conn, "acc-oauth")
+            .expect_err("remove_account BEGIN IMMEDIATE must fail immediately while locked");
+        assert_eq!(remove_err["value"]["error"]["code"], "mail_db");
+        assert_eq!(
+            remove_err["value"]["error"]["message"],
+            "Could not start account removal transaction."
+        );
+
+        blocker.execute_batch("ROLLBACK;").unwrap();
+        drop(blocker);
+
+        // Concurrent WAL writer: under DEFERRED, reading a snapshot then upgrading
+        // after another writer commits raises immediate SQLITE_BUSY ignoring
+        // busy_timeout. With IMMEDIATE, busy_timeout waits cleanly and succeeds.
+        let (tx_locked, rx_locked) = std::sync::mpsc::channel();
+        let db_path_bg = db_path.clone();
+        let writer_thread = std::thread::spawn(move || {
+            let bg = Connection::open(&db_path_bg).unwrap();
+            bg.execute_batch("BEGIN IMMEDIATE;").unwrap();
+            tx_locked.send(()).unwrap();
+            bg.execute(
+                "INSERT INTO folders (account_id, path, name, well_known, provider_id)
+                 VALUES ('acc-oauth', 'INBOX', 'Inbox', 'inbox', NULL)",
+                [],
+            )
+            .unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            bg.execute_batch("COMMIT;").unwrap();
+        });
+        rx_locked.recv().unwrap();
+
+        let input_ok = UpsertAccountInput {
+            id: "acc-new",
+            email: "other@example.com",
+            username: "other@example.com",
+            profile: "custom",
+            imap_host: "imap.example.com",
+            imap_port: 993,
+            imap_tls: true,
+            smtp_host: "smtp.example.com",
+            smtp_port: 465,
+            smtp_tls: true,
+            delimiter: "/",
+            auth_kind: "password",
+            mail_transport: "imap",
+            display_name: Some("Other User"),
+            created_at: 1700000002,
+        };
+        let folders = vec![(
+            "INBOX".to_owned(),
+            "Inbox".to_owned(),
+            Some("inbox".to_owned()),
+            None,
+        )];
+        conn.busy_timeout(std::time::Duration::from_secs(2)).unwrap();
+        let detached = upsert_account_and_folders(&mut conn, false, &input_ok, Some(&folders), false)
+            .expect("IMMEDIATE upsert should wait for concurrent WAL writer and succeed");
+        assert_eq!(detached, 0);
+        writer_thread.join().unwrap();
+
+        let inserted_folders: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM folders WHERE account_id = 'acc-new'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(inserted_folders, 1);
+
+        // Concurrent WAL writer during remove_account.
+        let (tx_locked2, rx_locked2) = std::sync::mpsc::channel();
+        let db_path_bg2 = db_path.clone();
+        let writer_thread2 = std::thread::spawn(move || {
+            let bg = Connection::open(&db_path_bg2).unwrap();
+            bg.execute_batch("BEGIN IMMEDIATE;").unwrap();
+            tx_locked2.send(()).unwrap();
+            bg.execute(
+                "UPDATE accounts SET display_name = 'Updated' WHERE id = 'acc-oauth'",
+                [],
+            )
+            .unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            bg.execute_batch("COMMIT;").unwrap();
+        });
+        rx_locked2.recv().unwrap();
+
+        remove_account(&mut conn, "acc-new")
+            .expect("IMMEDIATE remove_account should wait for concurrent WAL writer and succeed");
+        writer_thread2.join().unwrap();
+
+        let remaining: i64 = conn
+            .query_row("SELECT COUNT(*) FROM accounts WHERE id = 'acc-new'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(remaining, 0);
+
+        drop(conn);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
