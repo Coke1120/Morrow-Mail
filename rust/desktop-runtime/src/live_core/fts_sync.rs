@@ -370,6 +370,9 @@ fn sync_after_write_on_conn<E: PlatformEffects>(
                 return;
             }
         }
+    } else if core.live_sqlite {
+        mark_deferred();
+        return;
     } else {
         let mut conn = match open_mail_db_rw_for_fts_core(core, true) {
             Ok(Some(conn)) => conn,
@@ -402,6 +405,8 @@ fn sync_after_write_on_conn<E: PlatformEffects>(
                         Ok(None) => {}
                         Err(_) => slice_remaining = true,
                     }
+                } else if core.live_sqlite {
+                    slice_remaining = true;
                 } else {
                     match open_mail_db_rw_for_fts_core(core, true) {
                         Ok(Some(mut conn2)) if has_fts_tables(&conn2) => {
@@ -447,6 +452,17 @@ pub(crate) fn catch_up_slice_on_core<E: PlatformEffects>(
                 Ok((report, true))
             })
             .map_err(|_| super::error_envelope("mail_db", "Cooperative FTS catch-up failed."));
+    }
+    if core.live_sqlite {
+        let db_exists = core.directory.join(super::MAIL_DB).exists();
+        return Ok((
+            CatchUpReport {
+                indexed: 0,
+                pruned: 0,
+                remaining: db_exists,
+            },
+            false,
+        ));
     }
     core.with_effects(|effects| {
         catch_up_slice_for_core(
@@ -967,6 +983,10 @@ pub(crate) fn index_restored_messages<E: PlatformEffects>(core: &LiveCore<E>, id
                 core.mark_fts_dirty_ids(ids);
             }
         }
+        return;
+    }
+    if core.live_sqlite {
+        core.mark_fts_dirty_ids(ids);
         return;
     }
     match open_mail_db_rw_for_fts_core(core, true) {

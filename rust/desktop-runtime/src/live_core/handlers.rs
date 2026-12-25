@@ -2756,14 +2756,17 @@ fn index_completed_bodies_fts<E: PlatformEffects>(core: &LiveCore<E>, ids: &[Str
                 indexed_ok = ok;
                 needs_bg_wake = wake;
             }
-        } else if let Ok(mut rw_db) =
-            morrow_mail_engine::storage::open_mail_db(Some(&core.directory))
-        {
-            if db::has_table(&rw_db, "message_fts") && db::has_table(&rw_db, "message_fts_doc") {
-                indexed_ok = fts_sync::index_message_ids(&mut rw_db, ids).is_ok();
-                needs_bg_wake = fts_sync::drain_resync_flag(core, &mut rw_db);
-            } else {
-                indexed_ok = true;
+        } else if !core.live_sqlite {
+            if let Ok(mut rw_db) =
+                morrow_mail_engine::storage::open_mail_db(Some(&core.directory))
+            {
+                if db::has_table(&rw_db, "message_fts") && db::has_table(&rw_db, "message_fts_doc")
+                {
+                    indexed_ok = fts_sync::index_message_ids(&mut rw_db, ids).is_ok();
+                    needs_bg_wake = fts_sync::drain_resync_flag(core, &mut rw_db);
+                } else {
+                    indexed_ok = true;
+                }
             }
         }
         drop(gate);
@@ -4297,6 +4300,11 @@ fn settle_pending_action_ids<E: PlatformEffects>(
     for action_id in action_ids {
         let mut emitted = Vec::<(String, Value)>::new();
         let engine = host.core.mail_db_engine();
+        if host.core.live_sqlite && engine.is_none() {
+            retry_deferred_ids.push(action_id.clone());
+            all_deferred_ids.push(action_id.clone());
+            continue;
+        }
         let claim_res = claim_pending_action_with_engine(
             &profile_dir,
             engine.as_deref(),
@@ -4337,6 +4345,13 @@ fn settle_pending_action_ids<E: PlatformEffects>(
                 .into_iter()
                 .collect();
         let engine = host.core.mail_db_engine();
+        if host.core.live_sqlite && engine.is_none() {
+            for act in acts {
+                retry_deferred_ids.push(act.action_id.clone());
+                all_deferred_ids.push(act.action_id);
+            }
+            continue;
+        }
         for act in acts {
             let Some(out) = published_by_id.remove(&act.action_id) else {
                 let _ = release_claimed_action_with_engine(
@@ -4585,6 +4600,10 @@ pub(crate) fn settle_pending_actions_pass<E: PlatformEffects>(
         let _active_guard = ActiveSpokeGuard::enter(&core.active_spokes);
         let profile_dir = core.directory.clone();
         let engine = core.mail_db_engine();
+        if core.live_sqlite && engine.is_none() {
+            any_deferred = true;
+            continue;
+        }
         let Ok(pending_ids) =
             morrow_mailbox_state::actions::list_pending_action_ids_for_account_with_engine(
                 &profile_dir,
@@ -4703,6 +4722,9 @@ fn flush_pending_mail_actions_for_account<E: PlatformEffects>(
     let _acct_gate = host.core.action_publish.lock_account(account_id);
     let profile_dir = host.core.directory.clone();
     let engine = host.core.mail_db_engine();
+    if host.core.live_sqlite && engine.is_none() {
+        return;
+    }
     let Ok(pending_ids) =
         morrow_mailbox_state::actions::list_pending_action_ids_for_account_with_engine(
             &profile_dir,
@@ -6228,6 +6250,9 @@ pub(super) fn recover_interrupted_mail_actions<E: PlatformEffects>(core: &LiveCo
     }
     core.release_cached_db_for_write();
     let engine = core.mail_db_engine();
+    if core.live_sqlite && engine.is_none() {
+        return;
+    }
     match morrow_mailbox_state::actions::recover_interrupted_actions_with_engine(
         &core.directory,
         engine.as_deref(),
@@ -6278,6 +6303,9 @@ pub(super) fn recover_interrupted_scheduled_sends<E: PlatformEffects>(core: &Liv
             }
             Ok(())
         });
+        return;
+    }
+    if core.live_sqlite {
         return;
     }
     let Some(mut conn) = open_mail_rw_for_scheduled(core) else {
@@ -6366,6 +6394,9 @@ fn claim_next_due_scheduled<E: PlatformEffects>(
             .ok()
             .flatten();
     }
+    if core.live_sqlite {
+        return None;
+    }
     let mut conn = open_mail_rw_for_scheduled(core)?;
     claim_next_due_scheduled_on_conn(&mut conn, now_ms)
 }
@@ -6416,6 +6447,8 @@ fn settle_scheduled_send<E: PlatformEffects>(
                 Ok(())
             })
             .map_err(|err| redact_sync_message(&err.message))
+    } else if core.live_sqlite {
+        Err("Mail DB engine unavailable.".to_owned())
     } else {
         settle_scheduled_send_row_with_retry(
             &claimed.id,
@@ -6683,6 +6716,9 @@ fn cleanup_removed_account_notification_and_sync_state<E: PlatformEffects>(
         return;
     }
     core.close_cached_db();
+    if core.live_sqlite {
+        return;
+    }
     let mut no_accounts_left = false;
     if let Ok(Some(conn)) = core.with_effects(|effects| {
         db::open_mail_db_rw_with_mode(effects, &core.directory, core.sidecar_mode, true, false)
@@ -6971,6 +7007,8 @@ pub(crate) fn process_inbox_arrival_notifications<E: PlatformEffects>(
                 return;
             }
         }
+    } else if core.live_sqlite {
+        return;
     } else {
         let Ok(Some(mut conn)) = core.with_effects(|effects| {
             db::open_mail_db_rw_with_mode(effects, &core.directory, core.sidecar_mode, true, false)
@@ -7618,7 +7656,7 @@ pub(super) fn process_due_reminder_notifications_at<E: PlatformEffects>(
     };
 
     if let Some(engine) = core.mail_db_engine() {
-        let since = core.with_state(|state| state.last_snooze_check_ms.replace(now_ms));
+        let since = core.with_state(|state| state.last_snooze_check_ms);
         let profile_owned = core.directory.clone();
         let zone_owned = zone.cloned();
         let verified_owned = verified_target_fp.clone();
@@ -7635,6 +7673,7 @@ pub(super) fn process_due_reminder_notifications_at<E: PlatformEffects>(
         });
         return match res {
             Ok(Ok(outcome)) => {
+                core.with_state(|state| state.last_snooze_check_ms = Some(now_ms));
                 let wake = dispatch_reminder_pass_side_effects(core, outcome);
                 wake.and_then(|ms| u64::try_from(ms).ok())
             }
@@ -7657,6 +7696,9 @@ pub(super) fn process_due_reminder_notifications_at<E: PlatformEffects>(
             }
         };
     }
+    if core.live_sqlite {
+        return None;
+    }
 
     let open_file = |dir: &Path, name: &str| {
         core.with_effects(|effects| effects.open_regular_profile_file(dir, name))
@@ -7670,7 +7712,7 @@ pub(super) fn process_due_reminder_notifications_at<E: PlatformEffects>(
     ) {
         Ok(None) if !core.directory.join(super::MAIL_DB).exists() => return None,
         Ok(Some(mut conn)) => {
-            let since = core.with_state(|state| state.last_snooze_check_ms.replace(now_ms));
+            let since = core.with_state(|state| state.last_snooze_check_ms);
             core.release_cached_db_for_write();
             run_due_reminder_pass_on_conn(
                 &core.directory,
@@ -7686,6 +7728,7 @@ pub(super) fn process_due_reminder_notifications_at<E: PlatformEffects>(
     };
     match result {
         Ok(outcome) => {
+            core.with_state(|state| state.last_snooze_check_ms = Some(now_ms));
             let wake = dispatch_reminder_pass_side_effects(core, outcome);
             wake.and_then(|ms| u64::try_from(ms).ok())
         }
@@ -9146,6 +9189,8 @@ fn run_deferred_mail_schema_maintenance<E: PlatformEffects>(core: &LiveCore<E>) 
             Ok(res) => res,
             Err(err) => Err(err.message),
         }
+    } else if core.live_sqlite {
+        return;
     } else {
         let open_file = |dir: &Path, name: &str| {
             core.with_effects(|effects| effects.open_regular_profile_file(dir, name))
@@ -9358,15 +9403,22 @@ fn mark_imap_idle_needs_auth_and_broadcast<E: PlatformEffects>(
                 }
                 Ok(())
             });
-        } else if let Ok(rw_db) = morrow_mail_engine::storage::open_mail_db(Some(&core.directory)) {
-            if !is_removed() {
-                if let Some(acct) = morrow_mail_engine::storage::account_by_id(&rw_db, account_id) {
-                    let has_existing_err = acct
-                        .auth_error
-                        .as_deref()
-                        .is_some_and(|s| !s.trim().is_empty());
-                    if !has_existing_err {
-                        morrow_mail_engine::storage::set_auth_error(&rw_db, account_id, Some(msg));
+        } else if !core.live_sqlite {
+            if let Ok(rw_db) = morrow_mail_engine::storage::open_mail_db(Some(&core.directory)) {
+                if !is_removed() {
+                    if let Some(acct) = morrow_mail_engine::storage::account_by_id(&rw_db, account_id)
+                    {
+                        let has_existing_err = acct
+                            .auth_error
+                            .as_deref()
+                            .is_some_and(|s| !s.trim().is_empty());
+                        if !has_existing_err {
+                            morrow_mail_engine::storage::set_auth_error(
+                                &rw_db,
+                                account_id,
+                                Some(msg),
+                            );
+                        }
                     }
                 }
             }
@@ -9598,6 +9650,9 @@ async fn run_account_idle_task_with_retry_delay_ms<E: PlatformEffects>(
                                 &task_cancel,
                                 &core.idle_cancel,
                                 move || {
+                                    let Some(_bg_tick) = retry_core.enter_bg_db_tick() else {
+                                        return None;
+                                    };
                                     let mut retry_host =
                                         CoreSpokeHost::new(&retry_core, WindowKey::Main);
                                     prepare_imap_idle_target(

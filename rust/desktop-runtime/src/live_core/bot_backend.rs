@@ -66,6 +66,9 @@ impl<E: PlatformEffects> LiveBotMailOps<E> {
                 Err(_) => Err(BotOpError::host_not_ready()),
             };
         }
+        if self.core.live_sqlite {
+            return Err(BotOpError::host_not_ready());
+        }
         let conn = self.open_ro_mail_conn()?;
         f(&conn)
     }
@@ -1459,6 +1462,10 @@ impl<E: PlatformEffects> HostMailOps for LiveBotMailOps<E> {
         })?;
 
         let _user_permit = self.core.sync_coordinator.acquire_user(account_id);
+        let _bg_tick = self
+            .core
+            .enter_bg_db_tick()
+            .ok_or_else(BotOpError::host_not_ready)?;
         let _active_guard = ActiveSpokeGuard::enter(&self.core.active_spokes);
         self.core.release_cached_db_for_write();
 
@@ -1541,6 +1548,10 @@ impl<E: PlatformEffects> HostMailOps for LiveBotMailOps<E> {
         message_id: &str,
     ) -> Result<MailActionOutcome, BotOpError> {
         self.ensure_not_quiescent()?;
+        let _bg_tick = self
+            .core
+            .enter_bg_db_tick()
+            .ok_or_else(BotOpError::host_not_ready)?;
         let _active_guard = ActiveSpokeGuard::enter(&self.core.active_spokes);
         self.core.release_cached_db_for_write();
 

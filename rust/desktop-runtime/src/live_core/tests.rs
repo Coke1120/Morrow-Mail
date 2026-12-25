@@ -20578,3 +20578,164 @@ fn p1_w4_e_bot_ops_rejects_reads_while_bg_db_detached_and_recovers_on_reattach()
     assert!(!core.is_bg_db_detached());
     assert!(bot_ops.list_accounts().is_ok());
 }
+
+#[test]
+fn p1_w4_e_live_detached_bg_tick_performs_zero_raw_mail_db_opens() {
+    use std::{
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+        time::Duration,
+    };
+    use morrow_bot_server::runtime_bridge::{MailActionKind, SendMailReq};
+    use morrow_storage_core::WritePriority;
+
+    let live_dir = tempfile::tempdir().unwrap();
+    let raw_mail_opens = Arc::new(AtomicUsize::new(0));
+    let core = LiveCore::new_with_settlement(
+        live_dir.path().to_path_buf(),
+        CountingMailOpenEffects::new(Arc::clone(&raw_mail_opens)),
+        true,
+    )
+    .unwrap();
+
+    let engine = core
+        .mail_db_engine()
+        .expect("live_sqlite LiveCore must mount MailDbEngine");
+    engine
+        .write(WritePriority::Foreground, |tx| {
+            tx.execute(
+                "INSERT INTO accounts (id, email, label, profile, mail_transport, imap_host, imap_port, smtp_host, smtp_port, created_at)
+                 VALUES ('acct-1', 'me@example.com', 'Me', 'custom', 'imap', 'imap.example.com', 993, 'smtp.example.com', 465, 1000)",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO messages (id, account_id, folder_path, subject, from_addr, date_iso, list_sort_ts, unread, text_body)
+                 VALUES ('msg-1', 'acct-1', 'INBOX', 'Hello', 'alice@example.com', '2026-12-25T00:00:00Z', 1766620800000, 1, 'Body')",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO scheduled_sends (id, account_id, payload_json, send_at, status, created_at)
+                 VALUES ('sched-1', 'acct-1', '{}', 1000, 'sending', 1000)",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    drop(engine);
+
+    {
+        let ldb = Connection::open(live_dir.path().join(super::LOCAL_FOLDERS_DB)).unwrap();
+        ldb.pragma_update(None, "journal_mode", "DELETE").unwrap();
+        ldb.execute_batch(
+            "CREATE TABLE folders (id TEXT PRIMARY KEY, name TEXT NOT NULL, parent_id TEXT, system INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE messages (id TEXT PRIMARY KEY, folder_id TEXT NOT NULL, info TEXT NOT NULL, body TEXT NOT NULL DEFAULT '{}', unread INTEGER NOT NULL DEFAULT 1, starred INTEGER NOT NULL DEFAULT 0, sort_ts INTEGER NOT NULL DEFAULT 1700000000000);
+             INSERT INTO folders VALUES ('local-folder:archive', 'Archive', NULL, 1);
+             INSERT INTO messages (id, folder_id, info, body, unread, starred, sort_ts) VALUES
+                ('local-message:to-me', 'local-folder:archive', '{\"subject\":\"To Me\",\"to\":[\"me@example.com\"]}', '{\"text\":\"Body 1\"}', 1, 0, 1700000000100);",
+        )
+        .unwrap();
+    }
+
+    // Enter a background DB tick, then simulate concurrent close_cached_db() detach:
+    // now in_bg_db_tick() == true && is_bg_db_detached() == true, so mail_db_engine() returns None
+    // even while mail.db still exists on disk.
+    let bg_tick = core
+        .enter_bg_db_tick()
+        .expect("should enter bg tick while attached");
+    core.bg_db_gate.detached.store(true, Ordering::SeqCst);
+    assert!(core.mail_db_engine().is_none());
+
+    let t0 = 1_766_620_000_000i64;
+    core.with_state(|state| state.last_snooze_check_ms = Some(t0));
+    raw_mail_opens.store(0, Ordering::SeqCst);
+
+    // 1. FTS paths must defer with zero raw mail.db opens.
+    super::fts_sync::sync_after_write(
+        &core,
+        "mail:send",
+        &json!({}),
+        &json!({ "value": { "success": true, "data": { "emailId": "msg-1" } } }),
+    );
+    let (catch_up_report, ran) =
+        super::fts_sync::catch_up_slice_on_core(&core, 10, Duration::from_millis(50), &[]).unwrap();
+    assert!(!ran);
+    assert!(catch_up_report.remaining);
+    super::fts_sync::index_restored_messages(&core, &["msg-1".to_owned()]);
+
+    // 2. Scheduled sends recovery and due reminders must defer with zero raw opens
+    //    and must not advance last_snooze_check_ms.
+    super::handlers::recover_interrupted_scheduled_sends(&core);
+    let wake = super::handlers::process_due_reminder_notifications_at(
+        &core,
+        jiff::Timestamp::from_millisecond(t0 + 60_000).unwrap(),
+        None,
+        || None,
+    );
+    assert!(wake.is_none());
+    assert_eq!(
+        core.with_state(|state| state.last_snooze_check_ms),
+        Some(t0),
+        "last_snooze_check_ms must not advance when reminder pass defers"
+    );
+
+    // 3. Local archive To:Me filter in LiveSqlite mode with mail_engine == None must return empty Vec
+    //    (zero raw mail.db opens).
+    let local_res = core.with_effects(|effects| {
+        super::local_archive_read::handle_local_list_from_cache_with_engine(
+            effects,
+            &core.directory,
+            core.sidecar_mode,
+            None,
+            &json!({ "folderId": "local-folder:archive", "filterToMe": true }),
+        )
+    });
+    let local_val = local_res.expect("local archive list should succeed with empty own_emails");
+    assert_eq!(local_val["emails"].as_array().unwrap().len(), 0);
+
+    // 4. Bot ops (read + write) must reject with HOST_NOT_READY and zero raw opens while detached.
+    let bot_ops = super::bot_backend::make_host_mail_ops(&core);
+    assert!(bot_ops.list_accounts().is_err());
+    assert!(bot_ops
+        .apply_mail_action("acct-1", MailActionKind::Archive, "msg-1")
+        .is_err());
+    assert!(bot_ops
+        .send_mail(
+            "acct-1",
+            SendMailReq {
+                account_id: "acct-1".to_owned(),
+                from_address: None,
+                to: vec!["bob@example.com".to_owned()],
+                cc: Vec::new(),
+                bcc: Vec::new(),
+                subject: "Subj".to_owned(),
+                body_text: "Body".to_owned(),
+                in_reply_to_message_id: None,
+            },
+        )
+        .is_err());
+
+    assert_eq!(
+        raw_mail_opens.load(Ordering::SeqCst),
+        0,
+        "live_sqlite + detached bg tick must perform zero raw mail.db opens across all paths"
+    );
+
+    drop(bg_tick);
+    core.bg_db_gate.detached.store(false, Ordering::SeqCst);
+
+    // Once reattached, reminder pass succeeds and advances last_snooze_check_ms.
+    let t1 = t0 + 120_000;
+    let _ = super::handlers::process_due_reminder_notifications_at(
+        &core,
+        jiff::Timestamp::from_millisecond(t1).unwrap(),
+        None,
+        || None,
+    );
+    assert_eq!(
+        core.with_state(|state| state.last_snooze_check_ms),
+        Some(t1),
+        "last_snooze_check_ms must advance after reminder pass succeeds"
+    );
+}

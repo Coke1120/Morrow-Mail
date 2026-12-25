@@ -942,6 +942,9 @@ fn load_connected_account_emails_with_engine(
             })
             .unwrap_or_default();
     }
+    if sidecar_mode == db::SidecarMode::LiveSqlite {
+        return Vec::new();
+    }
     let Ok(conn) = db::open_mail_db_with_mode(effects, directory, sidecar_mode) else {
         return Vec::new();
     };
