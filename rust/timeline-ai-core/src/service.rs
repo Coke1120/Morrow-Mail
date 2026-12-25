@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -19,9 +19,10 @@ use crate::db_store::{
     accounts_by_ids_batch, delete_timeline, finish_job, get_timeline, inspect_search_tokens,
     list_timelines, load_ai_status, lookup_public_identity, messages_by_ids_batch, migrate,
     namespace, open_timeline_db_readonly, public_identity_key, query_data_version,
-    resolve_public_identities_batch, save_timeline, search_messages, source_records, start_job,
-    table_exists, thread_messages, verify_db_sidecars_and_path, with_timeline_db_read,
-    with_timeline_db_write, AccountRow, AiEndpointConfig, CachedSchema, MailRow,
+    reap_stale_running_jobs, resolve_public_identities_batch, save_timeline, search_messages,
+    source_records, start_job, table_exists, thread_messages, verify_db_sidecars_and_path,
+    with_timeline_db_read, with_timeline_db_write, AccountRow, AiEndpointConfig, CachedSchema,
+    MailRow,
 };
 use crate::export::{export_html, export_json, export_markdown, export_pdf_bytes};
 use crate::extract::{
@@ -41,6 +42,9 @@ const MAX_TIMELINE_CONCURRENCY: usize = 4;
 const MAX_TIMELINE_CACHE_ENTRIES: usize = 16;
 const TIMELINE_CACHE_TTL: Duration = Duration::from_secs(600);
 const MIN_OUTPUT_TOKENS_RESERVE: usize = 512;
+const MAX_PENDING_EVENTS: usize = 256;
+const MAX_PENDING_JOB_FINISHES: usize = 32;
+const FINISH_JOB_RETRY_DELAYS_MS: [u64; 3] = [0, 50, 150];
 
 static RUNTIME: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<ProfileTimelineState>>>>> =
     OnceLock::new();
@@ -158,13 +162,21 @@ impl TimelineResultCache {
     }
 }
 
+#[derive(Debug, Clone)]
+struct PendingJobFinish {
+    job_id: String,
+    state: String,
+    calls: usize,
+}
+
 struct ProfileTimelineState {
     session_nonce: String,
     migrated_db_path: Option<PathBuf>,
     manifests: HashMap<String, ManifestEntry>,
     jobs: HashMap<String, ActiveJob>,
     result_cache: TimelineResultCache,
-    pending_events: Arc<Mutex<Vec<Value>>>,
+    pending_events: Arc<Mutex<VecDeque<Value>>>,
+    pending_job_finishes: VecDeque<PendingJobFinish>,
 }
 
 impl ProfileTimelineState {
@@ -176,7 +188,8 @@ impl ProfileTimelineState {
             manifests: HashMap::new(),
             jobs: HashMap::new(),
             result_cache: TimelineResultCache::default(),
-            pending_events: Arc::new(Mutex::new(Vec::new())),
+            pending_events: Arc::new(Mutex::new(VecDeque::new())),
+            pending_job_finishes: VecDeque::new(),
         })
     }
 }
@@ -293,7 +306,7 @@ pub fn drain_progress_events(host: &mut dyn SpokeHost) {
         let lock = st.lock().unwrap_or_else(|e| e.into_inner());
         Arc::clone(&lock.pending_events)
     };
-    let events: Vec<Value> = {
+    let events: VecDeque<Value> = {
         let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut *q)
     };
@@ -2048,6 +2061,8 @@ pub fn handle_generate(host: &mut dyn SpokeHost, payload: &Value) -> Result<Valu
                 let job_id = new_uuid_v4().map_err(|_| {
                     TimelineError::new("timeline-failed", "System CSPRNG unavailable.")
                 })?;
+                flush_pending_job_finishes_on_conn(conn, &mut lock.pending_job_finishes);
+                reap_stale_running_jobs(conn, &[])?;
                 start_job(conn, &job_id, 1, &now_iso_utc())?;
 
                 let cloned = {
@@ -2112,15 +2127,13 @@ pub fn handle_generate(host: &mut dyn SpokeHost, payload: &Value) -> Result<Valu
         })
         .is_err()
     {
-        let job_id_fail = job_id.clone();
-        let _ = with_timeline_db_write(
+        finish_job_with_retry(
             host_handles.engine.as_deref(),
             &profile_dir,
-            WritePriority::Background,
-            move |conn| {
-                finish_job(conn, &job_id_fail, "failed", 0);
-                Ok(())
-            },
+            &st,
+            &job_id,
+            "failed",
+            0,
         );
         let mut lock = st.lock().unwrap_or_else(|e| e.into_inner());
         lock.jobs.remove(&job_id);
@@ -2157,15 +2170,140 @@ pub fn handle_generate(host: &mut dyn SpokeHost, payload: &Value) -> Result<Valu
 
 fn emit_timeline_progress_event(
     async_sink: Option<&AsyncEventSink>,
-    events_buf: &Mutex<Vec<Value>>,
+    events_buf: &Mutex<VecDeque<Value>>,
     val: Value,
 ) {
     if let Some(sink) = async_sink {
         sink("timeline:progress", val);
     } else {
         let mut q = events_buf.lock().unwrap_or_else(|e| e.into_inner());
-        q.push(val);
+        while q.len() >= MAX_PENDING_EVENTS {
+            q.pop_front();
+        }
+        q.push_back(val);
     }
+}
+
+fn record_pending_job_finish(
+    st: &Arc<Mutex<ProfileTimelineState>>,
+    job_id: &str,
+    state: &str,
+    calls: usize,
+) {
+    let mut lock = st.lock().unwrap_or_else(|e| e.into_inner());
+    lock.pending_job_finishes
+        .retain(|item| item.job_id != job_id);
+    while lock.pending_job_finishes.len() >= MAX_PENDING_JOB_FINISHES {
+        lock.pending_job_finishes.pop_front();
+    }
+    lock.pending_job_finishes.push_back(PendingJobFinish {
+        job_id: job_id.to_owned(),
+        state: state.to_owned(),
+        calls,
+    });
+}
+
+fn flush_pending_job_finishes_on_conn(
+    conn: &Connection,
+    pending: &mut VecDeque<PendingJobFinish>,
+) -> usize {
+    let mut applied = 0;
+    let mut remaining = VecDeque::with_capacity(pending.len());
+    while let Some(item) = pending.pop_front() {
+        match finish_job(conn, &item.job_id, &item.state, item.calls) {
+            Ok(()) => applied += 1,
+            Err(err) => {
+                eprintln!(
+                    "timeline-ai-core: deferred finish_job failed for job_id={} state={} calls={}: {} ({})",
+                    item.job_id, item.state, item.calls, err.code, err.message
+                );
+                remaining.push_back(item);
+            }
+        }
+    }
+    *pending = remaining;
+    applied
+}
+
+fn finish_job_with_retry_delays(
+    engine: Option<&MailDbEngine>,
+    profile_dir: &Path,
+    st: &Arc<Mutex<ProfileTimelineState>>,
+    job_id: &str,
+    state_str: &str,
+    calls: usize,
+    delays_ms: &[u64],
+) -> bool {
+    let mut last_err: Option<TimelineError> = None;
+    for (attempt, &delay_ms) in delays_ms.iter().enumerate() {
+        if delay_ms > 0 {
+            std::thread::sleep(Duration::from_millis(delay_ms));
+        }
+        let job_id_owned = job_id.to_owned();
+        let state_owned = state_str.to_owned();
+        let st_flush = Arc::clone(st);
+        match with_timeline_db_write(
+            engine,
+            profile_dir,
+            WritePriority::Background,
+            move |conn| {
+                finish_job(conn, &job_id_owned, &state_owned, calls)?;
+                let mut lock = st_flush.lock().unwrap_or_else(|e| e.into_inner());
+                if !lock.pending_job_finishes.is_empty() {
+                    flush_pending_job_finishes_on_conn(conn, &mut lock.pending_job_finishes);
+                }
+                Ok(())
+            },
+        ) {
+            Ok(()) => {
+                if attempt > 0 {
+                    eprintln!(
+                        "timeline-ai-core: finish_job succeeded on retry attempt {} for job_id={} state={} calls={}",
+                        attempt + 1,
+                        job_id,
+                        state_str,
+                        calls
+                    );
+                }
+                return true;
+            }
+            Err(err) => {
+                last_err = Some(err);
+            }
+        }
+    }
+    if let Some(err) = last_err {
+        eprintln!(
+            "timeline-ai-core: finish_job failed after {} attempt(s) for job_id={} state={} calls={}: {} ({})",
+            delays_ms.len(),
+            job_id,
+            state_str,
+            calls,
+            err.code,
+            err.message
+        );
+    }
+    record_pending_job_finish(st, job_id, state_str, calls);
+    false
+}
+
+fn finish_job_with_retry(
+    engine: Option<&MailDbEngine>,
+    profile_dir: &Path,
+    st: &Arc<Mutex<ProfileTimelineState>>,
+    job_id: &str,
+    state_str: &str,
+    calls: usize,
+) -> bool {
+    finish_job_with_retry_delays(
+        engine,
+        profile_dir,
+        st,
+        job_id,
+        state_str,
+        calls,
+        &FINISH_JOB_RETRY_DELAYS_MS,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2176,7 +2314,7 @@ struct ActiveJobGuard {
     manifest_token: String,
     job_id: String,
     async_sink: Option<AsyncEventSink>,
-    events_buf: Arc<Mutex<Vec<Value>>>,
+    events_buf: Arc<Mutex<VecDeque<Value>>>,
     calls: usize,
     live_calls: Arc<AtomicUsize>,
     finished: bool,
@@ -2189,16 +2327,13 @@ impl ActiveJobGuard {
         }
         self.finished = true;
         self.calls = calls;
-        let job_id = self.job_id.clone();
-        let state_owned = state_str.to_owned();
-        let _ = with_timeline_db_write(
+        finish_job_with_retry(
             self.engine.as_deref(),
             &self.profile_dir,
-            WritePriority::Background,
-            move |conn| {
-                finish_job(conn, &job_id, &state_owned, calls);
-                Ok(())
-            },
+            &self.st,
+            &self.job_id,
+            state_str,
+            calls,
         );
         let mut lock = self.st.lock().unwrap_or_else(|e| e.into_inner());
         lock.jobs.remove(&self.job_id);
@@ -2831,7 +2966,7 @@ fn run_generation_worker(
     focus: Value,
     cancelled: Arc<AtomicBool>,
     notify: Arc<tokio::sync::Notify>,
-    events_buf: Arc<Mutex<Vec<Value>>>,
+    events_buf: Arc<Mutex<VecDeque<Value>>>,
     async_sink: Option<AsyncEventSink>,
     start_gate: Arc<(Mutex<bool>, Condvar)>,
     host_handles: HostRuntimeHandles,
@@ -8379,5 +8514,123 @@ mod tests {
         assert!(ev_short["calls"].as_u64().unwrap() <= 12);
 
         stop_concurrent_http_test_server(addr, &stop, server);
+    }
+
+    #[test]
+    fn pending_events_ring_buffer_caps_at_256_and_retains_newest() {
+        let profile = TestProfile::new();
+        let st = state_for_profile(Some(&profile.0)).unwrap();
+        let events_buf = {
+            let lock = st.lock().unwrap();
+            Arc::clone(&lock.pending_events)
+        };
+        let total = MAX_PENDING_EVENTS + 44;
+        for seq in 0..total {
+            emit_timeline_progress_event(None, &events_buf, json!({ "seq": seq }));
+        }
+        {
+            let q = events_buf.lock().unwrap();
+            assert_eq!(q.len(), MAX_PENDING_EVENTS);
+            assert_eq!(q.front().unwrap()["seq"], 44);
+            assert_eq!(q.back().unwrap()["seq"], total - 1);
+        }
+
+        struct RecordingHost {
+            profile: PathBuf,
+            events: Vec<(String, Value)>,
+        }
+        impl SpokeHost for RecordingHost {
+            fn profile_dir(&self) -> Option<&Path> {
+                Some(&self.profile)
+            }
+            fn window(&self) -> Window {
+                Window::Main
+            }
+            fn reader_seed(&self) -> Option<&Value> {
+                None
+            }
+            fn emit_event(&mut self, channel: &str, payload: Value) {
+                self.events.push((channel.to_owned(), payload));
+            }
+            fn read_secret(&self, _account: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn write_secret(&mut self, _account: &str, _secret_json: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn delete_secret(&mut self, _account: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
+        }
+
+        let mut host = RecordingHost {
+            profile: profile.0.clone(),
+            events: Vec::new(),
+        };
+        drain_progress_events(&mut host);
+        assert_eq!(host.events.len(), MAX_PENDING_EVENTS);
+        assert_eq!(host.events.first().unwrap().0, "timeline:progress");
+        assert_eq!(host.events.first().unwrap().1["seq"], 44);
+        assert_eq!(host.events.last().unwrap().1["seq"], total - 1);
+        assert!(events_buf.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn finish_job_retry_records_deferred_finish_and_recovers_stale_running_job() {
+        let profile = TestProfile::new();
+        let db_path = profile.0.join("mail.sqlite");
+        let backup_path = profile.0.join("mail.sqlite.hidden");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            migrate(&conn).unwrap();
+            start_job(&conn, "job-stuck-1", 1, "2026-12-25T00:00:00Z").unwrap();
+        }
+        let st = state_for_profile(Some(&profile.0)).unwrap();
+
+        // Hide mail.sqlite so finish_job fails across all retry attempts.
+        std::fs::rename(&db_path, &backup_path).unwrap();
+        let ok = finish_job_with_retry_delays(
+            None,
+            &profile.0,
+            &st,
+            "job-stuck-1",
+            "completed",
+            7,
+            &[0, 1, 1],
+        );
+        assert!(!ok, "expected finish_job_with_retry_delays to return false when DB unavailable");
+        {
+            let lock = st.lock().unwrap();
+            assert_eq!(lock.pending_job_finishes.len(), 1);
+            assert_eq!(lock.pending_job_finishes[0].job_id, "job-stuck-1");
+            assert_eq!(lock.pending_job_finishes[0].state, "completed");
+            assert_eq!(lock.pending_job_finishes[0].calls, 7);
+        }
+
+        // Restore mail.sqlite and verify deferred flush updates the stuck running row accurately.
+        std::fs::rename(&backup_path, &db_path).unwrap();
+        let conn = open_timeline_db(&profile.0).unwrap();
+        // Reset row back to running (migrate marks running -> interrupted) to verify deferred flush directly.
+        conn.execute(
+            "UPDATE main.timeline_jobs SET state = 'running', calls = 0 WHERE id = 'job-stuck-1'",
+            [],
+        )
+        .unwrap();
+        {
+            let mut lock = st.lock().unwrap();
+            let applied = flush_pending_job_finishes_on_conn(&conn, &mut lock.pending_job_finishes);
+            assert_eq!(applied, 1);
+            assert!(lock.pending_job_finishes.is_empty());
+        }
+        let (state_row, calls_row): (String, i64) = conn
+            .query_row(
+                "SELECT state, calls FROM main.timeline_jobs WHERE id = 'job-stuck-1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(state_row, "completed");
+        assert_eq!(calls_row, 7);
     }
 }

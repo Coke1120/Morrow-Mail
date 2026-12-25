@@ -1113,11 +1113,41 @@ pub fn start_job(
     Ok(())
 }
 
-pub fn finish_job(conn: &Connection, job_id: &str, state: &str, calls: usize) {
-    let _ = conn.execute(
+pub fn finish_job(
+    conn: &Connection,
+    job_id: &str,
+    state: &str,
+    calls: usize,
+) -> Result<(), TimelineError> {
+    conn.execute(
         "UPDATE main.timeline_jobs SET state = ?1, calls = ?2 WHERE id = ?3",
         params![state, calls as i64, job_id],
+    )
+    .map_err(|_| TimelineError::new("timeline-failed", "Job finish failed."))?;
+    Ok(())
+}
+
+pub fn reap_stale_running_jobs(
+    conn: &Connection,
+    active_job_ids: &[&str],
+) -> Result<usize, TimelineError> {
+    if active_job_ids.is_empty() {
+        return conn
+            .execute(
+                "UPDATE main.timeline_jobs SET state = 'interrupted' WHERE state = 'running'",
+                [],
+            )
+            .map_err(|_| TimelineError::new("timeline-failed", "Stale job cleanup failed."));
+    }
+    let placeholders = (1..=active_job_ids.len())
+        .map(|i| format!("?{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!(
+        "UPDATE main.timeline_jobs SET state = 'interrupted' WHERE state = 'running' AND id NOT IN ({placeholders})"
     );
+    conn.execute(&sql, params_from_iter(active_job_ids.iter().copied()))
+        .map_err(|_| TimelineError::new("timeline-failed", "Stale job cleanup failed."))
 }
 
 #[derive(Debug, Clone)]
@@ -2249,6 +2279,62 @@ mod tests {
         assert_eq!(val, "ok");
 
         drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finish_job_propagates_write_error_and_reap_recovers_stale_running_jobs() {
+        let dir = std::env::temp_dir().join(format!(
+            "timeline-finish-job-{}",
+            new_uuid_v4().unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("mail.sqlite");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            migrate(&conn).unwrap();
+            start_job(&conn, "job-active", 1, "2026-12-25T00:00:00Z").unwrap();
+            conn.execute(
+                "INSERT INTO main.timeline_jobs(id, owner, state, created_at) VALUES (?1, 1, 'running', ?2)",
+                params!["job-stale", "2026-12-25T00:00:01Z"],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO main.timeline_jobs(id, owner, state, created_at) VALUES (?1, 1, 'completed', ?2)",
+                params!["job-done", "2026-12-25T00:00:02Z"],
+            )
+            .unwrap();
+        }
+
+        // Read-only connection must propagate error from finish_job instead of swallowing it.
+        let ro = open_timeline_db_readonly(&dir).unwrap();
+        let err = finish_job(&ro, "job-stale", "failed", 3).unwrap_err();
+        assert_eq!(err.code, "timeline-failed");
+        drop(ro);
+
+        // Reaping with active job list interrupts only stale running rows, leaving active & completed intact.
+        let rw = open_timeline_db_unmigrated(&dir).unwrap();
+        let reaped = reap_stale_running_jobs(&rw, &["job-active"]).unwrap();
+        assert_eq!(reaped, 1);
+
+        let state_of = |id: &str| -> String {
+            rw.query_row(
+                "SELECT state FROM main.timeline_jobs WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(state_of("job-active"), "running");
+        assert_eq!(state_of("job-stale"), "interrupted");
+        assert_eq!(state_of("job-done"), "completed");
+
+        // Reaping with empty active list interrupts remaining running jobs.
+        let reaped_all = reap_stale_running_jobs(&rw, &[]).unwrap();
+        assert_eq!(reaped_all, 1);
+        assert_eq!(state_of("job-active"), "interrupted");
+
+        drop(rw);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
