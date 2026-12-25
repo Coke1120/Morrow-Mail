@@ -50,23 +50,34 @@ fn looks_sensitive_error_text(raw: &str) -> bool {
 }
 
 fn redact_error_snippet(raw: &str, secret: &str) -> String {
-    let mut cleaned = raw.replace(['\r', '\n', '\t'], " ");
-    if !secret.is_empty() {
-        cleaned = cleaned.replace(secret, "[redacted]");
-    }
+    let mut cleaned = if !secret.is_empty() {
+        raw.replace(secret, "[redacted]")
+    } else {
+        raw.to_owned()
+    };
+    cleaned = cleaned
+        .chars()
+        .filter_map(|c| match c {
+            '\r' | '\n' | '\t' => Some(' '),
+            c if c.is_control() => None,
+            c => Some(c),
+        })
+        .collect();
     let mut prev_bearer = false;
     let tokens: Vec<String> = cleaned
         .split_whitespace()
         .map(|tok| {
-            let trimmed = tok.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | '('));
+            let trimmed =
+                tok.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | '('));
             let lower = trimmed.to_ascii_lowercase();
             let redact = prev_bearer
                 || trimmed.starts_with("sk-")
                 || trimmed.starts_with("xai-")
                 || trimmed.starts_with("eyJ")
-                || lower.starts_with("bearer=")
-                || lower.starts_with("token=")
-                || lower.starts_with("api_key=")
+                || lower.contains("bearer=")
+                || lower.contains("token=")
+                || lower.contains("access_token=")
+                || lower.contains("api_key=")
                 || trimmed.len() > 48;
             prev_bearer = lower == "bearer" || lower == "authorization:";
             if redact {
@@ -77,6 +88,18 @@ fn redact_error_snippet(raw: &str, secret: &str) -> String {
         })
         .collect();
     tokens.join(" ").chars().take(160).collect()
+}
+
+fn sanitize_chatgpt_error_message(fallback: &str, raw_msg: Option<&str>, secret: &str) -> String {
+    let detail = raw_msg
+        .map(str::trim)
+        .filter(|msg| !msg.is_empty() && !looks_sensitive_error_text(msg))
+        .map(|msg| redact_error_snippet(msg, secret))
+        .filter(|msg| !msg.is_empty());
+    match detail {
+        Some(msg) => format!("{fallback} ({msg})").chars().take(240).collect(),
+        None => fallback.to_owned(),
+    }
 }
 
 pub(crate) fn sanitize_ai_http_error(status: u16, body: &[u8], secret: &str) -> String {
@@ -285,7 +308,7 @@ async fn read_bounded_bytes(mut resp: reqwest::Response) -> Result<Vec<u8>, Stri
     while let Some(chunk) = resp
         .chunk()
         .await
-        .map_err(|e| format!("Failed reading AI response: {e}"))?
+        .map_err(|e| classify_reqwest_error(&e))?
     {
         if out.len().saturating_add(chunk.len()) > MAX_HTTP_BYTES {
             return Err("AI response exceeds the output limit.".to_owned());
@@ -799,7 +822,7 @@ pub fn verify_manual_skill_consent(
     Ok(())
 }
 
-fn extract_responses_output_text(resp: &Value) -> Result<String, String> {
+fn extract_responses_output_text(resp: &Value, secret: &str) -> Result<String, String> {
     if let Some(items) = resp.get("output").and_then(Value::as_array) {
         for item in items {
             if let Some(parts) = item.get("content").and_then(Value::as_array) {
@@ -808,9 +831,12 @@ fn extract_responses_output_text(resp: &Value) -> Result<String, String> {
                         let msg = part
                             .get("refusal")
                             .or_else(|| part.get("text"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("ChatGPT declined the request.");
-                        return Err(msg.to_owned());
+                            .and_then(Value::as_str);
+                        return Err(sanitize_chatgpt_error_message(
+                            "ChatGPT declined the request.",
+                            msg,
+                            secret,
+                        ));
                     }
                 }
             }
@@ -842,22 +868,37 @@ fn extract_responses_output_text(resp: &Value) -> Result<String, String> {
 }
 
 pub(crate) fn parse_chatgpt_responses_body(raw: &str) -> Result<String, String> {
+    parse_chatgpt_responses_body_with_secret(raw, "")
+}
+
+pub(crate) fn parse_chatgpt_responses_body_with_secret(
+    raw: &str,
+    secret: &str,
+) -> Result<String, String> {
     let trimmed = raw.trim_start();
     if trimmed.starts_with('{') {
         let parsed: Value = serde_json::from_str(trimmed)
             .map_err(|_| "The AI endpoint returned invalid JSON.".to_owned())?;
         if let Some(err_msg) = parsed["error"]["message"].as_str() {
-            return Err(format!("ChatGPT request failed: {err_msg}"));
+            return Err(sanitize_chatgpt_error_message(
+                "ChatGPT request failed.",
+                Some(err_msg),
+                secret,
+            ));
         }
         if parsed.get("error").is_some_and(|v| !v.is_null()) {
             return Err("ChatGPT request failed.".into());
         }
         if let Some(status) = parsed.get("status").and_then(Value::as_str) {
             if status != "completed" {
-                return Err(format!("ChatGPT response was {status}."));
+                return Err(sanitize_chatgpt_error_message(
+                    "ChatGPT response did not complete.",
+                    Some(status),
+                    secret,
+                ));
             }
         }
-        let text = extract_responses_output_text(&parsed)?;
+        let text = extract_responses_output_text(&parsed, secret)?;
         if text.is_empty() {
             return Err("The model returned no text content.".into());
         }
@@ -889,45 +930,57 @@ pub(crate) fn parse_chatgpt_responses_body(raw: &str) -> Result<String, String> 
             "response.completed" => {
                 let resp_obj = &ev["response"];
                 if let Some(err_msg) = resp_obj["error"]["message"].as_str() {
-                    return Err(format!("ChatGPT request failed: {err_msg}"));
+                    return Err(sanitize_chatgpt_error_message(
+                        "ChatGPT request failed.",
+                        Some(err_msg),
+                        secret,
+                    ));
                 }
                 if resp_obj.get("error").is_some_and(|v| !v.is_null()) {
                     return Err("ChatGPT request failed.".into());
                 }
                 let status = resp_obj.get("status").and_then(Value::as_str).unwrap_or("");
                 if status != "completed" {
-                    return Err(format!(
-                        "ChatGPT response was {}.",
-                        if status.is_empty() {
+                    return Err(sanitize_chatgpt_error_message(
+                        "ChatGPT response did not complete.",
+                        Some(if status.is_empty() {
                             "incomplete"
                         } else {
                             status
-                        }
+                        }),
+                        secret,
                     ));
                 }
                 seen_completed = true;
-                completed_text = extract_responses_output_text(resp_obj)?;
+                completed_text = extract_responses_output_text(resp_obj, secret)?;
             }
             "response.incomplete" | "response.failed" => {
                 let msg = ev["response"]["error"]["message"]
                     .as_str()
-                    .or_else(|| ev["error"]["message"].as_str())
-                    .unwrap_or("ChatGPT response ended early.");
-                return Err(msg.to_owned());
+                    .or_else(|| ev["error"]["message"].as_str());
+                return Err(sanitize_chatgpt_error_message(
+                    "ChatGPT response ended early.",
+                    msg,
+                    secret,
+                ));
             }
             "response.refusal.delta" | "response.refusal.done" => {
-                let msg = ev["delta"]
-                    .as_str()
-                    .or_else(|| ev["refusal"].as_str())
-                    .unwrap_or("ChatGPT declined the request.");
-                return Err(msg.to_owned());
+                let msg = ev["delta"].as_str().or_else(|| ev["refusal"].as_str());
+                return Err(sanitize_chatgpt_error_message(
+                    "ChatGPT declined the request.",
+                    msg,
+                    secret,
+                ));
             }
             "error" => {
                 let msg = ev["error"]["message"]
                     .as_str()
-                    .or_else(|| ev["message"].as_str())
-                    .unwrap_or("ChatGPT stream error.");
-                return Err(msg.to_owned());
+                    .or_else(|| ev["message"].as_str());
+                return Err(sanitize_chatgpt_error_message(
+                    "ChatGPT stream error.",
+                    msg,
+                    secret,
+                ));
             }
             _ => {}
         }
@@ -1033,10 +1086,10 @@ pub fn chat_completions_with_cancel(
         if !status.is_success() {
             return Err(sanitize_ai_http_error(status.as_u16(), &bytes, &bearer_token));
         }
-        let body =
-            String::from_utf8(bytes).map_err(|e| format!("Failed reading AI response: {e}"))?;
+        let body = String::from_utf8(bytes)
+            .map_err(|_| "AI response contained invalid UTF-8.".to_owned())?;
         if is_chatgpt {
-            return parse_chatgpt_responses_body(&body);
+            return parse_chatgpt_responses_body_with_secret(&body, &bearer_token);
         }
         let parsed: Value = serde_json::from_str(&body)
             .map_err(|_| "The AI endpoint returned invalid JSON.".to_owned())?;
@@ -1391,5 +1444,95 @@ mod tests {
         assert!(!err_json.contains(secret), "secret leaked: {err_json}");
         assert!(!err_json.contains("eyJhbGciOiJIUzI1NiJ9"), "jwt leaked: {err_json}");
         assert!(err_json.contains("[redacted]"), "expected redaction marker: {err_json}");
+    }
+
+    #[test]
+    fn redact_error_snippet_strips_controls_and_embedded_query_secrets() {
+        let raw = "Upstream\x00\x07\x1b error at https://api.test/v1?api_key=abc123 and https://api.test/v2?foo=1&access_token=tok999 and ?token=xyz";
+        let redacted = redact_error_snippet(raw, "");
+        assert!(!redacted.chars().any(char::is_control), "control char leaked: {redacted:?}");
+        assert!(!redacted.contains("abc123"), "api_key leaked: {redacted}");
+        assert!(!redacted.contains("tok999"), "access_token leaked: {redacted}");
+        assert!(!redacted.contains("xyz"), "token leaked: {redacted}");
+    }
+
+    #[test]
+    fn parse_chatgpt_responses_body_redacts_json_and_sse_errors() {
+        let bearer = "chatgpt-secret-bearer-token-999";
+
+        let json_err = json!({
+            "error": {
+                "message": format!("Bad auth {bearer} at https://api.test?api_key=leak123\x07")
+            }
+        })
+        .to_string();
+        let err1 = parse_chatgpt_responses_body_with_secret(&json_err, bearer).unwrap_err();
+        assert!(!err1.contains(bearer), "bearer leaked: {err1}");
+        assert!(!err1.contains("leak123"), "query secret leaked: {err1}");
+        assert!(!err1.chars().any(char::is_control), "control char leaked: {err1:?}");
+
+        let sse_failed = format!(
+            "data: {}\n\n",
+            json!({
+                "type": "response.failed",
+                "response": {
+                    "error": {
+                        "message": format!("Authorization: Bearer {bearer}\nSet-Cookie: sid=1")
+                    }
+                }
+            })
+        );
+        let err2 = parse_chatgpt_responses_body_with_secret(&sse_failed, bearer).unwrap_err();
+        assert_eq!(err2, "ChatGPT response ended early.");
+
+        let sse_error = format!(
+            "data: {}\n\n",
+            json!({
+                "type": "error",
+                "error": {
+                    "message": format!("Stream failed for {bearer} https://x.test?token=tok456")
+                }
+            })
+        );
+        let err3 = parse_chatgpt_responses_body_with_secret(&sse_error, bearer).unwrap_err();
+        assert!(!err3.contains(bearer), "bearer leaked: {err3}");
+        assert!(!err3.contains("tok456"), "token leaked: {err3}");
+    }
+
+    #[test]
+    fn streaming_reqwest_error_is_classified_without_leaking_url_or_query() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                // Write malformed chunked encoding to force a body-streaming reqwest::Error.
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nZZZ\r\n",
+                );
+                let _ = stream.flush();
+            }
+        });
+        let secret_query = "super-secret-query-param";
+        let cfg = AiConfig {
+            base_url: format!("http://{addr}/v1/chat/completions?api_key={secret_query}"),
+            model: "synthetic-model".to_owned(),
+            api_key: "sk-test-1234".to_owned(),
+            auth_mode: "api_key".to_owned(),
+            chatgpt_model: String::new(),
+            chatgpt_endpoint: String::new(),
+        };
+        let err = chat_completions(
+            &StubHost,
+            &cfg,
+            vec![json!({ "role": "user", "content": "hi" })],
+            0.0,
+        )
+        .unwrap_err();
+        let _ = server.join();
+        assert!(!err.contains(secret_query), "query leaked in stream error: {err}");
+        assert!(!err.contains(&addr.to_string()), "URL leaked in stream error: {err}");
+        assert_eq!(err, "AI request failed. Check your connection and try again.");
     }
 }
