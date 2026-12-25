@@ -104,8 +104,11 @@ function createFakeDom() {
       if (child.parentNode) child.parentNode.removeChild(child);
       child.parentNode = this;
       this.children.push(child);
-      if (child.tagName === "OPTION" && this.tagName === "SELECT" && child.selected) {
-        this.value = child.value;
+      if (child.tagName === "OPTION" && this.tagName === "SELECT") {
+        const options = this.children.filter((node) => node.tagName === "OPTION");
+        if (child.selected || (options.length === 1 && !options.some((opt) => opt.selected))) {
+          this.value = child.value;
+        }
       }
       return child;
     }
@@ -496,4 +499,144 @@ test("W4-FE-3 shows inline status notice when local message source is unavailabl
   openFailed({ message: "Local source could not be opened." });
   assert.strictEqual(statusNode.textContent, "Local source could not be opened.");
   assert.strictEqual(statusNode.hidden, false);
+});
+
+test("W4-FE-3 skips LOCAL_ACCOUNT_ID from Local Folders and shows placeholder option when selected scope is unmatched", async () => {
+  // Case 1: Opened from Local Folders with a synced account available -> falls back to first non-local synced account
+  const fallbackHarness = loadHarness({
+    accountId: "__morrow_local__",
+    email: { id: "local-1", accountId: "__morrow_local__", messageId: "<local-1@local>" },
+    accounts: [
+      { id: "__morrow_local__", label: "Local Folders", isLocal: true },
+      { id: "acct-work", email: "work@example.com", label: "Work" },
+      { id: "acct-personal", email: "me@personal.test", label: "Personal" },
+    ],
+    onCall: async (_channel, payload) => ({
+      accounts: [
+        { accountId: "acct-work", email: "work@example.com", label: "Work", status: "ok" },
+        { accountId: "acct-personal", email: "me@personal.test", label: "Personal", status: "ok" },
+      ],
+      rows: [],
+      exhausted: true,
+      mailboxLatest: {
+        accountId: payload.selectedAccountId,
+        scope: "downloaded",
+        incoming: null,
+        sent: null,
+      },
+    }),
+  });
+
+  await fallbackHarness.exports.openSenderHistory("contact@example.com");
+  assert.strictEqual(fallbackHarness.calls.length, 1);
+  assert.strictEqual(fallbackHarness.calls[0].payload.selectedAccountId, "acct-work");
+  assert.strictEqual(fallbackHarness.calls[0].payload.preferAccountId, "");
+  const fallbackTitle = fallbackHarness.dom.$("sender-history-latest").querySelector(".sender-history-latest-title").textContent;
+  assert.strictEqual(fallbackTitle.includes("__morrow_local__"), false);
+  assert.strictEqual(fallbackTitle, "Latest downloaded in Work · work@example.com");
+
+  // Case 2: Opened from Local Folders with no local state synced accounts, then backend returns 1 synced account
+  // selectedAccountId is "" (unmatched) -> <select> renders with disabled selected placeholder so choosing the first synced mailbox fires change
+  const unmatchedHarness = loadHarness({
+    accountId: "__morrow_local__",
+    email: { id: "local-2", accountId: "__morrow_local__", messageId: "<local-2@local>" },
+    accounts: [
+      { id: "__morrow_local__", label: "Local Folders", isLocal: true },
+    ],
+    onCall: async (_channel, payload) => {
+      if (!payload.selectedAccountId) {
+        return {
+          accounts: [
+            { accountId: "acct-work", email: "work@example.com", label: "Work", status: "ok" },
+          ],
+          rows: [],
+          exhausted: true,
+          mailboxLatest: null,
+        };
+      }
+      return {
+        accounts: [
+          { accountId: "acct-work", email: "work@example.com", label: "Work", status: "ok" },
+        ],
+        rows: [],
+        exhausted: true,
+        mailboxLatest: {
+          accountId: payload.selectedAccountId,
+          scope: "downloaded",
+          incoming: { id: "in-10", accountId: "acct-work", subject: "Synced after pick", date: "2026-12-22T09:00:00Z", unread: false },
+          sent: null,
+        },
+      };
+    },
+  });
+
+  await unmatchedHarness.exports.openSenderHistory("contact@example.com");
+  assert.strictEqual(unmatchedHarness.calls[0].payload.selectedAccountId, "");
+  let section = unmatchedHarness.dom.$("sender-history-latest");
+  assert.strictEqual(section.querySelector(".sender-history-latest-title").textContent, "Latest downloaded in selected mailbox");
+  const select = section.querySelector(".sender-history-latest-select");
+  assert.ok(select, "<select> must be rendered when scopeAccounts.length > 0 and accountId is unmatched");
+  assert.strictEqual(select.children.length, 2);
+  assert.strictEqual(select.children[0].value, "");
+  assert.strictEqual(select.children[0].disabled, true);
+  assert.strictEqual(select.children[0].selected, true);
+  assert.strictEqual(select.children[0].textContent, "Select a mailbox…");
+  assert.strictEqual(select.value, "", "initial <select> value must be placeholder empty string, not first synced account");
+
+  // Picking the first synced mailbox changes value from "" to "acct-work" and triggers switchSenderLatestScope
+  select.value = "acct-work";
+  select.dispatchEvent("change");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.strictEqual(unmatchedHarness.calls.length, 2);
+  assert.strictEqual(unmatchedHarness.calls[1].payload.selectedAccountId, "acct-work");
+  section = unmatchedHarness.dom.$("sender-history-latest");
+  assert.ok(section.querySelector('[data-latest-direction="incoming"]').allText.includes("Synced after pick"));
+});
+
+test("W4-FE-3 shows unavailable state and inline error (no false-negative empty cards) when scope switch RPC fails", async () => {
+  let callIndex = 0;
+  const harness = loadHarness({
+    onCall: async (_channel, payload) => {
+      callIndex += 1;
+      if (callIndex === 1) {
+        return {
+          accounts: [
+            { accountId: "acct-work", email: "work@example.com", label: "Work", status: "ok" },
+            { accountId: "acct-personal", email: "me@personal.test", label: "Personal", status: "ok" },
+          ],
+          rows: [
+            { id: "in-1", accountId: "acct-work", subject: "Existing row", date: "2026-12-20T09:00:00Z", unread: false },
+          ],
+          exhausted: true,
+          mailboxLatest: {
+            accountId: payload.selectedAccountId,
+            scope: "downloaded",
+            incoming: { id: "in-1", accountId: "acct-work", subject: "Existing row", date: "2026-12-20T09:00:00Z", unread: false },
+            sent: null,
+          },
+        };
+      }
+      throw new Error("Local index busy");
+    },
+  });
+
+  await harness.exports.openSenderHistory("contact@example.com");
+  await harness.exports.switchSenderLatestScope("acct-personal");
+
+  const view = harness.exports.getView();
+  assert.strictEqual(view.latestFailed, true);
+  assert.strictEqual(view.rows.length, 1, "existing rows remain so view.failed stays false");
+  assert.strictEqual(view.failed, false);
+
+  const section = harness.dom.$("sender-history-latest");
+  assert.strictEqual(section.querySelector('[data-latest-direction="incoming"]'), null, "must not render false-negative incoming empty card on RPC failure");
+  assert.strictEqual(section.querySelector('[data-latest-direction="sent"]'), null, "must not render false-negative sent empty card on RPC failure");
+  assert.strictEqual(section.allText.includes("No downloaded incoming mail"), false);
+  assert.strictEqual(section.allText.includes("No downloaded sent mail"), false);
+  assert.ok(section.allText.includes("Latest downloaded mail is unavailable."));
+
+  const statusNode = harness.dom.$("sender-history-latest-status");
+  assert.strictEqual(statusNode.hidden, false);
+  assert.strictEqual(statusNode.textContent, "Local index busy");
+  assert.strictEqual(statusNode.classList.contains("is-error"), true);
 });

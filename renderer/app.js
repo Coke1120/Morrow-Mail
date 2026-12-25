@@ -41585,9 +41585,15 @@ function senderAccountLabel(account) {
   });
 }
 
+function isLocalSenderAccountId(accountId) {
+  const id = String(accountId || "").trim();
+  if (!id) return false;
+  return typeof LOCAL_ACCOUNT_ID === "string" && id === LOCAL_ACCOUNT_ID;
+}
+
 function senderMailboxLabel(accountId) {
   const id = String(accountId || "").trim();
-  if (!id) return "selected mailbox";
+  if (!id || isLocalSenderAccountId(id)) return "selected mailbox";
   const viewAccounts = (senderHistoryView && senderHistoryView.accounts) || [];
   const fromView = viewAccounts.find((item) => item && item.accountId === id);
   if (fromView) {
@@ -41683,6 +41689,7 @@ function switchSenderLatestScope(nextAccountId) {
   senderHistoryView.selectedAccountId = targetId;
   senderHistoryView.scopeSwitched = true;
   senderHistoryView.mailboxLatest = null;
+  senderHistoryView.latestFailed = false;
   senderHistoryView.latestNotice = "";
   senderHistoryView.latestNoticeError = false;
   senderHistoryView.resume = null;
@@ -41763,7 +41770,8 @@ function paintSenderLatestSummary(dialog, body, view) {
   title.textContent = "Latest downloaded in " + mailboxName;
   header.appendChild(title);
   const scopeAccounts = senderScopeAccounts(view);
-  if (scopeAccounts.length > 1) {
+  const hasMatchingScope = !!accountId && scopeAccounts.some((acct) => acct.accountId === accountId);
+  if (scopeAccounts.length > 1 || (scopeAccounts.length > 0 && !hasMatchingScope)) {
     const scopeWrap = document.createElement("label");
     scopeWrap.className = "sender-history-latest-scope";
     const scopeLabel = document.createElement("span");
@@ -41772,6 +41780,14 @@ function paintSenderLatestSummary(dialog, body, view) {
     const select = document.createElement("select");
     select.className = "sender-history-latest-select";
     select.setAttribute("aria-label", "Mailbox scope for latest downloaded mail");
+    if (!hasMatchingScope) {
+      const placeholder = document.createElement("option");
+      placeholder.value = "";
+      placeholder.disabled = true;
+      placeholder.selected = true;
+      placeholder.textContent = "Select a mailbox…";
+      select.appendChild(placeholder);
+    }
     for (const acct of scopeAccounts) {
       const option = document.createElement("option");
       option.value = acct.accountId;
@@ -41802,6 +41818,11 @@ function paintSenderLatestSummary(dialog, body, view) {
     loadingNote.className = "sender-history-latest-loading";
     loadingNote.textContent = "Checking downloaded mail…";
     grid.appendChild(loadingNote);
+  } else if (!latest && (view.failed || view.latestFailed)) {
+    const unavailableNote = document.createElement("p");
+    unavailableNote.className = "sender-history-latest-loading";
+    unavailableNote.textContent = "Latest downloaded mail is unavailable.";
+    grid.appendChild(unavailableNote);
   } else {
     grid.append(
       senderLatestCardCell("incoming", latest ? latest.incoming : null, mailboxName),
@@ -41820,7 +41841,7 @@ function paintSenderLatestSummary(dialog, body, view) {
     const acctRecord = ((view && view.accounts) || []).find((item) => item && item.accountId === accountId);
     if (!accountId) {
       noticeText = "Select a mailbox to view latest downloaded mail.";
-    } else if (view.failed || (acctRecord && acctRecord.status && acctRecord.status !== "ok") || !acctRecord) {
+    } else if (view.failed || view.latestFailed || (acctRecord && acctRecord.status && acctRecord.status !== "ok") || !acctRecord) {
       noticeText = "Local downloaded mail is unavailable for " + mailboxName + ".";
       noticeError = true;
     }
@@ -41976,38 +41997,58 @@ async function requestSenderHistory(gen, append, retryAccountId) {
     senderHistoryView.exhausted = !!(data && data.exhausted);
     if (!append || (data && data.mailboxLatest)) {
       senderHistoryView.mailboxLatest = (data && data.mailboxLatest) || null;
+      senderHistoryView.latestFailed = false;
     }
     const rows = (data && data.rows) || [];
     senderHistoryView.rows = append ? senderHistoryView.rows.concat(rows) : rows;
     senderHistoryView.failed = false;
+    senderHistoryView.latestFailed = false;
     senderHistoryView.loading = false;
     senderHistoryView.loadingMore = false;
     paintSenderHistory();
     toastSenderFailures(senderHistoryView.accounts);
   } catch (error) {
     if (gen !== senderHistoryGen || !senderHistoryView || (senderToken && !senderToken.isCurrent())) return;
+    const message = (error && typeof error.message === "string" && error.message.trim())
+      ? error.message.trim()
+      : String(error || "");
     senderHistoryView.loading = false;
     senderHistoryView.loadingMore = false;
     if (!senderHistoryView.rows.length) senderHistoryView.failed = true;
+    if (!append || !senderHistoryView.mailboxLatest) {
+      senderHistoryView.latestFailed = true;
+      senderHistoryView.latestNotice = message || ("Local downloaded mail is unavailable for " + senderMailboxLabel(senderHistoryView.selectedAccountId || senderHistoryView.preferAccountId) + ".");
+      senderHistoryView.latestNoticeError = true;
+    }
     paintSenderHistory();
-    showStatus(error instanceof Error ? error.message : String(error), true);
+    showStatus(message, true);
   }
 }
 
 function openSenderHistory(address) {
   if (isReaderWindow()) return;
   const email = state.email || {};
-  const activeAccountId = (!state.allInbox && !state.outbox && state.accountId) ? state.accountId : "";
-  const selectedAccountId = activeAccountId || email.accountId || state.accountId || "";
+  const nonLocalId = (value) => {
+    const id = String(value || "").trim();
+    return id && !isLocalSenderAccountId(id) ? id : "";
+  };
+  const activeAccountId = (!state.allInbox && !state.outbox) ? nonLocalId(state.accountId) : "";
+  const emailAccountId = nonLocalId(email.accountId);
+  const stateAccountId = nonLocalId(state.accountId);
+  const stateAccounts = (typeof state === "object" && state && Array.isArray(state.accounts)) ? state.accounts : [];
+  const fallbackSynced = stateAccounts.find((item) => item && !item.isLocal && nonLocalId(item.id || item.accountId));
+  const fallbackAccountId = fallbackSynced ? nonLocalId(fallbackSynced.id || fallbackSynced.accountId) : "";
+  const selectedAccountId = activeAccountId || emailAccountId || stateAccountId || fallbackAccountId || "";
   senderHistoryGen += 1;
   const gen = senderHistoryGen;
   senderHistoryView = {
     address: address,
-    preferAccountId: email.accountId || "",
+    preferAccountId: emailAccountId,
     selectedAccountId: selectedAccountId,
     previousAccountId: "",
     scopeSwitched: false,
     mailboxLatest: null,
+    latestFailed: false,
     latestNotice: "",
     latestNoticeError: false,
     currentId: email.id || "",
