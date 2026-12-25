@@ -36,6 +36,30 @@
     "mail:readCachedBody",
   ]);
 
+  // Additional CancelSurface channels enabled only when the host explicitly
+  // supports top-level "cancel" ingress stripping (P2-W4-A) before
+  // #[serde(deny_unknown_fields)] domain deserialization.
+  const EXTENDED_SURFACE_CHANNELS = new Set([
+    "mail:downloadAttachment",
+    "mail:downloadAttachmentsZip",
+    "mail:fetchAttachmentBytes",
+    "mail:previewAttachedMessage",
+    "mail:previewAttachmentData",
+    "mail:prepareSummary",
+    "mail:summarizeEmail",
+    "mail:translateStart",
+    "compose:translateSelection",
+    "timeline:check",
+    "timeline:search",
+    "timeline:source",
+    "timeline:prepare",
+    "timeline:download",
+    "timeline:generate",
+    "timeline:list",
+    "timeline:get",
+    "timeline:export",
+  ]);
+
   const MAX_SURFACE_LEN = 32;
   const MAX_REQUEST_ID_LEN = 64;
 
@@ -75,6 +99,22 @@
     const epochs = new Map();
     const controllers = new Map();
     let requestSeq = 0;
+    let hostIngressStripSupported = false;
+
+    function isChannelAllowed(channel) {
+      if (typeof channel !== "string") return false;
+      return ALLOWLISTED_CHANNELS.has(channel)
+        || (hostIngressStripSupported && EXTENDED_SURFACE_CHANNELS.has(channel));
+    }
+
+    function setHostIngressStripSupported(enabled) {
+      hostIngressStripSupported = enabled === true;
+      return hostIngressStripSupported;
+    }
+
+    function isHostIngressStripSupported() {
+      return hostIngressStripSupported;
+    }
 
     function abortSurfaceControllers(surface) {
       const active = controllers.get(surface);
@@ -166,7 +206,7 @@
     }
 
     function withCancel(surface, channel, payload, existingToken) {
-      if (!isAllowlistedChannel(channel)) return payload;
+      if (!isChannelAllowed(channel)) return payload;
       if (!isPlainObject(payload)) return payload;
       const token = existingToken && typeof existingToken === "object"
         ? existingToken
@@ -189,12 +229,16 @@
       epochs.clear();
       controllers.clear();
       requestSeq = 0;
+      hostIngressStripSupported = false;
     }
 
     return {
       SURFACES,
       ALLOWLISTED_CHANNELS,
-      isAllowlistedChannel,
+      EXTENDED_SURFACE_CHANNELS,
+      isAllowlistedChannel: isChannelAllowed,
+      setHostIngressStripSupported,
+      isHostIngressStripSupported,
       currentEpoch,
       bump,
       bumpAll,
