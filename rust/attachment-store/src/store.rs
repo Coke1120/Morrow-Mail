@@ -1029,6 +1029,70 @@ fn resolve_file_bytes(
     resolve_file_bytes_with_schema(rt, conn, &mut schema, snap, file, max_bytes, use_completed)
 }
 
+fn base64_decoded_len_bound(raw: &[u8]) -> usize {
+    let trimmed = if raw.ends_with(b"==") {
+        raw.len() - 2
+    } else if raw.ends_with(b"=") {
+        raw.len() - 1
+    } else {
+        raw.len()
+    };
+    (trimmed / 4)
+        .saturating_mul(3)
+        .saturating_add(match trimmed % 4 {
+            2 => 1,
+            3 => 2,
+            _ => 0,
+        })
+}
+
+fn query_bounded_blob<P: rusqlite::Params>(
+    conn: &Connection,
+    sql: &str,
+    params: P,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, Error> {
+    let row = conn
+        .query_row(sql, params, |r| {
+            let len: Option<i64> = r.get(0)?;
+            let data: Option<Vec<u8>> = r.get(1)?;
+            Ok((len, data))
+        })
+        .optional();
+    let Ok(Some((Some(len), data_opt))) = row else {
+        return Ok(None);
+    };
+    if len < 0 || usize::try_from(len).map_or(true, |n| n > max_bytes) {
+        return Err(err(
+            "too-large",
+            "This attachment exceeds the maximum allowed size.",
+        ));
+    }
+    let Some(data) = data_opt else {
+        return Ok(None);
+    };
+    if data.len() > max_bytes {
+        return Err(err(
+            "too-large",
+            "This attachment exceeds the maximum allowed size.",
+        ));
+    }
+    Ok(Some(data))
+}
+
+fn decode_upload_base64(text: &str) -> Result<Vec<u8>, Error> {
+    if base64_decoded_len_bound(text.as_bytes()) > ATTACHMENT_CAP {
+        return Err(err(
+            "too-large",
+            "That file exceeds the 25 MB upload attachment limit.",
+        ));
+    }
+    STANDARD
+        .decode(text.as_bytes())
+        .or_else(|_| URL_SAFE_NO_PAD.decode(text.as_bytes()))
+        .map_err(|_| err("invalid", "Invalid base64 attachment bytes."))
+}
+
 fn resolve_file_bytes_with_schema(
     rt: &Arc<Mutex<ProfileRuntime>>,
     conn: Option<&Connection>,
@@ -1041,6 +1105,7 @@ fn resolve_file_bytes_with_schema(
     let att_id = file.get("id").map(crate::js::string).unwrap_or_default();
     let part_key = cache::part_key(&snap.snapshot_key, file.get("id"));
     let now_epoch = now_epoch_ms();
+    let max_bytes_sql = i64::try_from(max_bytes).unwrap_or(i64::MAX);
 
     if use_completed
         || !file
@@ -1064,20 +1129,14 @@ fn resolve_file_bytes_with_schema(
         if let Some(blob_id) = storage_url.strip_prefix("local:") {
             if let Some(c) = conn {
                 if schema.has_table(c, "blobs") {
-                    if let Ok(Some(data)) = c
-                        .query_row(
-                            "SELECT data FROM main.blobs WHERE id COLLATE BINARY = ?1",
-                            [blob_id],
-                            |r| r.get::<_, Vec<u8>>(0),
-                        )
-                        .optional()
-                    {
-                        if data.len() > max_bytes {
-                            return Err(err(
-                                "too-large",
-                                "This attachment exceeds the maximum allowed size.",
-                            ));
-                        }
+                    if let Some(data) = query_bounded_blob(
+                        c,
+                        "SELECT length(data), CASE WHEN length(data) <= ?2 THEN data ELSE NULL END
+                         FROM main.blobs
+                         WHERE id COLLATE BINARY = ?1",
+                        params![blob_id, max_bytes_sql],
+                        max_bytes,
+                    )? {
                         return Ok(data);
                     }
                 }
@@ -1102,23 +1161,16 @@ fn resolve_file_bytes_with_schema(
     if let Some(c) = conn {
         if schema.has_table(c, "zip_attachments") {
             let email_id = snap.row_json["id"].as_str().unwrap_or("");
-            if let Ok(Some(data)) = c
-                .query_row(
-                    "SELECT data FROM main.zip_attachments
-                     WHERE account_id COLLATE BINARY = ?1
-                       AND email_id COLLATE BINARY = ?2
-                       AND attachment_id COLLATE BINARY = ?3",
-                    params![&snap.account_id, email_id, &att_id],
-                    |r| r.get::<_, Vec<u8>>(0),
-                )
-                .optional()
-            {
-                if data.len() > max_bytes {
-                    return Err(err(
-                        "too-large",
-                        "This attachment exceeds the maximum allowed size.",
-                    ));
-                }
+            if let Some(data) = query_bounded_blob(
+                c,
+                "SELECT length(data), CASE WHEN length(data) <= ?4 THEN data ELSE NULL END
+                 FROM main.zip_attachments
+                 WHERE account_id COLLATE BINARY = ?1
+                   AND email_id COLLATE BINARY = ?2
+                   AND attachment_id COLLATE BINARY = ?3",
+                params![&snap.account_id, email_id, &att_id, max_bytes_sql],
+                max_bytes,
+            )? {
                 let mut guard = rt.lock().unwrap_or_else(|e| e.into_inner());
                 guard.cache.store(
                     part_key,
@@ -1132,23 +1184,16 @@ fn resolve_file_bytes_with_schema(
         }
         if schema.has_table(c, "attachment_bytes") {
             let email_id = snap.row_json["id"].as_str().unwrap_or("");
-            if let Ok(Some(data)) = c
-                .query_row(
-                    "SELECT data FROM main.attachment_bytes
-                     WHERE account_id COLLATE BINARY = ?1
-                       AND email_id COLLATE BINARY = ?2
-                       AND attachment_id COLLATE BINARY = ?3",
-                    params![&snap.account_id, email_id, &att_id],
-                    |r| r.get::<_, Vec<u8>>(0),
-                )
-                .optional()
-            {
-                if data.len() > max_bytes {
-                    return Err(err(
-                        "too-large",
-                        "This attachment exceeds the maximum allowed size.",
-                    ));
-                }
+            if let Some(data) = query_bounded_blob(
+                c,
+                "SELECT length(data), CASE WHEN length(data) <= ?4 THEN data ELSE NULL END
+                 FROM main.attachment_bytes
+                 WHERE account_id COLLATE BINARY = ?1
+                   AND email_id COLLATE BINARY = ?2
+                   AND attachment_id COLLATE BINARY = ?3",
+                params![&snap.account_id, email_id, &att_id, max_bytes_sql],
+                max_bytes,
+            )? {
                 let mut guard = rt.lock().unwrap_or_else(|e| e.into_inner());
                 guard.cache.store(
                     part_key,
@@ -1163,6 +1208,12 @@ fn resolve_file_bytes_with_schema(
     }
 
     if let Some(b64) = file.get("dataBase64").and_then(Value::as_str) {
+        if base64_decoded_len_bound(b64.as_bytes()) > max_bytes {
+            return Err(err(
+                "too-large",
+                "This attachment exceeds the maximum allowed size.",
+            ));
+        }
         if let Ok(data) = STANDARD.decode(b64.as_bytes()) {
             if data.len() > max_bytes {
                 return Err(err(
@@ -1185,6 +1236,12 @@ fn decode_upload_bytes(payload: &Value) -> Result<Vec<u8>, Error> {
         .ok_or_else(|| err("invalid", "That file is empty."))?;
     let bytes = match raw {
         Value::Array(items) => {
+            if items.len() > ATTACHMENT_CAP {
+                return Err(err(
+                    "too-large",
+                    "That file exceeds the 25 MB upload attachment limit.",
+                ));
+            }
             let mut buf = Vec::with_capacity(items.len());
             for item in items {
                 let n = item
@@ -1200,16 +1257,19 @@ fn decode_upload_bytes(payload: &Value) -> Result<Vec<u8>, Error> {
                 .get("data")
                 .and_then(Value::as_str)
                 .ok_or_else(|| err("invalid", "Invalid base64 attachment bytes."))?;
-            STANDARD
-                .decode(text.as_bytes())
-                .or_else(|_| URL_SAFE_NO_PAD.decode(text.as_bytes()))
-                .map_err(|_| err("invalid", "Invalid base64 attachment bytes."))?
+            decode_upload_base64(text)?
         }
         Value::Object(map) if map.get("type").and_then(Value::as_str) == Some("Buffer") => {
             let arr = map
                 .get("data")
                 .and_then(Value::as_array)
                 .ok_or_else(|| err("invalid", "Invalid Buffer payload."))?;
+            if arr.len() > ATTACHMENT_CAP {
+                return Err(err(
+                    "too-large",
+                    "That file exceeds the 25 MB upload attachment limit.",
+                ));
+            }
             let mut buf = Vec::with_capacity(arr.len());
             for item in arr {
                 let n = item
@@ -1220,10 +1280,7 @@ fn decode_upload_bytes(payload: &Value) -> Result<Vec<u8>, Error> {
             }
             buf
         }
-        Value::String(text) => STANDARD
-            .decode(text.as_bytes())
-            .or_else(|_| URL_SAFE_NO_PAD.decode(text.as_bytes()))
-            .map_err(|_| err("invalid", "Invalid base64 attachment bytes."))?,
+        Value::String(text) => decode_upload_base64(text)?,
         _ => return Err(err("invalid", "That file is empty.")),
     };
     if bytes.is_empty() {
@@ -1243,6 +1300,7 @@ pub fn handle_upload_attachment(host: &mut dyn SpokeHost, payload: &Value) -> Re
         return Err(err("invalid", "Unsupported window."));
     }
     let bytes = decode_upload_bytes(payload)?;
+    let size = bytes.len();
     let raw_name = payload
         .get("filename")
         .and_then(Value::as_str)
@@ -1260,12 +1318,10 @@ pub fn handle_upload_attachment(host: &mut dyn SpokeHost, payload: &Value) -> Re
     let id = next_unique_hex(9);
     let storage_url = format!("local:{id}");
 
-    let mut persisted_to_db = false;
     if let Some(engine) = storage_engine(host) {
         let blob_id = id.clone();
         let blob_name = filename.clone();
         let blob_mime = mime.clone();
-        let blob_bytes = bytes.clone();
         engine
             .write(WritePriority::Foreground, move |tx| {
                 tx.execute_batch(
@@ -1274,60 +1330,60 @@ pub fn handle_upload_attachment(host: &mut dyn SpokeHost, payload: &Value) -> Re
                 .map_err(|_| StorageError::new("mail_db", "Could not prepare attachment storage."))?;
                 tx.execute(
                     "INSERT OR REPLACE INTO blobs (id, filename, mime, data) VALUES (?1, ?2, ?3, ?4)",
-                    params![&blob_id, &blob_name, &blob_mime, &blob_bytes],
+                    params![&blob_id, &blob_name, &blob_mime, &bytes],
                 )
                 .map_err(|_| StorageError::new("mail_db", "Could not save uploaded attachment."))?;
                 Ok(())
             })
             .map_err(|_| err("mail_db", "Could not save uploaded attachment."))?;
-        persisted_to_db = true;
-    } else if let Some(dir) = host.profile_dir() {
-        let dir_missing = matches!(
-            fs::symlink_metadata(dir),
-            Err(ref e) if e.kind() == std::io::ErrorKind::NotFound
-        );
-        if !dir_missing {
-            let db_path = dir.join("mail.sqlite");
-            if !matches!(
-                fs::symlink_metadata(&db_path),
+    } else {
+        let mut persisted_to_db = false;
+        if let Some(dir) = host.profile_dir() {
+            let dir_missing = matches!(
+                fs::symlink_metadata(dir),
                 Err(ref e) if e.kind() == std::io::ErrorKind::NotFound
-            ) {
-                let rw_opts = SqliteOpenOptions {
-                    mode: SqliteSidecarMode::LiveSqlite,
-                    flags: OpenFlags::SQLITE_OPEN_READ_WRITE
-                        | OpenFlags::SQLITE_OPEN_NO_MUTEX
-                        | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-                    busy_timeout_ms: 5_000,
-                    cache_size_kib: None,
-                    delete_pending_retry_budget: DEFAULT_DELETE_PENDING_RETRY_BUDGET,
-                };
-                let conn = open_sqlite_guarded(dir, "mail.sqlite", &rw_opts)
-                    .map_err(map_mail_guard_err)?;
-                conn.execute_batch(
-                    "CREATE TABLE IF NOT EXISTS blobs (id TEXT PRIMARY KEY, filename TEXT NOT NULL, mime TEXT NOT NULL, data BLOB NOT NULL);",
-                )
-                .map_err(|_| err("mail_db", "Could not prepare attachment storage."))?;
-                conn.execute(
-                    "INSERT OR REPLACE INTO blobs (id, filename, mime, data) VALUES (?1, ?2, ?3, ?4)",
-                    params![&id, &filename, &mime, &bytes],
-                )
-                .map_err(|_| err("mail_db", "Could not save uploaded attachment."))?;
-                persisted_to_db = true;
+            );
+            if !dir_missing {
+                let db_path = dir.join("mail.sqlite");
+                if !matches!(
+                    fs::symlink_metadata(&db_path),
+                    Err(ref e) if e.kind() == std::io::ErrorKind::NotFound
+                ) {
+                    let rw_opts = SqliteOpenOptions {
+                        mode: SqliteSidecarMode::LiveSqlite,
+                        flags: OpenFlags::SQLITE_OPEN_READ_WRITE
+                            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+                        busy_timeout_ms: 5_000,
+                        cache_size_kib: None,
+                        delete_pending_retry_budget: DEFAULT_DELETE_PENDING_RETRY_BUDGET,
+                    };
+                    let conn = open_sqlite_guarded(dir, "mail.sqlite", &rw_opts)
+                        .map_err(map_mail_guard_err)?;
+                    conn.execute_batch(
+                        "CREATE TABLE IF NOT EXISTS blobs (id TEXT PRIMARY KEY, filename TEXT NOT NULL, mime TEXT NOT NULL, data BLOB NOT NULL);",
+                    )
+                    .map_err(|_| err("mail_db", "Could not prepare attachment storage."))?;
+                    conn.execute(
+                        "INSERT OR REPLACE INTO blobs (id, filename, mime, data) VALUES (?1, ?2, ?3, ?4)",
+                        params![&id, &filename, &mime, &bytes],
+                    )
+                    .map_err(|_| err("mail_db", "Could not save uploaded attachment."))?;
+                    persisted_to_db = true;
+                }
             }
         }
-    }
-
-    let size = bytes.len();
-    if !persisted_to_db {
-        let account_id = payload
-            .get("accountId")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned);
-        let rt = runtime_for_profile(host.profile_dir());
-        let mut guard = rt.lock().unwrap_or_else(|e| e.into_inner());
-        guard.insert_upload(storage_url.clone(), account_id, bytes);
+        if !persisted_to_db {
+            let account_id = payload
+                .get("accountId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let rt = runtime_for_profile(host.profile_dir());
+            let mut guard = rt.lock().unwrap_or_else(|e| e.into_inner());
+            guard.insert_upload(storage_url.clone(), account_id, bytes);
+        }
     }
 
     Ok(json!({
@@ -1413,10 +1469,13 @@ pub fn handle_fetch_attachment_bytes(
                     guard.check_cancelled()?;
                     return Ok(crate::encode_ipc_bytes(&data));
                 }
-                let lock = rt.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(entry) = lock.uploads.get(storage_url) {
+                let upload_bytes = {
+                    let lock = rt.lock().unwrap_or_else(|e| e.into_inner());
+                    lock.uploads.get(storage_url).map(|entry| entry.bytes.clone())
+                };
+                if let Some(bytes) = upload_bytes {
                     guard.check_cancelled()?;
-                    return Ok(crate::encode_ipc_bytes(&entry.bytes));
+                    return Ok(crate::encode_ipc_bytes(&bytes));
                 }
             }
         }
@@ -4976,5 +5035,155 @@ mod tests {
             schema_pragmas, 5,
             "save_list_save must cache messages/accounts/blobs schema PRAGMAs per connection (5 total across 3 files, not repeated per load)"
         );
+    }
+
+    #[test]
+    fn decode_upload_bytes_rejects_oversized_base64_before_decoding() {
+        // Non-base64 payload exceeding the 25 MiB encoded cap must fail as `too-large`
+        // before attempting base64 decoding (not `invalid`).
+        let oversized_invalid_b64 = "!".repeat(ATTACHMENT_CAP.div_ceil(3) * 4 + 4);
+        let err_str =
+            decode_upload_bytes(&json!({ "fileBytes": oversized_invalid_b64 })).unwrap_err();
+        assert_eq!(err_str.code, "too-large");
+
+        let err_obj = decode_upload_bytes(&json!({
+            "fileBytes": { "encoding": "base64", "data": oversized_invalid_b64 }
+        }))
+        .unwrap_err();
+        assert_eq!(err_obj.code, "too-large");
+
+        // Exact ATTACHMENT_CAP + 1 encoded in URL_SAFE_NO_PAD is also rejected pre-decode.
+        let over_unpadded = "A".repeat((ATTACHMENT_CAP / 3) * 4 + 3);
+        assert_eq!(base64_decoded_len_bound(over_unpadded.as_bytes()), ATTACHMENT_CAP + 1);
+        let err_unpadded =
+            decode_upload_bytes(&json!({ "fileBytes": over_unpadded })).unwrap_err();
+        assert_eq!(err_unpadded.code, "too-large");
+    }
+
+    #[test]
+    fn resolve_file_bytes_enforces_sql_blob_length_bound_across_tables() {
+        let dir = TempDirGuard::new("sql-blob-length-bound");
+        let db = Connection::open(dir.0.join("mail.sqlite")).unwrap();
+        let attachments = json!([
+            { "id": "att-blob", "filename": "a.bin", "mimeType": "application/octet-stream", "size": 2048, "storageUrl": "local:b-big" },
+            { "id": "att-blob-ok", "filename": "a-ok.bin", "mimeType": "application/octet-stream", "size": 1024, "storageUrl": "local:b-ok" },
+            { "id": "att-zip", "filename": "z.bin", "mimeType": "application/octet-stream", "size": 2048 },
+            { "id": "att-zip-ok", "filename": "z-ok.bin", "mimeType": "application/octet-stream", "size": 1024 },
+            { "id": "att-bytes", "filename": "c.bin", "mimeType": "application/octet-stream", "size": 2048 },
+            { "id": "att-bytes-ok", "filename": "c-ok.bin", "mimeType": "application/octet-stream", "size": 1024 }
+        ])
+        .to_string();
+        db.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, created_at INTEGER, auth_kind TEXT, mail_transport TEXT, gmail_generation INTEGER, username TEXT, imap_host TEXT, imap_port INTEGER, imap_tls INTEGER);
+             INSERT INTO accounts VALUES ('acct-1', 1000, 'password', 'imap', 0, 'ada', 'imap.invalid', 993, 1);
+             CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT, folder_path TEXT, subject TEXT, from_addr TEXT, date_iso TEXT, attachments_json TEXT);
+             CREATE TABLE blobs (id TEXT PRIMARY KEY, filename TEXT NOT NULL, mime TEXT NOT NULL, data BLOB NOT NULL);
+             CREATE TABLE zip_attachments (account_id TEXT NOT NULL, email_id TEXT NOT NULL, attachment_id TEXT NOT NULL, data BLOB NOT NULL);
+             CREATE TABLE attachment_bytes (account_id TEXT NOT NULL, email_id TEXT NOT NULL, attachment_id TEXT NOT NULL, data BLOB NOT NULL);",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO messages VALUES ('msg-1', 'acct-1', 'INBOX', 'Bounds', 'Ada <ada@example.invalid>', '2026-07-10T10:00:00Z', ?1)",
+            [attachments],
+        )
+        .unwrap();
+
+        let big = vec![0xABu8; 2048];
+        let ok = vec![0xCDu8; 1024];
+        db.execute(
+            "INSERT INTO blobs VALUES ('b-big', 'a.bin', 'application/octet-stream', ?1)",
+            [big.as_slice()],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO blobs VALUES ('b-ok', 'a-ok.bin', 'application/octet-stream', ?1)",
+            [ok.as_slice()],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO zip_attachments VALUES ('acct-1', 'msg-1', 'att-zip', ?1)",
+            [big.as_slice()],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO zip_attachments VALUES ('acct-1', 'msg-1', 'att-zip-ok', ?1)",
+            [ok.as_slice()],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO attachment_bytes VALUES ('acct-1', 'msg-1', 'att-bytes', ?1)",
+            [big.as_slice()],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO attachment_bytes VALUES ('acct-1', 'msg-1', 'att-bytes-ok', ?1)",
+            [ok.as_slice()],
+        )
+        .unwrap();
+        drop(db);
+
+        let mut host = OpenTestHost {
+            profile: dir.0.clone(),
+        };
+
+        for over_id in ["att-blob", "att-zip", "att-bytes"] {
+            let err = handle_fetch_attachment_bytes(
+                &mut host,
+                &json!({
+                    "accountId": "acct-1",
+                    "emailId": "msg-1",
+                    "attachmentId": over_id,
+                    "maxBytes": 1024,
+                }),
+            )
+            .unwrap_err();
+            assert_eq!(err.code, "too-large", "expected too-large for {over_id}");
+        }
+
+        for ok_id in ["att-blob-ok", "att-zip-ok", "att-bytes-ok"] {
+            let fetched = handle_fetch_attachment_bytes(
+                &mut host,
+                &json!({
+                    "accountId": "acct-1",
+                    "emailId": "msg-1",
+                    "attachmentId": ok_id,
+                    "maxBytes": 1024,
+                }),
+            )
+            .unwrap();
+            let decoded = STANDARD.decode(fetched["data"].as_str().unwrap()).unwrap();
+            assert_eq!(decoded, ok, "expected exact bytes for {ok_id}");
+        }
+    }
+
+    #[test]
+    fn local_in_memory_upload_fetch_roundtrips_outside_runtime_lock() {
+        // Profile directory without mail.sqlite stores uploads in ProfileRuntime.uploads.
+        let dir = TempDirGuard::new("local-upload-unlocked-encode");
+        let mut host = OpenTestHost {
+            profile: dir.0.clone(),
+        };
+        let payload_bytes: Vec<u8> = (0..4096).map(|i| (i % 251) as u8).collect();
+        let uploaded = handle_upload_attachment(
+            &mut host,
+            &json!({
+                "filename": "draft-note.bin",
+                "mimeType": "application/octet-stream",
+                "fileBytes": STANDARD.encode(&payload_bytes),
+            }),
+        )
+        .unwrap();
+        let storage_url = uploaded["storageUrl"].as_str().unwrap();
+        assert!(storage_url.starts_with("local:"));
+
+        let fetched = handle_fetch_attachment_bytes(
+            &mut host,
+            &json!({ "storageUrl": storage_url }),
+        )
+        .unwrap();
+        assert_eq!(fetched["type"], "Buffer");
+        assert_eq!(fetched["encoding"], "base64");
+        let decoded = STANDARD.decode(fetched["data"].as_str().unwrap()).unwrap();
+        assert_eq!(decoded, payload_bytes);
     }
 }
