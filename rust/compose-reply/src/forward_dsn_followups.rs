@@ -16,7 +16,7 @@ use crate::storage::{
 use morrow_ipc_dispatcher::spoke::SpokeHost;
 use morrow_mail_rules::confirmed_writes::MutationState;
 use morrow_storage_core::WritePriority;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -174,7 +174,7 @@ fn handle_stage_forward_originals_inner(
         ));
     }
 
-    let tx = match mail_conn.transaction() {
+    let tx = match mail_conn.transaction_with_behavior(TransactionBehavior::Immediate) {
         Ok(t) => t,
         Err(_) => return fail("mail_db", "Could not start forward staging transaction."),
     };
@@ -325,7 +325,7 @@ fn handle_prepare_forward_inner(
 
     let mut total_size: u64 = 0;
     let mut result_attachments = Vec::with_capacity(files.len());
-    let tx = match mail_conn.transaction() {
+    let tx = match mail_conn.transaction_with_behavior(TransactionBehavior::Immediate) {
         Ok(t) => t,
         Err(_) => return fail("mail_db", "Could not start forward attachment transaction."),
     };
@@ -912,7 +912,7 @@ fn handle_sent_followups_inner(
     let now = now_ms();
     if matches!(action, "list" | "overview")
         && conn
-            .unchecked_transaction()
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .and_then(|tx| {
                 reconcile_replied_sent_followups(&tx, now)?;
                 tx.commit()
@@ -1619,7 +1619,7 @@ pub fn try_list_due_manual_followups(
     now_ms: i64,
 ) -> rusqlite::Result<(Vec<DueManualFollowup>, Option<i64>)> {
     if conn.is_autocommit() {
-        let tx = conn.unchecked_transaction()?;
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
         let result = try_list_due_manual_followups(&tx, now_ms)?;
         tx.commit()?;
         return Ok(result);
@@ -3716,5 +3716,99 @@ mod w7_rust3_colleague_tests {
         )
         .unwrap();
         assert!(invalid.is_none());
+    }
+
+    #[test]
+    fn wal_write_transactions_acquire_immediate_lock_upfront() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "morrow-fwd-immediate-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("mail.sqlite");
+
+        let setup = Connection::open(&db_path).unwrap();
+        setup
+            .execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 CREATE TABLE accounts (
+                     id TEXT PRIMARY KEY, email TEXT NOT NULL, username TEXT NOT NULL,
+                     profile TEXT NOT NULL, imap_host TEXT NOT NULL, imap_port INTEGER NOT NULL,
+                     imap_tls INTEGER NOT NULL, smtp_host TEXT NOT NULL, smtp_port INTEGER NOT NULL,
+                     smtp_tls INTEGER NOT NULL, delimiter TEXT NOT NULL DEFAULT '/',
+                     auth_error TEXT, created_at INTEGER NOT NULL, display_name TEXT,
+                     label TEXT, send_as_json TEXT, mail_transport TEXT NOT NULL DEFAULT 'imap'
+                 );
+                 INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, created_at)
+                 VALUES ('acct-1', 'me@example.test', 'me@example.test', 'custom', 'imap.example.test', 993, 1, 'smtp.example.test', 587, 1, 1000);
+                 CREATE TABLE messages (
+                     id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+                     uid INTEGER DEFAULT 1, uid_validity INTEGER DEFAULT 1, thread_id TEXT DEFAULT '',
+                     rfc_message_id TEXT DEFAULT '', in_reply_to TEXT DEFAULT '',
+                     subject TEXT DEFAULT '', from_addr TEXT DEFAULT '',
+                     to_json TEXT DEFAULT '[]', cc_json TEXT DEFAULT '[]', bcc_json TEXT DEFAULT '[]',
+                     date_iso TEXT DEFAULT '', is_draft INTEGER DEFAULT 0,
+                     has_attachments INTEGER DEFAULT 0, html_body TEXT DEFAULT '',
+                     text_body TEXT DEFAULT '', attachments_json TEXT DEFAULT '[]',
+                     body_complete INTEGER DEFAULT 1
+                 );
+                 INSERT INTO messages (id, account_id, folder_path, subject, from_addr, has_attachments, attachments_json)
+                 VALUES ('msg-1', 'acct-1', 'INBOX', 'Hello', 'alice@example.test', 0, '[]');
+                 CREATE TABLE blobs (id TEXT PRIMARY KEY, filename TEXT, mime TEXT, data BLOB);",
+            )
+            .unwrap();
+        drop(setup);
+
+        let blocker = Connection::open(&db_path).unwrap();
+        blocker.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+        let mut conn = Connection::open(&db_path).unwrap();
+        conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+
+        // With DEFERRED, zero-attachment prepare_forward would only read and commit cleanly;
+        // IMMEDIATE must fail immediately with mail_db while blocker holds the write lock.
+        let prep = handle_prepare_forward_inner(
+            &dir,
+            &mut conn,
+            &json!({ "accountId": "acct-1", "emailId": "msg-1", "attachmentIds": [] }),
+        );
+        assert_eq!(prep["value"]["success"], false, "{prep}");
+        assert_eq!(prep["value"]["error"]["code"], "mail_db", "{prep}");
+
+        // With DEFERRED, empty sent_followups reconcile would only read and commit cleanly;
+        // IMMEDIATE must fail immediately with mail_db while blocker holds the write lock.
+        let followups = handle_sent_followups_inner(&dir, &mut conn, &json!({ "action": "list" }));
+        assert_eq!(followups["value"]["success"], false, "{followups}");
+        assert_eq!(followups["value"]["error"]["code"], "mail_db", "{followups}");
+
+        // Autocommit try_list_due_manual_followups must also fail immediately on SQLITE_BUSY.
+        assert!(
+            try_list_due_manual_followups(&conn, 1000).is_err(),
+            "try_list_due_manual_followups must use IMMEDIATE transaction in autocommit mode"
+        );
+
+        blocker.execute_batch("ROLLBACK;").unwrap();
+        drop(blocker);
+
+        // After lock release, all paths succeed normally.
+        let prep_ok = handle_prepare_forward_inner(
+            &dir,
+            &mut conn,
+            &json!({ "accountId": "acct-1", "emailId": "msg-1", "attachmentIds": [] }),
+        );
+        assert_eq!(prep_ok["value"]["success"], true, "{prep_ok}");
+
+        let followups_ok =
+            handle_sent_followups_inner(&dir, &mut conn, &json!({ "action": "list" }));
+        assert_eq!(followups_ok["value"]["success"], true, "{followups_ok}");
+
+        assert!(try_list_due_manual_followups(&conn, 1000).is_ok());
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
