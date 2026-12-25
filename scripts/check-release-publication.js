@@ -37,7 +37,14 @@ function mock({ failUpload = false, uploadErrors = [], corruptDownload = false, 
 
 (async () => {
   const pkg = require('../package.json');
-  assert.deepEqual(namesFor('windows', version), ['Morrow-Mail-Setup.exe', 'Morrow-Mail-Setup.exe.blockmap', 'Morrow-Mail.exe', 'latest.yml']);
+  assert.deepEqual(namesFor('windows', version), [
+    'Morrow-Mail-Setup.exe',
+    'Morrow-Mail-Setup.exe.blockmap',
+    'Morrow-Mail.exe',
+    'latest.yml',
+    'update-manifest-windows-x64.json',
+    'update-manifest-windows-x64.json.sig',
+  ]);
   assert.equal(namesFor('macos', version)[0], macZipName('arm64'));
   assert.equal(namesFor('macos', version)[1], `${macZipName('arm64')}.blockmap`);
   assert.equal(Object.hasOwn(pkg, 'build'), false);
@@ -55,7 +62,15 @@ function mock({ failUpload = false, uploadErrors = [], corruptDownload = false, 
       for (const name of names.filter(n => /\.(exe|zip|blockmap)$/.test(n))) await fs.writeFile(path.join(dist, name), bytes);
       const hash = crypto.createHash('sha512').update(bytes).digest('base64');
       await fs.writeFile(path.join(dist, platform === 'windows' ? 'latest.yml' : 'latest-mac.yml'), JSON.stringify({ version, path: names[0], sha512: hash, files: [{ url: names[0], size: bytes.length, sha512: hash }] }));
-      if (platform === 'macos') await createManifest({ artifact: path.join(dist, names[0]), version, privateKey, publicKey, outputDir: path.join(dist, 'signed-update-manifest') });
+      await createManifest({
+        artifact: path.join(dist, names[0]),
+        version,
+        privateKey,
+        publicKey,
+        outputDir: path.join(dist, 'signed-update-manifest'),
+        platform: platform === 'windows' ? 'win32' : 'darwin',
+        arch: platform === 'windows' ? 'x64' : 'arm64',
+      });
       await prepare({ platform, version, commit: sha, runId, runAttempt, dist, output: path.join(staging, `release-${platform}`), publicKey });
     }
     const args = { context: { repo: { owner: 'Coke1120', repo: 'Morrow-Mail' }, sha, eventName: 'push', ref: `refs/tags/v${version}` }, artifactDirectory: staging, version, publicKey, runId, runAttempt };
@@ -71,7 +86,7 @@ function mock({ failUpload = false, uploadErrors = [], corruptDownload = false, 
     assert.match(good.calls[0][1].body, /manual installation through Finder/);
     assert.equal(good.calls[0][0], 'create'); assert.equal(good.calls[0][1].draft, true);
     assert.equal(good.calls.at(-1)[0], 'promote'); assert.equal(good.calls.at(-1)[1].make_latest, 'true');
-    assert.equal(good.calls.filter(c => c[0] === 'upload').length, 11);
+    assert.equal(good.calls.filter(c => c[0] === 'upload').length, 13);
     for (const issue of [{ failUpload: true }, { corruptDownload: true }]) {
       const api = mock(issue); await assert.rejects(publish({ ...args, github: api }));
       assert.ok(api.calls.some(c => c[0] === 'create')); assert.ok(!api.calls.some(c => c[0] === 'promote'));
@@ -82,7 +97,7 @@ function mock({ failUpload = false, uploadErrors = [], corruptDownload = false, 
       const transient500 = mock({ uploadErrors: [err500] });
       await publish({ ...args, github: transient500, uploadRetryDelaysMs: [10, 20], sleep: async ms => { delays.push(ms); } });
       assert.deepEqual(delays, [10]);
-      assert.equal(transient500.calls.filter(c => c[0] === 'upload').length, 12);
+      assert.equal(transient500.calls.filter(c => c[0] === 'upload').length, 14);
       assert.equal(transient500.calls.at(-1)[0], 'promote');
 
       const netDelays = [];
@@ -90,7 +105,7 @@ function mock({ failUpload = false, uploadErrors = [], corruptDownload = false, 
       const transientNet = mock({ uploadErrors: [netErr] });
       await publish({ ...args, github: transientNet, uploadRetryDelaysMs: [10, 20], sleep: async ms => { netDelays.push(ms); } });
       assert.deepEqual(netDelays, [10]);
-      assert.equal(transientNet.calls.filter(c => c[0] === 'upload').length, 12);
+      assert.equal(transientNet.calls.filter(c => c[0] === 'upload').length, 14);
       assert.equal(transientNet.calls.at(-1)[0], 'promote');
 
       for (const status of [403, 422]) {
