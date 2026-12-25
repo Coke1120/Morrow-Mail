@@ -1188,6 +1188,47 @@ impl Drop for AppRuntimeCancelGuard {
 }
 
 #[derive(Debug)]
+pub(crate) struct BgDbGate {
+    pub(crate) detached: AtomicBool,
+    pub(crate) active_bg_ticks: AtomicUsize,
+    mu: Mutex<()>,
+    cv: Condvar,
+}
+
+impl Default for BgDbGate {
+    fn default() -> Self {
+        Self {
+            detached: AtomicBool::new(false),
+            active_bg_ticks: AtomicUsize::new(0),
+            mu: Mutex::new(()),
+            cv: Condvar::new(),
+        }
+    }
+}
+
+thread_local! {
+    static IN_BG_DB_TICK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) struct BgDbTickGuard {
+    gate: Arc<BgDbGate>,
+    prev_in_tick: bool,
+}
+
+impl Drop for BgDbTickGuard {
+    fn drop(&mut self) {
+        IN_BG_DB_TICK.with(|c| c.set(self.prev_in_tick));
+        if self.gate.active_bg_ticks.fetch_sub(1, Ordering::SeqCst) == 1 {
+            let _g = match self.gate.mu.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            self.gate.cv.notify_all();
+        }
+    }
+}
+
+#[derive(Debug)]
 pub(crate) struct SettingsCacheEntry {
     stamp: SettingsFileStamp,
     value: Value,
@@ -1238,6 +1279,7 @@ pub struct LiveCore<E: PlatformEffects> {
     updater_thread: Arc<Mutex<Option<UpdaterThreadGuard>>>,
     pub(crate) ai_http_client: Arc<Mutex<Option<ai_draft_write::SharedAiHttp>>>,
     pub(crate) bot_controller: Option<Arc<morrow_bot_server::runtime_bridge::ListenerController>>,
+    pub(crate) bg_db_gate: Arc<BgDbGate>,
     pub(crate) mail_db_engine: Arc<Mutex<Option<Arc<MailDbEngine>>>>,
     pub(crate) app_runtime: Arc<app_runtime::AppRuntime>,
     pub(crate) sidecar_mode: db::SidecarMode,
@@ -1290,6 +1332,7 @@ impl<E: PlatformEffects> Clone for LiveCore<E> {
             updater_thread: Arc::clone(&self.updater_thread),
             ai_http_client: Arc::clone(&self.ai_http_client),
             bot_controller: self.bot_controller.clone(),
+            bg_db_gate: Arc::clone(&self.bg_db_gate),
             mail_db_engine: Arc::clone(&self.mail_db_engine),
             app_runtime: Arc::clone(&self.app_runtime),
             sidecar_mode: self.sidecar_mode,
@@ -1496,6 +1539,7 @@ impl<E: PlatformEffects> LiveCore<E> {
             updater_thread: Arc::new(Mutex::new(None)),
             ai_http_client: Arc::new(Mutex::new(None)),
             bot_controller,
+            bg_db_gate: Arc::new(BgDbGate::default()),
             mail_db_engine: Arc::new(Mutex::new(mail_db_engine)),
             app_runtime,
             sidecar_mode,
@@ -1663,6 +1707,7 @@ impl<E: PlatformEffects> LiveCore<E> {
             updater_thread: Arc::new(Mutex::new(None)),
             ai_http_client: Arc::clone(&self.ai_http_client),
             bot_controller: None,
+            bg_db_gate: Arc::clone(&self.bg_db_gate),
             mail_db_engine: Arc::clone(&self.mail_db_engine),
             app_runtime: Arc::clone(&self.app_runtime),
             sidecar_mode: self.sidecar_mode,
@@ -1682,11 +1727,60 @@ impl<E: PlatformEffects> LiveCore<E> {
         self.app_runtime.root_cancel_token()
     }
 
+    pub(crate) fn is_bg_db_detached(&self) -> bool {
+        self.bg_db_gate.detached.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn in_bg_db_tick() -> bool {
+        IN_BG_DB_TICK.with(std::cell::Cell::get)
+    }
+
+    pub(crate) fn enter_bg_db_tick(&self) -> Option<BgDbTickGuard> {
+        if self.bg_db_gate.detached.load(Ordering::SeqCst) || self.is_update_gate_closed() {
+            return None;
+        }
+        self.bg_db_gate.active_bg_ticks.fetch_add(1, Ordering::SeqCst);
+        if self.bg_db_gate.detached.load(Ordering::SeqCst) || self.is_update_gate_closed() {
+            if self.bg_db_gate.active_bg_ticks.fetch_sub(1, Ordering::SeqCst) == 1 {
+                let _g = match self.bg_db_gate.mu.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                self.bg_db_gate.cv.notify_all();
+            }
+            return None;
+        }
+        let prev_in_tick = IN_BG_DB_TICK.with(|c| c.replace(true));
+        Some(BgDbTickGuard {
+            gate: Arc::clone(&self.bg_db_gate),
+            prev_in_tick,
+        })
+    }
+
+    pub(crate) fn reattach_bg_db_if_needed(&self) {
+        if Self::in_bg_db_tick()
+            || self.is_update_gate_closed()
+            || !self.directory.join(MAIL_DB).exists()
+        {
+            return;
+        }
+        if self.bg_db_gate.detached.swap(false, Ordering::SeqCst) {
+            self.notify_scheduled_wake();
+            self.notify_action_wake();
+            self.notify_bg_sync_wake();
+            self.notify_idle_wake();
+            self.notify_skill_schedule_wake();
+        }
+    }
+
     /// Returns the mounted [`MailDbEngine`] (present when `live_sqlite` is enabled).
     /// Lazily remounts after `close_cached_db()` once `mail.db` exists and the update
     /// quiescence gate is open.
     pub fn mail_db_engine(&self) -> Option<Arc<MailDbEngine>> {
         if !self.live_sqlite || self.is_update_gate_closed() {
+            return None;
+        }
+        if Self::in_bg_db_tick() && self.is_bg_db_detached() {
             return None;
         }
         {
@@ -1695,10 +1789,16 @@ impl<E: PlatformEffects> LiveCore<E> {
                 Err(p) => p.into_inner(),
             };
             if let Some(engine) = guard.as_ref() {
+                if Self::in_bg_db_tick() && self.is_bg_db_detached() {
+                    return None;
+                }
                 return Some(Arc::clone(engine));
             }
         }
         if !self.directory.join(MAIL_DB).exists() {
+            return None;
+        }
+        if Self::in_bg_db_tick() && self.is_bg_db_detached() {
             return None;
         }
         let cfg = MailDbConfig::new(&self.directory, MAIL_DB)
@@ -1717,22 +1817,29 @@ impl<E: PlatformEffects> LiveCore<E> {
                 return None;
             }
         };
-        if self.is_update_gate_closed() {
+        if self.is_update_gate_closed() || (Self::in_bg_db_tick() && self.is_bg_db_detached()) {
             let _ = opened.shutdown();
             return None;
         }
-        let mut guard = match self.mail_db_engine.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
+        let mounted = {
+            let mut guard = match self.mail_db_engine.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            if let Some(existing) = guard.as_ref() {
+                let existing = Arc::clone(existing);
+                drop(guard);
+                let _ = opened.shutdown();
+                existing
+            } else {
+                *guard = Some(Arc::clone(&opened));
+                opened
+            }
         };
-        if let Some(existing) = guard.as_ref() {
-            let existing = Arc::clone(existing);
-            drop(guard);
-            let _ = opened.shutdown();
-            return Some(existing);
+        if !Self::in_bg_db_tick() {
+            self.reattach_bg_db_if_needed();
         }
-        *guard = Some(Arc::clone(&opened));
-        Some(opened)
+        Some(mounted)
     }
 
     /// Returns a type-erased [`StorageHandle`] for `SpokeHost` consumers when mounted.
@@ -1849,6 +1956,7 @@ impl<E: PlatformEffects> LiveCore<E> {
                 });
                 self.notify_event_wake();
             }
+            self.reattach_bg_db_if_needed();
             self.notify_scheduled_wake();
             self.notify_action_wake();
             self.notify_bg_sync_wake();
@@ -1884,6 +1992,7 @@ impl<E: PlatformEffects> LiveCore<E> {
             }
         });
         self.notify_event_wake();
+        self.reattach_bg_db_if_needed();
         self.notify_scheduled_wake();
         self.notify_action_wake();
         self.notify_bg_sync_wake();
@@ -2076,6 +2185,12 @@ impl<E: PlatformEffects> LiveCore<E> {
         &self,
         f: impl FnOnce(&mut db::CachedDb) -> Result<T, Value>,
     ) -> Result<T, Value> {
+        if Self::in_bg_db_tick() && self.is_bg_db_detached() {
+            return Err(error_envelope(
+                "mail_not_ready",
+                "Local mail is temporarily unavailable.",
+            ));
+        }
         let mut guard = self.lock_fast_cache();
         let current_epoch = self.db_cache_epoch.load(Ordering::SeqCst);
         let open_file = |dir: &Path, name: &str| {
@@ -2094,6 +2209,12 @@ impl<E: PlatformEffects> LiveCore<E> {
         &self,
         f: impl FnOnce(&mut db::CachedDb) -> Result<T, Value>,
     ) -> Result<T, Value> {
+        if Self::in_bg_db_tick() && self.is_bg_db_detached() {
+            return Err(error_envelope(
+                "mail_not_ready",
+                "Local mail is temporarily unavailable.",
+            ));
+        }
         let mut guard = self.lock_slow_cache();
         let current_epoch = self.db_cache_epoch.load(Ordering::SeqCst);
         let open_file = |dir: &Path, name: &str| {
@@ -2202,6 +2323,9 @@ impl<E: PlatformEffects> LiveCore<E> {
         &self,
         f: impl FnOnce(Option<&mut db::CachedDb>) -> T,
     ) -> T {
+        if Self::in_bg_db_tick() && self.is_bg_db_detached() {
+            return f(None);
+        }
         let mut guard = self.lock_fast_cache();
         let current_epoch = self.db_cache_epoch.load(Ordering::SeqCst);
         let open_file = |dir: &Path, name: &str| {
@@ -2220,6 +2344,9 @@ impl<E: PlatformEffects> LiveCore<E> {
         &self,
         f: impl FnOnce(Option<&mut db::CachedDb>) -> T,
     ) -> T {
+        if Self::in_bg_db_tick() && self.is_bg_db_detached() {
+            return f(None);
+        }
         let mut guard = self.lock_slow_cache();
         let current_epoch = self.db_cache_epoch.load(Ordering::SeqCst);
         let open_file = |dir: &Path, name: &str| {
@@ -2355,8 +2482,35 @@ impl<E: PlatformEffects> LiveCore<E> {
     }
 
     pub fn close_cached_db(&self) {
-        self.db_cache_epoch.fetch_add(1, Ordering::SeqCst);
+        self.bg_db_gate.detached.store(true, Ordering::SeqCst);
         self.query_interrupts.interrupt_slow_lanes();
+        self.cancel_in_flight_skill_schedule();
+        self.notify_idle_wake();
+        self.sync_coordinator.notify_all();
+        if !Self::in_bg_db_tick() {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut mu_guard = match self.bg_db_gate.mu.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            while self.bg_db_gate.active_bg_ticks.load(Ordering::SeqCst) > 0 {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                if rem.is_zero() {
+                    break;
+                }
+                let (next_guard, wait_res) = match self.bg_db_gate.cv.wait_timeout(mu_guard, rem) {
+                    Ok(res) => res,
+                    Err(p) => p.into_inner(),
+                };
+                mu_guard = next_guard;
+                if wait_res.timed_out() {
+                    break;
+                }
+            }
+        }
+        self.db_cache_epoch.fetch_add(1, Ordering::SeqCst);
         {
             let mut guard = match self.fast_db_cache.lock() {
                 Ok(guard) => guard,
@@ -2452,16 +2606,12 @@ impl<E: PlatformEffects> LiveCore<E> {
         let _active_guard = async_ipc::ActiveSpokeGuard::enter(&self.active_spokes);
         self.fts_resync_needed.store(false, Ordering::SeqCst);
         let first_dirty = self.take_fts_dirty_ids();
-        let (mut report, first_opened) = match self.with_effects(|effects| {
-            fts_sync::catch_up_slice_for_core(
-                effects,
-                &self.directory,
-                fts_sync::CATCH_UP_BATCH_LIMIT,
-                fts_sync::CATCH_UP_SLICE_BUDGET,
-                self.sidecar_mode,
-                &first_dirty,
-            )
-        }) {
+        let (mut report, first_opened) = match fts_sync::catch_up_slice_on_core(
+            self,
+            fts_sync::CATCH_UP_BATCH_LIMIT,
+            fts_sync::CATCH_UP_SLICE_BUDGET,
+            &first_dirty,
+        ) {
             Ok(res) => res,
             Err(err) => {
                 self.push_fts_dirty_ids(&first_dirty);
@@ -2487,16 +2637,12 @@ impl<E: PlatformEffects> LiveCore<E> {
                     break;
                 }
                 let extra_dirty = self.take_fts_dirty_ids();
-                let (extra, extra_opened) = match self.with_effects(|effects| {
-                    fts_sync::catch_up_slice_for_core(
-                        effects,
-                        &self.directory,
-                        fts_sync::CATCH_UP_BATCH_LIMIT,
-                        fts_sync::CATCH_UP_SLICE_BUDGET,
-                        self.sidecar_mode,
-                        &extra_dirty,
-                    )
-                }) {
+                let (extra, extra_opened) = match fts_sync::catch_up_slice_on_core(
+                    self,
+                    fts_sync::CATCH_UP_BATCH_LIMIT,
+                    fts_sync::CATCH_UP_SLICE_BUDGET,
+                    &extra_dirty,
+                ) {
                     Ok(res) => res,
                     Err(err) => {
                         self.push_fts_dirty_ids(&extra_dirty);
@@ -2712,6 +2858,18 @@ impl<E: PlatformEffects> LiveCore<E> {
         body: &Value,
         shell_save_authorized: bool,
     ) -> Value {
+        let req_channel = body.get("channel").and_then(Value::as_str);
+        if !matches!(
+            req_channel,
+            Some(
+                "host:updateInstall"
+                    | "host:updatePrepared"
+                    | "mail:removeAccount"
+                    | "mail:mboxDiscard"
+            )
+        ) {
+            self.reattach_bg_db_if_needed();
+        }
         let reply =
             handlers::reply_with_key_with_shell_save_auth(self, key, body, shell_save_authorized);
         if key.window() == Window::Main

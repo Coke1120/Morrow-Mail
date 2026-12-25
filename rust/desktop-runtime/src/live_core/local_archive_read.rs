@@ -13,6 +13,7 @@ use morrow_attachment_store::{
     saved_location::FileIdentity, store, zip_pack, FILE_BYTES,
 };
 use morrow_ipc_dispatcher::spoke::SpokeHost;
+use morrow_storage_core::{MailDbEngine, ReadLane};
 use regex::Regex;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde::Deserialize;
@@ -594,9 +595,26 @@ fn info_str<'a>(info: &'a Map<String, Value>, key: &str) -> &'a str {
     info.get(key).and_then(Value::as_str).unwrap_or_default()
 }
 
+#[allow(dead_code)]
 pub(crate) fn handle_local_list_from_cache(
     effects: &dyn PlatformEffects,
     directory: &Path,
+    payload: &Value,
+) -> Result<Value, Value> {
+    handle_local_list_from_cache_with_engine(
+        effects,
+        directory,
+        db::SidecarMode::StrictSynthetic,
+        None,
+        payload,
+    )
+}
+
+pub(crate) fn handle_local_list_from_cache_with_engine(
+    effects: &dyn PlatformEffects,
+    directory: &Path,
+    sidecar_mode: db::SidecarMode,
+    mail_engine: Option<&MailDbEngine>,
     payload: &Value,
 ) -> Result<Value, Value> {
     #[derive(Deserialize)]
@@ -744,7 +762,7 @@ pub(crate) fn handle_local_list_from_cache(
         .prepare_cached(&sql)
         .map_err(|_| error_envelope("local_archive", "Local message list failed."))?;
     let own_emails = if query.filter_to_me {
-        load_connected_account_emails(effects, directory)
+        load_connected_account_emails_with_engine(effects, directory, sidecar_mode, mail_engine)
     } else {
         Vec::new()
     };
@@ -898,10 +916,7 @@ fn collect_recipient_strings(info: &Map<String, Value>) -> String {
     parts.join(" ")
 }
 
-fn load_connected_account_emails(effects: &dyn PlatformEffects, directory: &Path) -> Vec<String> {
-    let Ok(conn) = db::open_mail_db(effects, directory) else {
-        return Vec::new();
-    };
+fn collect_account_emails_from_conn(conn: &Connection) -> Vec<String> {
     let Ok(mut stmt) = conn.prepare_cached("SELECT email FROM main.accounts") else {
         return Vec::new();
     };
@@ -912,6 +927,28 @@ fn load_connected_account_emails(effects: &dyn PlatformEffects, directory: &Path
         .map(|s| db::bare_address(&s))
         .filter(|s| !s.is_empty())
         .collect()
+}
+
+fn load_connected_account_emails_with_engine(
+    effects: &dyn PlatformEffects,
+    directory: &Path,
+    sidecar_mode: db::SidecarMode,
+    mail_engine: Option<&MailDbEngine>,
+) -> Vec<String> {
+    if let Some(engine) = mail_engine {
+        return engine
+            .read(ReadLane::Pooled, None, |conn| {
+                Ok(collect_account_emails_from_conn(conn))
+            })
+            .unwrap_or_default();
+    }
+    if sidecar_mode == db::SidecarMode::LiveSqlite {
+        return Vec::new();
+    }
+    let Ok(conn) = db::open_mail_db_with_mode(effects, directory, sidecar_mode) else {
+        return Vec::new();
+    };
+    collect_account_emails_from_conn(&conn)
 }
 
 fn info_matches_to_me(info: &Map<String, Value>, own_emails: &[String]) -> bool {
@@ -1002,9 +1039,26 @@ fn ensure_local_search_body<'a>(
     Ok(slot.as_ref().expect("body map populated"))
 }
 
+#[allow(dead_code)]
 pub(crate) fn handle_local_search(
     effects: &dyn PlatformEffects,
     directory: &Path,
+    payload: &Value,
+) -> Result<Value, Value> {
+    handle_local_search_with_engine(
+        effects,
+        directory,
+        db::SidecarMode::StrictSynthetic,
+        None,
+        payload,
+    )
+}
+
+pub(crate) fn handle_local_search_with_engine(
+    effects: &dyn PlatformEffects,
+    directory: &Path,
+    sidecar_mode: db::SidecarMode,
+    mail_engine: Option<&MailDbEngine>,
     payload: &Value,
 ) -> Result<Value, Value> {
     #[derive(Default, Deserialize)]
@@ -1069,7 +1123,7 @@ pub(crate) fn handle_local_search(
     };
 
     let own_emails = if req.filter_to_me {
-        load_connected_account_emails(effects, directory)
+        load_connected_account_emails_with_engine(effects, directory, sidecar_mode, mail_engine)
     } else {
         Vec::new()
     };
