@@ -210,7 +210,7 @@
       } finally { loading = false; }
     }));
     panel.addEventListener("keydown", event => {
-      if (event.key !== "Escape" || event.isComposing || event.defaultPrevented) return;
+      if (event.key !== "Escape" || event.isComposing || event.keyCode === 229 || event.defaultPrevented) return;
       event.preventDefault();
       event.stopPropagation();
       close();

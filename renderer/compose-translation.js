@@ -339,7 +339,7 @@ window.morrowComposeTranslation = (() => {
       if (contextButton && !contextButton.hidden && event.target !== contextButton) hideContextAction();
     }, true);
     document.addEventListener("keydown", event => {
-      if (contextButton && !contextButton.hidden && event.key === "Escape") {
+      if (contextButton && !contextButton.hidden && event.key === "Escape" && !event.isComposing && event.keyCode !== 229) {
         event.preventDefault();
         event.stopPropagation();
         hideContextAction();

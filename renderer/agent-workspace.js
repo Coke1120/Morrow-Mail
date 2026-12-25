@@ -556,7 +556,7 @@
       });
     }
     drawer.addEventListener("keydown", (event) => {
-      if (event.key !== "Escape") return;
+      if (event.key !== "Escape" || event.isComposing || event.keyCode === 229) return;
       event.preventDefault();
       event.stopPropagation();
       syncInstructionsDrawer(doc, false, { returnFocus: true });
@@ -670,6 +670,7 @@
     };
 
     menu.addEventListener("keydown", (event) => {
+      if (event.isComposing || event.keyCode === 229) return;
       const current = buttons.indexOf(doc.activeElement);
       if (event.key === "Escape") {
         event.preventDefault();

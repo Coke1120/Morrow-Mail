@@ -21,14 +21,10 @@
   // use #[serde(deny_unknown_fields)]. Never add aiDraftWrite:*, timeline:*,
   // compose-assist, or summary channels here until host ingress stripping lands.
   const ALLOWLISTED_CHANNELS = new Set([
-    "mail:list",
-    "mail:listAllInbox",
     "mail:listFromCache",
     "mail:listFromNetwork",
     "mail:openEmail",
     "mail:listThreadMessages",
-    "mail:threadMessages",
-    "mail:conversationFiles",
     "mail:searchLocal",
     "mail:search",
     "mail:searchSender",
@@ -36,29 +32,31 @@
     "mail:readCachedBody",
   ]);
 
+  const EXTENDED_SURFACE_MAP = Object.freeze({
+    "mail:downloadAttachment": "attachment",
+    "mail:downloadAttachmentsZip": "attachment",
+    "mail:fetchAttachmentBytes": "attachment",
+    "mail:previewAttachedMessage": "attachment",
+    "mail:previewAttachmentData": "attachment",
+    "mail:prepareSummary": "ai_summary",
+    "mail:summarizeEmail": "ai_summary",
+    "mail:translateStart": "ai_translate",
+    "compose:translateSelection": "ai_translate",
+    "timeline:check": "timeline",
+    "timeline:search": "timeline",
+    "timeline:source": "timeline",
+    "timeline:prepare": "timeline",
+    "timeline:download": "timeline",
+    "timeline:generate": "timeline",
+    "timeline:list": "timeline",
+    "timeline:get": "timeline",
+    "timeline:export": "timeline",
+  });
+
   // Additional CancelSurface channels enabled only when the host explicitly
   // supports top-level "cancel" ingress stripping (P2-W4-A) before
   // #[serde(deny_unknown_fields)] domain deserialization.
-  const EXTENDED_SURFACE_CHANNELS = new Set([
-    "mail:downloadAttachment",
-    "mail:downloadAttachmentsZip",
-    "mail:fetchAttachmentBytes",
-    "mail:previewAttachedMessage",
-    "mail:previewAttachmentData",
-    "mail:prepareSummary",
-    "mail:summarizeEmail",
-    "mail:translateStart",
-    "compose:translateSelection",
-    "timeline:check",
-    "timeline:search",
-    "timeline:source",
-    "timeline:prepare",
-    "timeline:download",
-    "timeline:generate",
-    "timeline:list",
-    "timeline:get",
-    "timeline:export",
-  ]);
+  const EXTENDED_SURFACE_CHANNELS = new Set(Object.keys(EXTENDED_SURFACE_MAP));
 
   const MAX_SURFACE_LEN = 32;
   const MAX_REQUEST_ID_LEN = 64;
@@ -232,11 +230,17 @@
       hostIngressStripSupported = false;
     }
 
+    function surfaceForChannel(channel) {
+      if (typeof channel !== "string") return "";
+      return EXTENDED_SURFACE_MAP[channel] || "";
+    }
+
     return {
       SURFACES,
       ALLOWLISTED_CHANNELS,
       EXTENDED_SURFACE_CHANNELS,
       isAllowlistedChannel: isChannelAllowed,
+      surfaceForChannel,
       setHostIngressStripSupported,
       isHostIngressStripSupported,
       currentEpoch,

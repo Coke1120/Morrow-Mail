@@ -13,6 +13,10 @@ function previewWorker() {
   return sharedWorker;
 }
 
+function yieldToMainThread() {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
 function pdfAssetUrl(path) {
   return new URL(path, window.location.href).href;
 }
@@ -71,7 +75,7 @@ function mountPdfPreviewControls({ stage, total, entries, getEntry, readText, qu
   toolbar.className = "pdf-preview-controls";
   toolbar.setAttribute("role", "group");
   toolbar.addEventListener("keydown", event => {
-    if (event.key !== "Escape" || event.isComposing || event.defaultPrevented) return;
+    if (event.key !== "Escape" || event.isComposing || event.keyCode === 229 || event.defaultPrevented) return;
     const dialog = stage.closest("dialog");
     if (!dialog) return;
     event.preventDefault();
@@ -376,6 +380,8 @@ async function renderPdfPages(options) {
   let armed = false;
   const entries = [];
   let paintChain = Promise.resolve();
+  let paintInFlight = false;
+  let paintsCompleted = 0;
   const shutdown = () => {
     if (settled) return;
     settled = true;
@@ -405,7 +411,27 @@ async function renderPdfPages(options) {
     done.finally(releaseChain);
   };
   const enqueue = (fn) => {
-    const run = paintChain.then(fn, fn);
+    const run = paintChain.then(async () => {
+      if (paintsCompleted > 0) await yieldToMainThread();
+      if (settled || (signal && signal.aborted)) return;
+      paintInFlight = true;
+      try {
+        return await fn();
+      } finally {
+        paintInFlight = false;
+        paintsCompleted += 1;
+      }
+    }, async () => {
+      if (paintsCompleted > 0) await yieldToMainThread();
+      if (settled || (signal && signal.aborted)) return;
+      paintInFlight = true;
+      try {
+        return await fn();
+      } finally {
+        paintInFlight = false;
+        paintsCompleted += 1;
+      }
+    });
     paintChain = run.then(() => {}, () => {});
     return run;
   };
@@ -625,10 +651,13 @@ async function renderPdfPages(options) {
       entry.slot.appendChild(note);
     };
 
-    const queuePaint = (entry) => enqueue(() => paint(entry).catch((error) => {
-      if (settled || (signal && signal.aborted) || isCancelled(error)) return;
-      showSlotError(entry);
-    }));
+    const queuePaint = (entry) => enqueue(() => {
+      if (settled || entry.dropped || !entry.visible || (signal && signal.aborted)) return;
+      return paint(entry).catch((error) => {
+        if (settled || (signal && signal.aborted) || isCancelled(error)) return;
+        showSlotError(entry);
+      });
+    });
 
     const firstPage = await pdf.getPage(1);
     if (settled || (signal && signal.aborted)) return;
@@ -726,12 +755,19 @@ async function renderPdfPages(options) {
     await readText(first);
     if (settled) return;
 
-    // Fake-worker promises can settle in microtasks; yield to input between batches.
+    // Fake-worker promises can settle in microtasks; yield to input between pages
+    // and defer to active visible page paints so large PDFs never lock the main thread.
     // Admit page slots progressively without eagerly extracting text for every page;
     // Find extracts and caches page text on demand.
     void (async () => {
+      let lastYield = typeof performance !== "undefined" ? performance.now() : Date.now();
       for (let pageNumber = 2; pageNumber <= total; pageNumber += 1) {
-        if (pageNumber % 8 === 2) await new Promise((resolve) => setTimeout(resolve, 0));
+        if (paintInFlight) await paintChain;
+        const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+        if (pageNumber === 2 || pageNumber % 2 === 0 || now - lastYield >= 8) {
+          await yieldToMainThread();
+          lastYield = typeof performance !== "undefined" ? performance.now() : Date.now();
+        }
         if (settled || (signal && signal.aborted)) return;
         await getEntry(pageNumber);
       }

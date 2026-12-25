@@ -336,7 +336,7 @@
       step(1);
     });
     panel.addEventListener("keydown", event => {
-      if (event.isComposing) return;
+      if (event.isComposing || event.keyCode === 229) return;
       if (event.key === "Escape") {
         event.stopPropagation();
         event.preventDefault();
@@ -426,7 +426,7 @@
       try { return !!doc.querySelector(".compact-menu:popover-open"); } catch { return false; }
     }
     function shortcut(event) {
-      if (event.defaultPrevented || event.isComposing) return;
+      if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
       if (event.key === "Escape" && !event.altKey && !event.metaKey && !event.ctrlKey && !event.shiftKey && search?.isOpen?.()) {
         const organizeMenu = doc.getElementById("organize-menu");
         const viewMenu = doc.getElementById("mail-view-menu");

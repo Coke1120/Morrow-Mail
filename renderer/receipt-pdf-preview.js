@@ -13,7 +13,7 @@ function hideStageBusy() {
 
 close.addEventListener("click", () => { void api.cancel(); });
 window.addEventListener("keydown", event => {
-  if (event.key === "Escape" && !event.defaultPrevented) void api.cancel();
+  if (event.key === "Escape" && !event.isComposing && event.keyCode !== 229 && !event.defaultPrevented) void api.cancel();
 });
 window.addEventListener("pagehide", () => {
   hideStageBusy();

@@ -23,7 +23,14 @@
     try { return normalize(JSON.parse(localStorage.getItem(key))); } catch { return []; }
   }
   function write(entries) {
-    localStorage.setItem(key, JSON.stringify(normalize(entries)));
+    try { localStorage.setItem(key, JSON.stringify(normalize(entries))); } catch { /* Optional convenience. */ }
   }
-  window.morrowMailRetrieval = { read, write };
+  function clearAccount(accountId) {
+    const current = read();
+    if (!accountId) return current;
+    const next = current.filter(entry => entry.accountId !== accountId);
+    if (next.length !== current.length) write(next);
+    return next;
+  }
+  window.morrowMailRetrieval = { read, write, clearAccount };
 })();
