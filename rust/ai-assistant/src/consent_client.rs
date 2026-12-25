@@ -20,6 +20,96 @@ pub const AUTO_BLOCKED_MSG: &str =
 pub const MANUAL_CONSENT_BLOCKED_MSG: &str =
     "AI data permission is unavailable or revoked. Review AI settings in Settings -> AI.";
 const MAX_HTTP_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const AI_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+
+fn classify_reqwest_error(err: &reqwest::Error) -> String {
+    if err.is_timeout() {
+        return "AI request timed out. Check your connection and try again.".to_owned();
+    }
+    if err.is_redirect() {
+        return "AI endpoint attempted an unsupported redirect.".to_owned();
+    }
+    if err.is_connect() {
+        return "Could not connect to the AI provider. Check your network or AI settings."
+            .to_owned();
+    }
+    "AI request failed. Check your connection and try again.".to_owned()
+}
+
+fn looks_sensitive_error_text(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    lower.contains("<!doctype")
+        || lower.contains("<html")
+        || lower.contains("authorization:")
+        || lower.contains("set-cookie:")
+        || lower.contains("cookie:")
+        || lower.contains("x-api-key:")
+        || lower.contains("proxy-authorization:")
+        || lower.contains("stack trace")
+        || lower.contains("traceback")
+}
+
+fn redact_error_snippet(raw: &str, secret: &str) -> String {
+    let mut cleaned = raw.replace(['\r', '\n', '\t'], " ");
+    if !secret.is_empty() {
+        cleaned = cleaned.replace(secret, "[redacted]");
+    }
+    let mut prev_bearer = false;
+    let tokens: Vec<String> = cleaned
+        .split_whitespace()
+        .map(|tok| {
+            let trimmed = tok.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | '('));
+            let lower = trimmed.to_ascii_lowercase();
+            let redact = prev_bearer
+                || trimmed.starts_with("sk-")
+                || trimmed.starts_with("xai-")
+                || trimmed.starts_with("eyJ")
+                || lower.starts_with("bearer=")
+                || lower.starts_with("token=")
+                || lower.starts_with("api_key=")
+                || trimmed.len() > 48;
+            prev_bearer = lower == "bearer" || lower == "authorization:";
+            if redact {
+                "[redacted]".to_owned()
+            } else {
+                tok.to_owned()
+            }
+        })
+        .collect();
+    tokens.join(" ").chars().take(160).collect()
+}
+
+pub(crate) fn sanitize_ai_http_error(status: u16, body: &[u8], secret: &str) -> String {
+    let base = match status {
+        400 => "AI provider rejected the request.",
+        401 => "AI credentials were not accepted. Check Settings -> AI.",
+        403 => "AI provider denied access for this request.",
+        404 => "AI endpoint or model was not found. Check Settings -> AI.",
+        408 => "AI provider timed out before completing the request.",
+        429 => "AI provider rate limit reached. Try again later.",
+        500..=599 => "AI provider is temporarily unavailable. Try again later.",
+        _ => "AI provider could not complete the request.",
+    };
+    let detail = serde_json::from_slice::<Value>(body)
+        .ok()
+        .and_then(|val| {
+            val.pointer("/error/message")
+                .or_else(|| val.pointer("/error/code"))
+                .or_else(|| val.get("message"))
+                .or_else(|| val.get("detail"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+        })
+        .filter(|msg| !msg.trim().is_empty() && !looks_sensitive_error_text(msg))
+        .map(|msg| redact_error_snippet(&msg, secret))
+        .filter(|msg| !msg.is_empty());
+
+    let out = match detail {
+        Some(msg) => format!("{base} ({msg}) [HTTP {status}]"),
+        None => format!("{base} [HTTP {status}]"),
+    };
+    out.chars().take(240).collect()
+}
 
 pub(crate) fn shared_ai_runtime_handle() -> Result<&'static tokio::runtime::Handle, String> {
     static AI_RUNTIME_HANDLE: OnceLock<Result<tokio::runtime::Handle, String>> = OnceLock::new();
@@ -926,7 +1016,7 @@ pub fn chat_completions_with_cancel(
         };
         let mut req = client
             .post(&url)
-            .timeout(Duration::from_secs(30))
+            .timeout(AI_REQUEST_TIMEOUT)
             .bearer_auth(&bearer_token)
             .header("content-type", "application/json")
             .body(payload);
@@ -935,18 +1025,13 @@ pub fn chat_completions_with_cancel(
         }
         let resp = await_or_cancel(req.send(), cancel.as_ref(), extra_cancel.as_ref())
             .await?
-            .map_err(|e| format!("AI request failed: {e}"))?;
+            .map_err(|e| classify_reqwest_error(&e))?;
         let status = resp.status();
         let bytes =
             await_or_cancel(read_bounded_bytes(resp), cancel.as_ref(), extra_cancel.as_ref())
                 .await??;
         if !status.is_success() {
-            let lossy = String::from_utf8_lossy(&bytes);
-            let preview: String = lossy.chars().take(240).collect();
-            return Err(format!(
-                "AI endpoint returned HTTP {}: {preview}",
-                status.as_u16()
-            ));
+            return Err(sanitize_ai_http_error(status.as_u16(), &bytes, &bearer_token));
         }
         let body =
             String::from_utf8(bytes).map_err(|e| format!("Failed reading AI response: {e}"))?;
@@ -1278,5 +1363,33 @@ mod tests {
             "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}]}}\n\n"
         );
         assert!(parse_chatgpt_responses_body(sse_refusal).is_err());
+    }
+
+    #[test]
+    fn ai_request_timeout_allows_long_responses_and_http_errors_are_redacted() {
+        assert!(
+            AI_REQUEST_TIMEOUT >= Duration::from_secs(120),
+            "AI_REQUEST_TIMEOUT should allow long model responses (>= 120s)"
+        );
+
+        let secret = "sk-live-secret-token-value";
+        let html_leak = b"<html><body>Authorization: Bearer sk-live-secret-token-value\r\nSet-Cookie: sid=abc</body></html>";
+        let err_html = sanitize_ai_http_error(502, html_leak, secret);
+        assert!(err_html.contains("[HTTP 502]"), "got: {err_html}");
+        assert!(!err_html.contains(secret), "secret leaked: {err_html}");
+        assert!(!err_html.contains("Set-Cookie"), "header leaked: {err_html}");
+        assert!(!err_html.contains("<html"), "html leaked: {err_html}");
+
+        let json_leak = json!({
+            "error": {
+                "message": format!("Invalid key {secret} and token eyJhbGciOiJIUzI1NiJ9.payload.sig")
+            }
+        })
+        .to_string();
+        let err_json = sanitize_ai_http_error(401, json_leak.as_bytes(), secret);
+        assert!(err_json.contains("[HTTP 401]"), "got: {err_json}");
+        assert!(!err_json.contains(secret), "secret leaked: {err_json}");
+        assert!(!err_json.contains("eyJhbGciOiJIUzI1NiJ9"), "jwt leaked: {err_json}");
+        assert!(err_json.contains("[redacted]"), "expected redaction marker: {err_json}");
     }
 }

@@ -1885,10 +1885,10 @@ pub fn execute_skill(
         return blocked("empty_cache", msg, None);
     }
 
-    let note = if skill.calendar {
-        "No calendar grant. This plan uses mail only."
+    let (note, calendar_events) = if skill.calendar {
+        crate::calendar_context::fetch_skill_calendar_context(host, profile_dir)
     } else {
-        ""
+        (String::new(), Vec::new())
     };
     let brain = BrainStore::load(ai_dir);
     let skipped_shape = if dry_run {
@@ -1931,7 +1931,7 @@ pub fn execute_skill(
         "notes": read_memory(ai_dir)["notes"],
         "person": person,
         "calendarNote": note,
-        "events": [],
+        "events": calendar_events,
         "messages": msg_json,
     });
     let input_hash = scheduled.then(|| {
@@ -4206,5 +4206,328 @@ mod tests {
         let dismiss_expired = dismiss_proposal(dir.path(), &json!({ "proposalId": "p-expired" }));
         assert_eq!(dismiss_expired["value"]["success"], json!(true));
         assert_eq!(dismiss_expired["value"]["data"]["accepted"], json!(true));
+    }
+
+    struct CalendarRecordingHost {
+        dir: std::path::PathBuf,
+        api_key: String,
+        accounts: Value,
+        secrets: std::collections::HashMap<String, String>,
+    }
+
+    impl SpokeHost for CalendarRecordingHost {
+        fn profile_dir(&self) -> Option<&Path> {
+            Some(&self.dir)
+        }
+        fn window(&self) -> Window {
+            Window::Main
+        }
+        fn reader_seed(&self) -> Option<&Value> {
+            None
+        }
+        fn emit_event(&mut self, _channel: &str, _payload: Value) {}
+        fn read_secret(&self, account: &str) -> Result<Option<String>, String> {
+            if account == "ai:api_key" {
+                return Ok(Some(self.api_key.clone()));
+            }
+            Ok(self.secrets.get(account).cloned())
+        }
+        fn write_secret(&mut self, _account: &str, _secret_json: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn delete_secret(&mut self, _account: &str) -> Result<bool, String> {
+            Ok(false)
+        }
+        fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
+        fn list_accounts(&self) -> Result<Value, String> {
+            Ok(self.accounts.clone())
+        }
+    }
+
+    #[test]
+    fn calendar_skills_pass_real_bounded_events_for_builtin_and_custom_skills() {
+        let dir = tempfile::tempdir().unwrap();
+        seed_test_mailbox(dir.path());
+
+        let captured_prompts = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let captured_clone = Arc::clone(&captured_prompts);
+        let ai_server = StubAiServer::start(move |req_body| {
+            let user_content = req_body["messages"][1]["content"].as_str().unwrap_or("{}");
+            let user_json: Value = serde_json::from_str(user_content).unwrap_or(Value::Null);
+            captured_clone.lock().unwrap().push(user_json);
+            (
+                200,
+                json!({
+                    "choices": [{
+                        "message": {
+                            "content": json!({
+                                "title": "Plan",
+                                "summary": "Uses real calendar events"
+                            }).to_string()
+                        }
+                    }]
+                })
+                .to_string(),
+            )
+        });
+
+        let long_title = format!("Q4\x07 Strategy {}", "X".repeat(220));
+        let long_title_clone = long_title.clone();
+        let cal_server = StubAiServer::start(move |_req| {
+            (
+                200,
+                json!({
+                    "items": [
+                        {
+                            "id": "evt-g-1",
+                            "summary": long_title_clone,
+                            "location": "Room 4A\nFloor 2",
+                            "start": { "dateTime": "2026-12-26T09:00:00Z" },
+                            "end": { "dateTime": "2026-12-26T10:00:00Z" }
+                        },
+                        {
+                            "id": "evt-g-cancelled",
+                            "status": "cancelled",
+                            "summary": "Should be skipped",
+                            "start": { "dateTime": "2026-12-26T11:00:00Z" }
+                        }
+                    ]
+                })
+                .to_string(),
+            )
+        });
+
+        let cfg = test_ai_cfg(ai_server.port);
+        std::fs::write(
+            dir.path().join("ai.json"),
+            json!({
+                "authMode": cfg.auth_mode,
+                "baseUrl": cfg.base_url,
+                "model": cfg.model,
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut secrets = std::collections::HashMap::new();
+        secrets.insert(
+            "acc-1:calendar".to_owned(),
+            json!({
+                "accessToken": "ya29.valid-test-token",
+                "refreshToken": "1//refresh-test",
+                "expiresAt": i64::MAX / 2,
+                "grantedScopes": "https://www.googleapis.com/auth/calendar.events"
+            })
+            .to_string(),
+        );
+        let mut host = CalendarRecordingHost {
+            dir: dir.path().to_path_buf(),
+            api_key: cfg.api_key.clone(),
+            accounts: json!([{
+                "id": "acc-1",
+                "email": "alice@gmail.com",
+                "profile": "gmail",
+                "auth_kind": "oauth2"
+            }]),
+            secrets,
+        };
+
+        // Add a custom calendar-enabled skill.
+        let saved = save_custom_skill(
+            dir.path(),
+            &json!({
+                "name": "Custom Cal Brief",
+                "description": "Custom calendar skill",
+                "instruction": "Summarize upcoming meetings.",
+                "calendar": true,
+                "moves": false,
+                "person": false
+            }),
+        );
+        let custom_skill_id = saved["value"]["data"]["skill"]["id"]
+            .as_str()
+            .expect("custom skill id")
+            .to_owned();
+        let mut store = AgentStore::load(dir.path());
+        let installed = store.installed_skill_ids.get_or_insert_with(Vec::new);
+        if !installed.iter().any(|id| id == "plan-my-week") {
+            installed.push("plan-my-week".to_owned());
+        }
+        if !installed.iter().any(|id| id == &custom_skill_id) {
+            installed.push(custom_skill_id.clone());
+        }
+        store.save(dir.path()).unwrap();
+
+        let google_url = format!("http://127.0.0.1:{}/google/events", cal_server.port);
+        let ms_url = format!("http://127.0.0.1:{}/ms/view", cal_server.port);
+        let tok_url = format!("http://127.0.0.1:{}/token", cal_server.port);
+
+        crate::calendar_context::with_test_calendar_endpoints(
+            &google_url,
+            &tok_url,
+            &ms_url,
+            &tok_url,
+            || {
+                // 1. Built-in `plan-my-week` skill gets real calendar events.
+                let res_builtin = run_skill(
+                    &mut host,
+                    dir.path(),
+                    dir.path(),
+                    &cfg,
+                    &json!({ "skillId": "plan-my-week" }),
+                );
+                assert_eq!(res_builtin["value"]["data"]["accepted"], json!(true), "res_builtin={res_builtin}");
+
+                // 2. Custom `calendar: true` skill also gets real calendar events.
+                let res_custom = run_skill(
+                    &mut host,
+                    dir.path(),
+                    dir.path(),
+                    &cfg,
+                    &json!({ "skillId": custom_skill_id }),
+                );
+                assert_eq!(res_custom["value"]["data"]["accepted"], json!(true), "res_custom={res_custom}");
+            },
+        );
+
+        let prompts = captured_prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 2);
+        for prompt in prompts.iter() {
+            assert_eq!(prompt["calendarNote"], json!(""));
+            let evs = prompt["events"].as_array().expect("events array");
+            assert_eq!(evs.len(), 1, "cancelled event must be excluded");
+            assert_eq!(evs[0]["id"], json!("evt-g-1"));
+            let title = evs[0]["title"].as_str().unwrap();
+            assert!(title.chars().count() <= 160, "title must be clipped <= 160");
+            assert!(!title.contains('\x07'), "control chars must be stripped");
+            assert_eq!(evs[0]["location"], json!("Room 4A Floor 2"));
+        }
+        drop(prompts);
+
+        // 3. Without calendar grants, falls back cleanly to empty events + mail-only note.
+        host.secrets.clear();
+        let res_no_grant = run_skill(
+            &mut host,
+            dir.path(),
+            dir.path(),
+            &cfg,
+            &json!({ "skillId": "plan-my-week" }),
+        );
+        assert_eq!(res_no_grant["value"]["data"]["accepted"], json!(true));
+        let prompts = captured_prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 3);
+        assert_eq!(
+            prompts[2]["calendarNote"],
+            json!("No calendar grant. This plan uses mail only.")
+        );
+        assert_eq!(prompts[2]["events"], json!([]));
+    }
+
+    #[test]
+    fn manual_agent_triage_chat_and_draft_fail_closed_when_manual_consent_revoked() {
+        let dir = tempfile::tempdir().unwrap();
+        seed_test_mailbox(dir.path());
+        let http_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&http_hits);
+        let ai_dir_for_hook = dir.path().to_owned();
+        let revoke_mid_flight = Arc::new(AtomicBool::new(false));
+        let revoke_clone = Arc::clone(&revoke_mid_flight);
+        let server = StubAiServer::start(move |_req| {
+            hits_clone.fetch_add(1, Ordering::Relaxed);
+            if revoke_clone.load(Ordering::Relaxed) {
+                std::fs::write(
+                    ai_dir_for_hook.join("ai-consent.json"),
+                    r#"{"revoked":true,"manual":false}"#,
+                )
+                .unwrap();
+            }
+            (
+                200,
+                json!({
+                    "choices": [{
+                        "message": {
+                            "content": json!({
+                                "items": [{ "messageId": "m-1", "categoryId": "needs-you", "summary": "Hi" }],
+                                "messageId": "m-1",
+                                "to": "alice@example.invalid",
+                                "subject": "Re: Hello",
+                                "body": "Draft body",
+                                "summary": "Draft ready"
+                            }).to_string()
+                        }
+                    }]
+                })
+                .to_string(),
+            )
+        });
+        let cfg = test_ai_cfg(server.port);
+        let mut host = RecordingHost::with_ai_cfg(dir.path(), &cfg);
+
+        // Pre-HTTP revocation blocks all three manual entry points with 0 HTTP hits.
+        std::fs::write(
+            dir.path().join("ai-consent.json"),
+            r#"{"revoked":true,"manual":false}"#,
+        )
+        .unwrap();
+
+        let triage_res =
+            crate::agent_handlers::triage(&mut host, dir.path(), dir.path(), &cfg, &json!({}));
+        assert_eq!(triage_res["value"]["data"]["accepted"], json!(false));
+        assert_eq!(triage_res["value"]["data"]["reason"], json!("consent_required"));
+        assert_eq!(
+            triage_res["value"]["data"]["errorCode"],
+            json!(CONSENT_REQUIRED_CODE)
+        );
+
+        let chat_res = crate::agent_handlers::chat(
+            &mut host,
+            dir.path(),
+            dir.path(),
+            &cfg,
+            &json!({ "text": "Summarize my inbox" }),
+        );
+        assert_eq!(chat_res["value"]["data"]["intent"], json!("chat"));
+        assert_eq!(chat_res["value"]["data"]["reason"], json!("consent_required"));
+        assert_eq!(
+            chat_res["value"]["data"]["errorCode"],
+            json!(CONSENT_REQUIRED_CODE)
+        );
+        assert_eq!(chat_res["value"]["data"]["turn"]["error"], json!(true));
+
+        let draft_res = crate::agent_handlers::chat(
+            &mut host,
+            dir.path(),
+            dir.path(),
+            &cfg,
+            &json!({ "text": "draft a reply to alice@example.invalid" }),
+        );
+        assert_eq!(draft_res["value"]["data"]["intent"], json!("draft"));
+        assert_eq!(draft_res["value"]["data"]["result"]["accepted"], json!(false));
+        assert_eq!(
+            draft_res["value"]["data"]["result"]["reason"],
+            json!("consent_required")
+        );
+        assert_eq!(
+            draft_res["value"]["data"]["result"]["errorCode"],
+            json!(CONSENT_REQUIRED_CODE)
+        );
+        assert_eq!(
+            http_hits.load(Ordering::Relaxed),
+            0,
+            "revoked manual consent must make zero outbound AI HTTP requests"
+        );
+
+        // Mid-flight revocation during manual triage fails closed without persisting triage snapshot.
+        std::fs::remove_file(dir.path().join("ai-consent.json")).unwrap();
+        revoke_mid_flight.store(true, Ordering::Relaxed);
+        let mid_triage =
+            crate::agent_handlers::triage(&mut host, dir.path(), dir.path(), &cfg, &json!({}));
+        assert_eq!(mid_triage["value"]["data"]["accepted"], json!(false));
+        assert_eq!(mid_triage["value"]["data"]["reason"], json!("consent_required"));
+        assert_eq!(http_hits.load(Ordering::Relaxed), 1);
+        assert!(
+            AgentStore::load(dir.path()).triage.is_none(),
+            "mid-flight revoked triage must not persist triage results"
+        );
     }
 }
