@@ -34,7 +34,26 @@
     let suppressDblClick = false;
     let previewToken = 0;
     let activeToken = 0;
-    const resize = new ResizeObserver(() => sizeImage());
+    let resizeFrame = 0;
+    function cancelResizeFrame() {
+      if (resizeFrame && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(resizeFrame);
+      }
+      resizeFrame = 0;
+    }
+    function scheduleSizeImage() {
+      if (typeof requestAnimationFrame !== "function") {
+        sizeImage();
+        return;
+      }
+      if (resizeFrame) return;
+      const token = previewToken;
+      resizeFrame = requestAnimationFrame(() => {
+        resizeFrame = 0;
+        sizeImage(token);
+      });
+    }
+    const resize = new ResizeObserver(() => scheduleSizeImage());
 
     function imagesOf(email) {
       return (email?.attachments || []).filter(file => file?.id && kindOf(file) === "image");
@@ -91,6 +110,7 @@
     }
 
     function resetImage() {
+      cancelResizeFrame();
       resize.disconnect();
       endDrag();
       suppressDblClick = false;

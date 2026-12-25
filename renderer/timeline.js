@@ -545,11 +545,23 @@
         status(`${phaseLabel}: ${value.completed} / ${value.total} · ${value.calls} calls. Cancel stops later calls, not data already delivered.`);
       }
     }
+    function closeSource() {
+      evidenceSerial++;
+      node("timeline-source").hidden = true;
+      if (sourceTrigger?.isConnected) sourceTrigger.focus();
+    }
     dialog.addEventListener("keydown", event => event.stopPropagation());
-    dialog.addEventListener("cancel", event => { event.preventDefault(); dismiss(); });
+    dialog.addEventListener("cancel", event => {
+      event.preventDefault();
+      if (node("timeline-source") && !node("timeline-source").hidden) {
+        closeSource();
+        return;
+      }
+      dismiss();
+    });
     dialog.addEventListener("close", dismissed);
     node("timeline-close").addEventListener("click", dismiss);
-    node("timeline-source-close").addEventListener("click", () => { evidenceSerial++; node("timeline-source").hidden = true; if (sourceTrigger?.isConnected) sourceTrigger.focus(); });
+    node("timeline-source-close").addEventListener("click", closeSource);
     node("timeline-mode").addEventListener("change", async () => {
       if (!origin || working || starting || jobId) return;
       const current = ++serial; searchSerial++; evidenceSerial++; node("timeline-source").hidden = true;
