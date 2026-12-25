@@ -15,6 +15,8 @@ use std::{
 use uuid::Uuid;
 
 pub const MAX_STORE_BYTES: u64 = 2 * 1024 * 1024;
+pub const MAX_TODOS: usize = 500;
+pub const MAX_CHAT_TURN_BYTES: usize = 32 * 1024;
 pub const MAX_CUSTOM_SKILLS: usize = 40;
 pub const MAX_SKILL_NAME: usize = 80;
 pub const MAX_SKILL_DESCRIPTION: usize = 240;
@@ -640,11 +642,15 @@ impl AgentStore {
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default(),
-            todos: map
-                .get("todos")
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_default(),
+            todos: {
+                let mut todos = map
+                    .get("todos")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                Self::prune_todos_map(&mut todos);
+                todos
+            },
             schedules: map
                 .get("schedules")
                 .and_then(Value::as_array)
@@ -653,17 +659,45 @@ impl AgentStore {
         }
     }
 
+    pub fn prune_todos_map(todos: &mut Map<String, Value>) {
+        if todos.len() <= MAX_TODOS {
+            return;
+        }
+        let mut entries: Vec<(u64, String)> = todos
+            .iter()
+            .map(|(k, v)| (parse_iso_opt(v["at"].as_str()).unwrap_or(0), k.clone()))
+            .collect();
+        entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let remove_count = todos.len() - MAX_TODOS;
+        for (_, key) in entries.into_iter().take(remove_count) {
+            todos.remove(&key);
+        }
+    }
+
+    pub fn set_todo(&mut self, message_id: String, status: &str, at: String) {
+        self.todos
+            .insert(message_id, json!({ "status": status, "at": at }));
+        Self::prune_todos_map(&mut self.todos);
+    }
+
     pub fn save(&self, ai_dir: &Path) -> Result<(), String> {
         if let Some(err) = &self.load_error {
             return Err(format!("Agent data could not be read. {err}"));
         }
+        let todos = if self.todos.len() > MAX_TODOS {
+            let mut pruned = self.todos.clone();
+            Self::prune_todos_map(&mut pruned);
+            pruned
+        } else {
+            self.todos.clone()
+        };
         let val = json!({
             "installedSkillIds": self.installed_skill_ids,
             "runs": self.runs,
             "precheckRuns": self.precheck_runs,
             "triage": self.triage,
             "proposals": self.proposals,
-            "todos": self.todos,
+            "todos": todos,
             "schedules": self.schedules,
         });
         write_json_atomic(&ai_dir.join("agent.json"), &val, false)
@@ -954,31 +988,86 @@ pub fn write_memory(ai_dir: &Path, notes: &str) -> Result<Value, String> {
     Ok(doc)
 }
 
-pub fn read_turns(ai_dir: &Path) -> Vec<Value> {
-    let val = read_json_or(&ai_dir.join("agent-chat.json"), json!({ "turns": [] }))
-        .unwrap_or_else(|_| json!({ "turns": [] }));
-    let mut turns: Vec<Value> = val["turns"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
-        .into_iter()
+fn chat_lock() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+fn json_byte_len(value: &Value) -> usize {
+    serde_json::to_vec(value)
+        .map(|b| b.len())
+        .unwrap_or(usize::MAX)
+}
+
+fn bound_chat_turn(next: &mut Value) {
+    if json_byte_len(next) <= MAX_CHAT_TURN_BYTES {
+        return;
+    }
+    for (key, empty) in [
+        ("triage", Value::Null),
+        ("reply", Value::Null),
+        ("sections", json!([])),
+        ("drafts", json!([])),
+        ("followUps", json!([])),
+        ("proposals", json!([])),
+    ] {
+        if let Some(obj) = next.as_object_mut() {
+            obj.insert(key.to_owned(), empty);
+        }
+        if json_byte_len(next) <= MAX_CHAT_TURN_BYTES {
+            return;
+        }
+    }
+    if let Some(text) = next.get("text").and_then(Value::as_str).map(str::to_owned) {
+        next["text"] = json!(clip_str(&text, 2000));
+    }
+}
+
+fn read_turns_unlocked(ai_dir: &Path) -> Result<Vec<Value>, String> {
+    let path = ai_dir.join("agent-chat.json");
+    let raw = match read_regular_text_bounded(&path, MAX_STORE_BYTES) {
+        Ok(Some(raw)) => raw,
+        Ok(None) => return Ok(Vec::new()),
+        Err(err) => return Err(format!("Agent chat history could not be read. {err}")),
+    };
+    let val: Value = serde_json::from_str(&raw)
+        .map_err(|_| "Agent chat history could not be read. Invalid agent-chat.json".to_owned())?;
+    let Some(obj) = val.as_object() else {
+        return Err("Agent chat history could not be read. Invalid agent-chat.json".to_owned());
+    };
+    let turns_val = match obj.get("turns") {
+        Some(Value::Array(arr)) => arr,
+        None => return Ok(Vec::new()),
+        Some(_) => {
+            return Err("Agent chat history could not be read. Invalid agent-chat.json".to_owned());
+        }
+    };
+    let mut turns: Vec<Value> = turns_val
+        .iter()
         .filter(|t| matches!(t["role"].as_str(), Some("user" | "agent")))
+        .cloned()
         .collect();
     if turns.len() > CHAT_KEEP {
         let keep_from = turns.len() - CHAT_KEEP;
         turns = turns.split_off(keep_from);
     }
-    turns
+    Ok(turns)
+}
+
+pub fn read_turns(ai_dir: &Path) -> Result<Vec<Value>, String> {
+    let _guard = chat_lock();
+    read_turns_unlocked(ai_dir)
 }
 
 pub fn append_chat_turn(ai_dir: &Path, turn: Value) -> Result<(Value, Vec<Value>), String> {
-    let mut turns = read_turns(ai_dir);
+    let _guard = chat_lock();
+    let mut turns = read_turns_unlocked(ai_dir)?;
     let role = if turn["role"].as_str() == Some("user") {
         "user"
     } else {
         "agent"
     };
-    let next = json!({
+    let mut next = json!({
         "id": format!("turn-{}", Uuid::new_v4().simple()),
         "at": now_iso(),
         "role": role,
@@ -995,16 +1084,23 @@ pub fn append_chat_turn(ai_dir: &Path, turn: Value) -> Result<(Value, Vec<Value>
         "triage": if turn["triage"].is_object() { turn["triage"].clone() } else { Value::Null },
         "reply": if turn["reply"].is_object() { turn["reply"].clone() } else { Value::Null },
     });
+    bound_chat_turn(&mut next);
     turns.push(next.clone());
     if turns.len() > CHAT_KEEP {
         let keep_from = turns.len() - CHAT_KEEP;
         turns = turns.split_off(keep_from);
     }
-    write_json_atomic(
-        &ai_dir.join("agent-chat.json"),
-        &json!({ "version": 1, "turns": turns }),
-        true,
-    )?;
+    loop {
+        let doc = json!({ "version": 1, "turns": turns });
+        let bytes_len = serde_json::to_vec_pretty(&doc)
+            .map(|b| b.len() as u64)
+            .unwrap_or(u64::MAX);
+        if bytes_len <= MAX_STORE_BYTES || turns.len() <= 1 {
+            write_json_atomic(&ai_dir.join("agent-chat.json"), &doc, true)?;
+            break;
+        }
+        turns.remove(0);
+    }
     Ok((next, turns))
 }
 
@@ -1458,5 +1554,115 @@ mod tests {
         let end_of_2026 = parse_iso_opt(Some("2026-12-31T23:58:00Z")).unwrap();
         let start_of_2027 = parse_iso_opt(Some("2027-01-01T00:00:00Z")).unwrap();
         assert_eq!(next_cron_ms("0 0 * * *", end_of_2026), Some(start_of_2027));
+    }
+
+    #[test]
+    fn todos_are_bounded_with_oldest_eviction_and_lru_refresh() {
+        let dir = TempDir::new().unwrap();
+        let mut store = AgentStore::default();
+        let base_ms = parse_iso_opt(Some("2026-12-01T00:00:00Z")).unwrap();
+        for i in 0..(MAX_TODOS + 40) {
+            let ts = iso_from_ms(base_ms + (i as u64) * 1_000);
+            store.set_todo(format!("msg-{i:04}"), "done", ts);
+        }
+        assert_eq!(store.todos.len(), MAX_TODOS);
+        assert!(
+            !store.todos.contains_key("msg-0000"),
+            "oldest todo must be evicted"
+        );
+        assert!(
+            !store.todos.contains_key("msg-0039"),
+            "oldest 40 todos must be evicted"
+        );
+        assert!(store.todos.contains_key("msg-0040"));
+
+        // Refreshing msg-0040 moves it to newest (LRU) so the next insert evicts msg-0041 instead.
+        let refresh_ts = iso_from_ms(base_ms + ((MAX_TODOS + 100) as u64) * 1_000);
+        store.set_todo("msg-0040".into(), "done", refresh_ts);
+        let newest_ts = iso_from_ms(base_ms + ((MAX_TODOS + 101) as u64) * 1_000);
+        store.set_todo("msg-newest".into(), "done", newest_ts);
+        assert_eq!(store.todos.len(), MAX_TODOS);
+        assert!(store.todos.contains_key("msg-0040"));
+        assert!(!store.todos.contains_key("msg-0041"));
+        assert!(store.todos.contains_key("msg-newest"));
+
+        store.save(dir.path()).unwrap();
+        let meta = fs::metadata(dir.path().join("agent.json")).unwrap();
+        assert!(meta.len() < MAX_STORE_BYTES);
+
+        let reloaded = AgentStore::load(dir.path());
+        assert!(!reloaded.has_load_error());
+        assert_eq!(reloaded.todos.len(), MAX_TODOS);
+    }
+
+    #[test]
+    fn chat_turns_serialize_concurrent_appends_bound_payload_and_preserve_unreadable_file() {
+        use std::thread;
+
+        let dir = TempDir::new().unwrap();
+
+        // 1. Concurrent appends do not lose updates.
+        let mut handles = Vec::new();
+        for idx in 0..8 {
+            let ai_dir = dir.path().to_path_buf();
+            handles.push(thread::spawn(move || {
+                append_chat_turn(
+                    &ai_dir,
+                    json!({ "role": "user", "kind": "chat", "text": format!("msg-{idx}") }),
+                )
+                .unwrap();
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let turns = read_turns(dir.path()).unwrap();
+        assert_eq!(turns.len(), 8);
+
+        // 2. Oversized embedded payload is bounded per turn so agent-chat.json stays small.
+        let huge_blob = "x".repeat(MAX_CHAT_TURN_BYTES * 2);
+        let (bounded_turn, _) = append_chat_turn(
+            dir.path(),
+            json!({
+                "role": "agent",
+                "kind": "skill",
+                "text": "Summary survives",
+                "triage": { "huge": huge_blob },
+                "sections": [{ "blob": "y".repeat(MAX_CHAT_TURN_BYTES) }],
+            }),
+        )
+        .unwrap();
+        assert_eq!(bounded_turn["text"], json!("Summary survives"));
+        assert!(json_byte_len(&bounded_turn) <= MAX_CHAT_TURN_BYTES);
+
+        // 3. Oversized or corrupt agent-chat.json returns Err and preserves original file intact.
+        let chat_path = dir.path().join("agent-chat.json");
+        let oversized = vec![b' '; (MAX_STORE_BYTES as usize) + 128];
+        fs::write(&chat_path, &oversized).unwrap();
+        assert!(read_turns(dir.path()).is_err());
+        assert!(append_chat_turn(
+            dir.path(),
+            json!({ "role": "user", "kind": "chat", "text": "must not wipe" })
+        )
+        .is_err());
+        assert_eq!(
+            fs::metadata(&chat_path).unwrap().len(),
+            oversized.len() as u64,
+            "oversized agent-chat.json must be preserved on disk"
+        );
+
+        let corrupt = b"{not-valid-json";
+        fs::write(&chat_path, corrupt).unwrap();
+        assert!(read_turns(dir.path()).is_err());
+        assert!(append_chat_turn(
+            dir.path(),
+            json!({ "role": "user", "kind": "chat", "text": "must not wipe corrupt" })
+        )
+        .is_err());
+        assert_eq!(
+            fs::read(&chat_path).unwrap(),
+            corrupt,
+            "corrupt agent-chat.json must be preserved on disk"
+        );
     }
 }

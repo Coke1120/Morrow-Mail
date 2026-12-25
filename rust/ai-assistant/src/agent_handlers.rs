@@ -330,10 +330,7 @@ pub fn todo_update(
     if effective_status == "open" {
         store.todos.remove(&message_id);
     } else {
-        store.todos.insert(
-            message_id,
-            json!({ "status": effective_status, "at": now_iso() }),
-        );
+        store.set_todo(message_id, effective_status, now_iso());
     }
     if let Err(e) = store.save(ai_dir) {
         return fail("ai-error", &e);
@@ -1651,10 +1648,13 @@ pub fn chat(
 }
 
 pub fn chat_history(ai_dir: &Path) -> Value {
-    ok(json!({
-        "turns": read_turns(ai_dir),
-        "memory": read_memory(ai_dir),
-    }))
+    match read_turns(ai_dir) {
+        Ok(turns) => ok(json!({
+            "turns": turns,
+            "memory": read_memory(ai_dir),
+        })),
+        Err(e) => fail("ai-error", &e),
+    }
 }
 
 pub fn chat_show(ai_dir: &Path, params: &Value) -> Value {
