@@ -14,6 +14,7 @@ const { JSDOM } = require("jsdom");
 
 const ROOT = path.resolve(__dirname, "..");
 const appJs = fs.readFileSync(path.join(ROOT, "renderer/app.js"), "utf8").replace(/\r\n/g, "\n");
+const appCss = fs.readFileSync(path.join(ROOT, "renderer/app.css"), "utf8").replace(/\r\n/g, "\n");
 const mailListEngineMod = require("../renderer/mail-list-engine");
 const readerControllerMod = require("../renderer/reader-controller");
 const cancelClientMod = require("../renderer/ipc-cancel-client");
@@ -127,6 +128,14 @@ test("Static invariants: feature switches, dwell constants, and zero new IPC cha
   assert.match(appJs, /const SEARCH_SUGGEST_MAX_ITEMS = 6;/);
   assert.ok(!appJs.includes("mail:delta"), "Must not invent mail:delta IPC channel");
   assert.ok(!appJs.includes("mail:prefetch"), "Must not invent mail:prefetch IPC channel");
+  assert.match(appCss, /#search-form\s*\{[^}]*position:\s*relative/i, "#search-form must have position: relative");
+  assert.match(appCss, /\.search-instant-suggest\s*\{[^}]*position:\s*absolute/i, ".search-instant-suggest must be positioned as floating dropdown");
+  assert.match(appCss, /\.search-instant-suggest\[hidden\]\s*\{[^}]*display:\s*none/i);
+  assert.match(appCss, /\.search-suggest-item\b/);
+  assert.match(appCss, /\.search-suggest-title\b/);
+  assert.match(appCss, /\.search-suggest-sub\b/);
+  assert.match(appCss, /:root\[data-theme="dark"\]\s+\.search-instant-suggest\b/);
+  assert.match(appJs, /applyPickedMove\(emails,\s*kind,\s*id,\s*name,\s*targetCurrent\)/, "finishMovePick must preserve applyPickedMove(..., targetCurrent)");
 });
 
 test("Track A: onEmailsUpdated applies Push Delta O(1), updates folderCounts, respects optimistic gen, and falls back on invalidate/seq gap", () => {
@@ -181,6 +190,11 @@ test("Track A: onEmailsUpdated applies Push Delta O(1), updates folderCounts, re
         folders: [
           { id: "INBOX", name: "Inbox", unreadCount: 2, totalCount: 2 },
           { id: "unread-view", name: "Unread", type: "virtual", view: { unread: true }, unreadCount: 2, totalCount: 2 },
+        ],
+      }, {
+        id: "acct-2",
+        folders: [
+          { id: "INBOX", name: "Inbox", unreadCount: 1, totalCount: 1 },
         ],
       }],
     },
@@ -279,6 +293,47 @@ test("Track A: onEmailsUpdated applies Push Delta O(1), updates folderCounts, re
   // 5. Backward compatibility: payload without delta uses legacy scheduleReload()
   sandbox.onEmailsUpdated({ accountId: "acct-1", folderId: "INBOX" });
   assert.equal(reloadCalls, 3);
+
+  // 6. Case-insensitive INBOX match via isFolderMatch (samePath) upserts O(1) without reload
+  const lowerInboxEmail = makeEmail(9, { folderId: "inbox", date: new Date(Date.UTC(2026, 11, 25, 11, 0, 0)).toISOString() });
+  sandbox.onEmailsUpdated({
+    accountId: "acct-1",
+    delta: {
+      v: 1,
+      seq: 7,
+      kind: "patch",
+      upserted: [lowerInboxEmail],
+    },
+  });
+  assert.equal(reloadCalls, 3, "Lowercase inbox upsert in INBOX view must apply O(1) without reload");
+  assert.ok(sandbox.state.emails.some((e) => e.id === "m-9"), "Lowercase inbox email must be inserted into INBOX view");
+
+  // 7. Cross-account invalidate WITH folderCounts updates acct-2 counts without reloading acct-1
+  sandbox.onEmailsUpdated({
+    accountId: "acct-2",
+    delta: {
+      v: 1,
+      seq: 1,
+      kind: "invalidate",
+      folderCounts: { INBOX: { total: 5, unread: 4 } },
+    },
+  });
+  assert.equal(reloadCalls, 3, "Cross-account invalidate must not reload current account");
+  assert.equal(badgeRefreshCalls, 0, "Cross-account invalidate with folderCounts must not trigger badge refresh");
+  assert.equal(sandbox.state.accounts[1].folders[0].unreadCount, 4);
+
+  // 8. Cross-account seq_gap / batch_overflow WITHOUT folderCounts calls badgeRefresh only, never scheduleReload
+  sandbox.onEmailsUpdated({
+    accountId: "acct-2",
+    delta: {
+      v: 1,
+      seq: 5,
+      kind: "patch",
+      flags: [],
+    },
+  });
+  assert.equal(reloadCalls, 3, "Cross-account seq_gap must not reload current account");
+  assert.equal(badgeRefreshCalls, 1, "Cross-account seq_gap without folderCounts must schedule badge refresh");
 });
 
 test("Track B: Move skips confirm dialog (D2), folder/delete keep confirm, 0ms optimistic before await call, 8s Undo hover pause & D3 hard conflict rollback", async () => {
@@ -362,13 +417,23 @@ test("Track B: Move skips confirm dialog (D2), folder/delete keep confirm, 0ms o
     },
     finishRemoval: async (_email, _label, data) => data,
     mailTriage: { rememberMove: () => {} },
+    isLive: () => false,
     call: async (channel, params) => {
-      // Assert 0ms optimistic state was written BEFORE await call resolves
+      // Assert 0ms optimistic state was written BEFORE await call resolves for IMAP move
       if (channel === "mail:moveToFolder") {
         assert.ok(sandbox.optimisticRemovals.has(params.emailId), "Optimistic removal must be active before IPC call resolves");
+        return {
+          pending: [{ id: params.emailId, actionId: "act-grace-1", generation: 1, kind: "remove", settleNotBeforeMs: Date.now() + 4000, projection: { folderId: params.targetFolderId } }],
+          outcomes: [],
+          opIds: [],
+        };
+      }
+      if (channel === "mail:moveProviderMessage") {
+        ipcCalls.push({ channel, params });
+        return { id: params.emailId, destinationId: params.destinationId };
       }
       ipcCalls.push({ channel, params });
-      return { outcomes: [{ id: params.emailId, status: "accepted", phase: "accepted", opId: "op-grace-1" }] };
+      return { outcomes: [], opIds: [] };
     },
     armStatusTimer: (fn, ms) => {
       const entry = { fn, ms, cleared: false };
@@ -434,14 +499,13 @@ test("Track B: Move skips confirm dialog (D2), folder/delete keep confirm, 0ms o
   assert.equal(sandbox.confirmsBefore("mail:moveProviderFolder"), true);
   assert.equal(sandbox.confirmsBefore("mail:moveFolder"), true);
 
-  // 2. Single-message IMAP & Outlook moves skip confirmation and apply 0ms optimistic removal before IPC
+  // 2. Single-message IMAP move uses mail:moveToFolder with 0ms optimistic removal; Outlook keeps mail:moveProviderMessage; both skip confirmation (D2)
   await sandbox.moveOpen(emails[0], "Archive");
   await sandbox.moveOutlook(emails[1], "outlook-f1");
   assert.equal(askConfirmCalls.length, 0, "Move message must not open confirmation dialog");
-  assert.equal(ipcCalls.length, 2);
-  assert.equal(ipcCalls[0].channel, "mail:moveToFolder");
-  assert.equal(ipcCalls[1].channel, "mail:moveToFolder");
-  assert.equal(ipcCalls[1].params.destinationProviderId, "outlook-f1");
+  assert.equal(ipcCalls.length, 1);
+  assert.equal(ipcCalls[0].channel, "mail:moveProviderMessage", "Outlook move must retain mail:moveProviderMessage channel");
+  assert.equal(ipcCalls[0].params.destinationId, "outlook-f1");
 
   // 3. Unified 8s Undo dwell timer + hover pause
   sandbox.undoKind = "removal";
@@ -458,6 +522,7 @@ test("Track B: Move skips confirm dialog (D2), folder/delete keep confirm, 0ms o
   noticeEl.matches = () => false;
 
   // 4. D3 hard conflict (404 / NONEXISTENT) rolls back optimistic removal and alerts once (deduped)
+  statusCalls.length = 0;
   sandbox.optimisticRemovals.set("m-1", { generation: 1 });
   const conflictBatch = {
     outcomes: [{
@@ -656,4 +721,337 @@ test("Track C (D4-A): #search-query 120ms instant suggestion dropdown (Top-6), C
   // 3. Pressing Enter (form submit) preserves full applySearch()
   searchForm.dispatchEvent(new dom.window.Event("submit", { cancelable: true }));
   assert.equal(applySearchCalls, 1);
+});
+
+test("Track B (P1 #2): 4s grace-window pending actionId fast-path Undo ({ actionIds }) and mail:actionsSettled handoff to settled { opIds }", async () => {
+  const dom = new JSDOM(`<!doctype html><html><body>
+    <div id="notice"><span id="status"></span><button id="status-chip"></button><button id="undo"></button><button id="undo-details"></button><div id="undo-details-popover" hidden></div><ul id="undo-details-list"></ul></div>
+  </body></html>`);
+  const undoCalls = [];
+  const emails = [makeEmail(1), makeEmail(2)];
+  const sandbox = {
+    window: dom.window,
+    document: dom.window.document,
+    navigator: { onLine: true },
+    clearTimeout: () => {},
+    ENABLE_INSTANT_MOVE_UNDO: true,
+    STATUS_SUCCESS_DWELL_MS: 4000,
+    UNDO_BAR_DWELL_MS: 8000,
+    MAX_EPOCH_ENTRIES: 500,
+    MAX_UNDO_SNAPSHOTS: 200,
+    actionGeneration: new Map(),
+    pendingActionGeneration: new Map(),
+    optimisticRemovals: new Map(),
+    pendingRemovalMessages: new Map(),
+    removalEpochByMessage: new Map(),
+    removalEpochByAction: new Map(),
+    removalSnapshotsByAction: new Map(),
+    removalSnapshotsByOp: new Map(),
+    undoSnapshots: new Map(),
+    undoEpochByOp: new Map(),
+    restoredUndoOpIds: new Set(),
+    undoSettleQueue: [],
+    pendingFlagBatches: new Set(),
+    undoKind: "",
+    undoOpIds: null,
+    undoItems: null,
+    readUndoItems: null,
+    undoEpoch: 1,
+    undoDetailsEpoch: 0,
+    undoBusy: false,
+    undoPending: new Set(),
+    undoInflight: null,
+    undoFlightSerial: 0,
+    undoConfirmationPending: false,
+    undoReceipt: "",
+    undoReceiptError: false,
+    removalUndoTimer: 0,
+    state: {
+      view: "mail",
+      outbox: false,
+      query: "",
+      accountId: "acct-1",
+      folderId: "INBOX",
+      listOffset: 0,
+      listTotal: 2,
+      prefs: { conversation: false },
+      emails: emails.slice(),
+      email: null,
+      thread: [],
+      selectedIds: [],
+      accounts: [{ id: "acct-1", folders: [{ id: "INBOX", name: "Inbox" }, { id: "Archive", name: "Archive" }] }],
+    },
+    $: (id) => dom.window.document.getElementById(id),
+    setBoundedEntry: (map, k, v) => map.set(k, v),
+    destinationFor: (_action, dest) => dest || "",
+    removalAction: () => "move",
+    operationIds: (spec) => (spec?.params?.emailId ? [spec.params.emailId] : []),
+    rememberActionGeneration: () => {},
+    isDraftsMailView: () => false,
+    statusInteractionActive: () => false,
+    armStatusTimer: () => 1,
+    clearReadUndoTimer: () => {},
+    closeUndoDetails: () => {},
+    undoPopoverOpen: () => false,
+    paintUndoDetails: () => {},
+    flushUndoSettleQueue: () => {},
+    showStatus: (text) => { dom.window.document.getElementById("status").textContent = text; },
+    renderList: () => {},
+    renderReader: () => {},
+    loadList: async () => {},
+    call: async (channel, params) => {
+      if (channel === "mail:undoRemoval") {
+        undoCalls.push(params);
+        if (params.actionIds) {
+          return {
+            outcomes: params.actionIds.map((aid) => ({ id: "m-1", actionId: aid, generation: 2, status: "completed", kind: "undo" })),
+            pending: [],
+            opIds: [],
+          };
+        }
+        return {
+          outcomes: (params.opIds || []).map((oid) => ({ id: "m-2", opId: oid, generation: 2, status: "completed", kind: "undo" })),
+          pending: [],
+          opIds: [],
+        };
+      }
+      return {};
+    },
+  };
+
+  vm.createContext(sandbox);
+  vm.runInContext(
+    [
+      extractFunction(appJs, "emailById"),
+      extractFunction(appJs, "rememberUndoSnapshots"),
+      extractFunction(appJs, "snapshotEmails"),
+      extractFunction(appJs, "normalizeUndoItem"),
+      extractFunction(appJs, "undoTokenForOutcome"),
+      extractFunction(appJs, "undoTokensForOutcomes"),
+      extractFunction(appJs, "undoListFor"),
+      extractFunction(appJs, "undoItemsForOutcomes"),
+      extractFunction(appJs, "undoRetryItems"),
+      extractFunction(appJs, "undoRetriesByEpoch"),
+      extractFunction(appJs, "rememberUndoEpoch"),
+      extractFunction(appJs, "rememberUndoItems"),
+      extractFunction(appJs, "startRemovalSession"),
+      extractFunction(appJs, "beginRemovalRequest"),
+      extractFunction(appJs, "rememberRemovalReceipt"),
+      extractFunction(appJs, "hasPendingRemovalUndo"),
+      extractFunction(appJs, "removalSettlementEpoch"),
+      extractFunction(appJs, "showRemovalUndo"),
+      extractFunction(appJs, "applyRemovalSettlement"),
+      extractFunction(appJs, "paintUndoControls"),
+      extractFunction(appJs, "clearRemovalUndoTimer"),
+      extractFunction(appJs, "armRemovalUndoTimer"),
+      extractFunction(appJs, "showUndo"),
+      extractFunction(appJs, "clearUndo"),
+      extractFunction(appJs, "receiptRows"),
+      extractFunction(appJs, "receiptText"),
+      extractFunction(appJs, "finishRemoval"),
+      extractFunction(appJs, "finishBulkRemoval"),
+      extractFunction(appJs, "retainedUndoOpIds"),
+      extractFunction(appJs, "undoRemoval"),
+    ].join("\n\n"),
+    sandbox,
+  );
+
+  // 1. Real Rust actions.rs 4s grace-window response (pending with actionId + settleNotBeforeMs, NO opId)
+  const epoch1 = sandbox.beginRemovalRequest([emails[0]], "move", "Archive");
+  await sandbox.finishRemoval(emails[0], "Moved.", {
+    pending: [{ id: "m-1", actionId: "act-grace-1", generation: 1, kind: "remove", settleNotBeforeMs: Date.now() + 4000, projection: { folderId: "Archive" } }],
+    outcomes: [],
+    opIds: [],
+  }, "Archive", epoch1);
+  assert.deepEqual(Array.from(sandbox.undoOpIds), ["act-grace-1"], "Grace-window actionId must immediately populate Undo bar");
+  assert.equal(sandbox.undoItems[0].pendingAction, true);
+  assert.equal(dom.window.document.getElementById("undo").hidden, false);
+
+  // 2. Clicking Undo during 4s grace window sends { actionIds: ["act-grace-1"], kind: "move" } (NOT opIds)
+  await sandbox.undoRemoval();
+  assert.equal(undoCalls.length, 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(undoCalls[0])), { kind: "move", actionIds: ["act-grace-1"] });
+  assert.equal(sandbox.undoOpIds, null, "Grace-window Undo completion must clear Undo bar");
+
+  // 3. Second move: grace-window actionId then settles via mail:actionsSettled -> replaced by real opId
+  const epoch2 = sandbox.beginRemovalRequest([emails[1]], "move", "Archive");
+  await sandbox.finishRemoval(emails[1], "Moved.", {
+    pending: [{ id: "m-2", actionId: "act-grace-2", generation: 1, kind: "remove", settleNotBeforeMs: Date.now() + 4000, projection: { folderId: "Archive" } }],
+    outcomes: [],
+    opIds: [],
+  }, "Archive", epoch2);
+  assert.deepEqual(Array.from(sandbox.undoOpIds), ["act-grace-2"]);
+
+  // Simulate mail:actionsSettled arriving after 4s grace window with settled opId
+  sandbox.applyRemovalSettlement({
+    outcomes: [{ id: "m-2", actionId: "act-grace-2", generation: 1, status: "completed", kind: "remove", opId: "op-settled-2" }],
+    opIds: ["op-settled-2"],
+  }, "Moved: 1 completed.", false);
+  assert.deepEqual(Array.from(sandbox.undoOpIds), ["op-settled-2"], "Settled opId must cleanly replace pending actionId without duplicates");
+  assert.equal(sandbox.undoItems.length, 1);
+  assert.equal(sandbox.undoItems[0].pendingAction, false);
+
+  // 4. Clicking Undo after settlement sends { opIds: ["op-settled-2"], kind: "move" } (NOT actionIds)
+  await sandbox.undoRemoval();
+  assert.equal(undoCalls.length, 2);
+  assert.deepEqual(JSON.parse(JSON.stringify(undoCalls[1])), { kind: "move", opIds: ["op-settled-2"] });
+});
+
+test("Track B (P1 #1 & #4): applyBulkMove preserves Outlook mail:moveProviderMessage, enforces stale current() guard, skips optimistic removal for non-removing remove-label & excluded rows", async () => {
+  const optimisticCalls = [];
+  const runBulkCalls = [];
+  let askConfirmCalls = 0;
+  const emails = [makeEmail(1), makeEmail(2)];
+
+  function makeBulkSandbox(overrides = {}) {
+    const sb = {
+      ENABLE_INSTANT_MOVE_UNDO: true,
+      state: { folderId: "INBOX", selectedIds: ["m-1", "m-2"] },
+      refusePaused: () => false,
+      bulkMoveCalls: (rows, target) => rows.map((r) => ({
+        channel: target.kind === "outlook" ? "mail:moveProviderMessage" : "mail:moveToFolder",
+        params: target.kind === "outlook"
+          ? { accountId: r.accountId, emailId: r.id, destinationId: target.id }
+          : { accountId: r.accountId, emailId: r.id, targetFolderId: target.id },
+      })),
+      bulkMoveFailure: () => "Cannot move",
+      bulkDropAction: (target) => target.action || "move",
+      dropTargetName: (target) => target.name || target.id,
+      labelRemovesFromView: () => false,
+      operationIds: (spec) => (spec?.params?.emailId ? [spec.params.emailId] : []),
+      selectionScopeCopy: () => "2 messages",
+      selectedMessages: () => emails,
+      bulkNeedsConfirm: () => true,
+      bulkConfirmCopy: () => ({ title: "Confirm" }),
+      callCount: (planned) => planned.length,
+      askConfirm: async () => { askConfirmCalls += 1; return { ok: true }; },
+      confirmedCalls: (_action, _answer, planned) => planned,
+      contextOwnedCalls: (calls) => calls.map((c) => ({ ...c, params: { ...c.params } })),
+      beginRemovalRequest: () => 1,
+      beginOptimisticRemoval: (msgs) => {
+        optimisticCalls.push(msgs.map((m) => m.id));
+        return { optimistic: new Map(), rollback: () => {}, restoreOpen: () => {} };
+      },
+      runBulk: async (calls) => {
+        runBulkCalls.push(calls);
+        return { outcomes: [], opIds: [], done: calls.length, error: "" };
+      },
+      receiptText: (label) => label,
+      showStatus: () => {},
+      finishBulkRemoval: async () => {},
+      ...overrides,
+    };
+    vm.createContext(sb);
+    vm.runInContext(extractFunction(appJs, "applyBulkMove"), sb);
+    return sb;
+  }
+
+  // 1. Stale current() guard throws even when skipMoveConfirm skips confirmation dialog
+  const sbStale = makeBulkSandbox();
+  await assert.rejects(
+    () => sbStale.applyBulkMove(emails, { kind: "imap", id: "Archive", accountId: "acct-1" }, "Archive", () => false),
+    /mailbox changed/i,
+  );
+  assert.equal(askConfirmCalls, 0, "skipMoveConfirm must still skip confirm when current is a function");
+  assert.equal(runBulkCalls.length, 0);
+
+  // 2. Outlook bulk move retains mail:moveProviderMessage channel (no rewrite to mail:moveToFolder)
+  const sbOutlook = makeBulkSandbox();
+  await sbOutlook.applyBulkMove([emails[0]], { kind: "outlook", id: "outlook-f1", accountId: "acct-1", api: true }, "Receipts", () => true);
+  assert.equal(runBulkCalls.length, 1);
+  assert.equal(runBulkCalls[0][0].channel, "mail:moveProviderMessage");
+
+  // 3. remove-label with removesFromView === false must NOT call beginOptimisticRemoval
+  optimisticCalls.length = 0;
+  const sbLabel = makeBulkSandbox({
+    bulkDropAction: () => "remove-label",
+    labelRemovesFromView: () => false,
+  });
+  await sbLabel.applyBulkMove(emails, { kind: "gmail", id: "Label_1", accountId: "acct-1", action: "remove-label" }, "Label 1");
+  assert.equal(optimisticCalls.length, 0, "Non-removing remove-label must not hide rows optimistically");
+
+  // 4. Partial excluded selection only passes actedRows (excluding excluded rows) to beginOptimisticRemoval
+  optimisticCalls.length = 0;
+  const sbExcluded = makeBulkSandbox({
+    selectionScopeCopy: () => "1 message (1 excluded)",
+    confirmedCalls: (_action, _answer, planned) => [planned[0]],
+  });
+  await sbExcluded.applyBulkMove(emails, { kind: "imap", id: "Archive", accountId: "acct-1" }, "Archive");
+  assert.deepEqual(optimisticCalls, [["m-1"]], "Excluded messages must not be passed to beginOptimisticRemoval");
+});
+
+test("Track C (P1 #3): openMessage from instant search suggestion ({ source, history: false }) fetches incomplete body without cacheOnly", async () => {
+  const openEmailCalls = [];
+  const incompleteEmail = makeEmail(42, { accountId: "acct-2", bodyComplete: false, textBody: "", htmlBody: "" });
+  assert.match(appJs, /openMessage\(target\.id,\s*true,\s*false,\s*false,\s*\{\s*source:\s*target,\s*history:\s*false\s*\}\)/);
+
+  const sandbox = {
+    window: { morrowCancelClient: { begin: () => ({ isCurrent: () => true }), bump: () => {} } },
+    ENABLE_NEIGHBOR_PREFETCH: false,
+    neighborPrefetcher: null,
+    OPEN_SPINNER_DELAY_MS: 120,
+    openGen: 0,
+    pendingOpenId: "",
+    pendingOpenBody: false,
+    pendingMarkRead: null,
+    pendingOpenTimer: null,
+    readerHistory: null,
+    readerAttachmentReturn: null,
+    shellLocalLinkBound: false,
+    visibleMessageRows: new Map(),
+    prePaintedReadByEmail: new Map(),
+    setRead: async () => {},
+    api: {},
+    state: {
+      view: "mail",
+      outbox: false,
+      accountId: "acct-1",
+      folderId: "INBOX",
+      prefs: { conversation: false },
+      emails: [],
+      email: null,
+      thread: [],
+      unreadHold: null,
+    },
+    $: () => null,
+    checkpointReaderHistory: () => {},
+    clearMessageSummary: () => {},
+    paintMessageSummary: () => {},
+    listedMessage: () => null,
+    preferBody: (e) => e,
+    isReaderWindow: () => false,
+    clearPendingOpenTimer: () => {},
+    hasRenderablePreview: () => false,
+    listedHasBody: (e) => Boolean(e && (e.htmlBody || e.textBody)),
+    paintReaderPending: () => {},
+    renderList: () => {},
+    renderReader: () => {},
+    abandonOpen: () => {},
+    shouldListThread: () => false,
+    noteBody: () => {},
+    isLocalMail: () => false,
+    threadMembers: () => [],
+    ensureProviderFolders: () => Promise.resolve(),
+    applyUnreadHold: () => null,
+    currentUnreadView: () => false,
+    eachStarRow: () => {},
+    pumpBodyRefreshes: () => {},
+    call: async (channel, params) => {
+      if (channel === "mail:openEmail") {
+        openEmailCalls.push(params);
+        return { email: { ...incompleteEmail, bodyComplete: true, textBody: "Fetched full body" } };
+      }
+      return {};
+    },
+  };
+
+  vm.createContext(sandbox);
+  vm.runInContext(extractFunction(appJs, "openMessage"), sandbox);
+
+  await sandbox.openMessage(incompleteEmail.id, true, false, false, { source: incompleteEmail, history: false });
+  assert.equal(openEmailCalls.length, 1);
+  assert.equal(openEmailCalls[0].emailId, "m-42");
+  assert.equal(openEmailCalls[0].accountId, "acct-2");
+  assert.notEqual(openEmailCalls[0].cacheOnly, true, "Incomplete body opened from search suggestion must not set cacheOnly: true");
+  assert.equal(openEmailCalls[0].preferCache, true);
 });

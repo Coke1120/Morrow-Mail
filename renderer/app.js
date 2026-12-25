@@ -16659,6 +16659,8 @@ function normalizeUndoItem(item) {
   const action = source.action || (snap && snap.action) || "move";
   return {
     opId: source.opId,
+    actionId: source.actionId || "",
+    pendingAction: !!source.pendingAction,
     messageId: source.messageId || (snap && snap.messageId) || "",
     accountId: source.accountId || (snap && snap.accountId) || "",
     subject: source.subject || (snap && snap.subject) || "(No subject)",
@@ -16666,6 +16668,28 @@ function normalizeUndoItem(item) {
     action,
     destinationLabel: source.destinationLabel || (snap && snap.destinationLabel) || destinationFor(action, ""),
   };
+}
+
+function undoTokenForOutcome(row) {
+  if (!row) return "";
+  if (row.phase === "accepted") {
+    const hasGraceWindow = Number.isFinite(Number(row.settleNotBeforeMs)) && Number(row.settleNotBeforeMs) > 0;
+    if (hasGraceWindow && row.actionId) return row.actionId;
+    return row.opId || "";
+  }
+  return row.status === "completed" && row.opId ? row.opId : "";
+}
+
+function undoTokensForOutcomes(outcomes) {
+  const tokens = [];
+  const seen = new Set();
+  for (const row of outcomes || []) {
+    const token = undoTokenForOutcome(row);
+    if (!token || seen.has(token)) continue;
+    seen.add(token);
+    tokens.push(token);
+  }
+  return tokens;
 }
 
 function undoListFor(opIds, items) {
@@ -16682,12 +16706,18 @@ function undoItemsForOutcomes(outcome) {
   const items = [];
   const seen = new Set();
   for (const row of (outcome && outcome.outcomes) || []) {
-    if (!row || row.status !== "completed" || !row.opId || seen.has(row.opId)) continue;
+    if (!row) continue;
+    const isAccepted = row.phase === "accepted";
+    if (!isAccepted && row.status !== "completed") continue;
+    const token = undoTokenForOutcome(row);
+    if (!token || seen.has(token)) continue;
     if (row.kind && row.kind !== "remove") continue;
-    seen.add(row.opId);
+    seen.add(token);
     const snap = removalSnapshotsByAction.get(row.actionId) || removalSnapshotsByOp.get(row.opId) || undoSnapshots.get(String(row.id)) || {};
     items.push(normalizeUndoItem({
-      opId: row.opId,
+      opId: token,
+      actionId: row.actionId || "",
+      pendingAction: isAccepted && !row.opId && !!row.actionId,
       messageId: row.id || snap.messageId || "",
       accountId: snap.accountId || "",
       subject: snap.subject || "",
@@ -16793,6 +16823,13 @@ function settleUndoInflight(batch) {
   const requested = [...undoInflight.opIds];
   const retained = new Set(retainedUndoOpIds(requested, rows, undoItems));
   for (const id of requested) if (!retained.has(id)) restoredUndoOpIds.add(id);
+  for (const item of undoItems || []) {
+    if (item && requested.includes(item.opId) && !retained.has(item.opId) && item.messageId) {
+      pendingRemovalMessages.delete(String(item.messageId));
+      optimisticRemovals.delete(item.messageId);
+      optimisticRemovals.delete(String(item.messageId));
+    }
+  }
   const resolved = new Set();
   for (const row of rows) {
     const opId = row.retryOpId || ((undoItems || []).find((item) => item && String(item.messageId) === String(row.id)) || {}).opId;
@@ -16821,17 +16858,47 @@ function settleUndoInflight(batch) {
 
 function applyRemovalSettlement(batch, receipt, bad) {
   if (batch?.opIds) batch = { ...batch, opIds: batch.opIds.filter((id) => !restoredUndoOpIds.has(id)) };
+  const settledActionIds = new Set();
+  const settledMessageIds = new Set();
   if (batch?.outcomes) {
     const outcomes = batch.outcomes.filter((row) => {
       if (row.opId && restoredUndoOpIds.has(row.opId)) return false;
+      if (row.actionId && restoredUndoOpIds.has(row.actionId)) return false;
       const epoch = removalSettlementEpoch(row);
       return epoch == null || epoch === undoEpoch;
     });
     if (!outcomes.length && batch.outcomes.length) return;
+    for (const row of outcomes) {
+      if (!row || row.phase === "accepted") continue;
+      if (row.actionId) settledActionIds.add(row.actionId);
+      if (row.id != null && row.id !== "" && (!row.kind || row.kind === "remove")) settledMessageIds.add(String(row.id));
+    }
     if (outcomes.length !== batch.outcomes.length) batch = { ...batch, outcomes,
-      opIds: outcomes.flatMap((row) => row.retryOpId ? [row.retryOpId] : row.status === "completed" && row.opId ? [row.opId] : []) };
+      opIds: outcomes.flatMap((row) => row.retryOpId ? [row.retryOpId] : undoTokenForOutcome(row) ? [undoTokenForOutcome(row)] : []) };
   }
+  const pruneSettledPending = (items) => (items || []).filter((item) => {
+    if (!item || !item.pendingAction) return true;
+    if (item.actionId && settledActionIds.has(item.actionId)) return false;
+    if (item.opId && settledActionIds.has(item.opId)) return false;
+    if (item.messageId && settledMessageIds.has(String(item.messageId))) return false;
+    return true;
+  });
   if (!batch || !Array.isArray(batch.opIds) || !batch.opIds.length) {
+    if (undoKind === "removal" && (settledActionIds.size || settledMessageIds.size) && Array.isArray(undoItems) && undoItems.some((item) => item?.pendingAction)) {
+      const remaining = pruneSettledPending(undoItems);
+      if (!remaining.length && !hasPendingRemovalUndo()) {
+        clearUndo();
+        showStatus(receipt, bad);
+        return;
+      }
+      if (remaining.length !== undoItems.length) {
+        undoOpIds = remaining.map((item) => item.opId);
+        undoItems = remaining;
+        paintUndoControls();
+        showStatus(receipt, bad);
+        return;
+      }
+    }
     if (bad) showStatus(receipt, true);
     else if (batch?.outcomes?.length && /awaiting confirmation/.test(($("status") && $("status").textContent) || "") && !hasPendingRemovalUndo() && !pendingFlagBatches.size) {
       showStatus(receipt, false);
@@ -16842,7 +16909,7 @@ function applyRemovalSettlement(batch, receipt, bad) {
   const text = bad || !current || /awaiting confirmation|background…|Applying mailbox changes/.test(current) ? receipt : current;
   const { live } = undoRetriesByEpoch(batch);
   if (live.length && undoKind === "removal" && undoOpIds && undoOpIds.length) {
-    const merged = (undoItems || []).slice();
+    const merged = pruneSettledPending(undoItems).slice();
     const have = new Set(merged.map((item) => item.opId));
     for (const item of live) if (!have.has(item.opId)) merged.push(item);
     showUndo(text, merged.map((item) => item.opId), true, merged);
@@ -16851,7 +16918,7 @@ function applyRemovalSettlement(batch, receipt, bad) {
   } else {
     const built = undoItemsForOutcomes(batch);
     if (batch.outcomes?.some((row) => removalSettlementEpoch(row) === undoEpoch)) {
-      const merged = new Map((undoItems || []).map((item) => [item.opId, item]));
+      const merged = new Map(pruneSettledPending(undoItems).map((item) => [item.opId, item]));
       for (const item of built) merged.set(item.opId, item);
       for (const id of batch.opIds) if (!merged.has(id)) merged.set(id, normalizeUndoItem({ opId: id }));
       showUndo(text, [...merged.keys()], bad, [...merged.values()]);
@@ -17904,7 +17971,7 @@ async function finishRemoval(email, label, data, destinationLabel, epoch, optimi
   const outcomes = receiptRows(data, { params: { emailId: email.id } });
   return finishBulkRemoval(label, {
     outcomes,
-    opIds: outcomes.filter((row) => (row.status === "completed" || row.phase === "accepted") && row.opId).map((row) => row.opId),
+    opIds: undoTokensForOutcomes(outcomes),
     error: outcomes.some((row) => row.status !== "completed" && row.phase !== "accepted") ? "Some changes could not be verified." : "",
     removalEpoch: epoch,
   }, [email.id], {
@@ -18049,10 +18116,12 @@ function retainedUndoOpIds(requested, outcomes, items) {
   for (const row of rows) {
     if (!row) continue;
     if (row.status === "completed") {
+      if (row.actionId && requested.includes(row.actionId)) completed.add(row.actionId);
       if (row.id && itemByMessage.has(String(row.id))) completed.add(itemByMessage.get(String(row.id)));
       continue;
     }
     const opId = row.retryOpId
+      || (row.actionId && requested.includes(row.actionId) ? row.actionId : "")
       || (row.id && itemByMessage.get(String(row.id)))
       || (requested.length === 1 ? requested[0] : "");
     if (opId) failed.add(opId);
@@ -18161,7 +18230,18 @@ async function undoRemoval(requested) {
   paintUndoControls();
   let applied = false;
   try {
-    const data = await call("mail:undoRemoval", { opIds, kind: "move" });
+    const itemByToken = new Map(previousItems.filter((item) => item && item.opId).map((item) => [item.opId, item]));
+    const actionIds = [];
+    const settledOpIds = [];
+    for (const token of opIds) {
+      const item = itemByToken.get(token);
+      if (item && item.pendingAction) actionIds.push(item.actionId || token);
+      else settledOpIds.push(token);
+    }
+    const undoPayload = { kind: "move" };
+    if (actionIds.length) undoPayload.actionIds = actionIds;
+    if (settledOpIds.length) undoPayload.opIds = settledOpIds;
+    const data = await call("mail:undoRemoval", undoPayload);
     if (epoch !== undoEpoch) return;
     const stillPending = undoInflight && undoInflight.serial === serial && !undoInflight.settled;
     const hasOutcomes = !!(data && Array.isArray(data.outcomes));
@@ -18192,6 +18272,13 @@ async function undoRemoval(requested) {
       undoInflight = null;
       const failed = new Set(retainedUndoOpIds(opIds, outcomes, previousItems));
       for (const id of opIds) if (!failed.has(id)) restoredUndoOpIds.add(id);
+      for (const item of previousItems) {
+        if (item && opIds.includes(item.opId) && !failed.has(item.opId) && item.messageId) {
+          pendingRemovalMessages.delete(String(item.messageId));
+          optimisticRemovals.delete(item.messageId);
+          optimisticRemovals.delete(String(item.messageId));
+        }
+      }
       const kept = previousItems.filter((item) => !opIds.includes(item.opId) || failed.has(item.opId));
       const receipt = receiptText("Restore", { outcomes });
       const incomplete = outcomes.some((row) => row && row.status !== "completed");
@@ -19485,29 +19572,6 @@ async function moveOutlook(email, destinationId, targetCurrent) {
   const target = folderTitle(folders, destinationId);
   if (!(await confirmRelocation("mail:moveProviderMessage", email, target))) return;
   if (targetCurrent && !targetCurrent()) throw new Error("The destination changed. Open the picker to review it again.");
-  if (ENABLE_INSTANT_MOVE_UNDO) {
-    const epoch = beginRemovalRequest([email], "move", target);
-    const { optimistic, rollback, restoreOpen } = beginOptimisticRemoval([email], email, epoch);
-    let data;
-    try {
-      data = await call("mail:moveToFolder", {
-        accountId: email.accountId,
-        emailId: email.id,
-        targetFolderId: destinationId,
-        destinationProviderId: destinationId,
-        folderId: email.folderId,
-        ...(targetCurrent ? { rememberMoveDestination: true } : {}),
-      });
-    } catch (error) {
-      rollback();
-      throw error;
-    }
-    if (targetCurrent) {
-      mailTriage.rememberMove(email.accountId, "outlook", destinationId);
-    }
-    await finishRemoval(email, "Moved in Outlook.", data, target, epoch, optimistic, restoreOpen);
-    return;
-  }
   const result = await call("mail:moveProviderMessage", {
     accountId: email.accountId,
     emailId: email.id,
@@ -20257,11 +20321,7 @@ function finishMovePick() {
       const kind = session.kind;
       const id = target.id;
       const name = target.path || target.label || target.name;
-      const accountId = emails[0] && emails[0].accountId;
-      const moveTarget = kind === "outlook"
-        ? { kind: "outlook", id, accountId, api: true, rememberMoveDestination: true }
-        : { kind: "imap", id, accountId, rememberMoveDestination: true };
-      guard(() => applyBulkMove(emails, moveTarget, name));
+      guard(() => applyPickedMove(emails, kind, id, name, targetCurrent));
       return;
     }
     guard(() => (session.kind === "outlook"
@@ -20571,6 +20631,7 @@ function contextOwnedCalls(calls, messages) {
 function contextMessages(messages) {
   const rows = messages.map(row => ({ ...row, members: undefined, contextOwner: capturedContextOwner(row) }));
   const current = () => rows.every(row => isLocalMail(row) || row.contextOwner && contextAccountProof(row.accountId) === row.contextOwner.connection);
+  current.requiresConfirm = true;
   const run = action => () => guard(async () => {
     if (!current()) throw new Error("The mailbox changed. Close this menu and review the message again.");
     return action(rows, current);
@@ -20839,7 +20900,7 @@ async function runBulk(calls, removalEpoch, strict = false) {
     }
   }
   outcome.done = outcome.outcomes.filter((row) => row.status === "completed").length;
-  outcome.opIds = outcome.outcomes.filter((row) => row.status === "completed" && row.opId).map((row) => row.opId);
+  outcome.opIds = undoTokensForOutcomes(outcome.outcomes);
   outcome.paused = /rate limit|rate_limit|\b429\b/i.test(outcome.error);
   return outcome;
 }
@@ -20848,7 +20909,7 @@ async function finishBulkRemoval(label, outcome, ids, extra) {
   if (extra?.optimistic) {
     const outcomes = (outcome.outcomes || []).map((row) => row.phase === "accepted" ? extra.optimistic.get(row.id)?.settlement || row : row);
     outcome = { ...outcome, outcomes,
-      opIds: outcomes.filter((row) => (row.status === "completed" || row.phase === "accepted") && row.opId).map((row) => row.opId),
+      opIds: undoTokensForOutcomes(outcomes),
       error: outcome.error || (outcomes.some((row) => row.status !== "completed" && row.phase !== "accepted") ? "Some changes could not be verified." : ""),
     };
   }
@@ -21084,7 +21145,7 @@ async function applyBulkMove(messages, target, targetName, current) {
       rows.every((row) => state.selectedIds.includes(row.id)) ? selectedMessages() : rows),
   };
   let answer = { ok: true };
-  const skipMoveConfirm = ENABLE_INSTANT_MOVE_UNDO && action === "move" && !detail.scope.includes("excluded") && typeof current !== "function";
+  const skipMoveConfirm = ENABLE_INSTANT_MOVE_UNDO && action === "move" && !detail.scope.includes("excluded") && !current?.requiresConfirm;
   if (!skipMoveConfirm && (bulkNeedsConfirm(action, detail) || detail.scope.includes("excluded"))) {
     answer = await askConfirm(bulkConfirmCopy(action, callCount(planned), detail));
     if (!answer || !answer.ok) return;
@@ -21092,30 +21153,21 @@ async function applyBulkMove(messages, target, targetName, current) {
   const gated = confirmedCalls(action, answer, planned, detail);
   if (!gated.length) return;
   if (current && !current()) throw new Error("The mailbox changed while confirmation was open. Review this move again.");
-  const rowById = new Map(rows.map((row) => [String(row.id), row]));
-  const normalizedGated = ENABLE_INSTANT_MOVE_UNDO && action === "move"
-    ? gated.map((spec) => {
-        if (spec.channel !== "mail:moveProviderMessage") return spec;
-        const row = rowById.get(String(spec.params?.emailId || ""));
-        return {
-          channel: "mail:moveToFolder",
-          params: {
-            accountId: spec.params.accountId,
-            emailId: spec.params.emailId,
-            targetFolderId: spec.params.destinationId,
-            destinationProviderId: spec.params.destinationId,
-            ...(row?.folderId ? { folderId: row.folderId } : {}),
-            ...(spec.params.rememberMoveDestination ? { rememberMoveDestination: true } : {}),
-          },
-        };
-      })
-    : gated;
-  const calls = contextOwnedCalls(normalizedGated, rows);
+  const calls = contextOwnedCalls(gated, rows);
   if (target.rememberMoveDestination) {
     for (const spec of calls) spec.params = { ...spec.params, rememberMoveDestination: true };
   }
-  const epoch = action === "add-label" ? undefined : beginRemovalRequest(rows, "move", name);
-  const optState = action === "add-label" ? null : beginOptimisticRemoval(rows, rows[0], epoch);
+  const acted = [];
+  for (const spec of gated) {
+    if (spec.params && Array.isArray(spec.params.items)) {
+      for (const item of spec.params.items) acted.push(item.emailId);
+    } else if (spec.params && spec.params.emailId) acted.push(spec.params.emailId);
+  }
+  const actedIdSet = new Set(acted.map((id) => String(id)));
+  const actedRows = rows.filter((row) => actedIdSet.has(String(row.id)));
+  const removesView = action === "move" || detail.removesFromView;
+  const epoch = action === "add-label" ? undefined : beginRemovalRequest(actedRows, "move", name);
+  const optState = removesView && actedRows.length ? beginOptimisticRemoval(actedRows, actedRows[0], epoch) : null;
   let outcome;
   try {
     outcome = await runBulk(calls, epoch);
@@ -21123,19 +21175,13 @@ async function applyBulkMove(messages, target, targetName, current) {
     optState?.rollback?.();
     throw error;
   }
-  const acted = [];
-  for (const spec of normalizedGated) {
-    if (spec.params && Array.isArray(spec.params.items)) {
-      for (const item of spec.params.items) acted.push(item.emailId);
-    } else if (spec.params && spec.params.emailId) acted.push(spec.params.emailId);
-  }
   if (action === "add-label") {
     showStatus(receiptText("Add label", outcome), !!outcome.error);
     return;
   }
   const label = action === "move" ? "Move" : "Remove label";
   await finishBulkRemoval(label, outcome, acted, {
-    messages: rows,
+    messages: actedRows,
     action: "move",
     destinationLabel: name,
     ...(optState?.optimistic ? { optimistic: optState.optimistic } : {}),
@@ -22555,7 +22601,7 @@ async function openMessage(emailId, focus, full = false, keepUnread = false, nav
     neighborPrefetcher.cancel("reschedule");
   }
   checkpointReaderHistory(false);
-  const historyNav = !!navigation;
+  const historyNav = !!(navigation && navigation.history !== false);
   clearMessageSummary();
   paintMessageSummary(state.email);
   const known = navigation?.source || listedMessage(emailId);
@@ -22971,6 +23017,11 @@ function onEmailsUpdated(payload) {
     const activeFilter = (typeof currentListFilter === "function" ? currentListFilter() : "")
       || (state.toMeOnly ? "to_me" : "")
       || (agg || "");
+    let folderCountsApplied = false;
+    const onDeltaFolderCounts = (counts, acct) => {
+      folderCountsApplied = true;
+      return applyPushDeltaFolderCounts(counts, acct);
+    };
     const res = mailListEngine.applyPushDelta(payload, {
       enabled: ENABLE_PUSH_DELTA,
       lastSeqByAccount: pushDeltaLastSeqByAccount,
@@ -22993,7 +23044,19 @@ function onEmailsUpdated(payload) {
       hasMoreInCache: state.hasMoreInCache,
       pageSize: LIST_PAGE_SIZE,
       getLocalActionGen: resolveLocalActionGenForDelta,
-      onFolderCounts: applyPushDeltaFolderCounts,
+      onFolderCounts: onDeltaFolderCounts,
+      isFolderMatch: (email) => {
+        if (!email || typeof email !== "object") return false;
+        const itemAcct = String(email.accountId || deltaAcct || "");
+        if (!allInbox && state.accountId && itemAcct && itemAcct !== state.accountId) return false;
+        if (allInbox) {
+          return email.isInbox === true
+            || (typeof email.wellKnownName === "string" && email.wellKnownName.toLowerCase() === "inbox")
+            || samePath(email.folderId, "INBOX");
+        }
+        if (!state.folderId) return true;
+        return samePath(email.folderId, state.folderId);
+      },
       doc: typeof document !== "undefined" ? document : null,
       rowIcon: typeof rowIcon === "function" ? rowIcon : null,
       paintRowStar: typeof paintRowStar === "function" ? paintRowStar : null,
@@ -23006,6 +23069,14 @@ function onEmailsUpdated(payload) {
       }
       refreshStaleOpenDraft();
       if (res.needsBackfill) scheduleReload();
+      return;
+    }
+    if (params.accountId && deltaAcct && params.accountId !== deltaAcct) {
+      if (!folderCountsApplied && payload.delta.folderCounts && res?.reason !== "seq_out_of_order") {
+        onDeltaFolderCounts(payload.delta.folderCounts, deltaAcct);
+      }
+      if (!folderCountsApplied) scheduleAccountBadgeRefresh();
+      refreshStaleOpenDraft();
       return;
     }
     refreshStaleOpenDraft();
@@ -43375,7 +43446,7 @@ function wire() {
     closeSearchSuggest(false);
     if (item.kind === "message" && item.email) {
       const target = item.email;
-      guard(() => openMessage(target.id, true, false, false, { source: target }));
+      guard(() => openMessage(target.id, true, false, false, { source: target, history: false }));
       return;
     }
     if (item.kind === "contact" && item.address) {
