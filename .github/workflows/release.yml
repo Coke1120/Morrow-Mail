@@ -29,7 +29,7 @@ jobs:
         with:
           node-version: 20
           cache: npm
-      # Presence only: Windows never receives the release-signing private key.
+      # Preflight presence check before dependency installation:
       # The committed legacy public root is fixed; a missing secret blocks publication.
       - name: Validate release source and signing prerequisites
         env:
@@ -55,6 +55,12 @@ jobs:
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: "false"
         run: npm run dist:win -- --publish never
+      # Uses the existing secret NAME only when an authorized release runs.
+      # Never log it, persist it to disk, or accept a public-root env override.
+      - name: Sign final Windows installer manifest
+        env:
+          MORROW_UPDATE_SIGNING_KEY: ${{ secrets.MORROW_UPDATE_SIGNING_KEY }}
+        run: node scripts/sign-release-manifest.js --platform windows
       - name: Stage Windows assets and provenance
         run: node scripts/prepare-release-assets.js --platform windows --output staging/release-windows
       - name: Record Windows release artifact metadata

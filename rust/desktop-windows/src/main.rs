@@ -14,6 +14,8 @@ mod receipt;
 #[cfg(any(windows, test))]
 mod single_instance;
 #[cfg(any(windows, test))]
+mod updater_verify;
+#[cfg(any(windows, test))]
 mod webview_policy;
 #[cfg(any(windows, test))]
 mod webview_profile;

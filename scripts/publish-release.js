@@ -4,7 +4,7 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { namesFor, digest, validateFeed, validateMacManifest } = require('./prepare-release-assets');
+const { namesFor, digest, validateFeed, validateMacManifest, validateWindowsManifest } = require('./prepare-release-assets');
 const { compareVersions } = require('./lib/update-manifest');
 function parsePositiveAttempt(value) {
   if (typeof value !== 'string' && typeof value !== 'number') return null;
@@ -50,6 +50,7 @@ async function verifyInputs({ artifactDirectory, version, sha, runId, runAttempt
     }
     await validateFeed(directory, platform, version);
     if (platform === 'macos') await validateMacManifest(directory, version, publicKey);
+    if (platform === 'windows') await validateWindowsManifest(directory, version, publicKey);
     assets.push({ name, path: path.join(directory, name), ...(await digest(path.join(directory, name))) });
   }
   return assets;

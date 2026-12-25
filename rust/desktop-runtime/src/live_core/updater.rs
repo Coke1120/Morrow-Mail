@@ -29,14 +29,16 @@ use morrow_updater_policy::{
     },
     launcher::{validate_parent, Metadata as LauncherMetadata, PathKind},
     manifest::{
-        verify_manifest, verify_sha512_file, verify_windows_feed, Manifest,
-        Options as ManifestOptions, ARCHIVE_LIMIT, MANIFEST_LIMIT, RELEASE_ROOT,
-        WINDOWS_SETUP_NAME,
+        verify_manifest, verify_sha512_file, verify_windows_feed, verify_windows_manifest,
+        windows_manifest_url, Manifest, Options as ManifestOptions, ARCHIVE_LIMIT, MANIFEST_LIMIT,
+        RELEASE_ROOT, WINDOWS_MANIFEST_NAME, WINDOWS_SETUP_NAME, WINDOWS_SIGNATURE_NAME,
     },
     quiescence,
 };
 #[cfg(test)]
-use morrow_updater_policy::manifest::{verify_manifest_with_key, TrustedKey};
+use morrow_updater_policy::manifest::{
+    verify_manifest_with_key, verify_windows_manifest_with_key, TrustedKey,
+};
 #[cfg(test)]
 use reqwest::redirect::Policy;
 use reqwest::{Client, StatusCode, Url};
@@ -1379,6 +1381,12 @@ pub(crate) struct BackgroundCheckContext {
     pub(crate) test_override: Option<TestUpdaterOverride>,
 }
 
+pub(crate) struct SignedWindowsManifest {
+    pub(crate) manifest: Manifest,
+    pub(crate) manifest_bytes: Vec<u8>,
+    pub(crate) sig_bytes: Vec<u8>,
+}
+
 pub(crate) struct DiscoveredArtifact {
     pub(crate) version: String,
     pub(crate) url: String,
@@ -1386,6 +1394,20 @@ pub(crate) struct DiscoveredArtifact {
     pub(crate) expected_digest: String,
     pub(crate) filename: String,
     pub(crate) macos_manifest: Option<Manifest>,
+    pub(crate) windows_manifest: Option<SignedWindowsManifest>,
+}
+
+pub fn persist_verified_windows_manifest_files(
+    version_dir: &Path,
+    manifest_bytes: &[u8],
+    sig_bytes: &[u8],
+) -> Result<(), String> {
+    let canon_dir = ensure_private_dir(version_dir)?;
+    morrow_fs_guard::write_file_atomic_nofollow(&canon_dir, WINDOWS_MANIFEST_NAME, manifest_bytes)
+        .map_err(|_| "Failed persisting Windows update manifest.".to_owned())?;
+    morrow_fs_guard::write_file_atomic_nofollow(&canon_dir, WINDOWS_SIGNATURE_NAME, sig_bytes)
+        .map_err(|_| "Failed persisting Windows update signature.".to_owned())?;
+    Ok(())
 }
 
 pub(crate) enum DiscoveredUpdate {
@@ -1716,6 +1738,7 @@ pub(crate) fn fetch_and_verify_manifest(
                             version,
                             filename,
                             macos_manifest: Some(manifest),
+                            windows_manifest: None,
                         })))
                     }
                     Err(err) if err.code == Some("UPDATE_NOT_NEWER") => {
@@ -1727,25 +1750,80 @@ pub(crate) fn fetch_and_verify_manifest(
             InstallEnv::PackagedWindowsNsis { .. } => {
                 let yml_url = format!("{RELEASE_ROOT}latest/download/latest.yml");
                 #[cfg(test)]
-                let yml_bytes = fetch_bounded_bytes(
-                    &client,
-                    &yml_url,
-                    MANIFEST_LIMIT,
-                    ctx.test_override.as_ref(),
-                )
-                .await?;
+                let ov = ctx.test_override.as_ref();
+                #[cfg(test)]
+                let yml_bytes = fetch_bounded_bytes(&client, &yml_url, MANIFEST_LIMIT, ov).await?;
                 #[cfg(not(test))]
                 let yml_bytes = fetch_bounded_bytes(&client, &yml_url, MANIFEST_LIMIT).await?;
 
-                match verify_windows_feed(&yml_bytes, &ctx.current_version) {
-                    Ok(feed) => Ok(DiscoveredUpdate::Available(Box::new(DiscoveredArtifact {
-                        version: feed.version().to_owned(),
-                        url: feed.url().to_owned(),
-                        expected_size: feed.size(),
-                        expected_digest: feed.sha512().to_owned(),
-                        filename: WINDOWS_SETUP_NAME.to_owned(),
-                        macos_manifest: None,
-                    }))),
+                let feed = match verify_windows_feed(&yml_bytes, &ctx.current_version) {
+                    Ok(feed) => feed,
+                    Err(err) if err.code == Some("UPDATE_NOT_NEWER") => {
+                        return Ok(DiscoveredUpdate::UpToDate);
+                    }
+                    Err(err) => return Err(err.to_string()),
+                };
+
+                let json_url = windows_manifest_url(feed.version()).map_err(|e| e.to_string())?;
+                let sig_url = format!("{json_url}.sig");
+                #[cfg(test)]
+                let manifest_bytes =
+                    fetch_bounded_bytes(&client, &json_url, MANIFEST_LIMIT, ov).await?;
+                #[cfg(not(test))]
+                let manifest_bytes =
+                    fetch_bounded_bytes(&client, &json_url, MANIFEST_LIMIT).await?;
+
+                #[cfg(test)]
+                let sig_bytes = fetch_bounded_bytes(&client, &sig_url, 1024, ov).await?;
+                #[cfg(not(test))]
+                let sig_bytes = fetch_bounded_bytes(&client, &sig_url, 1024).await?;
+
+                let sig_str = std::str::from_utf8(&sig_bytes)
+                    .map_err(|_| "Invalid update manifest signature encoding.".to_owned())?
+                    .trim()
+                    .to_owned();
+
+                let options = ManifestOptions {
+                    platform: "win32",
+                    arch: "x64",
+                    current_version: &ctx.current_version,
+                    expected_version: Some(feed.version()),
+                    highest_accepted_version: None,
+                };
+                #[cfg(test)]
+                let verified_res = match ov
+                    .and_then(|o| o.trusted_key_spki.as_deref())
+                    .and_then(TrustedKey::from_ed25519_spki)
+                {
+                    Some(key) => {
+                        verify_windows_manifest_with_key(&manifest_bytes, &sig_str, options, &key)
+                    }
+                    None => verify_windows_manifest(&manifest_bytes, &sig_str, options),
+                };
+                #[cfg(not(test))]
+                let verified_res = verify_windows_manifest(&manifest_bytes, &sig_str, options);
+
+                match verified_res {
+                    Ok(manifest) => {
+                        if manifest.url() != feed.url() || manifest.size() != feed.size() {
+                            return Err(
+                                "Windows update manifest does not match release feed.".to_owned()
+                            );
+                        }
+                        Ok(DiscoveredUpdate::Available(Box::new(DiscoveredArtifact {
+                            version: feed.version().to_owned(),
+                            url: feed.url().to_owned(),
+                            expected_size: feed.size(),
+                            expected_digest: feed.sha512().to_owned(),
+                            filename: WINDOWS_SETUP_NAME.to_owned(),
+                            macos_manifest: None,
+                            windows_manifest: Some(SignedWindowsManifest {
+                                manifest,
+                                manifest_bytes,
+                                sig_bytes,
+                            }),
+                        })))
+                    }
                     Err(err) if err.code == Some("UPDATE_NOT_NEWER") => {
                         Ok(DiscoveredUpdate::UpToDate)
                     }
@@ -1770,12 +1848,18 @@ fn verify_downloaded_file_for_update(
     expected_size: u64,
     expected_digest: &str,
     macos_manifest: Option<&Manifest>,
+    windows_manifest: Option<&SignedWindowsManifest>,
 ) -> Result<(), String> {
     if let Some(manifest) = macos_manifest {
         morrow_updater_policy::execution::verify_artifact_file(path, manifest)
             .map_err(|e| e.to_string())
     } else {
-        verify_sha512_file(path, expected_size, expected_digest).map_err(|e| e.to_string())
+        verify_sha512_file(path, expected_size, expected_digest).map_err(|e| e.to_string())?;
+        if let Some(win) = windows_manifest {
+            morrow_updater_policy::execution::verify_artifact_file(path, &win.manifest)
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
     }
 }
 
@@ -1824,6 +1908,7 @@ pub(crate) fn download_or_reuse_candidate(
         expected_digest,
         filename,
         macos_manifest,
+        windows_manifest,
     } = artifact;
     if should_abort() {
         return Err("Update download cancelled.".to_owned());
@@ -1844,6 +1929,7 @@ pub(crate) fn download_or_reuse_candidate(
             expected_size,
             &expected_digest,
             macos_manifest.as_ref(),
+            windows_manifest.as_ref(),
         )
         .is_ok()
         {
@@ -1855,6 +1941,13 @@ pub(crate) fn download_or_reuse_candidate(
                 apply_quarantine_for_artifact(&artifact_path, ctx.test_override.as_ref())?;
                 #[cfg(not(test))]
                 apply_quarantine_for_artifact(&artifact_path)?;
+            }
+            if let Some(win) = windows_manifest.as_ref() {
+                persist_verified_windows_manifest_files(
+                    &version_dir,
+                    &win.manifest_bytes,
+                    &win.sig_bytes,
+                )?;
             }
             let canon_art = fs::canonicalize(&artifact_path)
                 .map(strip_windows_verbatim)
@@ -2006,6 +2099,7 @@ pub(crate) fn download_or_reuse_candidate(
         expected_size,
         &expected_digest,
         macos_manifest.as_ref(),
+        windows_manifest.as_ref(),
     ) {
         let _ = fs::remove_file(&part_path);
         return Err(err);
@@ -2026,6 +2120,13 @@ pub(crate) fn download_or_reuse_candidate(
         apply_quarantine_for_artifact(&artifact_path, ctx.test_override.as_ref())?;
         #[cfg(not(test))]
         apply_quarantine_for_artifact(&artifact_path)?;
+    }
+    if let Some(win) = windows_manifest.as_ref() {
+        persist_verified_windows_manifest_files(
+            &version_dir,
+            &win.manifest_bytes,
+            &win.sig_bytes,
+        )?;
     }
 
     let canon_art = fs::canonicalize(&artifact_path)

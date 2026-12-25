@@ -2398,6 +2398,30 @@ pub fn verify_windows_install_commit_with_env(
     has_portable_env: bool,
     registry: &dyn InstallLocationRegistry,
 ) -> Result<Option<VerifiedWindowsInstaller>, String> {
+    verify_windows_install_commit_with_env_and_key(
+        profile_dir,
+        current_exe,
+        current_app_version,
+        current_pid,
+        now_ms,
+        has_portable_env,
+        registry,
+        &morrow_updater_policy::manifest::PRODUCTION_KEY,
+    )
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+pub fn verify_windows_install_commit_with_env_and_key(
+    profile_dir: &Path,
+    current_exe: &Path,
+    current_app_version: &str,
+    current_pid: u32,
+    now_ms: u64,
+    has_portable_env: bool,
+    registry: &dyn InstallLocationRegistry,
+    trusted_key: &morrow_updater_policy::manifest::TrustedKey,
+) -> Result<Option<VerifiedWindowsInstaller>, String> {
     let updates_dir = profile_dir.join("updates");
     let dir_meta = match fs::symlink_metadata(&updates_dir) {
         Ok(meta) => meta,
@@ -2546,6 +2570,16 @@ pub fn verify_windows_install_commit_with_env(
         )
         .map_err(|e| e.to_string())?;
 
+        // Fail-closed Ed25519 `.sig` verification, target/version binding, and anti-replay check.
+        crate::updater_verify::verify_staged_windows_signature_with_key(
+            &canon_updates_dir,
+            &canon_staging,
+            &canon_artifact,
+            current_app_version,
+            version,
+            trusted_key,
+        )?;
+
         Ok(VerifiedWindowsInstaller {
             version: version.to_owned(),
             artifact_path: canon_artifact,
@@ -2604,7 +2638,7 @@ pub fn dispatch_windows_install_commit_with_env<F>(
 where
     F: FnOnce(&VerifiedWindowsInstaller) -> io::Result<()>,
 {
-    let Some(verified) = verify_windows_install_commit_with_env(
+    dispatch_windows_install_commit_with_env_and_key(
         profile_dir,
         current_exe,
         current_app_version,
@@ -2612,6 +2646,36 @@ where
         now_ms,
         has_portable_env,
         registry,
+        &morrow_updater_policy::manifest::PRODUCTION_KEY,
+        spawn_installer,
+    )
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_windows_install_commit_with_env_and_key<F>(
+    profile_dir: &Path,
+    current_exe: &Path,
+    current_app_version: &str,
+    current_pid: u32,
+    now_ms: u64,
+    has_portable_env: bool,
+    registry: &dyn InstallLocationRegistry,
+    trusted_key: &morrow_updater_policy::manifest::TrustedKey,
+    spawn_installer: F,
+) -> Result<Option<VerifiedWindowsInstaller>, String>
+where
+    F: FnOnce(&VerifiedWindowsInstaller) -> io::Result<()>,
+{
+    let Some(verified) = verify_windows_install_commit_with_env_and_key(
+        profile_dir,
+        current_exe,
+        current_app_version,
+        current_pid,
+        now_ms,
+        has_portable_env,
+        registry,
+        trusted_key,
     )?
     else {
         return Ok(None);
@@ -2623,9 +2687,9 @@ where
         ));
     }
 
-    let updates_dir = profile_dir.join("updates");
-    let commit_path = updates_dir.join(WINDOWS_PENDING_INSTALL_COMMIT_FILE);
-    let recovery_path = updates_dir.join(WINDOWS_PENDING_INSTALL_RECOVERY_FILE);
+    let canon_updates_dir = verify_clean_existing_path(&profile_dir.join("updates"))?;
+    let commit_path = canon_updates_dir.join(WINDOWS_PENDING_INSTALL_COMMIT_FILE);
+    let recovery_path = canon_updates_dir.join(WINDOWS_PENDING_INSTALL_RECOVERY_FILE);
     remove_regular_updates_file_if_present(&recovery_path)?;
     fs::rename(&commit_path, &recovery_path).map_err(|err| {
         format!("Installer spawned, but failed recording install recovery marker: {err}")
@@ -2655,7 +2719,10 @@ pub fn reconcile_windows_install_recovery(
         }
     }
 
-    let recovery_path = updates_dir.join(WINDOWS_PENDING_INSTALL_RECOVERY_FILE);
+    let canon_updates_dir = verify_clean_existing_path(&updates_dir)?;
+    crate::updater_verify::record_replay_floor(&canon_updates_dir, current_app_version)?;
+
+    let recovery_path = canon_updates_dir.join(WINDOWS_PENDING_INSTALL_RECOVERY_FILE);
     let lmeta = match fs::symlink_metadata(&recovery_path) {
         Ok(meta) => meta,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -2754,8 +2821,13 @@ mod updater_commit_tests {
         fs::write(&uninstall_path, b"uninst").unwrap();
 
         let installer_path = staging_dir.join(morrow_updater_policy::manifest::WINDOWS_SETUP_NAME);
-        let installer_bytes = b"synthetic-nsis-installer-payload";
+        let installer_bytes = crate::updater_verify::test_fixtures::SYNTHETIC_INSTALLER_BYTES;
         fs::write(&installer_path, installer_bytes).unwrap();
+        let manifest_path = staging_dir.join(morrow_updater_policy::manifest::WINDOWS_MANIFEST_NAME);
+        let sig_path = staging_dir.join(morrow_updater_policy::manifest::WINDOWS_SIGNATURE_NAME);
+        fs::write(&manifest_path, crate::updater_verify::test_fixtures::MANIFEST_V230_JSON).unwrap();
+        fs::write(&sig_path, crate::updater_verify::test_fixtures::MANIFEST_V230_SIG).unwrap();
+        let test_key = crate::updater_verify::test_fixtures::test_trusted_key();
         let sha512_b64 =
             "rCh+wpt4JMa+WE9s1r26M2UKl3YO88Lyy9RttG9WCn2DMKk7Cyo+AmncV3XS9cQd7MkU1rw+8RjrCKZ75Qc3sw==";
 
@@ -2778,8 +2850,8 @@ mod updater_commit_tests {
         let reg = StubRegistry(Ok(Some(install_dir.to_string_lossy().into_owned())));
         let recovery_path = updates_dir.join(WINDOWS_PENDING_INSTALL_RECOVERY_FILE);
 
-        // 1. Verify alone does NOT delete commit_path before installer spawn.
-        let pre_verified = verify_windows_install_commit_with_env(
+        // 0. Default production key rejects test-signed update fail-closed.
+        assert!(verify_windows_install_commit_with_env(
             &profile_dir,
             &exe_path,
             "2.2.0",
@@ -2787,6 +2859,40 @@ mod updater_commit_tests {
             1_796_880_010_000,
             false,
             &reg,
+        )
+        .is_err());
+        assert!(!commit_path.exists());
+        fs::write(&commit_path, commit_payload.to_string()).unwrap();
+        set_private_mode(&commit_path, 0o600);
+
+        // 0b. Missing `.sig` fails closed and consumes commit.
+        fs::remove_file(&sig_path).unwrap();
+        assert!(verify_windows_install_commit_with_env_and_key(
+            &profile_dir,
+            &exe_path,
+            "2.2.0",
+            4242,
+            1_796_880_010_000,
+            false,
+            &reg,
+            &test_key,
+        )
+        .is_err());
+        assert!(!commit_path.exists());
+        fs::write(&sig_path, crate::updater_verify::test_fixtures::MANIFEST_V230_SIG).unwrap();
+        fs::write(&commit_path, commit_payload.to_string()).unwrap();
+        set_private_mode(&commit_path, 0o600);
+
+        // 1. Verify alone does NOT delete commit_path before installer spawn.
+        let pre_verified = verify_windows_install_commit_with_env_and_key(
+            &profile_dir,
+            &exe_path,
+            "2.2.0",
+            4242,
+            1_796_880_010_000,
+            false,
+            &reg,
+            &test_key,
         )
         .unwrap()
         .expect("verified installer");
@@ -2797,7 +2903,7 @@ mod updater_commit_tests {
         );
 
         // 2. Spawn failure preserves commit_path for retry without irreversible deletion.
-        let spawn_fail = dispatch_windows_install_commit_with_env(
+        let spawn_fail = dispatch_windows_install_commit_with_env_and_key(
             &profile_dir,
             &exe_path,
             "2.2.0",
@@ -2805,6 +2911,7 @@ mod updater_commit_tests {
             1_796_880_010_000,
             false,
             &reg,
+            &test_key,
             |_| Err(io::Error::new(io::ErrorKind::PermissionDenied, "spawn blocked")),
         );
         assert!(spawn_fail.is_err());
@@ -2814,9 +2921,9 @@ mod updater_commit_tests {
         );
         assert!(!recovery_path.exists());
 
-        // 3. Successful spawn consumes commit_path into recovery marker & prevents replay.
+        // 3. Successful spawn consumes commit_path into recovery marker WITHOUT advancing replay floor prematurely.
         let mut spawned_args: Option<(PathBuf, String)> = None;
-        let verified = dispatch_windows_install_commit_with_env(
+        let verified = dispatch_windows_install_commit_with_env_and_key(
             &profile_dir,
             &exe_path,
             "2.2.0",
@@ -2824,6 +2931,7 @@ mod updater_commit_tests {
             1_796_880_010_000,
             false,
             &reg,
+            &test_key,
             |v| {
                 spawned_args = Some((v.install_dir.clone(), windows_wait_pid_arg(4242)));
                 Ok(())
@@ -2845,20 +2953,27 @@ mod updater_commit_tests {
             recovery_path.exists(),
             "recovery marker must be kept until new version boots"
         );
+        assert_eq!(
+            crate::updater_verify::read_replay_floor(&updates_dir).unwrap(),
+            None,
+            "dispatch must not advance replay floor before the new version boots"
+        );
 
-        // Recovery reconciliation warns while still running old version and clears on new version.
+        // 3b. UAC cancel / NSIS failure: reopening old v2.2.0 warns, sets floor to 2.2.0, and allows retrying v2.3.0.
         assert!(reconcile_windows_install_recovery(&profile_dir, "2.2.0")
             .unwrap()
             .is_some());
         assert!(recovery_path.exists());
         assert_eq!(
-            reconcile_windows_install_recovery(&profile_dir, "2.3.0").unwrap(),
-            None
+            crate::updater_verify::read_replay_floor(&updates_dir)
+                .unwrap()
+                .as_deref(),
+            Some("2.2.0")
         );
-        assert!(!recovery_path.exists());
 
-        // Second dispatch call sees no pending commit.
-        assert!(dispatch_windows_install_commit_with_env(
+        fs::write(&commit_path, commit_payload.to_string()).unwrap();
+        set_private_mode(&commit_path, 0o600);
+        let retried = dispatch_windows_install_commit_with_env_and_key(
             &profile_dir,
             &exe_path,
             "2.2.0",
@@ -2866,6 +2981,56 @@ mod updater_commit_tests {
             1_796_880_010_000,
             false,
             &reg,
+            &test_key,
+            |_| Ok(()),
+        )
+        .unwrap()
+        .expect("retry after UAC cancel / NSIS failure must succeed");
+        assert_eq!(retried.version, "2.3.0");
+        assert!(!commit_path.exists());
+        assert!(recovery_path.exists());
+
+        // 3c. Booting the upgraded v2.3.0 clears recovery marker and locks replay floor at 2.3.0.
+        assert_eq!(
+            reconcile_windows_install_recovery(&profile_dir, "2.3.0").unwrap(),
+            None
+        );
+        assert!(!recovery_path.exists());
+        assert_eq!(
+            crate::updater_verify::read_replay_floor(&updates_dir)
+                .unwrap()
+                .as_deref(),
+            Some("2.3.0")
+        );
+
+        // Replaying the already-installed v2.3.0 commit is now rejected by the replay floor.
+        fs::write(&commit_path, commit_payload.to_string()).unwrap();
+        set_private_mode(&commit_path, 0o600);
+        let replay_err = dispatch_windows_install_commit_with_env_and_key(
+            &profile_dir,
+            &exe_path,
+            "2.2.0",
+            4242,
+            1_796_880_010_000,
+            false,
+            &reg,
+            &test_key,
+            |_| Ok(()),
+        )
+        .unwrap_err();
+        assert!(replay_err.contains("replay"), "unexpected replay error: {replay_err}");
+        assert!(!commit_path.exists());
+
+        // Second dispatch call sees no pending commit.
+        assert!(dispatch_windows_install_commit_with_env_and_key(
+            &profile_dir,
+            &exe_path,
+            "2.2.0",
+            4242,
+            1_796_880_010_000,
+            false,
+            &reg,
+            &test_key,
             |_| Ok(()),
         )
         .unwrap()
@@ -2875,7 +3040,7 @@ mod updater_commit_tests {
         fs::write(&commit_path, commit_payload.to_string()).unwrap();
         set_private_mode(&commit_path, 0o600);
         let wrong_reg = StubRegistry(Ok(Some(root.path().to_string_lossy().into_owned())));
-        assert!(dispatch_windows_install_commit_with_env(
+        assert!(dispatch_windows_install_commit_with_env_and_key(
             &profile_dir,
             &exe_path,
             "2.2.0",
@@ -2883,6 +3048,7 @@ mod updater_commit_tests {
             1_796_880_010_000,
             false,
             &wrong_reg,
+            &test_key,
             |_| Ok(()),
         )
         .is_err());
@@ -2891,7 +3057,7 @@ mod updater_commit_tests {
         // Portable env variable rejects & consumes commit file.
         fs::write(&commit_path, commit_payload.to_string()).unwrap();
         set_private_mode(&commit_path, 0o600);
-        assert!(dispatch_windows_install_commit_with_env(
+        assert!(dispatch_windows_install_commit_with_env_and_key(
             &profile_dir,
             &exe_path,
             "2.2.0",
@@ -2899,6 +3065,7 @@ mod updater_commit_tests {
             1_796_880_010_000,
             true,
             &reg,
+            &test_key,
             |_| Ok(()),
         )
         .is_err());
@@ -2908,7 +3075,7 @@ mod updater_commit_tests {
         fs::write(&installer_path, b"corrupted-nsis-bytes-same-len-ish!").unwrap();
         fs::write(&commit_path, commit_payload.to_string()).unwrap();
         set_private_mode(&commit_path, 0o600);
-        assert!(dispatch_windows_install_commit_with_env(
+        assert!(dispatch_windows_install_commit_with_env_and_key(
             &profile_dir,
             &exe_path,
             "2.2.0",
@@ -2916,9 +3083,79 @@ mod updater_commit_tests {
             1_796_880_010_000,
             false,
             &reg,
+            &test_key,
             |_| Ok(()),
         )
         .is_err());
         assert!(!commit_path.exists());
+    }
+
+    #[test]
+    fn windows_runtime_persisted_manifest_and_sig_pass_commit_verification_end_to_end() {
+        let root = tempfile::Builder::new()
+            .prefix("morrow-win-e2e-stage-")
+            .tempdir()
+            .unwrap();
+        let profile_dir = root.path().join("profile");
+        let updates_dir = profile_dir.join("updates");
+        let staging_dir = updates_dir.join("v2.3.0");
+        let install_dir = root.path().join("Programs").join("MorrowMail");
+        fs::create_dir_all(&staging_dir).unwrap();
+        fs::create_dir_all(&install_dir).unwrap();
+        set_private_mode(&profile_dir, 0o700);
+        set_private_mode(&updates_dir, 0o700);
+        set_private_mode(&staging_dir, 0o700);
+
+        let exe_path = install_dir.join("morrow-desktop-windows.exe");
+        let uninstall_path = install_dir.join("Uninstall.exe");
+        fs::write(&exe_path, b"exe").unwrap();
+        fs::write(&uninstall_path, b"uninst").unwrap();
+
+        let installer_path = staging_dir.join(morrow_updater_policy::manifest::WINDOWS_SETUP_NAME);
+        let installer_bytes = crate::updater_verify::test_fixtures::SYNTHETIC_INSTALLER_BYTES;
+        fs::write(&installer_path, installer_bytes).unwrap();
+
+        // Persist signed manifest + .sig using the exact live_core::updater atomic helper.
+        morrow_desktop_runtime::live_core::updater::persist_verified_windows_manifest_files(
+            &staging_dir,
+            crate::updater_verify::test_fixtures::MANIFEST_V230_JSON.as_bytes(),
+            crate::updater_verify::test_fixtures::MANIFEST_V230_SIG.as_bytes(),
+        )
+        .unwrap();
+
+        let sha512_b64 =
+            "rCh+wpt4JMa+WE9s1r26M2UKl3YO88Lyy9RttG9WCn2DMKk7Cyo+AmncV3XS9cQd7MkU1rw+8RjrCKZ75Qc3sw==";
+        let commit_path = updates_dir.join(WINDOWS_PENDING_INSTALL_COMMIT_FILE);
+        let commit_payload = json!({
+            "schemaVersion": 1,
+            "pid": 5151,
+            "createdAtMs": 1_796_880_000_000u64,
+            "platform": "win32",
+            "version": "2.3.0",
+            "targetPath": install_dir.to_string_lossy(),
+            "stagingDir": staging_dir.to_string_lossy(),
+            "artifactPath": installer_path.to_string_lossy(),
+            "expectedDigest": sha512_b64,
+            "expectedSize": installer_bytes.len(),
+        });
+        fs::write(&commit_path, commit_payload.to_string()).unwrap();
+        set_private_mode(&commit_path, 0o600);
+
+        let reg = StubRegistry(Ok(Some(install_dir.to_string_lossy().into_owned())));
+        let test_key = crate::updater_verify::test_fixtures::test_trusted_key();
+        let verified = verify_windows_install_commit_with_env_and_key(
+            &profile_dir,
+            &exe_path,
+            "2.2.0",
+            5151,
+            1_796_880_010_000,
+            false,
+            &reg,
+            &test_key,
+        )
+        .unwrap()
+        .expect("persisted Windows manifest + .sig must pass install commit verification");
+        assert_eq!(verified.version, "2.3.0");
+        assert_eq!(verified.expected_size, installer_bytes.len() as u64);
     }
 }
