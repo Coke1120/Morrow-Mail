@@ -7,7 +7,7 @@ use crate::storage::{
 };
 use morrow_ipc_dispatcher::spoke::SpokeHost;
 use morrow_storage_core::WritePriority;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Value};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
@@ -659,7 +659,7 @@ fn save_template_tx(
     html_body: &str,
 ) -> Result<Value, Value> {
     let tx = conn
-        .transaction()
+        .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| fail("template_write", "Could not start template transaction."))?;
     ensure_mail_templates_table(&tx)
         .map_err(|_| fail("template_write", "Could not prepare templates table."))?;
@@ -765,7 +765,9 @@ fn handle_delete_template_inner(
             },
         ));
     }
-    let deleted = conn.transaction().and_then(|tx| {
+    let deleted = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .and_then(|tx| {
         ensure_mail_templates_table(&tx)?;
         tx.execute(
             "DELETE FROM mail_templates WHERE account_id = ?1 AND id = ?2",
@@ -1071,7 +1073,7 @@ fn handle_upsert_signature_inner(conn: &mut Connection, payload: &Value) -> Valu
     let body_text = if html.is_empty() { Some(text) } else { None };
     let body_html = if html.is_empty() { None } else { Some(html) };
 
-    let tx = match conn.transaction() {
+    let tx = match conn.transaction_with_behavior(TransactionBehavior::Immediate) {
         Ok(t) => t,
         Err(_) => return fail("invalid", "Could not start signature transaction."),
     };
@@ -1246,7 +1248,7 @@ fn handle_delete_signature_inner(conn: &mut Connection, payload: &Value) -> Valu
     if id.is_empty() {
         return fail("not-found", "That signature is gone.");
     }
-    let tx = match conn.transaction() {
+    let tx = match conn.transaction_with_behavior(TransactionBehavior::Immediate) {
         Ok(t) => t,
         Err(_) => return fail("mail_db", "Could not delete signature."),
     };
@@ -1574,5 +1576,85 @@ mod tests {
             }),
         );
         assert_eq!(update_at_cap["value"]["success"], true, "{update_at_cap}");
+    }
+
+    #[test]
+    fn wal_template_and_signature_writes_acquire_immediate_lock_upfront() {
+        let host = SigTestHost::new("wal-immediate");
+        host.seed_accounts(&["acc-1"]);
+        let db_path = host.dir.join("mail.sqlite");
+
+        let wal_setup = Connection::open(&db_path).unwrap();
+        wal_setup.execute_batch("PRAGMA journal_mode = WAL;").unwrap();
+        drop(wal_setup);
+
+        let blocker = Connection::open(&db_path).unwrap();
+        blocker.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+        let mut conn = Connection::open(&db_path).unwrap();
+        conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+
+        // save_template_tx must fail at BEGIN IMMEDIATE before reading or creating tables.
+        let save_err = save_template_tx(&mut conn, "acc-1", "", "T1", "Subj", "<p>Body</p>")
+            .expect_err("locked WAL must reject save_template_tx");
+        assert_eq!(save_err["value"]["error"]["code"], "template_write");
+        assert_eq!(
+            save_err["value"]["error"]["message"],
+            "Could not start template transaction."
+        );
+
+        // handle_delete_template_inner must fail at BEGIN IMMEDIATE.
+        let del_tpl_err = handle_delete_template_inner(
+            &mut conn,
+            &json!({ "accountId": "acc-1", "id": "00000000-0000-4000-8000-000000000001" }),
+        )
+        .expect_err("locked WAL must reject handle_delete_template_inner");
+        assert_eq!(del_tpl_err["value"]["error"]["code"], "template_write");
+
+        // handle_upsert_signature_inner with a nonexistent ID would return not-found under DEFERRED;
+        // IMMEDIATE must fail immediately at transaction start with "Could not start signature transaction.".
+        let upsert_err = handle_upsert_signature_inner(
+            &mut conn,
+            &json!({ "accountId": "acc-1", "id": "sig-missing", "name": "S", "text": "Hi" }),
+        );
+        assert_eq!(upsert_err["value"]["success"], false, "{upsert_err}");
+        assert_eq!(
+            upsert_err["value"]["error"]["message"],
+            "Could not start signature transaction."
+        );
+
+        // handle_delete_signature_inner with a nonexistent ID would return not-found under DEFERRED;
+        // IMMEDIATE must fail immediately at transaction start with mail_db.
+        let del_sig_err = handle_delete_signature_inner(
+            &mut conn,
+            &json!({ "accountId": "acc-1", "id": "sig-missing" }),
+        );
+        assert_eq!(del_sig_err["value"]["success"], false, "{del_sig_err}");
+        assert_eq!(del_sig_err["value"]["error"]["code"], "mail_db", "{del_sig_err}");
+
+        blocker.execute_batch("ROLLBACK;").unwrap();
+        drop(blocker);
+
+        // After lock release, template and signature write paths succeed cleanly.
+        let saved_tpl = save_template_tx(&mut conn, "acc-1", "", "T1", "Subj", "<p>Body</p>")
+            .expect("save_template_tx should succeed once lock released");
+        let tpl_id = saved_tpl["id"].as_str().unwrap().to_owned();
+        assert!(handle_delete_template_inner(
+            &mut conn,
+            &json!({ "accountId": "acc-1", "id": tpl_id }),
+        )
+        .is_ok());
+
+        let saved_sig = handle_upsert_signature_inner(
+            &mut conn,
+            &json!({ "accountId": "acc-1", "name": "Work", "text": "Regards" }),
+        );
+        assert_eq!(saved_sig["value"]["success"], true, "{saved_sig}");
+        let sig_id = saved_sig["value"]["data"]["id"].as_str().unwrap().to_owned();
+        let del_sig_ok = handle_delete_signature_inner(
+            &mut conn,
+            &json!({ "accountId": "acc-1", "id": sig_id }),
+        );
+        assert_eq!(del_sig_ok["value"]["success"], true, "{del_sig_ok}");
     }
 }
