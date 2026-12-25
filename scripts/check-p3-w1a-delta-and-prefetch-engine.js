@@ -582,3 +582,339 @@ test("createNeighborPrefetcher: strict main-window-only security boundary", () =
     assert.equal(prefetcher.size(), 0);
   }
 });
+
+test("applyPushDelta: cross-account visibleMessageRows DOM safety and pageSize eviction / self-eviction guard", (t) => {
+  const dom = new JSDOM('<div id="list"></div>');
+  t.after(() => dom.window.close());
+  const { document } = dom.window;
+  const listEl = document.getElementById("list");
+
+  const engine = mailListEngineModule.createMailListEngine();
+  const baseMs = Date.UTC(2026, 11, 25, 10, 0, 0);
+  const acct2Email = makeEmail(10, { id: "shared-id", accountId: "acct-2", date: new Date(baseMs).toISOString(), unread: true });
+  const acct1EmailNew = makeEmail(1, { id: "m-new", accountId: "acct-1", date: new Date(baseMs - 10_000).toISOString() });
+  const acct1EmailOld = makeEmail(2, { id: "shared-id", accountId: "acct-1", date: new Date(baseMs - 20_000).toISOString() });
+  const state = {
+    emails: [acct1EmailNew, acct1EmailOld],
+    listTotal: 2,
+    listOffset: 0,
+    pageSize: 2,
+    sort: "date",
+    sortDir: "desc",
+    folderId: "INBOX",
+    accountId: "acct-1",
+    hasMoreInCache: false,
+  };
+  engine.syncEmails(state.emails);
+
+  const messageRows = new Map();
+  const visibleMessageRows = new Map();
+  // visibleMessageRows holds acct-2's row under "shared-id" (e.g. All Inbox collision or stale visible entry)
+  const acct2Cached = createDomRow(document, acct2Email);
+  listEl.appendChild(acct2Cached.row);
+  visibleMessageRows.set("shared-id", acct2Cached);
+
+  // 1. removeEmailFromView for acct-3 with colliding id "shared-id" must NOT touch acct-2's DOM or inflate removedCount
+  const rRemoveOther = engine.applyPushDelta(
+    { v: 1, accountId: "acct-3", seq: 1, kind: "patch", removedIds: ["shared-id"] },
+    { state, messageRows, visibleMessageRows, doc: document },
+  );
+  assert.equal(rRemoveOther.applied, true);
+  assert.equal(rRemoveOther.removedCount, 0, "must not count colliding visibleMessageRows from another account");
+  assert.equal(visibleMessageRows.get("shared-id"), acct2Cached, "acct-2 visible row must remain intact");
+  assert.equal(acct2Cached.row.isConnected, true, "acct-2 DOM row must not be removed");
+
+  // 2. flags for acct-3 with colliding id "shared-id" must NOT match acct-2's visibleMessageRows or inflate patchedCount
+  const rFlagsOther = engine.applyPushDelta(
+    { v: 1, accountId: "acct-3", seq: 2, kind: "patch", flags: [{ id: "shared-id", unread: false }] },
+    { state, messageRows, visibleMessageRows, doc: document },
+  );
+  assert.equal(rFlagsOther.applied, true);
+  assert.equal(rFlagsOther.patchedCount, 0, "flags must not patch colliding visibleMessageRows from another account");
+  assert.equal(acct2Email.unread, true, "acct-2 email must remain unread");
+
+  // 3. upserted older email falling at insertIdx === pageSize (evicted === item) must skip onUpsertRow & upsertedCount
+  const upsertedCallbacks = [];
+  const tooOld = makeEmail(99, { id: "m-oldest", accountId: "acct-1", date: new Date(baseMs - 90_000).toISOString() });
+  const rSelfEvict = engine.applyPushDelta(
+    { v: 1, accountId: "acct-1", seq: 1, kind: "patch", upserted: [tooOld] },
+    {
+      state,
+      messageRows,
+      visibleMessageRows,
+      doc: document,
+      onUpsertRow: (item, idx, isNew) => { upsertedCallbacks.push({ id: item.id, idx, isNew }); },
+    },
+  );
+  assert.equal(rSelfEvict.applied, true);
+  assert.equal(rSelfEvict.upsertedCount, 0, "self-evicted older upsert must not increment upsertedCount");
+  assert.equal(upsertedCallbacks.length, 0, "self-evicted older upsert must not invoke onUpsertRow");
+  assert.equal(state.hasMoreInCache, true);
+  assert.deepEqual(state.emails.map((e) => e.id), ["m-new", "shared-id"]);
+
+  // 4. upserted newer email evicts acct-1's "shared-id" without deleting acct-2's colliding visibleMessageRows DOM
+  const brandNew = makeEmail(0, { id: "m-top", accountId: "acct-1", date: new Date(baseMs + 10_000).toISOString() });
+  const rEvictAcct1 = engine.applyPushDelta(
+    { v: 1, accountId: "acct-1", seq: 2, kind: "patch", upserted: [brandNew] },
+    {
+      state,
+      messageRows,
+      visibleMessageRows,
+      doc: document,
+      onUpsertRow: (item, idx, isNew) => { upsertedCallbacks.push({ id: item.id, idx, isNew }); },
+    },
+  );
+  assert.equal(rEvictAcct1.applied, true);
+  assert.equal(rEvictAcct1.upsertedCount, 1);
+  assert.deepEqual(upsertedCallbacks, [{ id: "m-top", idx: 0, isNew: true }]);
+  assert.deepEqual(state.emails.map((e) => e.id), ["m-top", "m-new"]);
+  assert.equal(visibleMessageRows.get("shared-id"), acct2Cached, "acct-1 eviction must not delete acct-2 visibleMessageRows");
+  assert.equal(acct2Cached.row.isConnected, true, "acct-1 eviction must not detach acct-2 DOM row");
+});
+
+test("applyPushDelta: out-of-order older seq must not rewind lastSeqByAccount or overwrite newer folderCounts", () => {
+  const engine = mailListEngineModule.createMailListEngine();
+  const state = {
+    emails: [makeEmail(0)],
+    listTotal: 1,
+    listOffset: 0,
+    sort: "date",
+    sortDir: "desc",
+    folderId: "INBOX",
+    accountId: "acct-1",
+  };
+  engine.syncEmails(state.emails);
+
+  const countUpdates = [];
+  const onFolderCounts = (counts) => { countUpdates.push(counts); };
+
+  // Establish seq=5 via contiguous start
+  const r5 = engine.applyPushDelta(
+    { v: 1, accountId: "acct-1", seq: 5, kind: "patch", flags: [], folderCounts: { INBOX: { total: 5, unread: 5 } } },
+    { state, onFolderCounts },
+  );
+  assert.equal(r5.applied, true);
+  assert.equal(engine.lastSeqByAccount.get("acct-1"), 5);
+  assert.equal(countUpdates.length, 1);
+
+  // Older out-of-order seq=3 arrives with stale folderCounts -> must NOT rewind cursor or call onFolderCounts
+  const rStale = engine.applyPushDelta(
+    { v: 1, accountId: "acct-1", seq: 3, kind: "patch", flags: [], folderCounts: { INBOX: { total: 1, unread: 1 } } },
+    { state, onFolderCounts },
+  );
+  assert.equal(rStale.applied, false);
+  assert.equal(rStale.action, "invalidate");
+  assert.equal(rStale.reason, "seq_out_of_order");
+  assert.equal(rStale.folderCounts, null);
+  assert.equal(engine.lastSeqByAccount.get("acct-1"), 5, "cursor must not rewind from 5 to 3");
+  assert.equal(countUpdates.length, 1, "stale out-of-order packet must not overwrite newer folderCounts");
+
+  // Next contiguous seq=6 succeeds without false gap
+  const r6 = engine.applyPushDelta(
+    { v: 1, accountId: "acct-1", seq: 6, kind: "patch", flags: [], folderCounts: { INBOX: { total: 6, unread: 6 } } },
+    { state, onFolderCounts },
+  );
+  assert.equal(r6.applied, true);
+  assert.equal(engine.lastSeqByAccount.get("acct-1"), 6);
+  assert.equal(countUpdates.length, 2);
+
+  // Forward seq gap seq=9 (> 6) advances cursor to 9 and delivers newer folderCounts
+  const rGap = engine.applyPushDelta(
+    { v: 1, accountId: "acct-1", seq: 9, kind: "patch", flags: [], folderCounts: { INBOX: { total: 9, unread: 9 } } },
+    { state, onFolderCounts },
+  );
+  assert.equal(rGap.applied, false);
+  assert.equal(rGap.reason, "seq_gap");
+  assert.equal(engine.lastSeqByAccount.get("acct-1"), 9);
+  assert.equal(countUpdates.length, 3);
+  assert.deepEqual(countUpdates[2], { INBOX: { total: 9, unread: 9 } });
+});
+
+test("applyPushDelta: unreadOnly/starredOnly degrades to invalidate when non-listed message becomes unread or starred", () => {
+  const engine = mailListEngineModule.createMailListEngine();
+  const state = {
+    emails: [makeEmail(0, { unread: true, isStarred: true })],
+    listTotal: 1,
+    listOffset: 0,
+    sort: "date",
+    sortDir: "desc",
+    folderId: "INBOX",
+    accountId: "acct-1",
+    unreadOnly: true,
+    starredOnly: false,
+  };
+  engine.syncEmails(state.emails);
+
+  // In unreadOnly view, non-listed message marked unread in same account/folder -> clean invalidate (no state mutation)
+  const rUnreadInsert = engine.applyPushDelta(
+    {
+      v: 1,
+      accountId: "acct-1",
+      seq: 1,
+      kind: "patch",
+      removedIds: ["m-0"],
+      flags: [{ id: "m-hidden", folderId: "INBOX", unread: true }],
+    },
+    { state },
+  );
+  assert.equal(rUnreadInsert.applied, false);
+  assert.equal(rUnreadInsert.action, "invalidate");
+  assert.equal(rUnreadInsert.reason, "filtered_view_flag_insert");
+  assert.equal(state.emails.length, 1, "pre-check must degrade before mutating removedIds");
+
+  // Non-matching folderId in unreadOnly view does NOT falsely invalidate
+  const rOtherFolder = engine.applyPushDelta(
+    {
+      v: 1,
+      accountId: "acct-1",
+      seq: 2,
+      kind: "patch",
+      flags: [{ id: "m-sent-hidden", folderId: "SENT", unread: true }],
+    },
+    { state },
+  );
+  assert.equal(rOtherFolder.applied, true);
+
+  // Non-matching accountId in single-account unreadOnly view does NOT falsely invalidate
+  const rOtherAcct = engine.applyPushDelta(
+    {
+      v: 1,
+      accountId: "acct-2",
+      seq: 1,
+      kind: "patch",
+      flags: [{ id: "m-other-acct", folderId: "INBOX", unread: true }],
+    },
+    { state },
+  );
+  assert.equal(rOtherAcct.applied, true);
+
+  // In starredOnly view, non-listed message starred (without folderId) -> clean invalidate
+  state.unreadOnly = false;
+  state.starredOnly = true;
+  const rStarInsert = engine.applyPushDelta(
+    {
+      v: 1,
+      accountId: "acct-1",
+      seq: 3,
+      kind: "patch",
+      flags: [{ id: "m-newly-starred", isStarred: true }],
+    },
+    { state },
+  );
+  assert.equal(rStarInsert.applied, false);
+  assert.equal(rStarInsert.action, "invalidate");
+  assert.equal(rStarInsert.reason, "filtered_view_flag_insert");
+});
+
+test("createNeighborPrefetcher: All Inbox multi-account bucketing, error-envelope rejection, and ?role= / fail-closed window role", async (t) => {
+  const clock = createFakeClock();
+  const localCalls = [];
+  const remoteCalls = [];
+
+  const mixedEmails = [
+    makeEmail(0, { id: "a1-0", accountId: "acct-1", bodyComplete: true }),
+    makeEmail(1, { id: "a2-1", accountId: "acct-2", bodyComplete: true }), // current
+    makeEmail(2, { id: "a1-2", accountId: "acct-1", bodyComplete: true }), // +1 local acct-1
+    makeEmail(3, { id: "a2-3", accountId: "acct-2", bodyComplete: false }), // +2 remote acct-2
+    makeEmail(4, { id: "a1-4", accountId: "acct-1", bodyComplete: false }),
+  ];
+
+  // Put an acct-1 remote item at -2? Let's test index 1: +1=a1-2(local acct-1), +2=a2-3(remote acct-2), -1=a1-0(local acct-1)
+  // Add a second local account at index 0 -> acct-2, so local has both acct-1 and acct-2
+  mixedEmails[0] = makeEmail(0, { id: "a2-0", accountId: "acct-2", bodyComplete: true });
+  // Make index 1 current, add remote acct-1 at index 0? Better: 5 items centered at index 2
+  const allInboxEmails = [
+    makeEmail(0, { id: "r-a1", accountId: "acct-1", bodyComplete: false }), // -2 remote acct-1
+    makeEmail(1, { id: "l-a2", accountId: "acct-2", bodyComplete: true }),  // -1 local acct-2
+    makeEmail(2, { id: "cur", accountId: "acct-1", bodyComplete: true }),   // current
+    makeEmail(3, { id: "l-a1", accountId: "acct-1", bodyComplete: true }),  // +1 local acct-1
+    makeEmail(4, { id: "r-a2", accountId: "acct-2", bodyComplete: false }), // +2 remote acct-2
+  ];
+
+  const prefetcher = readerControllerModule.createNeighborPrefetcher({
+    windowRole: "main",
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+    isOnline: () => true,
+    fetchCachedBodies: async ({ accountId, emailIds }) => {
+      localCalls.push({ accountId, emailIds });
+      // Return object-map without explicit item.accountId so bucketAccountId must be used
+      const map = {};
+      for (const id of emailIds) map[id] = { textBody: `body-${accountId}-${id}` };
+      return map;
+    },
+    enqueueRemotePrefetch: async ({ accountId, emailIds }) => {
+      remoteCalls.push({ accountId, emailIds });
+    },
+  });
+
+  prefetcher.schedule({ emails: allInboxEmails, currentIndex: 2, direction: "down", accountId: "acct-1", folderId: "ALL_INBOX" });
+  clock.advance(180);
+  await Promise.resolve();
+  await Promise.resolve();
+
+  assert.deepEqual(localCalls, [
+    { accountId: "acct-1", emailIds: ["l-a1"] },
+    { accountId: "acct-2", emailIds: ["l-a2"] },
+  ]);
+  assert.deepEqual(remoteCalls, [
+    { accountId: "acct-2", emailIds: ["r-a2"] },
+    { accountId: "acct-1", emailIds: ["r-a1"] },
+  ]);
+  assert.equal(prefetcher.getCached("acct-1", "l-a1")?.textBody, "body-acct-1-l-a1");
+  assert.equal(prefetcher.getCached("acct-2", "l-a2")?.textBody, "body-acct-2-l-a2");
+  assert.equal(prefetcher.hasCached("acct-1", "l-a2"), false, "acct-2 body must not be stored under acct-1");
+
+  // ingestFetchedBodies: reject { ok: false }, { error: ... }, and non-body object fallback entries
+  let nextResponse = null;
+  const errPrefetcher = readerControllerModule.createNeighborPrefetcher({
+    windowRole: "main",
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+    fetchCachedBodies: async () => nextResponse,
+  });
+  const simpleEmails = [makeEmail(0), makeEmail(1)];
+
+  for (const badPayload of [
+    { ok: false, error: "ipc_failed", "m-1": { textBody: "should-not-store" } },
+    { error: "timeout", bodies: [{ id: "m-1", textBody: "should-not-store" }] },
+    { meta: { count: 1 }, status: { code: 500 }, badEntry: { foo: "bar" } },
+  ]) {
+    nextResponse = badPayload;
+    errPrefetcher.schedule({ emails: simpleEmails, currentIndex: 0, accountId: "acct-1", folderId: "INBOX" });
+    clock.advance(180);
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(errPrefetcher.size(), 0, "error/non-body envelope must not pollute 8-item LRU");
+  }
+
+  // resolveWindowRole: fail-closed when getWindowRole returns empty/invalid value or throws
+  for (const badGetter of [() => "", () => "   ", () => null, () => undefined, () => 42, () => { throw new Error("boom"); }]) {
+    const p = readerControllerModule.createNeighborPrefetcher({ getWindowRole: badGetter });
+    const res = p.schedule({ emails: simpleEmails, currentIndex: 0, accountId: "acct-1", folderId: "INBOX" });
+    assert.equal(res.scheduled, false, "invalid getWindowRole must fail-closed");
+    assert.equal(res.reason, "non_main_window");
+    assert.equal(p.setCached("acct-1", "m-0", { id: "m-0", textBody: "x" }), false);
+  }
+
+  // resolveWindowRole: detects ?role=reader from window.location.search even before dataset.window is set
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  t.after(() => {
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+    if (prevDocument === undefined) delete globalThis.document;
+    else globalThis.document = prevDocument;
+  });
+
+  const dom = new JSDOM("<!doctype html><html><body></body></html>", { url: "https://morrow.invalid/index.html?role=reader" });
+  t.after(() => dom.window.close());
+  globalThis.window = dom.window;
+  globalThis.document = dom.window.document;
+
+  const queryRolePrefetcher = readerControllerModule.createNeighborPrefetcher();
+  assert.equal(queryRolePrefetcher.stats().windowRole, "reader");
+  const queryRoleRes = queryRolePrefetcher.schedule({ emails: simpleEmails, currentIndex: 0, accountId: "acct-1", folderId: "INBOX" });
+  assert.equal(queryRoleRes.scheduled, false, "?role=reader must be blocked as non-main window");
+  assert.equal(queryRoleRes.reason, "non_main_window");
+});

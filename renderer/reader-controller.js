@@ -441,13 +441,33 @@
 
     function resolveWindowRole() {
       if (typeof options.getWindowRole === "function") {
-        return String(options.getWindowRole() || "main").toLowerCase();
+        let raw;
+        try {
+          raw = options.getWindowRole();
+        } catch {
+          return "unknown";
+        }
+        if (typeof raw !== "string") return "unknown";
+        const normalized = raw.trim().toLowerCase();
+        return normalized || "unknown";
       }
-      if (typeof options.windowRole === "string" && options.windowRole) {
-        return options.windowRole.toLowerCase();
+      if (typeof options.windowRole === "string" && options.windowRole.trim()) {
+        return options.windowRole.trim().toLowerCase();
       }
       if (typeof document !== "undefined" && document?.documentElement?.dataset?.window) {
-        return String(document.documentElement.dataset.window).toLowerCase();
+        const docRole = String(document.documentElement.dataset.window).trim().toLowerCase();
+        if (docRole) return docRole;
+      }
+      try {
+        const search = typeof window !== "undefined" && window?.location ? window.location.search : "";
+        if (typeof search === "string" && search) {
+          const queryRole = new URLSearchParams(search).get("role");
+          if (typeof queryRole === "string" && queryRole.trim()) {
+            return queryRole.trim().toLowerCase();
+          }
+        }
+      } catch {
+        // Ignore synthetic/vm environments without valid window.location or URLSearchParams.
       }
       return "main";
     }
@@ -601,8 +621,19 @@
       return { direction, offsets, candidates, local, remote };
     }
 
+    function isBodyPayloadEntry(item) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) return false;
+      if (item.ok === false || item.error) return false;
+      return (
+        typeof item.htmlBody === "string"
+        || typeof item.textBody === "string"
+        || item.oversizeSkipped === true
+      );
+    }
+
     function ingestFetchedBodies(result, fallbackAccountId) {
-      if (!result) return 0;
+      if (!result || typeof result !== "object") return 0;
+      if (result.ok === false || result.error) return 0;
       let stored = 0;
       const list = Array.isArray(result)
         ? result
@@ -613,19 +644,33 @@
         for (let i = 0; i < list.length; i += 1) {
           const item = list[i];
           if (!item || typeof item !== "object" || item.id === undefined || item.id === null || item.id === "") continue;
+          if (item.ok === false || item.error) continue;
           const acct = String(item.accountId || fallbackAccountId || "");
           if (setCached(acct, item.id, item)) stored += 1;
         }
         return stored;
       }
-      if (typeof result === "object") {
-        for (const [id, item] of Object.entries(result)) {
-          if (!item || typeof item !== "object") continue;
-          const acct = String(item.accountId || fallbackAccountId || "");
-          if (setCached(acct, item.id || id, item)) stored += 1;
-        }
+      for (const [id, item] of Object.entries(result)) {
+        if (!isBodyPayloadEntry(item)) continue;
+        const acct = String(item.accountId || fallbackAccountId || "");
+        if (setCached(acct, item.id || id, item)) stored += 1;
       }
       return stored;
+    }
+
+    function groupEmailsByAccount(list, fallbackAccountId) {
+      const buckets = new Map();
+      for (let i = 0; i < list.length; i += 1) {
+        const email = list[i];
+        const bucketAccountId = String(email?.accountId || fallbackAccountId || "");
+        let bucket = buckets.get(bucketAccountId);
+        if (!bucket) {
+          bucket = [];
+          buckets.set(bucketAccountId, bucket);
+        }
+        bucket.push(email);
+      }
+      return buckets;
     }
 
     function schedule(params = {}) {
@@ -687,44 +732,50 @@
         const tasks = [];
 
         if (plan.local.length > 0 && typeof options.fetchCachedBodies === "function") {
-          const localIds = plan.local.map((e) => e.id);
-          let callResult;
-          try {
-            callResult = options.fetchCachedBodies({
-              accountId,
-              emailIds: localIds,
-              emails: plan.local,
-              token,
-              cancel: wireCancel,
-            });
-          } catch {
-            callResult = null;
+          const localBuckets = groupEmailsByAccount(plan.local, accountId);
+          for (const [bucketAccountId, bucketEmails] of localBuckets) {
+            const localIds = bucketEmails.map((e) => e.id);
+            let callResult;
+            try {
+              callResult = options.fetchCachedBodies({
+                accountId: bucketAccountId,
+                emailIds: localIds,
+                emails: bucketEmails,
+                token,
+                cancel: wireCancel,
+              });
+            } catch {
+              callResult = null;
+            }
+            const p = Promise.resolve(callResult)
+              .then((res) => {
+                if (closed || runGen !== scheduleGen || !token || !token.isCurrent()) return;
+                ingestFetchedBodies(res, bucketAccountId);
+              })
+              .catch(() => {});
+            tasks.push(p);
           }
-          const p = Promise.resolve(callResult)
-            .then((res) => {
-              if (closed || runGen !== scheduleGen || !token || !token.isCurrent()) return;
-              ingestFetchedBodies(res, accountId);
-            })
-            .catch(() => {});
-          tasks.push(p);
         }
 
         if (plan.remote.length > 0 && isOnline() && typeof options.enqueueRemotePrefetch === "function") {
-          const remoteIds = plan.remote.map((e) => e.id);
-          let callResult;
-          try {
-            callResult = options.enqueueRemotePrefetch({
-              accountId,
-              emailIds: remoteIds,
-              emails: plan.remote,
-              token,
-              cancel: wireCancel,
-            });
-          } catch {
-            callResult = null;
+          const remoteBuckets = groupEmailsByAccount(plan.remote, accountId);
+          for (const [bucketAccountId, bucketEmails] of remoteBuckets) {
+            const remoteIds = bucketEmails.map((e) => e.id);
+            let callResult;
+            try {
+              callResult = options.enqueueRemotePrefetch({
+                accountId: bucketAccountId,
+                emailIds: remoteIds,
+                emails: bucketEmails,
+                token,
+                cancel: wireCancel,
+              });
+            } catch {
+              callResult = null;
+            }
+            const p = Promise.resolve(callResult).catch(() => {});
+            tasks.push(p);
           }
-          const p = Promise.resolve(callResult).catch(() => {});
-          tasks.push(p);
         }
 
         if (tasks.length > 0) {
