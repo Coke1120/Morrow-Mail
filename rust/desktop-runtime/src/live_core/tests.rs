@@ -21256,8 +21256,10 @@ fn p3_w2a_1_regression_hydrate_sqlite_error_degrades_to_invalidate_without_fake_
 
 #[test]
 fn p3_w2a_1_regression_undo_grace_due_during_settlement_still_schedules_wake() {
-    use std::time::Duration;
-    let (server, _seen_started) = spawn_mock_imap_action_server(Duration::from_millis(90), false);
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    let (server, seen_started) = spawn_mock_imap_action_server(Duration::ZERO, false);
     let _env_guard = acquire_action_loopback_guard(server.port);
     let prev_online = morrow_mail_engine::transport::is_online();
     struct OnlineRestore(bool);
@@ -21272,8 +21274,8 @@ fn p3_w2a_1_regression_undo_grace_due_during_settlement_still_schedules_wake() {
     let mut effects = TestEffects::default();
     seed_live_action_imap_db(dir.path(), &mut effects, "im-grace-race");
 
-    let core = LiveCore::new_with_settlement(dir.path().to_path_buf(), effects, true).unwrap();
-    // Queue both actions while offline so the background settlement thread does not race us.
+    // Disable background settlement thread so only our explicit settlement pass runs.
+    let core = LiveCore::new_with_settlement(dir.path().to_path_buf(), effects, false).unwrap();
     morrow_mail_engine::transport::set_online(false);
 
     let mr = core.reply(
@@ -21292,28 +21294,67 @@ fn p3_w2a_1_regression_undo_grace_due_during_settlement_still_schedules_wake() {
         .expect("archive actionId")
         .to_owned();
 
-    // Set archive's settleNotBeforeMs (inside intent_json) to expire *during* markRead's 90ms
-    // remote IMAP STORE: not due when list_due_pending_action_ids runs, already due (<= after_ms)
-    // when markRead finishes.
-    let tight_due_ms = i64::try_from(super::now_epoch_ms()).unwrap_or(i64::MAX) + 30;
+    // Start with archive's settleNotBeforeMs far in the future so list_due_pending_action_ids
+    // is guaranteed to skip archive regardless of disk/fsync latency.
+    let db_path = dir.path().join(MAIL_DB);
+    let now_ms = i64::try_from(super::now_epoch_ms()).unwrap_or(i64::MAX);
+    let far_future_ms = now_ms.saturating_add(60_000);
+    let expired_due_ms = now_ms.saturating_sub(1_000);
     {
-        let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        let db = Connection::open(&db_path).unwrap();
+        db.busy_timeout(Duration::from_secs(5)).unwrap();
         db.execute(
             "UPDATE mail_actions SET intent_json = json_set(intent_json, '$.settleNotBeforeMs', ?1) WHERE id = ?2",
-            rusqlite::params![tight_due_ms, arch_action_id],
+            rusqlite::params![far_future_ms, arch_action_id],
         )
         .unwrap();
     }
 
+    // Hold mock IMAP responses so markRead blocks mid-flight inside UID STORE; once observed via
+    // seen_started >= 1, expire archive's settleNotBeforeMs (<= after_ms) and release the server.
+    server.hold_responses();
     morrow_mail_engine::transport::set_online(true);
-    let pass = super::handlers::settle_pending_actions_pass_with_grace(&core, false);
+
+    let (pass, saw_started) = std::thread::scope(|s| {
+        let helper = s.spawn(|| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut started = false;
+            while Instant::now() < deadline {
+                if seen_started.load(Ordering::SeqCst) >= 1 {
+                    started = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if started {
+                let db = Connection::open(&db_path).unwrap();
+                db.busy_timeout(Duration::from_secs(5)).unwrap();
+                db.execute(
+                    "UPDATE mail_actions SET intent_json = json_set(intent_json, '$.settleNotBeforeMs', ?1) WHERE id = ?2",
+                    rusqlite::params![expired_due_ms, arch_action_id],
+                )
+                .unwrap();
+            }
+            server.release_responses();
+            started
+        });
+
+        let pass = super::handlers::settle_pending_actions_pass_with_grace(&core, false);
+        let saw_started = helper.join().expect("helper thread panicked");
+        (pass, saw_started)
+    });
+
+    assert!(
+        saw_started,
+        "markRead must enter remote IMAP UID STORE before releasing mock server"
+    );
     assert!(
         pass.any_settled && !pass.any_deferred,
         "markRead must settle cleanly via loopback IMAP: {pass:?}"
     );
     assert_eq!(
         pass.next_grace_due_ms,
-        Some(tight_due_ms),
+        Some(expired_due_ms),
         "archive whose 4s Undo grace expired mid-settlement must still be returned in next_grace_due_ms so the loop wakes immediately: {pass:?}"
     );
     drop(core);
