@@ -11,7 +11,6 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
 };
 
 #[cfg(unix)]
@@ -47,8 +46,6 @@ const MAX_ZIP_DIRECTORY: usize = 16 * 1024 * 1024;
 const MAX_ZIP_FILE: u64 = 512 * 1024 * 1024;
 const MAX_ZIP_EXPANDED: u64 = 3 * 1024 * 1024 * 1024;
 const IO_CHUNK: usize = 64 * 1024;
-
-static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const UNSAFE_PATH: Error = Error::new("Unsafe update filesystem path.");
 const UNSAFE_STAGING_PERMS: Error = Error::new("Unsafe update staging permissions.");
@@ -110,10 +107,19 @@ pub struct ExecutionRequest<'a> {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct DirIdentity {
-    #[cfg(unix)]
     dev: u64,
-    #[cfg(unix)]
     ino: u64,
+    birthtime_ns: i128,
+}
+
+impl From<morrow_fs_guard::EntryIdentity> for DirIdentity {
+    fn from(entry: morrow_fs_guard::EntryIdentity) -> Self {
+        Self {
+            dev: entry.dev,
+            ino: entry.ino,
+            birthtime_ns: entry.birthtime_ns,
+        }
+    }
 }
 
 fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
@@ -178,19 +184,8 @@ pub fn ensure_clean_path(path: &Path) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn current_process_uid(dir: &Path) -> Result<u32> {
-    let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let probe = dir.join(format!(".morrow-uid-probe.{}.{seq}", std::process::id()));
-    let file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&probe)
-        .map_err(|_| UNSAFE_STAGING_PERMS)?;
-    let uid_res = file.metadata().map(|meta| meta.uid());
-    drop(file);
-    let _ = fs::remove_file(&probe);
-    uid_res.map_err(|_| UNSAFE_STAGING_PERMS)
+fn current_process_uid() -> u32 {
+    morrow_fs_guard::current_uid()
 }
 
 fn validate_parent_dir(parent: &Path, platform: &str) -> Result<u32> {
@@ -215,14 +210,7 @@ fn validate_parent_dir(parent: &Path, platform: &str) -> Result<u32> {
             mode: lstat.mode(),
         };
         let parent_str = parent.to_str().ok_or(UNSAFE_PATH)?;
-        // Reject untrusted group/world-writable parents before creating any probe file.
-        if (meta.mode & 0o022) != 0 && !trusted_parent(parent_str, meta, platform, 0) {
-            return Err(Error::coded(
-                "The installation folder is shared with untrusted writers. Use Show downloaded update for manual installation; no system permissions will be changed.",
-                "UPDATE_MANUAL_LOCATION",
-            ));
-        }
-        let uid = current_process_uid(parent)?;
+        let uid = current_process_uid();
         if !trusted_parent(parent_str, meta, platform, uid) {
             return Err(Error::coded(
                 "The installation folder is shared with untrusted writers. Use Show downloaded update for manual installation; no system permissions will be changed.",
@@ -452,15 +440,9 @@ pub fn verify_artifact_file(path: &Path, manifest: &Manifest) -> Result<()> {
 
 fn capture_dir_identity(path: &Path) -> Result<DirIdentity> {
     ensure_clean_path(path)?;
-    let meta = verify_unaliased_dir(path).map_err(|_| IDENTITY_CHANGED)?;
-    #[cfg(not(unix))]
-    let _ = meta;
-    Ok(DirIdentity {
-        #[cfg(unix)]
-        dev: meta.dev(),
-        #[cfg(unix)]
-        ino: meta.ino(),
-    })
+    let _ = verify_unaliased_dir(path).map_err(|_| IDENTITY_CHANGED)?;
+    let (_, entry) = morrow_fs_guard::inspect_regular_dir(path).map_err(|_| IDENTITY_CHANGED)?;
+    Ok(DirIdentity::from(entry))
 }
 
 fn assert_dir_identity(path: &Path, expected: DirIdentity) -> Result<()> {
@@ -2840,13 +2822,13 @@ mod tests {
     }
 
     fn test_process_uid(dir: &Path) -> u32 {
+        let _ = dir;
         #[cfg(unix)]
         {
-            current_process_uid(dir).unwrap_or(0)
+            current_process_uid()
         }
         #[cfg(not(unix))]
         {
-            let _ = dir;
             0
         }
     }
@@ -3590,7 +3572,7 @@ mod tests {
     #[test]
     fn w19_rejects_hardlinked_files_and_nonblocking_fifo_open() {
         let root = test_root("w19-hardlink-fifo");
-        let uid = current_process_uid(&root).unwrap();
+        let uid = current_process_uid();
 
         // 1. Hardlinked regular file rejected by open_regular_file_nofollow, ensure_private_file,
         //    read_journal, and remove_regular_file_nofollow.
@@ -3776,12 +3758,58 @@ mod tests {
 
         assert!(fs::symlink_metadata(&extracted).is_err());
         assert_eq!(fs::read(&sentinel).unwrap(), b"do-not-delete");
-        let uid = current_process_uid(&root).unwrap();
+        let uid = current_process_uid();
         let journal = read_journal(&staging, uid).unwrap();
         assert_eq!(journal["state"].as_str(), Some("failed"));
         assert_eq!(
             journal["reason"].as_str(),
             Some("archive-extraction-failed")
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_parent_dir_creates_no_probe_files_even_in_readonly_dir() {
+        let root = test_root("no-probe-readonly");
+        let readonly_parent = root.join("readonly-apps");
+        fs::create_dir(&readonly_parent).unwrap();
+        fs::set_permissions(&readonly_parent, fs::Permissions::from_mode(0o500)).unwrap();
+        let canonical = normalized_canonical(&readonly_parent).unwrap();
+
+        let uid = validate_parent_dir(&canonical, "darwin").unwrap();
+        assert_eq!(uid, current_process_uid());
+        assert!(
+            fs::read_dir(&canonical).unwrap().next().is_none(),
+            "validate_parent_dir must not create probe files in the parent directory"
+        );
+
+        let _ = fs::set_permissions(&readonly_parent, fs::Permissions::from_mode(0o700));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dir_identity_detects_directory_replacement_cross_platform() {
+        let root = test_root("dir-identity-swap");
+        let dir_a = root.join("Morrow Mail.app");
+        let dir_b = root.join("Morrow Mail.replacement");
+        fs::create_dir(&dir_a).unwrap();
+        fs::create_dir(&dir_b).unwrap();
+
+        let id_a = capture_dir_identity(&dir_a).unwrap();
+        assert!(
+            id_a.dev != 0 || id_a.ino != 0,
+            "DirIdentity must carry real OS filesystem identity"
+        );
+        assert_dir_identity(&dir_a, id_a).unwrap();
+
+        // Keep dir_b alive before removing dir_a so inode/file_index reuse cannot mask replacement.
+        fs::remove_dir(&dir_a).unwrap();
+        fs::rename(&dir_b, &dir_a).unwrap();
+        assert_eq!(
+            assert_dir_identity(&dir_a, id_a).unwrap_err(),
+            IDENTITY_CHANGED
         );
 
         let _ = fs::remove_dir_all(&root);

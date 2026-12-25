@@ -16,6 +16,8 @@ mod path;
 pub mod sqlite;
 
 pub use error::FsGuardError;
+#[cfg(unix)]
+pub use fs_ops::current_uid;
 pub use fs_ops::{
     create_private_dir_nofollow, ensure_clean_dir_chain, inspect_regular_dir,
     open_private_file_nofollow, open_regular_file_nofollow, random_hex_token,
