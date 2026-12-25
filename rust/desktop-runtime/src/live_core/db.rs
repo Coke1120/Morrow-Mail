@@ -1738,7 +1738,16 @@ pub fn open_readonly_db(
 }
 
 pub fn open_mail_db(effects: &dyn PlatformEffects, directory: &Path) -> Result<Connection, Value> {
-    let db = open_readonly_db(effects, directory, MAIL_DB)?;
+    open_mail_db_with_mode(effects, directory, SidecarMode::StrictSynthetic)
+}
+
+pub(crate) fn open_mail_db_with_mode(
+    effects: &dyn PlatformEffects,
+    directory: &Path,
+    mode: SidecarMode,
+) -> Result<Connection, Value> {
+    check_db_sidecars_with_mode(effects, directory, MAIL_DB, mode).map_err(|(err, _)| err)?;
+    let db = open_readonly_db_after_sidecar_check(effects, directory, MAIL_DB)?;
     register_sqlite_functions(&db)
         .map_err(|_| error_envelope("mail_db", "Synthetic mailbox functions failed."))?;
     Ok(db)
