@@ -11,7 +11,11 @@ pub use morrow_mail_storage::{
 use icu_casemap::CaseMapper;
 use icu_locid::langid;
 use icu_properties::{maps, GeneralCategoryGroup};
-use std::{collections::HashSet, fmt::Write};
+use std::{
+    cmp::{Ordering, Reverse},
+    collections::{BinaryHeap, HashMap, HashSet},
+    fmt::{self, Write},
+};
 use unicode_normalization::UnicodeNormalization;
 
 const INDEX_CAP: usize = 4000;
@@ -20,6 +24,291 @@ const TERM_LENGTH: usize = 80;
 const SCOPE_PROBE: u64 = 2048;
 const ACCOUNT_PROBE: u64 = 8192;
 const ACCOUNT_TERM_PROBE: u64 = 65536;
+
+/// Interval (in scanned postings) between cooperative cancellation checks.
+pub const CANCEL_CHECK_STRIDE: usize = 256;
+
+/// Error returned by cancellable query planning or postings Top-K scanning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchExecutionError<E> {
+    Cancelled,
+    Backend(E),
+}
+
+impl<E: fmt::Display> fmt::Display for SearchExecutionError<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Cancelled => f.write_str("search cancelled"),
+            Self::Backend(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl<E: std::error::Error + 'static> std::error::Error for SearchExecutionError<E> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Cancelled => None,
+            Self::Backend(err) => Some(err),
+        }
+    }
+}
+
+/// Relevance weight for a `message_fts.field` value (matches `build_query` SQL weights).
+pub fn field_relevance_weight(field: &str) -> u32 {
+    match field {
+        "subject" => 6,
+        "sender" => 4,
+        _ => 1,
+    }
+}
+
+/// One candidate produced while scanning `message_fts` postings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PostingEntry {
+    pub message_id: String,
+    pub relevance: u32,
+    pub sort_ts: i64,
+    /// Optional tight upper bound on the relevance of all remaining unscanned postings.
+    pub max_remaining_relevance: Option<u32>,
+    /// Optional tight bound on `sort_ts` of all remaining unscanned postings within the same
+    /// relevance tier (maximum when `ascending == false`, minimum when `ascending == true`).
+    pub max_remaining_sort_ts: Option<i64>,
+}
+
+/// Bounded Top-K postings scan configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TopKOptions {
+    pub limit: usize,
+    pub ascending: bool,
+    pub check_stride: usize,
+}
+
+impl TopKOptions {
+    pub const fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            ascending: false,
+            check_stride: CANCEL_CHECK_STRIDE,
+        }
+    }
+}
+
+/// Result of a bounded Top-K postings scan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TopKOutcome {
+    pub message_ids: Vec<String>,
+    pub scanned: usize,
+    pub early_terminated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RankedCandidate {
+    relevance: u32,
+    sort_ts: i64,
+    message_id: String,
+    ascending: bool,
+}
+
+impl RankedCandidate {
+    fn cmp_quality(&self, other: &Self) -> Ordering {
+        self.relevance
+            .cmp(&other.relevance)
+            .then_with(|| {
+                if self.ascending {
+                    other.sort_ts.cmp(&self.sort_ts)
+                } else {
+                    self.sort_ts.cmp(&other.sort_ts)
+                }
+            })
+            .then_with(|| {
+                if self.ascending {
+                    other.message_id.cmp(&self.message_id)
+                } else {
+                    self.message_id.cmp(&other.message_id)
+                }
+            })
+    }
+}
+
+impl Ord for RankedCandidate {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.cmp_quality(other)
+    }
+}
+
+impl PartialOrd for RankedCandidate {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Scan postings with cooperative cancellation every `check_stride` (default `256`) entries
+/// and exact Top-K early termination once remaining postings cannot displace the K-th result.
+pub fn scan_postings_top_k<E, F>(
+    options: TopKOptions,
+    is_cancelled: impl Fn() -> bool,
+    mut next_posting: F,
+) -> Result<TopKOutcome, SearchExecutionError<E>>
+where
+    F: FnMut() -> Result<Option<PostingEntry>, E>,
+{
+    if is_cancelled() {
+        return Err(SearchExecutionError::Cancelled);
+    }
+    if options.limit == 0 {
+        return Ok(TopKOutcome {
+            message_ids: Vec::new(),
+            scanned: 0,
+            early_terminated: false,
+        });
+    }
+
+    let stride = if options.check_stride == 0 {
+        CANCEL_CHECK_STRIDE
+    } else {
+        options.check_stride
+    };
+    let k = options.limit;
+    let ascending = options.ascending;
+
+    // Track best score per unique message_id and a min-heap of size <= k for O(1) K-th threshold.
+    let mut best_by_id: HashMap<String, (u32, i64)> = HashMap::with_capacity(k.min(1024));
+    let mut heap: BinaryHeap<Reverse<RankedCandidate>> = BinaryHeap::with_capacity(k + 1);
+    let mut scanned: usize = 0;
+    let mut early_terminated = false;
+
+    let prune_stale_top = |heap: &mut BinaryHeap<Reverse<RankedCandidate>>,
+                           best: &HashMap<String, (u32, i64)>| {
+        while let Some(Reverse(top)) = heap.peek() {
+            match best.get(&top.message_id) {
+                Some(&(rel, ts)) if rel == top.relevance && ts == top.sort_ts => break,
+                _ => {
+                    heap.pop();
+                }
+            }
+        }
+    };
+
+    loop {
+        if scanned > 0 && scanned.is_multiple_of(stride) && is_cancelled() {
+            return Err(SearchExecutionError::Cancelled);
+        }
+
+        let Some(entry) = next_posting().map_err(SearchExecutionError::Backend)? else {
+            break;
+        };
+        scanned += 1;
+
+        let candidate = RankedCandidate {
+            relevance: entry.relevance,
+            sort_ts: entry.sort_ts,
+            message_id: entry.message_id,
+            ascending,
+        };
+
+        let should_update = match best_by_id.get(&candidate.message_id) {
+            Some(&(prev_rel, prev_ts)) => {
+                let prev = RankedCandidate {
+                    relevance: prev_rel,
+                    sort_ts: prev_ts,
+                    message_id: candidate.message_id.clone(),
+                    ascending,
+                };
+                candidate.cmp_quality(&prev) == Ordering::Greater
+            }
+            None => true,
+        };
+
+        if should_update {
+            if best_by_id.len() < k || best_by_id.contains_key(&candidate.message_id) {
+                best_by_id.insert(
+                    candidate.message_id.clone(),
+                    (candidate.relevance, candidate.sort_ts),
+                );
+                heap.push(Reverse(candidate));
+                prune_stale_top(&mut heap, &best_by_id);
+            } else {
+                prune_stale_top(&mut heap, &best_by_id);
+                let beats_worst = heap
+                    .peek()
+                    .is_none_or(|Reverse(worst)| candidate.cmp_quality(worst) == Ordering::Greater);
+                if beats_worst {
+                    if let Some(Reverse(evicted)) = heap.pop() {
+                        best_by_id.remove(&evicted.message_id);
+                    }
+                    best_by_id.insert(
+                        candidate.message_id.clone(),
+                        (candidate.relevance, candidate.sort_ts),
+                    );
+                    heap.push(Reverse(candidate));
+                    prune_stale_top(&mut heap, &best_by_id);
+                }
+            }
+        }
+
+        if best_by_id.len() >= k {
+            prune_stale_top(&mut heap, &best_by_id);
+            if let Some(Reverse(worst)) = heap.peek() {
+                let can_early_stop = match entry.max_remaining_relevance {
+                    Some(rem_rel) if rem_rel < worst.relevance => true,
+                    Some(rem_rel) if rem_rel == worst.relevance => {
+                        entry.max_remaining_sort_ts.is_some_and(|rem_ts| {
+                            if ascending {
+                                rem_ts > worst.sort_ts
+                            } else {
+                                rem_ts < worst.sort_ts
+                            }
+                        })
+                    }
+                    _ => false,
+                };
+                if can_early_stop {
+                    early_terminated = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut ranked: Vec<RankedCandidate> = best_by_id
+        .into_iter()
+        .map(|(message_id, (relevance, sort_ts))| RankedCandidate {
+            relevance,
+            sort_ts,
+            message_id,
+            ascending,
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.cmp_quality(a));
+    ranked.truncate(k);
+
+    Ok(TopKOutcome {
+        message_ids: ranked.into_iter().map(|c| c.message_id).collect(),
+        scanned,
+        early_terminated,
+    })
+}
+
+/// Cancellable variant of [`build_query`] that aborts before or between SQLite cardinality probes.
+pub fn build_query_cancellable<E>(
+    options: &Search<'_>,
+    is_cancelled: impl Fn() -> bool,
+    mut count: impl FnMut(&str, &[Value]) -> Result<u64, E>,
+) -> Result<Option<Query>, SearchExecutionError<E>> {
+    if is_cancelled() {
+        return Err(SearchExecutionError::Cancelled);
+    }
+    build_query(options, |sql, bindings| {
+        if is_cancelled() {
+            return Err(SearchExecutionError::Cancelled);
+        }
+        let n = count(sql, bindings).map_err(SearchExecutionError::Backend)?;
+        if is_cancelled() {
+            return Err(SearchExecutionError::Cancelled);
+        }
+        Ok(n)
+    })
+}
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct InspectedTerms {
@@ -1492,6 +1781,352 @@ mod tests {
             !query.sql.contains("julianday("),
             "unexpected julianday fallback for RFC 3339 offset: {}",
             query.sql
+        );
+    }
+
+    #[test]
+    fn p3_w2a_2_scan_postings_top_k_cancels_at_256_stride_and_pre_cancelled() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        // 1. Pre-cancelled token aborts before scanning a single posting.
+        let pre_called = AtomicUsize::new(0);
+        let pre_res = scan_postings_top_k(
+            TopKOptions::new(10),
+            || true,
+            || -> Result<Option<PostingEntry>, ()> {
+                pre_called.fetch_add(1, Ordering::Relaxed);
+                Ok(Some(PostingEntry {
+                    message_id: "m-0".into(),
+                    relevance: 6,
+                    sort_ts: 1000,
+                    max_remaining_relevance: None,
+                    max_remaining_sort_ts: None,
+                }))
+            },
+        );
+        assert_eq!(pre_res, Err(SearchExecutionError::Cancelled));
+        assert_eq!(pre_called.load(Ordering::Relaxed), 0);
+
+        // 2. Cancelling after posting #300 stops at the next 256-entry boundary (512),
+        // never scanning the remaining 10,000 postings.
+        let cancelled = AtomicBool::new(false);
+        let produced = AtomicUsize::new(0);
+        let mid_res = scan_postings_top_k(
+            TopKOptions::new(20),
+            || cancelled.load(Ordering::Acquire),
+            || -> Result<Option<PostingEntry>, ()> {
+                let idx = produced.fetch_add(1, Ordering::Relaxed);
+                if idx >= 10_000 {
+                    return Ok(None);
+                }
+                if idx == 300 {
+                    cancelled.store(true, Ordering::Release);
+                }
+                Ok(Some(PostingEntry {
+                    message_id: format!("m-{idx:05}"),
+                    relevance: 1,
+                    sort_ts: 10_000 - idx as i64,
+                    max_remaining_relevance: None,
+                    max_remaining_sort_ts: None,
+                }))
+            },
+        );
+        assert_eq!(mid_res, Err(SearchExecutionError::Cancelled));
+        assert_eq!(
+            produced.load(Ordering::Relaxed),
+            CANCEL_CHECK_STRIDE * 2,
+            "must check cancel flag every 256 postings and stop at 512"
+        );
+    }
+
+    #[test]
+    fn p3_w2a_2_scan_postings_top_k_early_terminates_preserving_exact_relevance_and_order() {
+        use rusqlite::Connection;
+
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE messages (
+                 id TEXT PRIMARY KEY,
+                 list_sort_ts INTEGER NOT NULL
+             );
+             CREATE TABLE message_fts (
+                 term TEXT NOT NULL,
+                 message_id TEXT NOT NULL,
+                 field TEXT NOT NULL,
+                 PRIMARY KEY (term, message_id, field)
+             );",
+        )
+        .unwrap();
+
+        // Seed 3,000 postings across subject (6), sender (4), and body (1), including duplicates.
+        let tx = db.unchecked_transaction().unwrap();
+        {
+            let mut ins_m = tx
+                .prepare("INSERT INTO messages (id, list_sort_ts) VALUES (?1, ?2)")
+                .unwrap();
+            let mut ins_f = tx
+                .prepare("INSERT INTO message_fts (term, message_id, field) VALUES ('invoice', ?1, ?2)")
+                .unwrap();
+            for i in 0..3_000_i64 {
+                let id = format!("m-{i:04}");
+                let ts = 1_700_000_000_000_i64 + i * 1_000;
+                ins_m.execute((&id, ts)).unwrap();
+                ins_f.execute((&id, "body")).unwrap();
+                if i % 400 == 0 {
+                    // 8 subject hits: m-0000, m-0400, ..., m-2800
+                    ins_f.execute((&id, "subject")).unwrap();
+                }
+                if i % 300 == 50 {
+                    // 10 sender hits: m-0050, m-0350, ..., m-2750
+                    ins_f.execute((&id, "sender")).unwrap();
+                }
+            }
+        }
+        tx.commit().unwrap();
+
+        // Ground truth via full SQL relevance + sort_ts DESC ordering.
+        let expected_top_12: Vec<String> = db
+            .prepare(
+                "SELECT f.message_id
+                 FROM message_fts f
+                 JOIN messages m ON m.id = f.message_id
+                 WHERE f.term = 'invoice'
+                 GROUP BY f.message_id
+                 ORDER BY MAX(CASE f.field WHEN 'subject' THEN 6 WHEN 'sender' THEN 4 ELSE 1 END) DESC,
+                          m.list_sort_ts DESC,
+                          f.message_id DESC
+                 LIMIT 12",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+
+        // Stream postings tier-by-tier: subject (6) -> sender (4) -> body (1).
+        struct TierRows {
+            rel: u32,
+            rem_after: u32,
+            rows: Vec<(String, i64)>,
+        }
+        let mut tiers: Vec<TierRows> = Vec::new();
+        for (field, rem_after) in [("subject", 4_u32), ("sender", 1_u32), ("body", 0_u32)] {
+            let rel = field_relevance_weight(field);
+            let rows: Vec<(String, i64)> = db
+                .prepare(
+                    "SELECT f.message_id, m.list_sort_ts
+                     FROM message_fts f
+                     JOIN messages m ON m.id = f.message_id
+                     WHERE f.term = 'invoice' AND f.field = ?1
+                     ORDER BY m.list_sort_ts DESC, f.message_id DESC",
+                )
+                .unwrap()
+                .query_map([field], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            tiers.push(TierRows {
+                rel,
+                rem_after,
+                rows,
+            });
+        }
+
+        let mut flat: Vec<PostingEntry> = Vec::new();
+        for TierRows {
+            rel,
+            rem_after,
+            rows,
+        } in tiers
+        {
+            let len = rows.len();
+            for (idx, (id, ts)) in rows.into_iter().enumerate() {
+                let is_last_in_tier = idx + 1 == len;
+                flat.push(PostingEntry {
+                    message_id: id,
+                    relevance: rel,
+                    sort_ts: ts,
+                    max_remaining_relevance: Some(if is_last_in_tier { rem_after } else { rel }),
+                    max_remaining_sort_ts: if is_last_in_tier { None } else { Some(ts) },
+                });
+            }
+        }
+        let total_postings = flat.len();
+        let mut iter = flat.into_iter();
+
+        let outcome = scan_postings_top_k(TopKOptions::new(12), || false, || -> Result<_, ()> {
+            Ok(iter.next())
+        })
+        .unwrap();
+
+        assert_eq!(outcome.message_ids, expected_top_12);
+        assert!(outcome.early_terminated, "must early terminate before scanning 3,000 body postings");
+        assert!(
+            outcome.scanned < 30,
+            "expected <30 scanned postings out of {total_postings}, got {}",
+            outcome.scanned
+        );
+    }
+
+    #[test]
+    fn p3_w2a_2_build_query_cancellable_aborts_before_exhausting_probes() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let cancelled = AtomicBool::new(false);
+        let probes = AtomicUsize::new(0);
+        let res = build_query_cancellable(
+            &Search {
+                query: "alpha beta gamma delta",
+                account: Some("acct-1"),
+                ..Search::default()
+            },
+            || cancelled.load(Ordering::Acquire),
+            |_sql, _bindings| -> Result<u64, ()> {
+                let n = probes.fetch_add(1, Ordering::Relaxed) + 1;
+                if n == 2 {
+                    cancelled.store(true, Ordering::Release);
+                }
+                Ok(10)
+            },
+        );
+        assert_eq!(res.err(), Some(SearchExecutionError::Cancelled));
+        assert_eq!(probes.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn p3_w2a_2_scan_postings_top_k_does_not_early_stop_when_max_remaining_relevance_is_none() {
+        // Postings arrive with decreasing sort_ts and max_remaining_relevance: None.
+        // A later posting has higher relevance (subject = 6) and must not be missed.
+        let postings = vec![
+            PostingEntry {
+                message_id: "body-new".to_owned(),
+                relevance: 1,
+                sort_ts: 300,
+                max_remaining_relevance: None,
+                max_remaining_sort_ts: Some(200),
+            },
+            PostingEntry {
+                message_id: "body-mid".to_owned(),
+                relevance: 1,
+                sort_ts: 200,
+                max_remaining_relevance: None,
+                max_remaining_sort_ts: Some(100),
+            },
+            PostingEntry {
+                message_id: "subject-old".to_owned(),
+                relevance: 6,
+                sort_ts: 100,
+                max_remaining_relevance: None,
+                max_remaining_sort_ts: Some(50),
+            },
+        ];
+        let total = postings.len();
+        let mut iter = postings.into_iter();
+        let outcome = scan_postings_top_k(TopKOptions::new(2), || false, || -> Result<_, ()> {
+            Ok(iter.next())
+        })
+        .unwrap();
+
+        assert!(!outcome.early_terminated);
+        assert_eq!(outcome.scanned, total);
+        assert_eq!(
+            outcome.message_ids,
+            vec!["subject-old".to_owned(), "body-new".to_owned()]
+        );
+    }
+
+    #[test]
+    fn p3_w2a_2_scan_postings_top_k_ascending_early_terminates_and_preserves_order() {
+        // Ascending sort_ts: smaller timestamps rank higher within the same relevance tier.
+        let postings = vec![
+            PostingEntry {
+                message_id: "s-100".to_owned(),
+                relevance: 6,
+                sort_ts: 100,
+                max_remaining_relevance: Some(6),
+                max_remaining_sort_ts: Some(200),
+            },
+            PostingEntry {
+                message_id: "s-200".to_owned(),
+                relevance: 6,
+                sort_ts: 200,
+                max_remaining_relevance: Some(6),
+                max_remaining_sort_ts: Some(300),
+            },
+            // Should never be scanned because rem_rel == 6 and rem_ts (300) > worst.sort_ts (200).
+            PostingEntry {
+                message_id: "s-300".to_owned(),
+                relevance: 6,
+                sort_ts: 300,
+                max_remaining_relevance: Some(1),
+                max_remaining_sort_ts: Some(400),
+            },
+            PostingEntry {
+                message_id: "b-050".to_owned(),
+                relevance: 1,
+                sort_ts: 50,
+                max_remaining_relevance: Some(0),
+                max_remaining_sort_ts: None,
+            },
+        ];
+        let mut iter = postings.into_iter();
+        let outcome = scan_postings_top_k(
+            TopKOptions {
+                ascending: true,
+                ..TopKOptions::new(2)
+            },
+            || false,
+            || -> Result<_, ()> { Ok(iter.next()) },
+        )
+        .unwrap();
+
+        assert!(outcome.early_terminated);
+        assert_eq!(outcome.scanned, 2);
+        assert_eq!(
+            outcome.message_ids,
+            vec!["s-100".to_owned(), "s-200".to_owned()]
+        );
+
+        // With ascending: true and max_remaining_relevance: None, must NOT early stop before a later higher-relevance hit.
+        let postings_none = vec![
+            PostingEntry {
+                message_id: "b-100".to_owned(),
+                relevance: 1,
+                sort_ts: 100,
+                max_remaining_relevance: None,
+                max_remaining_sort_ts: Some(200),
+            },
+            PostingEntry {
+                message_id: "b-200".to_owned(),
+                relevance: 1,
+                sort_ts: 200,
+                max_remaining_relevance: None,
+                max_remaining_sort_ts: Some(300),
+            },
+            PostingEntry {
+                message_id: "s-500".to_owned(),
+                relevance: 6,
+                sort_ts: 500,
+                max_remaining_relevance: None,
+                max_remaining_sort_ts: Some(600),
+            },
+        ];
+        let mut iter_none = postings_none.into_iter();
+        let outcome_none = scan_postings_top_k(
+            TopKOptions {
+                ascending: true,
+                ..TopKOptions::new(2)
+            },
+            || false,
+            || -> Result<_, ()> { Ok(iter_none.next()) },
+        )
+        .unwrap();
+
+        assert!(!outcome_none.early_terminated);
+        assert_eq!(outcome_none.scanned, 3);
+        assert_eq!(
+            outcome_none.message_ids,
+            vec!["s-500".to_owned(), "b-100".to_owned()]
         );
     }
 }
