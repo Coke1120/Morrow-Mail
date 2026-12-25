@@ -1045,6 +1045,128 @@ mod blob_ownership_tests {
             .to_owned();
         assert_ne!(rev2, rev3);
     }
+
+    #[test]
+    fn cancel_scheduled_db_locked_returns_mail_db_instead_of_not_found() {
+        let dir = setup_scheduled_test_profile("cancel-sched-locked");
+        let mut host = DraftTestHost::new(dir.clone());
+        let future_ms = now_ms() + 120_000;
+
+        let scheduled = crate::ipc::dispatch(
+            &mut host,
+            "mail:scheduleSend",
+            &json!({
+                "accountId": "acct-1",
+                "fromAddress": "owner@example.test",
+                "to": ["alice@example.test"],
+                "subject": "Locked cancel",
+                "body": "<p>Body</p>",
+                "sendAt": future_ms,
+            }),
+        )
+        .unwrap();
+        assert_eq!(scheduled["value"]["success"], true);
+        let sched_id = scheduled["value"]["data"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let blocker = Connection::open(dir.join("mail.sqlite")).unwrap();
+        blocker.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+        let mut conn = Connection::open(dir.join("mail.sqlite")).unwrap();
+        conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let mut events = Vec::new();
+        let res =
+            handle_cancel_scheduled_inner(&dir, &mut conn, &json!({ "id": sched_id }), &mut events);
+        assert_eq!(res["value"]["success"], false);
+        assert_eq!(
+            res["value"]["error"]["code"], "mail_db",
+            "locked DB cancel must return mail_db instead of not-found, got {res:?}"
+        );
+        assert!(events.is_empty());
+
+        blocker.execute_batch("ROLLBACK;").unwrap();
+        drop(blocker);
+        drop(conn);
+
+        let canceled = crate::ipc::dispatch(
+            &mut host,
+            "mail:cancelScheduled",
+            &json!({ "id": sched_id }),
+        )
+        .unwrap();
+        assert_eq!(canceled["value"]["success"], true);
+    }
+
+    #[test]
+    fn edit_scheduled_db_locked_returns_mail_db_instead_of_sending() {
+        let dir = setup_scheduled_test_profile("edit-sched-locked");
+        let mut host = DraftTestHost::new(dir.clone());
+        let future_ms = now_ms() + 120_000;
+
+        let scheduled = crate::ipc::dispatch(
+            &mut host,
+            "mail:scheduleSend",
+            &json!({
+                "accountId": "acct-1",
+                "fromAddress": "owner@example.test",
+                "to": ["alice@example.test"],
+                "subject": "Locked edit",
+                "body": "<p>Body</p>",
+                "sendAt": future_ms,
+            }),
+        )
+        .unwrap();
+        assert_eq!(scheduled["value"]["success"], true);
+        let sched_id = scheduled["value"]["data"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let blocker = Connection::open(dir.join("mail.sqlite")).unwrap();
+        blocker.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+        let mut conn = Connection::open(dir.join("mail.sqlite")).unwrap();
+        conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let mut events = Vec::new();
+        let res =
+            handle_edit_scheduled_inner(&dir, &mut conn, &json!({ "id": sched_id }), &mut events);
+        assert_eq!(res["value"]["success"], false);
+        assert_eq!(
+            res["value"]["error"]["code"], "mail_db",
+            "locked DB edit must return mail_db instead of sending, got {res:?}"
+        );
+        assert!(events.is_empty());
+
+        blocker.execute_batch("ROLLBACK;").unwrap();
+        drop(blocker);
+
+        // Also verify DELETE error inside the Immediate transaction maps to mail_db and rolls back.
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER fail_sched_delete BEFORE DELETE ON scheduled_sends BEGIN SELECT RAISE(ABORT, 'delete failed'); END;",
+        )
+        .unwrap();
+        let res_del =
+            handle_edit_scheduled_inner(&dir, &mut conn, &json!({ "id": sched_id }), &mut events);
+        assert_eq!(res_del["value"]["success"], false);
+        assert_eq!(
+            res_del["value"]["error"]["code"], "mail_db",
+            "DELETE error in edit must return mail_db instead of sending, got {res_del:?}"
+        );
+        let draft_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM messages WHERE is_draft = 1", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(draft_count, 0, "failed DELETE must roll back draft insert");
+        drop(conn);
+
+        let edited =
+            crate::ipc::dispatch(&mut host, "mail:editScheduled", &json!({ "id": sched_id }))
+                .unwrap();
+        assert_eq!(edited["value"]["success"], true);
+    }
 }
 
 struct ValidatedRecipients {
@@ -2473,12 +2595,13 @@ fn handle_cancel_scheduled_inner(
         }
         return ok(combined);
     }
-    let changes = conn
-        .execute(
-            "DELETE FROM scheduled_sends WHERE id = ?1 AND status <> 'sending'",
-            [id],
-        )
-        .unwrap_or(0);
+    let changes = match conn.execute(
+        "DELETE FROM scheduled_sends WHERE id = ?1 AND status <> 'sending'",
+        [id],
+    ) {
+        Ok(n) => n,
+        Err(_) => return fail("mail_db", "Could not cancel scheduled send."),
+    };
     if changes == 0 {
         return fail("not-found", "That scheduled send is gone.");
     }
@@ -2837,7 +2960,7 @@ fn handle_edit_scheduled_inner(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let tx = match conn.transaction() {
+    let tx = match conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
         Ok(t) => t,
         Err(_) => return fail("mail_db", "Could not recover scheduled draft."),
     };
@@ -2924,14 +3047,14 @@ fn handle_edit_scheduled_inner(
         }
         new_id
     };
-    if tx
-        .execute(
-            "DELETE FROM scheduled_sends WHERE id = ?1 AND status <> 'sending'",
-            [id],
-        )
-        .unwrap_or(0)
-        == 0
-    {
+    let deleted = match tx.execute(
+        "DELETE FROM scheduled_sends WHERE id = ?1 AND status <> 'sending'",
+        [id],
+    ) {
+        Ok(n) => n,
+        Err(_) => return fail("mail_db", "Could not recover scheduled draft."),
+    };
+    if deleted == 0 {
         return fail(
             "sending",
             "Delivery has started. Check Sent before retrying.",
