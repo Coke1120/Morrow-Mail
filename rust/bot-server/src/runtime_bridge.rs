@@ -1614,7 +1614,12 @@ impl AuditWriter {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = handle.set_permissions(fs::Permissions::from_mode(0o600));
+            if handle
+                .set_permissions(fs::Permissions::from_mode(0o600))
+                .is_err()
+            {
+                return;
+            }
         }
         if writeln!(handle, "{line}").is_err() || handle.flush().is_err() {
             return;
@@ -1701,12 +1706,62 @@ fn compact_audit_log(file: &Path) -> Result<(), String> {
     manage::write_private_atomic(file, &out)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StoreFileStamp {
+    identity: morrow_fs_guard::FileIdentity,
+    #[cfg(unix)]
+    uid: u32,
+    #[cfg(unix)]
+    mode: u32,
+}
+
+#[derive(Clone)]
+struct CachedBotStore {
+    stamp: StoreFileStamp,
+    store: Arc<Value>,
+}
+
+fn stat_store_stamp(profile_dir: &Path) -> Option<StoreFileStamp> {
+    manage::check_dir_no_symlink(profile_dir).ok()?;
+    let path = profile_dir.join("bot-access.json");
+    let identity = morrow_fs_guard::stat_regular_nofollow(&path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::symlink_metadata(&path).ok()?;
+        if meta.file_type().is_symlink()
+            || !meta.is_file()
+            || meta.nlink() != 1
+            || meta.dev() != identity.entry.dev
+            || meta.ino() != identity.entry.ino
+        {
+            return None;
+        }
+        let mode = meta.mode();
+        if (mode & 0o077) != 0 {
+            return None;
+        }
+        Some(StoreFileStamp {
+            identity,
+            uid: meta.uid(),
+            mode,
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Some(StoreFileStamp { identity })
+    }
+}
+
 pub struct LiveBackend {
     profile_dir: PathBuf,
     ops: Arc<dyn HostMailOps>,
     budget: Arc<BudgetTracker>,
     receipts: Arc<ReceiptLedger>,
     audit: Arc<AuditWriter>,
+    store_cache: Arc<Mutex<Option<CachedBotStore>>>,
+    #[cfg(test)]
+    store_load_count: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl LiveBackend {
@@ -1717,15 +1772,56 @@ impl LiveBackend {
             budget: Arc::new(BudgetTracker::new(BudgetLimits::default())),
             receipts: Arc::new(ReceiptLedger::new()),
             audit: Arc::new(AuditWriter::new()),
+            store_cache: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            store_load_count: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
 
-    fn load_grant_record(&self, key_id: &str) -> Option<(Grant, Value, u64)> {
+    fn invalidate_store_cache(&self) {
+        let mut guard = self.store_cache.lock().unwrap_or_else(|p| p.into_inner());
+        *guard = None;
+    }
+
+    fn load_cached_store(&self) -> Option<Arc<Value>> {
+        let pre_stamp = stat_store_stamp(&self.profile_dir);
+        if let Some(ref stamp) = pre_stamp {
+            let guard = self.store_cache.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(cached) = guard.as_ref() {
+                if cached.stamp == *stamp {
+                    return Some(Arc::clone(&cached.store));
+                }
+            }
+        }
+        #[cfg(test)]
+        self.store_load_count.fetch_add(1, Ordering::Relaxed);
         let loaded = manage::load_store(&self.profile_dir);
         if !loaded.ok {
+            self.invalidate_store_cache();
             return None;
         }
-        let store = loaded.store?;
+        let Some(store) = loaded.store else {
+            self.invalidate_store_cache();
+            return None;
+        };
+        let store = Arc::new(store);
+        let post_stamp = stat_store_stamp(&self.profile_dir);
+        let mut guard = self.store_cache.lock().unwrap_or_else(|p| p.into_inner());
+        if pre_stamp.is_some() && pre_stamp == post_stamp {
+            if let Some(stamp) = post_stamp {
+                *guard = Some(CachedBotStore {
+                    stamp,
+                    store: Arc::clone(&store),
+                });
+            }
+        } else {
+            *guard = None;
+        }
+        Some(store)
+    }
+
+    fn load_grant_record(&self, key_id: &str) -> Option<(Grant, Value, u64)> {
+        let store = self.load_cached_store()?;
         if store["enabled"] != true {
             return None;
         }
@@ -1779,8 +1875,7 @@ impl LiveBackend {
     }
 
     fn bytes_today_for_client(&self, client_id: &str) -> u64 {
-        let loaded = manage::load_store(&self.profile_dir);
-        let Some(store) = loaded.store else {
+        let Some(store) = self.load_cached_store() else {
             return 0;
         };
         let today = manage::today_utc();
@@ -1911,6 +2006,7 @@ impl Backend for LiveBackend {
                 self.budget
                     .commit_bytes(&grant.client_id, reply_bytes, unix_ms_u64());
                 manage::record_grant_usage(&self.profile_dir, &grant.client_id, reply_bytes);
+                self.invalidate_store_cache();
                 self.audit.record(
                     &self.profile_dir,
                     &AuditEntry {
@@ -4891,7 +4987,7 @@ mod tests {
         let initial_bytes = format!("{}\n", json!({ "version": 1, "proposals": rows }));
         assert!(initial_bytes.len() <= manage::DRAFT_STORE_CAP);
         assert!(initial_bytes.len() + MAX_BODY_BYTES > manage::DRAFT_STORE_CAP);
-        fs::write(&store_path, &initial_bytes).unwrap();
+        manage::write_private_atomic(&store_path, &initial_bytes).unwrap();
 
         // list_draft_proposals with no state transitions must not rewrite disk.
         let listed_before = list_draft_proposals(&dir.0, &grant, "acct-1", 20).unwrap();
@@ -5461,5 +5557,58 @@ mod tests {
         assert!(compacted.len() < manage::MAX_AUDIT_BYTES);
         assert!(compacted.contains("tail-marker-latest"));
         assert!(!compacted.contains("early-prefix-marker"));
+    }
+
+    #[test]
+    fn live_backend_caches_bot_access_store_and_invalidates_on_change() {
+        let dir = TempDir::new("store-cache");
+        let host = SmokeHost::new(&dir.0);
+        let minted = manage::mint_grant(
+            &host,
+            &dir.0,
+            &json!({
+                "label": "CacheTest",
+                "platform": "mcp_agent",
+                "accountIds": ["acct-1"],
+                "capabilities": ["mail.headers.read"],
+            }),
+        )
+        .unwrap();
+        let client_id = minted["grant"]["clientId"].as_str().unwrap().to_owned();
+        let mut store = manage::load_store(&dir.0).store.unwrap();
+        store["enabled"] = json!(true);
+        let key_id = store["grants"][0]["keyId"].as_str().unwrap().to_owned();
+        manage::save_store(&dir.0, &store).unwrap();
+
+        let ops: Arc<dyn HostMailOps> = Arc::new(MockMailOps::default());
+        let backend = LiveBackend::new(dir.0.clone(), ops);
+
+        assert!(backend.grant(&key_id).is_some());
+        assert_eq!(backend.store_load_count.load(Ordering::Relaxed), 1);
+
+        // Repeated grant and bytes_today reads must hit the cache without re-reading disk.
+        assert_eq!(backend.bytes_today_for_client(&client_id), 0);
+        assert!(backend.grant(&key_id).is_some());
+        assert_eq!(backend.store_load_count.load(Ordering::Relaxed), 1);
+
+        // Updating bot-access.json must invalidate the cache automatically.
+        manage::record_grant_usage(&dir.0, &client_id, 4096);
+        assert_eq!(backend.bytes_today_for_client(&client_id), 4096);
+        assert_eq!(backend.store_load_count.load(Ordering::Relaxed), 2);
+        assert!(backend.grant(&key_id).is_some());
+        assert_eq!(backend.store_load_count.load(Ordering::Relaxed), 2);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let store_path = dir.0.join("bot-access.json");
+            fs::set_permissions(&store_path, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(backend.grant(&key_id).is_none());
+            assert_eq!(backend.store_load_count.load(Ordering::Relaxed), 3);
+
+            fs::set_permissions(&store_path, fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(backend.grant(&key_id).is_some());
+            assert_eq!(backend.store_load_count.load(Ordering::Relaxed), 4);
+        }
     }
 }

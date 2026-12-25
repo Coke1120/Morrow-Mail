@@ -470,9 +470,9 @@ mod tests {
                 "contentHash": "abc123"
             }]
         });
-        fs::write(
-            profile.0.join("bot-draft-proposals.json"),
-            proposals.to_string(),
+        manage::write_private_atomic(
+            &profile.0.join("bot-draft-proposals.json"),
+            &proposals.to_string(),
         )
         .unwrap();
 
@@ -504,8 +504,8 @@ mod tests {
     #[test]
     fn audit_filters_tokens_and_rejects_wrong_window_or_unknown_channel() {
         let profile = TempProfile::new("audit");
-        fs::write(
-            profile.0.join("bot-audit.log"),
+        manage::write_private_atomic(
+            &profile.0.join("bot-audit.log"),
             concat!(
                 "{\"at\":\"2099-01-01T00:00:00Z\",\"operation\":\"mail.send\",\"code\":\"OK\",\"auditId\":\"a1\"}\n",
                 "{\"at\":\"2099-01-01T00:00:01Z\",\"operation\":\"bad mmb_v1_leak\",\"auditId\":\"a2\"}\n",
