@@ -28,9 +28,30 @@ pub(crate) fn unix_open_flags() -> i32 {
     (OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC).bits() as i32
 }
 
+/// Return the current process UID without creating any filesystem probe files.
 #[cfg(unix)]
-pub(crate) fn current_uid() -> u32 {
+pub fn current_uid() -> u32 {
     rustix::process::getuid().as_raw()
+}
+
+#[cfg(windows)]
+pub(crate) fn is_windows_sharing_violation(err: &io::Error) -> bool {
+    err.raw_os_error() == Some(32)
+}
+
+#[cfg(windows)]
+fn map_stat_nofollow_io_err(err: &io::Error) -> FsGuardError {
+    if is_windows_sharing_violation(err) {
+        FsGuardError::transient(
+            "saved-location-unavailable",
+            "The file is transiently locked.",
+        )
+    } else {
+        FsGuardError::new(
+            "saved-location-unavailable",
+            "The file is no longer available.",
+        )
+    }
 }
 
 /// Generate a cryptographically secure lowercase hex token of `byte_len * 2` characters.
@@ -253,11 +274,19 @@ pub fn create_private_dir_nofollow(dir: &Path) -> Result<PathBuf, FsGuardError> 
 /// Stat a path without following symlinks/reparse points and verify it is a single-link regular file.
 pub fn stat_regular_nofollow(path: &Path) -> Result<FileIdentity, FsGuardError> {
     ensure_clean_absolute_path(path)?;
-    let meta = fs::symlink_metadata(path).map_err(|_| {
-        FsGuardError::new(
-            "saved-location-unavailable",
-            "The file is no longer available.",
-        )
+    let meta = fs::symlink_metadata(path).map_err(|err| {
+        #[cfg(windows)]
+        {
+            map_stat_nofollow_io_err(&err)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = err;
+            FsGuardError::new(
+                "saved-location-unavailable",
+                "The file is no longer available.",
+            )
+        }
     })?;
     if meta.file_type().is_symlink() || !meta.is_file() {
         return Err(FsGuardError::new(
@@ -274,18 +303,10 @@ pub fn stat_regular_nofollow(path: &Path) -> Result<FileIdentity, FsGuardError> 
     }
     #[cfg(windows)]
     {
-        let handle = open_nofollow_attributes_handle(path, false).map_err(|_| {
-            FsGuardError::new(
-                "saved-location-unavailable",
-                "The file is no longer available.",
-            )
-        })?;
-        let info = winapi_util::file::information(&handle).map_err(|_| {
-            FsGuardError::new(
-                "saved-location-unavailable",
-                "The file is no longer available.",
-            )
-        })?;
+        let handle =
+            open_nofollow_attributes_handle(path, false).map_err(|err| map_stat_nofollow_io_err(&err))?;
+        let info =
+            winapi_util::file::information(&handle).map_err(|err| map_stat_nofollow_io_err(&err))?;
         if (info.file_attributes() & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0
         {
             return Err(FsGuardError::new(
@@ -1020,5 +1041,28 @@ mod tests {
         assert!(!is_unc_or_network_path(Path::new(r"\\?\C:\Morrow\Mail")));
         assert!(!is_unc_or_network_path(Path::new(r"C:\Morrow\Mail")));
         assert!(!is_unc_or_network_path(Path::new("/Users/alice/Mail")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn current_uid_matches_process_file_owner_without_writing_probes() {
+        let dir = TempDirGuard::new("uid-no-probe");
+        let (path, _) = write_file_nofollow(dir.path(), "owned.txt", b"ok", true).unwrap();
+        let meta = fs::symlink_metadata(&path).unwrap();
+        assert_eq!(current_uid(), meta.uid());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_sharing_violation_maps_to_transient_stat_error() {
+        let sharing = io::Error::from_raw_os_error(32);
+        let mapped = map_stat_nofollow_io_err(&sharing);
+        assert_eq!(mapped.code, "saved-location-unavailable");
+        assert!(mapped.transient);
+
+        let not_found = io::Error::new(io::ErrorKind::NotFound, "missing");
+        let mapped_missing = map_stat_nofollow_io_err(&not_found);
+        assert_eq!(mapped_missing.code, "saved-location-unavailable");
+        assert!(!mapped_missing.transient);
     }
 }

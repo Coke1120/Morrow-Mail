@@ -302,6 +302,17 @@ pub fn verify_sqlite_sidecars(
     }
 }
 
+fn map_main_db_stat_err(err: FsGuardError) -> FsGuardError {
+    if err.transient {
+        FsGuardError::transient("mail_db", "SQLite database is transiently locked.")
+    } else {
+        FsGuardError::new(
+            "mail_db",
+            "SQLite database must be a single-link regular file.",
+        )
+    }
+}
+
 fn verify_main_db_file(
     canon_db_path: &Path,
     allow_create: bool,
@@ -322,12 +333,9 @@ fn verify_main_db_file(
             "mail_db",
             "SQLite database is unavailable.",
         )),
-        Ok(_) => stat_regular_nofollow(canon_db_path).map(|_| ()).map_err(|_| {
-            FsGuardError::new(
-                "mail_db",
-                "SQLite database must be a single-link regular file.",
-            )
-        }),
+        Ok(_) => stat_regular_nofollow(canon_db_path)
+            .map(|_| ())
+            .map_err(map_main_db_stat_err),
     }
 }
 
@@ -507,6 +515,32 @@ mod tests {
             std::os::unix::fs::symlink(dir.path().join("mail.sqlite"), &link_db).unwrap();
             let err = open_sqlite_guarded(dir.path(), "link.sqlite", &opts_live).unwrap_err();
             assert_eq!(err.code, "mail_db");
+        }
+    }
+
+    #[test]
+    fn verify_main_db_file_preserves_transient_stat_errors() {
+        let transient = map_main_db_stat_err(FsGuardError::transient(
+            "saved-location-unavailable",
+            "The file is transiently locked.",
+        ));
+        assert_eq!(transient.code, "mail_db");
+        assert!(transient.transient);
+
+        let permanent = map_main_db_stat_err(FsGuardError::new(
+            "saved-location-unavailable",
+            "The file has unexpected extra links.",
+        ));
+        assert_eq!(permanent.code, "mail_db");
+        assert!(!permanent.transient);
+
+        #[cfg(windows)]
+        {
+            assert!(is_sharing_violation(&io::Error::from_raw_os_error(32)));
+            assert!(!is_sharing_violation(&io::Error::new(
+                io::ErrorKind::NotFound,
+                "missing"
+            )));
         }
     }
 }
