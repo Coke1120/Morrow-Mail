@@ -2,6 +2,22 @@ const api = window.morrow;
 let timelineView = null;
 const LOCAL_ACCOUNT_ID = "__morrow_local__";
 
+function isImeComposing(event) {
+  return !!(event && (event.isComposing === true || event.keyCode === 229));
+}
+
+let lastImeEscapeAt = 0;
+function noteImeEscape(event) {
+  if (event && (event.key === "Escape" || event.code === "Escape") && isImeComposing(event)) {
+    lastImeEscapeAt = Date.now();
+    return true;
+  }
+  return false;
+}
+function wasRecentImeEscape() {
+  return lastImeEscapeAt > 0 && (Date.now() - lastImeEscapeAt) < 120;
+}
+
 function installWebkitDialogModalShim(win = typeof window !== "undefined" ? window : null) {
   if (!win) return false;
   const Dialog = win.HTMLDialogElement;
@@ -172,7 +188,8 @@ function installWebkitDialogModalShim(win = typeof window !== "undefined" ? wind
   }, true);
 
   doc.addEventListener("keydown", (event) => {
-    if (event.key !== "Escape" || event.defaultPrevented || !modalStack.length) return;
+    if (noteImeEscape(event)) return;
+    if (event.key !== "Escape" || isImeComposing(event) || event.defaultPrevented || !modalStack.length) return;
     const top = modalStack[modalStack.length - 1].dialog;
     event.preventDefault();
     const cancelEv = new win.Event("cancel", { bubbles: false, cancelable: true });
@@ -935,7 +952,7 @@ function statusDismissPointer(event) {
 }
 
 function statusDismissKey(event) {
-  if (!event || event.key !== "Escape") return false;
+  if (!event || event.key !== "Escape" || isImeComposing(event)) return false;
   if (event.altKey || event.metaKey || event.ctrlKey || event.shiftKey) return false;
   if (typeof document.querySelector === "function" && document.querySelector("dialog[open]")) return false;
   const menu = typeof document.getElementById === "function" ? document.getElementById("organize-menu") : null;
@@ -2686,6 +2703,7 @@ function wireMailColumnResize(cell, key) {
     changeMailColumnWidth(key, null).catch(() => {});
   });
   handle.addEventListener("keydown", event => {
+    if (isImeComposing(event)) return;
     if (event.key === "Escape" && mailColumnResize) {
       event.preventDefault(); event.stopPropagation(); cancelMailColumnResize(); return;
     }
@@ -2739,7 +2757,7 @@ function wireMailColumnResize(cell, key) {
     };
     const cancelPointer = next => { if (next.pointerId === session.pointerId) cancelMailColumnResize(); };
     const escape = next => {
-      if (next.key !== "Escape") return;
+      if (next.key !== "Escape" || isImeComposing(next)) return;
       next.preventDefault(); next.stopPropagation(); cancelMailColumnResize();
     };
     const cancel = () => cancelMailColumnResize();
@@ -2882,6 +2900,7 @@ function openMailColumnMenu(event, anchor) {
     });
     menu.append(resetOrder);
     menu.addEventListener("keydown", event => {
+      if (isImeComposing(event)) return;
       event.stopPropagation();
       if (["Escape", "Tab"].includes(event.key)) { event.preventDefault(); closeMailColumnMenu(true); return; }
       if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
@@ -2932,6 +2951,7 @@ function wireMailColumnHeader(cell, button, key) {
     changeMailColumnOrder(next).catch(() => {});
   });
   button.addEventListener("keydown", event => {
+    if (isImeComposing(event)) return;
     if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) { openMailColumnMenu(event, button); return; }
     if (event.key === "Escape" && mailColumnDrag) { event.preventDefault(); event.stopPropagation(); cancelMailColumnDrag(); return; }
     if (!event.altKey || !["ArrowLeft", "ArrowRight"].includes(event.key)) return;
@@ -2951,7 +2971,7 @@ function wireMailColumns() {
   window.addEventListener("blur", () => closeMailColumnMenu(true));
   $("message-list").addEventListener("scroll", () => { if (Date.now() >= mailColumnLayoutScrollUntil) closeMailColumnMenu(true); });
   document.addEventListener("keydown", event => {
-    if (event.key !== "Escape") return;
+    if (event.key !== "Escape" || isImeComposing(event)) return;
     if (mailColumnDrag) { event.preventDefault(); event.stopPropagation(); cancelMailColumnDrag(); return; }
     const menu = $("mail-column-menu");
     if (menu && !menu.hidden) { event.preventDefault(); event.stopPropagation(); closeMailColumnMenu(); }
@@ -4913,11 +4933,24 @@ function envelopeError(result) {
   return null;
 }
 
+function enableHostCancelIngressStrip() {
+  if (!api || typeof window === "undefined") return false;
+  return !!window.morrowCancelClient?.setHostIngressStripSupported?.(true);
+}
+
 async function call(channel, payload, invoke, cancelToken) {
-  let wirePayload = cancelToken && typeof window !== "undefined" && window.morrowCancelClient?.withCancel
-    ? window.morrowCancelClient.withCancel(cancelToken.surface, channel, payload, cancelToken)
+  const cancelClient = typeof window !== "undefined" ? window.morrowCancelClient : null;
+  let effectiveToken = cancelToken;
+  if (!effectiveToken && cancelClient?.isHostIngressStripSupported?.() && typeof cancelClient.surfaceForChannel === "function") {
+    const extSurface = cancelClient.surfaceForChannel(channel);
+    if (extSurface && typeof cancelClient.begin === "function") {
+      effectiveToken = cancelClient.begin(extSurface, { keepEpoch: true });
+    }
+  }
+  let wirePayload = effectiveToken && cancelClient?.withCancel
+    ? cancelClient.withCancel(effectiveToken.surface, channel, payload, effectiveToken)
     : payload;
-  if (cancelToken?.includeInterruptMeta === true && wirePayload && typeof wirePayload === "object" && !Array.isArray(wirePayload)) {
+  if (effectiveToken?.includeInterruptMeta === true && wirePayload && typeof wirePayload === "object" && !Array.isArray(wirePayload)) {
     wirePayload = { ...wirePayload, includeInterruptMeta: true };
   }
   const result = await (invoke ? invoke(wirePayload) : api.invoke(channel, wirePayload));
@@ -5941,7 +5974,7 @@ function wireSyncDropdown() {
     if (!menu || menu.hidden) suppressBodySync(false);
   });
   control.addEventListener("keydown", (event) => {
-    if (event.key !== "Escape") return;
+    if (event.key !== "Escape" || isImeComposing(event)) return;
     const bodies = $("body-sync");
     const suppressed = control.classList?.contains?.("is-body-sync-suppressed");
     if (!bodies || bodies.hidden || suppressed) return;
@@ -6021,6 +6054,7 @@ function wireMailView() {
     open(event.key === "ArrowUp");
   });
   menu.addEventListener("keydown", event => {
+    if (isImeComposing(event)) return;
     if (event.key === "Escape") {
       event.preventDefault(); event.stopPropagation(); closeMailViewMenu(true); return;
     }
@@ -7716,7 +7750,7 @@ function ensureSidebarUnreadFoldersControl() {
     setSidebarUnreadFoldersMode(!sidebarUnreadFoldersActive());
   });
   button.addEventListener("keydown", (event) => {
-    if (event.key === "Escape" && sidebarUnreadFoldersActive()) {
+    if (event.key === "Escape" && !isImeComposing(event) && sidebarUnreadFoldersActive()) {
       event.preventDefault();
       event.stopPropagation();
       setSidebarUnreadFoldersMode(false, { focusToggle: true });
@@ -11011,6 +11045,20 @@ function bodySyncView(snapshot, accounts, unavailable = false) {
   return { rows, state: active, label: "Bodies · " + label, help };
 }
 
+async function openAccountMessageFromSurface({ accountId, messageId, keepUnread = false, focus = true } = {}) {
+  if (!messageId) return;
+  const normalizedAccountId = typeof accountId === "string" ? accountId.trim() : "";
+  const resolvedAccountId = normalizedAccountId
+    || (typeof listedMessage === "function" ? String(listedMessage(messageId)?.accountId || "").trim() : "");
+  if (effectiveMailViewLayout() === "window" && resolvedAccountId) {
+    await openSenderReader({ id: messageId, accountId: resolvedAccountId }, keepUnread);
+    return;
+  }
+  if (state.view !== "mail") showMail();
+  const source = resolvedAccountId ? { id: messageId, accountId: resolvedAccountId } : { id: messageId };
+  await openMessage(messageId, focus, false, keepUnread, { source, history: false });
+}
+
 async function openIncompleteBody(accountId) {
   if (bodySyncOpening || state.view !== "mail") return;
   bodySyncOpening = true;
@@ -11018,7 +11066,7 @@ async function openIncompleteBody(accountId) {
     const target = await call("mail:getIncompleteBodyTarget", { accountId });
     if (state.view !== "mail" || !state.accounts.some(account => account.id === accountId)) return;
     if (target?.accountId === accountId && typeof target.messageId === "string" && target.messageId) {
-      await openSenderReader({ id: target.messageId, accountId });
+      await openAccountMessageFromSurface({ accountId, messageId: target.messageId, keepUnread: true });
     } else showStatus("That message is no longer reported as incomplete. No action needed.");
   } catch {
     if (state.view === "mail") showStatus("Could not open the incomplete message. Check body activity and try again.", true);
@@ -21375,6 +21423,7 @@ function onSelectionKey(event) {
   const popoverOpen = undoPopoverOpen() || openPopoverMenu();
   const typing = typingInputTarget(event.target);
   if (event.key === "Escape") {
+    if (isImeComposing(event)) return;
     if (menuOpen || popoverOpen || document.querySelector("dialog[open]") || document.querySelector("form.reader-find:not([hidden])")) return;
     // Details is a role=dialog popover, not a <dialog>. Close it without clearing the mailbox selection.
     if (event.target && typeof event.target.closest === "function" && event.target.closest("[role='dialog'], [role='menu'], .compact-menu")) return;
@@ -21792,6 +21841,7 @@ function wireOrganize() {
     const menu = $("organize-menu");
     if (!menu || menu.hidden) return;
     if (event.key === "Escape") {
+      if (isImeComposing(event)) return;
       event.preventDefault(); event.stopPropagation();
       closeOrganizeMenu(true);
     } else if (menu.contains(event.target) && ["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) {
@@ -23994,7 +24044,7 @@ function bindComposeTextColor(editor, applyColor, onBeforeOpen) {
   });
   picker.addEventListener("change", () => applyColor(picker.value));
   palette.addEventListener("keydown", (event) => {
-    if (event.key === "Escape") {
+    if (event.key === "Escape" && !isImeComposing(event)) {
       event.preventDefault();
       event.stopPropagation();
       trigger.focus();
@@ -27301,6 +27351,7 @@ async function bootComposeWindow() {
     showStatus("Mail preload is unavailable.", true);
     return;
   }
+  enableHostCancelIngressStrip();
   api.on("compose:requestClose", () => {
     requestComposeWindowClose().catch((error) => showStatus(error instanceof Error ? error.message : String(error), true));
   });
@@ -27484,6 +27535,7 @@ async function bootReaderWindow() {
     showStatus("Mail preload is unavailable.", true);
     return;
   }
+  enableHostCancelIngressStrip();
   wire();
   if (typeof api.on === "function") api.on("mail:translate:event", onTranslateEvent);
   if (typeof api.on === "function") api.on("mail:bodyUpdated", applyBodyUpdate);
@@ -27709,7 +27761,66 @@ function composeSnapshot() {
     pendingAttachments: (state.composeFileJobs || []).filter((job) => job.session === state.composeSession).map((job) => job.names) });
 }
 
+const COMPOSE_AUTOSAVE_IDLE_MS = 15000;
+let composeAutosaveTimer = null;
+let composeAutosaveInFlight = false;
+
+function clearComposeAutosaveTimer() {
+  if (composeAutosaveTimer) {
+    clearTimeout(composeAutosaveTimer);
+    composeAutosaveTimer = null;
+  }
+}
+
+function composeHasMeaningfulContent() {
+  const to = String($("compose-to")?.value || "").trim();
+  const cc = String($("compose-cc")?.value || "").trim();
+  const bcc = String($("compose-bcc")?.value || "").trim();
+  const subject = String($("compose-subject")?.value || "").trim();
+  const body = String($("compose-body")?.value || "").trim();
+  const hasAttachments = Array.isArray(state.composeAttachments) && state.composeAttachments.length > 0;
+  return !!(to || cc || bcc || subject || body || hasAttachments);
+}
+
+function canAutosaveCompose() {
+  const dialog = $("compose");
+  if (!dialog || !dialog.open || dialog.dataset.closing === "1") return false;
+  if (state.composeInitializing || state.composePending || state.composeQueued || state.composePartialReceipt || state.botDraftReview) return false;
+  if ($("compose-preview")?.open || $("compose-close-review")?.open) return false;
+  if (state.draftWrite?.pending || composeFilesPending()) return false;
+  if (!isLive(composeAccount())) return false;
+  if (!composeHasMeaningfulContent()) return false;
+  return composeSnapshot() !== state.composeBaseline;
+}
+
+function scheduleComposeAutosave() {
+  clearComposeAutosaveTimer();
+  const dialog = $("compose");
+  if (!dialog || !dialog.open || state.composeInitializing || state.composeQueued || state.composePartialReceipt || state.botDraftReview) return;
+  composeAutosaveTimer = setTimeout(() => {
+    composeAutosaveTimer = null;
+    void runComposeAutosave("timer");
+  }, COMPOSE_AUTOSAVE_IDLE_MS);
+  if (composeAutosaveTimer && typeof composeAutosaveTimer.unref === "function") composeAutosaveTimer.unref();
+}
+
+async function runComposeAutosave(reason = "timer") {
+  clearComposeAutosaveTimer();
+  if (composeAutosaveInFlight || !canAutosaveCompose()) return false;
+  const session = state.composeSession;
+  composeAutosaveInFlight = true;
+  try {
+    await saveDraft({ autosave: true, reason });
+    return state.composeSession === session && composeSnapshot() === state.composeBaseline;
+  } catch {
+    return false;
+  } finally {
+    composeAutosaveInFlight = false;
+  }
+}
+
 async function requestComposeClose() {
+  clearComposeAutosaveTimer();
   flushComposeEditorPending();
   const preview = $("compose-preview");
   if (preview && preview.open) return false;
@@ -27727,17 +27838,38 @@ async function requestComposeClose() {
     return !$("compose").open;
   }
   if (!state.composeQueued && composeSnapshot() !== state.composeBaseline) {
+    const canSave = isLive(composeAccount()) && !state.composePartialReceipt && !state.botDraftReview;
     const choice = await new Promise((resolve) => {
       const dialog = $("compose-close-review");
+      const saveBtn = $("draft-close-save");
+      const discardBtn = $("draft-close-discard");
+      const keepBtn = $("draft-close-keep");
       const finish = (value) => { dialog.close(); resolve(value); };
-      $("draft-close-discard").onclick = () => finish("discard");
-      $("draft-close-keep").onclick = () => finish("keep");
-      dialog.oncancel = (event) => { event.preventDefault(); finish("keep"); };
+      if (saveBtn) {
+        saveBtn.hidden = !canSave;
+        saveBtn.disabled = !canSave;
+        saveBtn.onclick = () => finish("save");
+      }
+      if (discardBtn) discardBtn.onclick = () => finish("discard");
+      if (keepBtn) keepBtn.onclick = () => finish("keep");
+      dialog.oncancel = (event) => { event.preventDefault(); if (wasRecentImeEscape()) return; finish("keep"); };
       openDialog("compose-close-review");
+      if (canSave && saveBtn && typeof saveBtn.focus === "function") saveBtn.focus();
     });
-    if (choice !== "discard") return false;
+    if (choice === "save") {
+      try {
+        await saveDraft();
+      } catch (error) {
+        setComposeStatus(error instanceof Error ? error.message : String(error), true);
+        return false;
+      }
+      if (composeSnapshot() !== state.composeBaseline) return false;
+    } else if (choice !== "discard") {
+      return false;
+    }
   }
   // Await the exit before another composition reuses this dialog.
+  clearComposeAutosaveTimer();
   cancelComposeEditorPending();
   clearRecipientSuggestCache();
   state.composeSession += 1;
@@ -28474,7 +28606,15 @@ function paintComposeAttachmentReview(findings = []) {
 let composePreviewAttachmentPromise = null;
 
 function invokeComposePreviewAttachmentPromise(action, fields) {
-  return api.invoke("compose:translateSelection", { attachmentPromise: { action, ...fields } });
+  const params = { attachmentPromise: { action, ...fields } };
+  const cancelClient = typeof window !== "undefined" ? window.morrowCancelClient : null;
+  const token = typeof cancelClient?.begin === "function"
+    ? cancelClient.begin("ai_translate", { keepEpoch: true })
+    : null;
+  const wire = cancelClient?.withCancel
+    ? cancelClient.withCancel("ai_translate", "compose:translateSelection", params, token)
+    : params;
+  return api.invoke("compose:translateSelection", wire);
 }
 
 function resetComposePreviewAttachmentPromise(message = "", close = true) {
@@ -28849,12 +28989,14 @@ function cancelComposePreview() {
   return closeDialog("compose-preview");
 }
 
-async function saveDraft() {
+async function saveDraft(options = {}) {
+  const isAutosave = !!(options && options.autosave === true);
+  clearComposeAutosaveTimer();
   flushComposeEditorPending();
   const account = composeAccount();
   if (!isLive(account)) return false;
   return composeOperation(async () => {
-    setComposeStatus("Saving draft…");
+    setComposeStatus(isAutosave ? "Autosaving draft…" : "Saving draft…");
     const snapshot = composeSnapshot();
     const draftPdf = state.composeDraftPdf;
     const payload = composePayload(account);
@@ -28892,7 +29034,8 @@ async function saveDraft() {
     }
     if (!state.draftId) throw new Error("Draft could not be saved. Your text is still here.");
     state.composeBaseline = snapshot;
-    setComposeStatus(saved && saved.remoteSaved === false ? "Draft saved on this computer. " + (saved.warning || "Server copy could not be updated.") : "Draft saved." + (saved?.warning ? " " + saved.warning : ""));
+    const savedLabel = isAutosave ? "Draft autosaved." : "Draft saved.";
+    setComposeStatus(saved && saved.remoteSaved === false ? "Draft saved on this computer. " + (saved.warning || "Server copy could not be updated.") : savedLabel + (saved?.warning ? " " + saved.warning : ""));
   });
 }
 
@@ -29142,10 +29285,83 @@ async function sendMail(reviewedPayload) {
   loadScheduled().catch(() => {});
 }
 
+function purgeRemovedAccountLocalStorage(removedId) {
+  if (!removedId) return;
+  try {
+    // 1. morrow.favoriteFolders.v1
+    const favHelper = typeof favoriteFoldersHelper === "function" ? favoriteFoldersHelper() : null;
+    if (favHelper) {
+      const nextFavs = readFavoriteFolders().filter((entry) => entry && entry.accountId !== removedId);
+      writeFavoriteFolders(nextFavs);
+    } else if (typeof localStorage !== "undefined") {
+      const rawFavs = localStorage.getItem("morrow.favoriteFolders.v1");
+      if (rawFavs) {
+        const parsed = JSON.parse(rawFavs);
+        if (Array.isArray(parsed)) {
+          const nextFavs = parsed.filter((entry) => entry && entry.accountId !== removedId);
+          if (nextFavs.length) localStorage.setItem("morrow.favoriteFolders.v1", JSON.stringify(nextFavs));
+          else localStorage.removeItem("morrow.favoriteFolders.v1");
+        }
+      }
+    }
+  } catch { /* ignore storage errors */ }
+  try {
+    // 2. morrow.folderListSorts.v1
+    const nextSorts = readFolderListSorts().filter((entry) => entry && entry.accountId !== removedId);
+    writeFolderListSorts(nextSorts);
+  } catch { /* ignore storage errors */ }
+  try {
+    // 3. morrow.calendarChecks
+    if (typeof localStorage !== "undefined") {
+      const store = readCalendarCheckStore();
+      if (Object.prototype.hasOwnProperty.call(store, removedId)) {
+        delete store[removedId];
+        if (Object.keys(store).length) localStorage.setItem("morrow.calendarChecks", JSON.stringify(store));
+        else localStorage.removeItem("morrow.calendarChecks");
+      }
+    }
+  } catch { /* ignore storage errors */ }
+  try {
+    // 4. morrow.saved-searches.v1
+    if (typeof window !== "undefined" && window.morrowMailRetrieval && typeof window.morrowMailRetrieval.clearAccount === "function") {
+      savedSearches = window.morrowMailRetrieval.clearAccount(removedId);
+    } else if (typeof localStorage !== "undefined") {
+      const rawSaved = localStorage.getItem("morrow.saved-searches.v1");
+      if (rawSaved) {
+        const parsed = JSON.parse(rawSaved);
+        if (Array.isArray(parsed)) {
+          const nextSaved = parsed.filter((entry) => entry && entry.accountId !== removedId);
+          localStorage.setItem("morrow.saved-searches.v1", JSON.stringify(nextSaved));
+          savedSearches = nextSaved;
+        }
+      }
+    }
+  } catch { /* ignore storage errors */ }
+  try {
+    // 5. morrow.recentMove:*
+    if (typeof mailTriage !== "undefined" && typeof mailTriage.clearAccount === "function") {
+      mailTriage.clearAccount(removedId);
+    } else if (typeof localStorage !== "undefined") {
+      const prefix = "morrow.recentMove:";
+      const toRemove = [];
+      for (let i = 0; i < localStorage.length; i += 1) {
+        const key = localStorage.key(i);
+        if (!key || !key.startsWith(prefix)) continue;
+        try {
+          const parsed = JSON.parse(key.slice(prefix.length));
+          if (Array.isArray(parsed) && parsed[0] === removedId) toRemove.push(key);
+        } catch { /* ignore malformed key */ }
+      }
+      for (const key of toRemove) localStorage.removeItem(key);
+    }
+  } catch { /* ignore storage errors */ }
+}
+
 function resetRemovedAccountUiState(removedId) {
   if (typeof window !== "undefined") {
-    window.morrowCancelClient?.bumpAll?.(["list", "message_body", "search", "sender_history"]);
+    window.morrowCancelClient?.bumpAll?.(["list", "message_body", "search", "sender_history", "attachment", "ai_summary", "ai_translate", "timeline"]);
   }
+  if (removedId) purgeRemovedAccountLocalStorage(removedId);
   const remaining = Array.isArray(state.accounts) ? state.accounts : [];
   if (typeof teardownReaderLifecycle === "function") {
     teardownReaderLifecycle({
@@ -30006,9 +30222,27 @@ function groupFeatureCatalog(items) {
   return groups;
 }
 
+let featuresSearchQuery = "";
+
+function filterFeatureCatalog(items, query) {
+  const normalized = String(query || "").trim().toLowerCase();
+  if (!normalized) return items;
+  const tokens = normalized.split(/\s+/).filter(Boolean);
+  if (!tokens.length) return items;
+  return items.filter((row) => {
+    const haystack = [row?.title, row?.blurb, row?.category, row?.id]
+      .filter((part) => typeof part === "string" && part)
+      .join(" ")
+      .toLowerCase();
+    return tokens.every((token) => haystack.includes(token));
+  });
+}
+
 function paintFeatureCatalog() {
   const root = $("features-catalog");
   const empty = $("features-empty");
+  const statusEl = $("features-search-status");
+  const clearBtn = $("features-search-clear");
   let items = [];
   try {
     const catalog = window.morrowFeaturesCatalog;
@@ -30016,9 +30250,21 @@ function paintFeatureCatalog() {
   } catch (error) {
     items = [];
   }
+  const trimmedQuery = String(featuresSearchQuery || "").trim();
+  const filtered = filterFeatureCatalog(items, trimmedQuery);
+  if (clearBtn) clearBtn.hidden = !trimmedQuery;
+  if (statusEl) {
+    if (trimmedQuery) {
+      statusEl.textContent = `Showing ${filtered.length} of ${items.length} features`;
+      statusEl.hidden = false;
+    } else {
+      statusEl.textContent = "";
+      statusEl.hidden = true;
+    }
+  }
   if (root) {
     root.replaceChildren();
-    for (const group of groupFeatureCatalog(items)) {
+    for (const group of groupFeatureCatalog(filtered)) {
       const list = document.createElement("ul");
       list.className = "feature-cards";
       for (const row of group.items) {
@@ -30050,7 +30296,17 @@ function paintFeatureCatalog() {
       } else root.appendChild(list);
     }
   }
-  if (empty) empty.hidden = items.length > 0;
+  if (empty) {
+    if (!items.length) {
+      empty.textContent = "No features listed";
+      empty.hidden = false;
+    } else if (!filtered.length) {
+      empty.textContent = "No features match your search.";
+      empty.hidden = false;
+    } else {
+      empty.hidden = true;
+    }
+  }
 }
 
 let featuresTab = "catalog";
@@ -30097,6 +30353,32 @@ function wireFeaturesTabs() {
     showFeaturesTab(tabs[next].dataset.featuresTab);
     tabs[next].focus({ preventScroll: true });
   });
+  const searchInput = $("features-search");
+  const searchClear = $("features-search-clear");
+  if (searchInput && searchInput.dataset.wired !== "1") {
+    searchInput.dataset.wired = "1";
+    const applyFeaturesSearch = () => {
+      featuresSearchQuery = String(searchInput.value || "");
+      paintFeatureCatalog();
+    };
+    searchInput.addEventListener("input", applyFeaturesSearch);
+    searchInput.addEventListener("search", applyFeaturesSearch);
+    searchInput.addEventListener("keydown", (event) => {
+      if (event.key !== "Escape" || isImeComposing(event)) return;
+      if (!searchInput.value) return;
+      event.preventDefault();
+      event.stopPropagation();
+      searchInput.value = "";
+      applyFeaturesSearch();
+    });
+    if (searchClear) {
+      searchClear.addEventListener("click", () => {
+        searchInput.value = "";
+        applyFeaturesSearch();
+        searchInput.focus?.();
+      });
+    }
+  }
 }
 
 function applyFeaturesHash() {
@@ -35282,8 +35564,8 @@ function followButton(follow, draft) {
     const run = draft || (source.kind === "draft" && body)
       ? reviewDraft(source)
       : draftFollow
-        ? openReplyCompose(source.messageId || "")
-        : peekMessage(source.messageId || "");
+        ? openReplyCompose(source.messageId || "", source.accountId || "")
+        : peekMessage(source.messageId || "", false, source.accountId || "");
     const begunAt = Date.now();
     Promise.resolve(run).then(() => {
       learnAgent({ kind: "suggestion", choice: "open", className: button.textContent, begunAt });
@@ -35482,7 +35764,9 @@ function paintProposals(root, proposals, append) {
           label: "Open in Mail",
           primary: false,
           action: "open-mail",
-          onClick: () => guard(async () => { showMail(); await openMessage(proposal.messageId, true); }),
+          onClick: () => guard(async () => {
+            await openAccountMessageFromSurface({ accountId: proposal.accountId, messageId: proposal.messageId });
+          }),
         });
       }
       cardActions.push(
@@ -35535,7 +35819,9 @@ function paintProposals(root, proposals, append) {
       open.type = "button";
       open.className = "ghost";
       open.textContent = "Open in Mail";
-      open.addEventListener("click", () => guard(async () => { showMail(); await openMessage(proposal.messageId, true); }));
+      open.addEventListener("click", () => guard(async () => {
+        await openAccountMessageFromSurface({ accountId: proposal.accountId, messageId: proposal.messageId });
+      }));
       actions.appendChild(open);
     }
     confirm.addEventListener("click", onConfirm);
@@ -36614,16 +36900,22 @@ async function peekMessage(messageId, full, scopedAccountId = "") {
 
 async function openPeekInMail() {
   const id = peekEmail && peekEmail.id;
+  const accountId = peekEmail && peekEmail.accountId;
   const closing = closeDialog("agent-peek");
   if (closing) await closing;
   if (!id) return;
-  showMail();
-  await openMessage(id, true);
+  await openAccountMessageFromSurface({ accountId, messageId: id });
 }
 
-async function openReplyCompose(messageId) {
+async function openReplyCompose(messageId, accountId = "") {
   if (!messageId) throw new Error("That message is not in the mailbox.");
-  const data = await call("mail:openEmail", { emailId: messageId, full: true, includeThread: false });
+  const normalizedAccountId = typeof accountId === "string" ? accountId.trim() : "";
+  const data = await call("mail:openEmail", {
+    emailId: messageId,
+    ...(normalizedAccountId ? { accountId: normalizedAccountId } : {}),
+    full: true,
+    includeThread: false,
+  });
   const email = data && data.email;
   if (!email || !email.accountId) throw new Error("That message is no longer in the mailbox.");
   const account = state.accounts.find((item) => item.id === email.accountId);
@@ -37512,7 +37804,12 @@ function paintAgentHome(payload) {
 async function replyToAgentItem(item, kind) {
   const context = agentMessageContext(item);
   if (!context) return;
-  const data = await call("mail:openEmail", { emailId: context.messageId, full: true, includeThread: false });
+  const data = await call("mail:openEmail", {
+    emailId: context.messageId,
+    ...(context.accountId ? { accountId: context.accountId } : {}),
+    full: true,
+    includeThread: false,
+  });
   const email = data && data.email;
   if (!email || !email.accountId) throw new Error("That message is no longer in the mailbox.");
   const account = state.accounts.find((row) => row.id === email.accountId);
@@ -38175,8 +38472,8 @@ function agentTodoMenuItems(item, section, cardRef, dynamicFollow) {
       action: "open-in-mail",
       label: "Open in Mail",
       onSelect: () => {
-        showMail();
-        openMessage(context.messageId, true).catch((e) => showStatus(e instanceof Error ? e.message : String(e), true));
+        openAccountMessageFromSurface({ accountId: context.accountId, messageId: context.messageId })
+          .catch((e) => showStatus(e instanceof Error ? e.message : String(e), true));
       },
     },
   );
@@ -38401,7 +38698,7 @@ function bindAgentCardDetail(card) {
     }, 0);
   });
   card.addEventListener("keydown", (event) => {
-    if (!event || event.key !== "Escape" || event.altKey || event.metaKey || event.ctrlKey || event.shiftKey) return;
+    if (!event || event.key !== "Escape" || isImeComposing(event) || event.altKey || event.metaKey || event.ctrlKey || event.shiftKey) return;
     if (!card.classList.contains("is-open")) return;
     if (typeof document.querySelector === "function" && document.querySelector("dialog[open]")) return;
     if (typeof event.preventDefault === "function") event.preventDefault();
@@ -39290,7 +39587,7 @@ function wireCalendarSearch() {
     }, CALENDAR_SEARCH_DEBOUNCE_MS);
   });
   input.addEventListener("keydown", (event) => {
-    if (event.isComposing) return;
+    if (isImeComposing(event)) return;
     if (event.key === "Escape") {
       if (!input.value.length) return;
       event.preventDefault();
@@ -39322,7 +39619,7 @@ function wireCalendarSearch() {
   resultsEl.addEventListener("keydown", (event) => {
     const buttons = [...resultsEl.querySelectorAll("button.calendar-search-result")];
     const index = buttons.indexOf(document.activeElement);
-    if (event.key === "Escape") {
+    if (event.key === "Escape" && !isImeComposing(event)) {
       event.preventDefault();
       clearCalendarSearch({ focusInput: true });
       return;
@@ -43097,7 +43394,16 @@ function wire() {
     notify: message => setComposeStatus(message, true),
   });
   window.morrowComposeTranslation?.mount({
-    editor: $("compose-editor"), invoke: params => api.invoke("compose:translateSelection", params), sync: syncComposePlainFromEditor,
+    editor: $("compose-editor"), invoke: params => {
+      const cancelClient = typeof window !== "undefined" ? window.morrowCancelClient : null;
+      const token = typeof cancelClient?.begin === "function"
+        ? cancelClient.begin("ai_translate", { keepEpoch: true })
+        : null;
+      const wire = cancelClient?.withCancel
+        ? cancelClient.withCancel("ai_translate", "compose:translateSelection", params, token)
+        : params;
+      return api.invoke("compose:translateSelection", wire);
+    }, sync: syncComposePlainFromEditor,
     notify: message => setComposeStatus(message, true),
     owner: () => {
       const account = composeAccount(), meta = state.composeMeta;
@@ -43122,6 +43428,7 @@ function wire() {
       invalidateComposeInboxPicker("The draft recipients changed. Choose Inbox files again.");
     }
     if (field === "subject") syncComposeWindowTitle();
+    scheduleComposeAutosave();
   });
   for (const field of ["to", "cc", "bcc"]) {
     for (const suffix of ["", "-entry"]) {
@@ -43136,7 +43443,15 @@ function wire() {
     if (state.prefs?.layout) applyLayoutPanes(state.prefs.layout);
     if (!mailColumnResize) applyMailColumnWidths(undefined, true);
   }));
-  $("compose-editor")?.addEventListener("input", () => { if (state.composeInputVersions) state.composeInputVersions.body += 1; });
+  $("compose-editor")?.addEventListener("input", () => {
+    if (state.composeInputVersions) state.composeInputVersions.body += 1;
+    scheduleComposeAutosave();
+  });
+  window.addEventListener("blur", () => { void runComposeAutosave("blur"); });
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) void runComposeAutosave("blur");
+  });
+  document.addEventListener("keydown", (event) => { noteImeEscape(event); }, true);
   $("compose-from").addEventListener("change", changeComposeFrom);
   $("compose-cc").addEventListener("input", () => {
     if (state.composeIdentity && state.composeIdentity.seeds) state.composeIdentity.seeds.cc.locked = true;
@@ -43187,6 +43502,10 @@ function wire() {
         event.preventDefault();
         if (quitScheduledPrompt) replyQuitScheduled("stay");
         else closeDialog("quit-scheduled");
+        return;
+      }
+      if (wasRecentImeEscape()) {
+        event.preventDefault();
         return;
       }
       if (dialog.id === "compose-link" || dialog.id === "compose-paste-table" || dialog.id === "compose-recipient-paste" || dialog.id === "compose-close-review" || dialog.id === "compose-inbox-picker" || dialog.id === "compose-calendar-slots") return;
@@ -43580,6 +43899,7 @@ function wire() {
     const box = $("search-instant-suggest");
     if (!box || box.hidden) return;
     if (event.key === "Escape") {
+      if (isImeComposing(event)) return;
       event.preventDefault();
       event.stopPropagation();
       closeSearchSuggest(true);
@@ -43639,7 +43959,7 @@ function wire() {
     folderFilter.addEventListener("input", applyFolderFilter);
     folderFilter.addEventListener("search", applyFolderFilter);
     folderFilter.addEventListener("keydown", (event) => {
-      if (event.key !== "Escape") return;
+      if (event.key !== "Escape" || isImeComposing(event)) return;
       event.preventDefault();
       event.stopPropagation();
       if (folderFilter.value) {
@@ -43684,6 +44004,7 @@ function wire() {
     providerFilter.addEventListener("search", () => providerFilterFrame.runNow());
     providerFilter.addEventListener("keydown", (event) => {
       if (event.key === "Escape") {
+        if (isImeComposing(event)) return;
         event.preventDefault();
         event.stopPropagation();
         if (providerFilter.value) {
@@ -43821,6 +44142,7 @@ function wire() {
     moveFilterFrame.runNow();
   });
   $("move-picker-filter").addEventListener("keydown", (event) => {
+    if (isImeComposing(event)) return;
     if (event.key === "ArrowDown" || event.key === "ArrowUp" || event.key === "Enter" || event.key === "Escape") {
       moveFilterFrame.flush();
     }
@@ -43845,6 +44167,7 @@ function wire() {
     labelFilterFrame.runNow();
   });
   $("label-picker-filter").addEventListener("keydown", (event) => {
+    if (isImeComposing(event)) return;
     if (event.key === "ArrowDown" || event.key === "ArrowUp" || event.key === "Enter" || event.key === "Escape") {
       labelFilterFrame.flush();
     }
@@ -44479,6 +44802,7 @@ async function bootTranslateWindow() {
     showStatus("Mail preload is unavailable.", true);
     return;
   }
+  enableHostCancelIngressStrip();
   if (typeof api.on === "function") api.on("translate:update", acceptTranslateSnap);
   const seedTask = typeof api.pullTranslateSeed === "function" ? api.pullTranslateSeed() : Promise.resolve(null);
   const [, snapResult] = await Promise.allSettled([loadLook(), seedTask]);
@@ -44532,6 +44856,7 @@ async function loadBootSyncStatus() {
 }
 
 async function boot() {
+  enableHostCancelIngressStrip();
   timelineView = window.morrowTimeline?.mount({ api, openDialog, closeDialog });
   if (isComposeWindow()) {
     await bootComposeWindow();

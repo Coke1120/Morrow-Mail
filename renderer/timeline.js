@@ -70,7 +70,15 @@
     };
     const status = text => { node("timeline-status").textContent = text; };
     async function invoke(channel, payload = {}) {
-      const result = await api.invoke(channel, payload);
+      let wirePayload = payload;
+      const cancelClient = typeof window !== "undefined" ? window.morrowCancelClient : null;
+      if (cancelClient && typeof cancelClient.withCancel === "function" && cancelClient.isAllowlistedChannel?.(channel)) {
+        const token = typeof cancelClient.begin === "function"
+          ? cancelClient.begin("timeline", { keepEpoch: true })
+          : null;
+        wirePayload = cancelClient.withCancel("timeline", channel, payload, token);
+      }
+      const result = await api.invoke(channel, wirePayload);
       if (!result?.success) throw Object.assign(new Error("Timeline operation failed"), { code: result?.error?.code, budget: result?.error?.budget, calls: result?.error?.calls, validation: result?.error?.validation });
       return result.data;
     }
@@ -511,6 +519,7 @@
         if (hadStored) node("timeline-form").hidden = false;
       }
       if (starting || jobId) cancel().catch(report);
+      if (typeof window !== "undefined") window.morrowCancelClient?.bump?.("timeline");
       buttons();
     }
     function dismiss() { dismissed(); closeDialog("timeline-dialog"); }
@@ -550,9 +559,16 @@
       node("timeline-source").hidden = true;
       if (sourceTrigger?.isConnected) sourceTrigger.focus();
     }
-    dialog.addEventListener("keydown", event => event.stopPropagation());
+    let lastImeEscapeAt = 0;
+    dialog.addEventListener("keydown", event => {
+      if ((event.key === "Escape" || event.code === "Escape") && (event.isComposing || event.keyCode === 229)) {
+        lastImeEscapeAt = Date.now();
+      }
+      event.stopPropagation();
+    });
     dialog.addEventListener("cancel", event => {
       event.preventDefault();
+      if (Date.now() - lastImeEscapeAt < 120) return;
       if (node("timeline-source") && !node("timeline-source").hidden) {
         closeSource();
         return;

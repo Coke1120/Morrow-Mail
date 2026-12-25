@@ -189,7 +189,7 @@
       else focusFirst();
     });
     popup.addEventListener("keydown", event => {
-      if (event.key === "Escape" && !event.isComposing && !event.defaultPrevented) {
+      if (event.key === "Escape" && !event.isComposing && event.keyCode !== 229 && !event.defaultPrevented) {
         event.preventDefault();
         event.stopPropagation();
         close(true);
