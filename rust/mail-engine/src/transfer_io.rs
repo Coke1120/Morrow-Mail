@@ -61,7 +61,7 @@ pub enum TransferRemoveOutcome {
     },
 }
 use morrow_mail_client::oauth_flow::{ImapLoginRetry, Provider};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -1336,7 +1336,7 @@ fn update_local_cache_after_gmail_unlabel(
     let removed_label = removed_label.to_owned();
     let priority = host_write_priority(host, true);
     with_host_mail_db_write(host, priority, move |db| {
-        let Ok(tx) = db.transaction() else {
+        let Ok(tx) = db.transaction_with_behavior(TransactionBehavior::Immediate) else {
             return Ok(false);
         };
         if tx
@@ -1682,7 +1682,7 @@ fn update_local_cache_after_imap_move(
     let trash_path = trash_path.to_owned();
     let priority = host_write_priority(host, true);
     with_host_mail_db_write(host, priority, move |db| {
-        let Ok(tx) = db.transaction() else {
+        let Ok(tx) = db.transaction_with_behavior(TransactionBehavior::Immediate) else {
             return Ok(false);
         };
         let res = match copyuid {
@@ -5040,5 +5040,125 @@ mod tests {
         drop(sync_stream);
 
         accept_thread.join().unwrap();
+    }
+
+    #[test]
+    fn p2_transfer_cache_updates_use_immediate_transactions_under_wal() {
+        let host = TestHost::new("p2-immediate-wal-cache");
+        let db_path = host.dir.join("mail.sqlite");
+        let db = Connection::open(&db_path).unwrap();
+        db.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE folders (
+                 account_id TEXT NOT NULL,
+                 path TEXT NOT NULL,
+                 name TEXT NOT NULL,
+                 well_known TEXT,
+                 provider_id TEXT,
+                 uid_cursor INTEGER,
+                 synced_at INTEGER,
+                 initial_sync_done INTEGER,
+                 PRIMARY KEY (account_id, path)
+             );
+             CREATE TABLE gmail_messages (
+                 account_id TEXT NOT NULL,
+                 provider_id TEXT NOT NULL,
+                 local_uid INTEGER,
+                 labels_json TEXT,
+                 PRIMARY KEY (account_id, provider_id)
+             );
+             CREATE TABLE messages (
+                 id TEXT PRIMARY KEY,
+                 account_id TEXT NOT NULL,
+                 folder_path TEXT NOT NULL,
+                 uid INTEGER,
+                 uid_validity INTEGER,
+                 unread INTEGER DEFAULT 0,
+                 is_draft INTEGER DEFAULT 0
+             );
+             INSERT INTO folders VALUES ('acc1', 'Work', 'Work', NULL, 'Label_Work', 10, 1700000000, 1);
+             INSERT INTO folders VALUES ('acc1', 'INBOX', 'Inbox', 'inbox', NULL, 20, 1700000000, 1);
+             INSERT INTO folders VALUES ('acc1', 'Trash', 'Trash', 'trash', NULL, 30, 1700000000, 1);
+             INSERT INTO gmail_messages VALUES ('acc1', 'gm-1', 10, '[\"Label_Work\",\"INBOX\"]');
+             INSERT INTO messages VALUES ('m-gmail', 'acc1', 'Work', 10, 1, 0, 0);
+             INSERT INTO messages VALUES ('m-imap', 'acc1', 'INBOX', 20, 1, 0, 0);",
+        )
+        .unwrap();
+        drop(db);
+
+        // Concurrent WAL writer during update_local_cache_after_gmail_unlabel.
+        let (tx1, rx1) = std::sync::mpsc::channel();
+        let db_path1 = db_path.clone();
+        let w1 = std::thread::spawn(move || {
+            let bg = Connection::open(&db_path1).unwrap();
+            bg.execute_batch("BEGIN IMMEDIATE;").unwrap();
+            tx1.send(()).unwrap();
+            bg.execute(
+                "UPDATE folders SET name = 'Work Updated' WHERE account_id = 'acc1' AND path = 'Work'",
+                [],
+            )
+            .unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            bg.execute_batch("COMMIT;").unwrap();
+        });
+        rx1.recv().unwrap();
+
+        assert!(
+            update_local_cache_after_gmail_unlabel(
+                &host,
+                "acc1",
+                "m-gmail",
+                "Work",
+                "gm-1",
+                "Label_Work",
+            ),
+            "IMMEDIATE gmail unlabel cache update should wait for concurrent WAL writer and succeed"
+        );
+        w1.join().unwrap();
+
+        // Concurrent WAL writer during update_local_cache_after_imap_move (COPYUID omitted path).
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        let db_path2 = db_path.clone();
+        let w2 = std::thread::spawn(move || {
+            let bg = Connection::open(&db_path2).unwrap();
+            bg.execute_batch("BEGIN IMMEDIATE;").unwrap();
+            tx2.send(()).unwrap();
+            bg.execute(
+                "UPDATE folders SET name = 'Inbox Updated' WHERE account_id = 'acc1' AND path = 'INBOX'",
+                [],
+            )
+            .unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            bg.execute_batch("COMMIT;").unwrap();
+        });
+        rx2.recv().unwrap();
+
+        assert!(
+            update_local_cache_after_imap_move(&host, "acc1", "m-imap", "INBOX", "Trash", None),
+            "IMMEDIATE imap move cache update should wait for concurrent WAL writer and succeed"
+        );
+        w2.join().unwrap();
+
+        let verify = Connection::open(&db_path).unwrap();
+        let remaining_msgs: i64 = verify
+            .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(remaining_msgs, 0);
+        let labels_json: String = verify
+            .query_row(
+                "SELECT labels_json FROM gmail_messages WHERE account_id = 'acc1' AND provider_id = 'gm-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(labels_json, "[\"INBOX\"]");
+        let trash_resync: (i64, Option<i64>, i64) = verify
+            .query_row(
+                "SELECT uid_cursor, synced_at, initial_sync_done FROM folders WHERE account_id = 'acc1' AND path = 'Trash'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(trash_resync, (0, None, 0));
     }
 }
