@@ -1825,6 +1825,7 @@ impl<E: PlatformEffects> LiveCore<E> {
             self.notify_bg_sync_wake();
             self.notify_idle_wake();
             self.notify_skill_schedule_wake();
+            self.notify_delta_push_wake();
         }
     }
 
@@ -2016,7 +2017,10 @@ impl<E: PlatformEffects> LiveCore<E> {
             for id in bounded {
                 entry.priority_body_fill_ids.push_back(id);
             }
-            if entry.needs_auth || entry.paused_until_ms > now_ms {
+            if entry.needs_auth
+                || entry.paused_until_ms > now_ms
+                || entry.backoff_until_ms > now_ms
+            {
                 return false;
             }
             entry.body_caught_up = false;
@@ -2129,6 +2133,7 @@ impl<E: PlatformEffects> LiveCore<E> {
             self.notify_bg_sync_wake();
             self.notify_idle_wake();
             self.notify_skill_schedule_wake();
+            self.notify_delta_push_wake();
             if self.live_sqlite {
                 if let Some(ref ctrl) = self.bot_controller {
                     ctrl.sync_state(&self.directory, bot_backend::make_host_mail_ops(self));
@@ -2165,6 +2170,7 @@ impl<E: PlatformEffects> LiveCore<E> {
         self.notify_bg_sync_wake();
         self.notify_idle_wake();
         self.notify_skill_schedule_wake();
+        self.notify_delta_push_wake();
         self.sync_bot_controller();
     }
 
@@ -2235,6 +2241,10 @@ impl<E: PlatformEffects> LiveCore<E> {
 
     pub(crate) fn notify_skill_schedule_wake(&self) {
         self.skill_schedule_wake.notify();
+    }
+
+    pub(crate) fn notify_delta_push_wake(&self) {
+        self.delta_push_wake.notify();
     }
 
     pub(crate) fn cancel_in_flight_skill_schedule(&self) {

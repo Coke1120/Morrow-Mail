@@ -4883,12 +4883,10 @@ pub(crate) fn settle_pending_actions_pass_with_grace<E: PlatformEffects>(
                         &account_id,
                     )
                 {
-                    if due_ms > now_ms {
-                        next_grace_due_ms = Some(match next_grace_due_ms {
-                            Some(prev) => prev.min(due_ms),
-                            None => due_ms,
-                        });
-                    }
+                    next_grace_due_ms = Some(match next_grace_due_ms {
+                        Some(prev) => prev.min(due_ms),
+                        None => due_ms,
+                    });
                 }
             }
             continue;
@@ -4939,8 +4937,13 @@ pub(crate) fn settle_pending_actions_pass_with_grace<E: PlatformEffects>(
                     &account_id,
                 )
             {
-                let after_ms = i64::try_from(now_epoch_ms()).unwrap_or(i64::MAX);
-                if due_ms > after_ms {
+                let include_due = if outcome.retry_deferred_ids.is_empty() {
+                    true
+                } else {
+                    let after_ms = i64::try_from(now_epoch_ms()).unwrap_or(i64::MAX);
+                    due_ms > after_ms
+                };
+                if include_due {
                     next_grace_due_ms = Some(match next_grace_due_ms {
                         Some(prev) => prev.min(due_ms),
                         None => due_ms,
@@ -8438,6 +8441,146 @@ fn earliest_active_body_cooldown_ms(map: &HashMap<String, u64>, now_ms: u64) -> 
     map.values().copied().filter(|&ts| ts > now_ms).min()
 }
 
+fn priority_body_sql_exclude_folder_segments(col_expr: &str) -> String {
+    const NAMES: &[&str] = &[
+        "trash",
+        "deleted items",
+        "deleted messages",
+        "spam",
+        "junk",
+        "junk email",
+        "junk e-mail",
+        "draft",
+        "drafts",
+    ];
+    let mut parts = Vec::with_capacity(NAMES.len());
+    for name in NAMES {
+        parts.push(format!(
+            "(lower(trim({col_expr})) != '{name}' \
+              AND lower(trim({col_expr})) NOT LIKE '%/{name}' \
+              AND lower(trim({col_expr})) NOT LIKE '%.{name}' \
+              AND lower(trim({col_expr})) NOT LIKE '%\\{name}')"
+        ));
+    }
+    parts.join(" AND ")
+}
+
+pub(crate) fn is_priority_body_fill_eligible(
+    conn: &rusqlite::Connection,
+    account_id: &str,
+    message_id: &str,
+) -> bool {
+    let table_exists = |name: &str| -> bool {
+        conn.query_row(
+            "SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
+            [name],
+            |_| Ok(()),
+        )
+        .is_ok()
+    };
+    let table_cols = |table: &str| -> std::collections::HashSet<String> {
+        let mut set = std::collections::HashSet::new();
+        if let Ok(mut stmt) = conn.prepare(&format!("PRAGMA main.table_info({table})")) {
+            if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(1)) {
+                for col in rows.flatten() {
+                    set.insert(col);
+                }
+            }
+        }
+        set
+    };
+    if !table_exists("messages") {
+        return false;
+    }
+    let msg_cols = table_cols("messages");
+    if !msg_cols.contains("body_complete") {
+        return false;
+    }
+    let has_folder_path = msg_cols.contains("folder_path");
+    let has_is_draft = msg_cols.contains("is_draft");
+    let has_draft_pending = msg_cols.contains("draft_pending");
+    let has_retry_blocked = msg_cols.contains("body_retry_blocked");
+    let has_uid = msg_cols.contains("uid");
+    let has_gmail_id = msg_cols.contains("gmail_id");
+
+    let has_folders = has_folder_path && table_exists("folders");
+    let folder_cols = if has_folders {
+        table_cols("folders")
+    } else {
+        std::collections::HashSet::new()
+    };
+    let has_folder_well_known = has_folders && folder_cols.contains("well_known");
+    let has_folder_provider_id = has_folders && folder_cols.contains("provider_id");
+    let has_gmail_messages = has_gmail_id && table_exists("gmail_messages");
+
+    let mut conds = vec![
+        "m.account_id = ?1".to_owned(),
+        "m.id = ?2".to_owned(),
+        "COALESCE(m.body_complete, 0) = 0".to_owned(),
+    ];
+    if has_is_draft {
+        conds.push("COALESCE(m.is_draft, 0) = 0".to_owned());
+    }
+    if has_draft_pending {
+        conds.push("COALESCE(m.draft_pending, 0) = 0".to_owned());
+    }
+    if has_retry_blocked {
+        conds.push("COALESCE(m.body_retry_blocked, 0) = 0".to_owned());
+    }
+    match (has_uid, has_gmail_id) {
+        (true, true) => conds.push(
+            "(COALESCE(m.uid, 0) > 0 OR COALESCE(trim(m.gmail_id), '') != '')".to_owned(),
+        ),
+        (true, false) => conds.push("COALESCE(m.uid, 0) > 0".to_owned()),
+        (false, true) => conds.push("COALESCE(trim(m.gmail_id), '') != ''".to_owned()),
+        (false, false) => return false,
+    }
+    if has_folder_path {
+        conds.push("m.folder_path NOT LIKE '__morrow_%'".to_owned());
+        conds.push("m.folder_path COLLATE BINARY != '__search__'".to_owned());
+        conds.push(priority_body_sql_exclude_folder_segments("m.folder_path"));
+    }
+    if has_folder_well_known {
+        conds.push(
+            "lower(replace(replace(replace(COALESCE(f.well_known, ''), '-', ''), '_', ''), ' ', '')) \
+             NOT IN ('trash', 'deleteditems', 'junk', 'junkemail', 'spam', 'draft', 'drafts')"
+                .to_owned(),
+        );
+    }
+    if has_folder_provider_id {
+        conds.push(priority_body_sql_exclude_folder_segments(
+            "COALESCE(f.provider_id, '')",
+        ));
+    }
+    if has_gmail_messages {
+        conds.push(
+            "(CASE WHEN m.gmail_id IS NOT NULL AND m.gmail_id != '' THEN NOT EXISTS (\
+                SELECT 1 FROM main.gmail_messages gm \
+                WHERE gm.account_id COLLATE BINARY = m.account_id \
+                  AND gm.provider_id COLLATE BINARY = m.gmail_id \
+                  AND json_valid(gm.labels_json) \
+                  AND json_type(gm.labels_json) = 'array' \
+                  AND ((instr(gm.labels_json, 'TRASH') > 0 \
+                     OR instr(gm.labels_json, 'SPAM') > 0 \
+                     OR instr(gm.labels_json, char(92)) > 0) \
+                    AND EXISTS (SELECT 1 FROM json_each(gm.labels_json) jl WHERE jl.value IN ('TRASH', 'SPAM')))\
+             ) ELSE 1 END)"
+                .to_owned(),
+        );
+    }
+    let join_sql = if has_folders {
+        "LEFT JOIN main.folders f ON f.account_id COLLATE BINARY = m.account_id AND f.path COLLATE BINARY = m.folder_path"
+    } else {
+        ""
+    };
+    let sql = format!(
+        "SELECT 1 FROM main.messages m {join_sql} WHERE {} LIMIT 1",
+        conds.join(" AND ")
+    );
+    conn.query_row(&sql, [account_id, message_id], |_| Ok(()))
+        .is_ok()
+}
+
 fn run_background_body_fill_batch<E: PlatformEffects, F: Fn() -> bool>(
     core: &LiveCore<E>,
     account_id: &str,
@@ -8526,21 +8669,7 @@ fn run_background_body_fill_batch<E: PlatformEffects, F: Fn() -> bool>(
                         if cooldown_map.get(id).is_some_and(|&ts| ts > now_body_ms) {
                             continue;
                         }
-                        let eligible = c
-                            .conn
-                            .query_row(
-                                "SELECT COALESCE(body_complete, 0), COALESCE(is_draft, 0)
-                                 FROM main.messages
-                                 WHERE account_id = ?1 AND id = ?2
-                                 LIMIT 1",
-                                [account_id, id.as_str()],
-                                |row| {
-                                    let complete: i64 = row.get(0)?;
-                                    let is_draft: i64 = row.get(1)?;
-                                    Ok(complete == 0 && is_draft == 0)
-                                },
-                            )
-                            .unwrap_or(false);
+                        let eligible = is_priority_body_fill_eligible(&c.conn, account_id, id);
                         if eligible {
                             if !validated_priority.contains(id)
                                 && validated_priority.len() < super::MAX_NEIGHBOR_PREFETCH_SLOTS
@@ -9174,8 +9303,8 @@ fn run_bg_body_fill_if_due<E: PlatformEffects>(
         !entry.needs_auth
             && entry.paused_until_ms <= body_check_ms
             && entry.backoff_until_ms <= body_check_ms
-            && (!entry.priority_body_fill_ids.is_empty()
-                || (!entry.body_caught_up && body_check_ms >= entry.next_body_fill_at_ms))
+            && body_check_ms >= entry.next_body_fill_at_ms
+            && (!entry.priority_body_fill_ids.is_empty() || !entry.body_caught_up)
     });
     if can_run_body_fill && !should_yield() {
         run_background_body_fill_batch(
@@ -9266,13 +9395,13 @@ pub(crate) fn run_background_sync_tick<E: PlatformEffects>(core: &LiveCore<E>) -
                 now_ms,
                 morrow_mail_engine::idle::SAFETY_POLL_MS,
             );
-        let body_due = !bg.priority_body_fill_ids.is_empty()
-            || (!bg.body_caught_up && now_ms >= bg.next_body_fill_at_ms);
+        let body_due = now_ms >= bg.next_body_fill_at_ms
+            && (!bg.priority_body_fill_ids.is_empty() || !bg.body_caught_up);
         if !folder_due && !body_due {
             let poll_at = bg
                 .last_poll_at_ms
                 .saturating_add(morrow_mail_engine::idle::SAFETY_POLL_MS);
-            let wake_at = if !bg.body_caught_up {
+            let wake_at = if !bg.body_caught_up || !bg.priority_body_fill_ids.is_empty() {
                 poll_at.min(bg.next_body_fill_at_ms)
             } else {
                 poll_at

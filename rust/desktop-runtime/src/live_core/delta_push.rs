@@ -10,7 +10,7 @@ use std::{
 
 use morrow_ipc_dispatcher::runtime_seam::DomainMutation;
 use morrow_storage_core::ReadLane;
-use rusqlite::{params_from_iter, Connection};
+use rusqlite::{params_from_iter, Connection, OptionalExtension};
 use serde_json::{json, Map, Value};
 
 use super::{db, LiveCore, PlatformEffects};
@@ -277,24 +277,24 @@ struct MessageCols {
     has_accounts: bool,
 }
 
-fn inspect_message_cols(conn: &Connection) -> MessageCols {
+fn inspect_message_cols(conn: &Connection) -> rusqlite::Result<MessageCols> {
     let mut cols: HashSet<String> = HashSet::new();
-    if let Ok(mut stmt) = conn.prepare("PRAGMA main.table_info(messages)") {
-        if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(1)) {
-            for name in rows.flatten() {
-                cols.insert(name);
-            }
-        }
+    let mut stmt = conn.prepare("PRAGMA main.table_info(messages)")?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+    for row in rows {
+        cols.insert(row?);
     }
-    let table_exists = |name: &str| -> bool {
-        conn.query_row(
-            "SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
-            [name],
-            |_| Ok(()),
-        )
-        .is_ok()
+    let table_exists = |name: &str| -> rusqlite::Result<bool> {
+        Ok(conn
+            .query_row(
+                "SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
+                [name],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
     };
-    MessageCols {
+    Ok(MessageCols {
         has_thread_id: cols.contains("thread_id"),
         has_snippet: cols.contains("snippet"),
         has_from_address: cols.contains("from_address"),
@@ -309,9 +309,9 @@ fn inspect_message_cols(conn: &Connection) -> MessageCols {
         has_is_draft: cols.contains("is_draft"),
         has_has_attachments: cols.contains("has_attachments"),
         has_has_body: cols.contains("has_body"),
-        has_mail_actions: table_exists("mail_actions"),
-        has_accounts: table_exists("accounts"),
-    }
+        has_mail_actions: table_exists("mail_actions")?,
+        has_accounts: table_exists("accounts")?,
+    })
 }
 
 fn parse_json_array(raw: Option<String>) -> Value {
@@ -325,10 +325,10 @@ fn load_action_gens(
     conn: &Connection,
     has_mail_actions: bool,
     ids: &[String],
-) -> HashMap<String, i64> {
+) -> rusqlite::Result<HashMap<String, i64>> {
     let mut gens = HashMap::new();
     if !has_mail_actions || ids.is_empty() {
-        return gens;
+        return Ok(gens);
     }
     let placeholders = (1..=ids.len())
         .map(|idx| format!("?{idx}"))
@@ -340,56 +340,51 @@ fn load_action_gens(
          WHERE message_id COLLATE BINARY IN ({placeholders})
          GROUP BY message_id"
     );
-    let Ok(mut stmt) = conn.prepare(&sql) else {
-        return gens;
-    };
-    let Ok(rows) = stmt.query_map(params_from_iter(ids.iter()), |row| {
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params_from_iter(ids.iter()), |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-    }) else {
-        return gens;
-    };
-    for (id, gen) in rows.flatten() {
+    })?;
+    for row in rows {
+        let (id, gen) = row?;
         if !id.is_empty() && gen > 0 {
             gens.insert(id, gen);
         }
     }
-    gens
+    Ok(gens)
 }
 
-fn load_folder_counts(conn: &Connection, account_id: &str) -> Value {
+fn load_folder_counts(conn: &Connection, account_id: &str) -> rusqlite::Result<Value> {
     let mut counts = Map::new();
-    let Ok(mut stmt) = conn.prepare(
+    let mut stmt = conn.prepare(
         "SELECT folder_path, COUNT(*), COALESCE(SUM(CASE WHEN unread != 0 THEN 1 ELSE 0 END), 0)
          FROM main.messages
          WHERE account_id = ?1
          GROUP BY folder_path",
-    ) else {
-        return Value::Object(counts);
-    };
-    let Ok(rows) = stmt.query_map([account_id], |row| {
+    )?;
+    let rows = stmt.query_map([account_id], |row| {
         Ok((
             row.get::<_, String>(0)?,
             row.get::<_, i64>(1)?,
             row.get::<_, i64>(2)?,
         ))
-    }) else {
-        return Value::Object(counts);
-    };
-    for (folder_id, total, unread) in rows.flatten() {
+    })?;
+    for row in rows {
+        let (folder_id, total, unread) = row?;
         counts.insert(folder_id, json!({ "total": total, "unread": unread }));
     }
-    Value::Object(counts)
+    Ok(Value::Object(counts))
 }
 
 /// Hydrates a flushed delta strictly from record-head columns (`col < 20` + flags;
 /// never reading `text_body`, `html_body`, `raw_headers`, or `attachments_json`).
-/// Returns `None` if the account has been deleted (preventing stale broadcasts for
-/// removed accounts).
+/// Returns `Ok(None)` if the account has been deleted (preventing stale broadcasts
+/// for removed accounts). Propagates SQLite errors as `Err` so callers fall back
+/// to a safe `kind: "invalidate"` delta instead of fabricating `removedIds`.
 pub(crate) fn hydrate_delta_payload_on_conn(
     conn: &Connection,
     batch: &FlushedAccountDelta,
-) -> Option<Value> {
-    let cols = inspect_message_cols(conn);
+) -> rusqlite::Result<Option<Value>> {
+    let cols = inspect_message_cols(conn)?;
     if cols.has_accounts {
         let exists = conn
             .query_row(
@@ -397,19 +392,20 @@ pub(crate) fn hydrate_delta_payload_on_conn(
                 [batch.account_id.as_str()],
                 |_| Ok(()),
             )
-            .is_ok();
+            .optional()?
+            .is_some();
         if !exists {
-            return None;
+            return Ok(None);
         }
     }
 
-    let folder_counts = load_folder_counts(conn, &batch.account_id);
+    let folder_counts = load_folder_counts(conn, &batch.account_id)?;
     if batch.invalidate
         || batch.upserted_ids.len() > DELTA_MAX_UPSERTED
         || batch.flag_ids.len() > DELTA_MAX_FLAGS
         || batch.removed_ids.len() > DELTA_MAX_REMOVED
     {
-        return Some(json!({
+        return Ok(Some(json!({
             "accountId": batch.account_id,
             "delta": {
                 "v": 1,
@@ -418,7 +414,7 @@ pub(crate) fn hydrate_delta_payload_on_conn(
                 "accountId": batch.account_id,
                 "folderCounts": folder_counts,
             }
-        }));
+        })));
     }
 
     let all_ids: Vec<String> = batch
@@ -428,7 +424,7 @@ pub(crate) fn hydrate_delta_payload_on_conn(
         .chain(batch.removed_ids.iter())
         .cloned()
         .collect();
-    let action_gens = load_action_gens(conn, cols.has_mail_actions, &all_ids);
+    let action_gens = load_action_gens(conn, cols.has_mail_actions, &all_ids)?;
     let max_action_gen = action_gens.values().copied().max().unwrap_or(0);
 
     let mut upserted_rows: Vec<Value> = Vec::new();
@@ -487,65 +483,64 @@ pub(crate) fn hydrate_delta_payload_on_conn(
             params.push(id.clone().into());
         }
         let mut found_upserts: HashSet<String> = HashSet::new();
-        if let Ok(mut stmt) = conn.prepare(&sql) {
-            if let Ok(rows) = stmt.query_map(params_from_iter(params), |row| {
-                let id: String = row.get(0)?;
-                let acct: String = row.get(1)?;
-                let folder_id: String = row.get(2)?;
-                let subject: String = row.get::<_, Option<String>>(3)?.unwrap_or_default();
-                let from = db::sender_preview(
-                    row.get::<_, Option<String>>(4)?.unwrap_or_default(),
-                    row.get(5)?,
-                    row.get(6)?,
-                );
-                let date: String = row.get::<_, Option<String>>(7)?.unwrap_or_default();
-                let unread = row.get::<_, Option<i64>>(8)?.unwrap_or(0) != 0;
-                let has_body = row.get::<_, Option<i64>>(9)?.unwrap_or(0) != 0;
-                let thread_id = row.get::<_, Option<String>>(10)?;
-                let snippet = row.get::<_, Option<String>>(11)?.unwrap_or_default();
-                let list_sort_ts = row.get::<_, Option<i64>>(12)?.unwrap_or(0);
-                let to = parse_json_array(row.get(13)?);
-                let cc = parse_json_array(row.get(14)?);
-                let bcc = parse_json_array(row.get(15)?);
-                let is_starred = row.get::<_, Option<i64>>(16)?.unwrap_or(0) != 0;
-                let is_draft = row.get::<_, Option<i64>>(17)?.unwrap_or(0) != 0;
-                let has_attachments = row.get::<_, Option<i64>>(18)?.unwrap_or(0) != 0;
-                let replied = row.get::<_, Option<i64>>(19)?.unwrap_or(0) != 0;
-                let forwarded = row.get::<_, Option<i64>>(20)?.unwrap_or(0) != 0;
-                let action_gen = action_gens.get(&id).copied().unwrap_or(0);
-                Ok((
-                    id.clone(),
-                    json!({
-                        "id": id,
-                        "accountId": acct,
-                        "folderId": folder_id,
-                        "subject": subject,
-                        "from": from,
-                        "date": date,
-                        "unread": unread,
-                        "isRead": !unread,
-                        "hasBody": has_body,
-                        "threadId": thread_id,
-                        "snippet": snippet,
-                        "listSortTs": list_sort_ts,
-                        "to": to,
-                        "cc": cc,
-                        "bcc": bcc,
-                        "isStarred": is_starred,
-                        "isDraft": is_draft,
-                        "hasAttachments": has_attachments,
-                        "replied": replied,
-                        "forwarded": forwarded,
-                        "actionGen": action_gen,
-                        "actionGeneration": action_gen,
-                    }),
-                ))
-            }) {
-                for (id, item) in rows.flatten() {
-                    found_upserts.insert(id);
-                    upserted_rows.push(item);
-                }
-            }
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(params), |row| {
+            let id: String = row.get(0)?;
+            let acct: String = row.get(1)?;
+            let folder_id: String = row.get(2)?;
+            let subject: String = row.get::<_, Option<String>>(3)?.unwrap_or_default();
+            let from = db::sender_preview(
+                row.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                row.get(5)?,
+                row.get(6)?,
+            );
+            let date: String = row.get::<_, Option<String>>(7)?.unwrap_or_default();
+            let unread = row.get::<_, Option<i64>>(8)?.unwrap_or(0) != 0;
+            let has_body = row.get::<_, Option<i64>>(9)?.unwrap_or(0) != 0;
+            let thread_id = row.get::<_, Option<String>>(10)?;
+            let snippet = row.get::<_, Option<String>>(11)?.unwrap_or_default();
+            let list_sort_ts = row.get::<_, Option<i64>>(12)?.unwrap_or(0);
+            let to = parse_json_array(row.get(13)?);
+            let cc = parse_json_array(row.get(14)?);
+            let bcc = parse_json_array(row.get(15)?);
+            let is_starred = row.get::<_, Option<i64>>(16)?.unwrap_or(0) != 0;
+            let is_draft = row.get::<_, Option<i64>>(17)?.unwrap_or(0) != 0;
+            let has_attachments = row.get::<_, Option<i64>>(18)?.unwrap_or(0) != 0;
+            let replied = row.get::<_, Option<i64>>(19)?.unwrap_or(0) != 0;
+            let forwarded = row.get::<_, Option<i64>>(20)?.unwrap_or(0) != 0;
+            let action_gen = action_gens.get(&id).copied().unwrap_or(0);
+            Ok((
+                id.clone(),
+                json!({
+                    "id": id,
+                    "accountId": acct,
+                    "folderId": folder_id,
+                    "subject": subject,
+                    "from": from,
+                    "date": date,
+                    "unread": unread,
+                    "isRead": !unread,
+                    "hasBody": has_body,
+                    "threadId": thread_id,
+                    "snippet": snippet,
+                    "listSortTs": list_sort_ts,
+                    "to": to,
+                    "cc": cc,
+                    "bcc": bcc,
+                    "isStarred": is_starred,
+                    "isDraft": is_draft,
+                    "hasAttachments": has_attachments,
+                    "replied": replied,
+                    "forwarded": forwarded,
+                    "actionGen": action_gen,
+                    "actionGeneration": action_gen,
+                }),
+            ))
+        })?;
+        for row in rows {
+            let (id, item) = row?;
+            found_upserts.insert(id);
+            upserted_rows.push(item);
         }
         // If an upserted ID was deleted before hydration, surface it in removedIds.
         for id in &batch.upserted_ids {
@@ -575,37 +570,35 @@ pub(crate) fn hydrate_delta_payload_on_conn(
         for id in &batch.flag_ids {
             params.push(id.clone().into());
         }
-        if let Ok(mut stmt) = conn.prepare(&sql) {
-            if let Ok(rows) = stmt.query_map(params_from_iter(params), |row| {
-                let id: String = row.get(0)?;
-                let acct: String = row.get(1)?;
-                let folder_id: String = row.get(2)?;
-                let unread = row.get::<_, Option<i64>>(3)?.unwrap_or(0) != 0;
-                let is_starred = row.get::<_, Option<i64>>(4)?.unwrap_or(0) != 0;
-                let replied = row.get::<_, Option<i64>>(5)?.unwrap_or(0) != 0;
-                let forwarded = row.get::<_, Option<i64>>(6)?.unwrap_or(0) != 0;
-                let action_gen = action_gens.get(&id).copied().unwrap_or(0);
-                Ok(json!({
-                    "id": id,
-                    "accountId": acct,
-                    "folderId": folder_id,
-                    "unread": unread,
-                    "isRead": !unread,
-                    "isStarred": is_starred,
-                    "replied": replied,
-                    "forwarded": forwarded,
-                    "actionGen": action_gen,
-                }))
-            }) {
-                for item in rows.flatten() {
-                    flag_rows.push(item);
-                }
-            }
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(params), |row| {
+            let id: String = row.get(0)?;
+            let acct: String = row.get(1)?;
+            let folder_id: String = row.get(2)?;
+            let unread = row.get::<_, Option<i64>>(3)?.unwrap_or(0) != 0;
+            let is_starred = row.get::<_, Option<i64>>(4)?.unwrap_or(0) != 0;
+            let replied = row.get::<_, Option<i64>>(5)?.unwrap_or(0) != 0;
+            let forwarded = row.get::<_, Option<i64>>(6)?.unwrap_or(0) != 0;
+            let action_gen = action_gens.get(&id).copied().unwrap_or(0);
+            Ok(json!({
+                "id": id,
+                "accountId": acct,
+                "folderId": folder_id,
+                "unread": unread,
+                "isRead": !unread,
+                "isStarred": is_starred,
+                "replied": replied,
+                "forwarded": forwarded,
+                "actionGen": action_gen,
+            }))
+        })?;
+        for row in rows {
+            flag_rows.push(row?);
         }
     }
 
     if removed_ids.len() > DELTA_MAX_REMOVED {
-        return Some(json!({
+        return Ok(Some(json!({
             "accountId": batch.account_id,
             "delta": {
                 "v": 1,
@@ -614,10 +607,10 @@ pub(crate) fn hydrate_delta_payload_on_conn(
                 "accountId": batch.account_id,
                 "folderCounts": folder_counts,
             }
-        }));
+        })));
     }
 
-    Some(json!({
+    Ok(Some(json!({
         "accountId": batch.account_id,
         "delta": {
             "v": 1,
@@ -630,7 +623,7 @@ pub(crate) fn hydrate_delta_payload_on_conn(
             "removedIds": removed_ids,
             "folderCounts": folder_counts,
         }
-    }))
+    })))
 }
 
 /// Hydrates and broadcasts a flushed delta over the existing `"mail:emailsUpdated"`
@@ -645,7 +638,7 @@ pub(crate) fn broadcast_flushed_delta<E: PlatformEffects>(
     let payload = if let Some(engine) = core.mail_db_engine() {
         let batch_clone = batch.clone();
         match engine.read(ReadLane::Fast, None, move |conn| {
-            Ok(hydrate_delta_payload_on_conn(conn, &batch_clone))
+            Ok(hydrate_delta_payload_on_conn(conn, &batch_clone)?)
         }) {
             Ok(Some(val)) => val,
             Ok(None) => return false,
@@ -692,6 +685,16 @@ pub(crate) fn delta_push_loop<E: PlatformEffects>(core: LiveCore<E>) {
                 break;
             }
             guard.dirty = false;
+            if core.is_bg_db_detached() || core.admit_unless_quiescent().is_err() {
+                guard = match core.delta_push_wake.cv.wait(guard) {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                if guard.stop {
+                    break;
+                }
+                continue;
+            }
             let deadline = match core.delta_coalescer.lock() {
                 Ok(c) => c.next_deadline(),
                 Err(p) => p.into_inner().next_deadline(),
