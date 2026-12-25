@@ -3548,15 +3548,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     return;
                 }
-                if let Source::Reader(gen_id) = source {
-                    if op_name == "invoke" && channel == "mail:openEmail" {
-                        if let Some(r) = reader.as_mut().filter(|r| r.generation == gen_id) {
-                            let (acct, email) = extract_reader_target_ids(request.get("payload"));
-                            r.account_id = acct;
-                            r.email_id = email;
-                        }
-                    }
-                }
                 let smoke_hook = smoke && id.is_some() && request["operation"] == "invoke"
                     && matches!((source, channel),
                         (Source::Main, "reader:smokeStatus")

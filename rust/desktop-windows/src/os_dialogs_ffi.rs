@@ -12,11 +12,8 @@ use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::{Foundation::*, System::Com::*, UI::Shell::*, UI::WindowsAndMessaging::*};
 use wry::WebViewExtWindows;
 
-const BASE_FOS: u32 = FOS_FORCEFILESYSTEM.0
-    | FOS_NOCHANGEDIR.0
-    | FOS_NODEREFERENCELINKS.0
-    | FOS_DONTADDTORECENT.0
-    | FOS_PATHMUSTEXIST.0;
+const BASE_FOS: u32 = FOS_FORCEFILESYSTEM.0 | FOS_NOCHANGEDIR.0 | FOS_NODEREFERENCELINKS.0
+    | FOS_DONTADDTORECENT.0 | FOS_PATHMUSTEXIST.0;
 
 struct ComGuard;
 impl Drop for ComGuard {
@@ -153,12 +150,7 @@ const MAX_RECEIPT_PDF_BYTES: usize = 8 * 1024 * 1024;
 
 // SAFETY: Installed exclusively via `SetWindowSubclass` with `dw_ref_data` pointing to a boxed callback freed on `WM_NCDESTROY`.
 unsafe extern "system" fn reader_menu_subclass_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-    uid_subclass: usize,
-    dw_ref_data: usize,
+    hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM, uid_subclass: usize, dw_ref_data: usize,
 ) -> LRESULT {
     if msg == WM_COMMAND && (wparam.0 & 0xffff) == IDM_SAVE_MESSAGE_PDF && dw_ref_data != 0 {
         let cb = unsafe { &*(dw_ref_data as *const Box<dyn Fn() + Send + 'static>) };
@@ -175,9 +167,7 @@ unsafe extern "system" fn reader_menu_subclass_proc(
 }
 
 pub fn install_reader_pdf_menu(hwnd: isize, on_save_pdf: Box<dyn Fn() + Send + 'static>) -> bool {
-    if hwnd == 0 {
-        return false;
-    }
+    if hwnd == 0 { return false; }
     let owner = HWND(hwnd as *mut core::ffi::c_void);
     // SAFETY: Creates a Win32 menu bar (`File -> Save message as PDF...`) and attaches it to a live Reader HWND.
     unsafe {
@@ -194,6 +184,8 @@ pub fn install_reader_pdf_menu(hwnd: isize, on_save_pdf: Box<dyn Fn() + Send + '
             let _ = DestroyMenu(bar);
             return false;
         }
+        let mut before = RECT::default();
+        let had_before = GetClientRect(owner, &mut before).is_ok();
         if SetMenu(owner, Some(bar)).is_err() {
             let _ = DestroyMenu(bar);
             return false;
@@ -206,6 +198,14 @@ pub fn install_reader_pdf_menu(hwnd: isize, on_save_pdf: Box<dyn Fn() + Send + '
             return false;
         }
         let _ = DrawMenuBar(owner);
+        let (mut after, mut win) = (RECT::default(), RECT::default());
+        if had_before && GetClientRect(owner, &mut after).is_ok() {
+            let delta = (before.bottom - before.top) - (after.bottom - after.top);
+            if delta > 0 && GetWindowRect(owner, &mut win).is_ok() {
+                let flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE;
+                let _ = SetWindowPos(owner, None, 0, 0, win.right - win.left, (win.bottom - win.top) + delta, flags);
+            }
+        }
         true
     }
 }
