@@ -7877,10 +7877,19 @@ fn local_first_rapid_toggle_convergence_offline_flush_and_quiescence_gate() {
     assert!(
         !offline_events.iter().any(|(_, evs)| {
             evs.iter().any(|ev| {
-                ev.get("channel").and_then(Value::as_str) == Some("mail:emailsUpdated")
+                ev.get("channel").and_then(Value::as_str) == Some("mail:actionsSettled")
             })
         }),
-        "deferred offline action must not emit mail:emailsUpdated: {offline_events:?}"
+        "deferred offline action must not emit mail:actionsSettled: {offline_events:?}"
+    );
+    assert!(
+        !offline_events.iter().any(|(_, evs)| {
+            evs.iter().any(|ev| {
+                ev.get("channel").and_then(Value::as_str) == Some("mail:emailsUpdated")
+                    && ev.pointer("/payload/delta/kind").and_then(Value::as_str) != Some("patch")
+            })
+        }),
+        "deferred offline action may only emit incremental patch mail:emailsUpdated: {offline_events:?}"
     );
 
     let _ = core.reply(
@@ -21778,4 +21787,65 @@ fn wave_a_mail_actions_partial_index_and_prior_row_json_maintenance() {
             .any(|l| l.contains("idx_mail_actions_open_phase_account")),
         "expected idx_mail_actions_open_phase_account for publishing check: {pub_plan:?}"
     );
+}
+
+#[test]
+fn wave_a_list_from_network_sync_error_emits_no_domain_mutation() {
+    let payload = json!({ "accountId": "acct-err" });
+    let err_reply_empty = json!({
+        "value": {
+            "success": true,
+            "data": {
+                "accountId": "acct-err",
+                "emails": [],
+                "sync": { "state": "error", "message": "offline" }
+            }
+        }
+    });
+    assert!(
+        super::delta_push::collect_spoke_domain_mutations(
+            "mail:listFromNetwork",
+            &payload,
+            &err_reply_empty,
+        )
+        .is_empty(),
+        "mail:listFromNetwork with sync.state == error must not emit DomainMutation"
+    );
+
+    let err_reply_with_cached = json!({
+        "value": {
+            "success": true,
+            "data": {
+                "accountId": "acct-err",
+                "emails": [{ "id": "m-cached", "accountId": "acct-err" }],
+                "sync": { "state": "error", "message": "timeout" }
+            }
+        }
+    });
+    assert!(
+        super::delta_push::collect_spoke_domain_mutations(
+            "mail:listFromNetwork",
+            &payload,
+            &err_reply_with_cached,
+        )
+        .is_empty(),
+        "mail:listFromNetwork with sync.state == error must not emit DomainMutation even with fallback emails"
+    );
+
+    let ok_reply = json!({
+        "value": {
+            "success": true,
+            "data": {
+                "accountId": "acct-err",
+                "emails": [{ "id": "m-fresh", "accountId": "acct-err" }],
+                "sync": { "state": "ok" }
+            }
+        }
+    });
+    let mutations = super::delta_push::collect_spoke_domain_mutations(
+        "mail:listFromNetwork",
+        &payload,
+        &ok_reply,
+    );
+    assert_eq!(mutations.len(), 1, "expected 1 DomainMutation on sync.state == ok: {mutations:?}");
 }

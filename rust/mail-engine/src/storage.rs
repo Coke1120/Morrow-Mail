@@ -1503,7 +1503,7 @@ pub fn gmail_migration_blockers(db: &Connection, account_id: &str) -> i64 {
             blockers += db
                 .query_row(
                     "SELECT COUNT(*) FROM mail_actions
-                     WHERE account_id = ?1 AND phase IN ('accepted', 'publishing')",
+                     WHERE account_id = ?1 AND phase IN ('accepted', 'publishing') AND phase <> 'closed'",
                     [account_id],
                     |r| r.get::<_, i64>(0),
                 )
@@ -2492,11 +2492,11 @@ pub fn load_pending_action_guards(
         "SELECT ma.message_id, ma.intent_json, ma.source_json, COALESCE(m.gmail_id, '')
          FROM mail_actions ma
          LEFT JOIN messages m ON m.id = ma.message_id
-         WHERE ma.account_id = ?1 AND ma.phase IN ('accepted', 'publishing')"
+         WHERE ma.account_id = ?1 AND ma.phase IN ('accepted', 'publishing') AND ma.phase <> 'closed'"
     } else {
         "SELECT ma.message_id, ma.intent_json, ma.source_json, ''
          FROM mail_actions ma
-         WHERE ma.account_id = ?1 AND ma.phase IN ('accepted', 'publishing')"
+         WHERE ma.account_id = ?1 AND ma.phase IN ('accepted', 'publishing') AND ma.phase <> 'closed'"
     };
     let Ok(mut stmt) = db.prepare_cached(sql) else {
         return guards;

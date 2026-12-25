@@ -354,10 +354,11 @@ fn load_action_gens(
 }
 
 fn load_folder_counts(conn: &Connection, account_id: &str) -> rusqlite::Result<Value> {
+    let tx = conn.unchecked_transaction()?;
     let mut totals: HashMap<String, i64> = HashMap::new();
     {
         // Covering index scan on idx_messages_account_folder_sort(account_id, folder_path, ...).
-        let mut stmt = conn.prepare_cached(
+        let mut stmt = tx.prepare_cached(
             "SELECT folder_path, COUNT(*)
              FROM main.messages
              WHERE account_id = ?1
@@ -374,7 +375,7 @@ fn load_folder_counts(conn: &Connection, account_id: &str) -> rusqlite::Result<V
     let mut unreads: HashMap<String, i64> = HashMap::new();
     {
         // Covering index scan on partial index messages_unread_counts(account_id, folder_path, ...) WHERE unread = 1.
-        let mut stmt = conn.prepare_cached(
+        let mut stmt = tx.prepare_cached(
             "SELECT folder_path, COUNT(*)
              FROM main.messages
              WHERE account_id = ?1 AND unread = 1
@@ -388,10 +389,14 @@ fn load_folder_counts(conn: &Connection, account_id: &str) -> rusqlite::Result<V
             unreads.insert(folder_id, unread);
         }
     }
+    drop(tx);
     let mut counts = Map::new();
     for (folder_id, total) in totals {
         let unread = unreads.remove(&folder_id).unwrap_or(0);
-        counts.insert(folder_id, json!({ "total": total, "unread": unread }));
+        counts.insert(
+            folder_id,
+            json!({ "total": total.max(unread), "unread": unread }),
+        );
     }
     for (folder_id, unread) in unreads {
         counts.insert(folder_id, json!({ "total": unread, "unread": unread }));
@@ -901,6 +906,9 @@ pub(crate) fn collect_spoke_domain_mutations(
     let mut mutations = Vec::new();
     match channel {
         "mail:listFromNetwork" => {
+            if reply["value"]["data"]["sync"]["state"].as_str() == Some("error") {
+                return Vec::new();
+            }
             let mut grouped: BTreeMap<String, Vec<String>> = BTreeMap::new();
             let fallback_account = non_local_account(payload["accountId"].as_str())
                 .or_else(|| non_local_account(reply["value"]["data"]["accountId"].as_str()));

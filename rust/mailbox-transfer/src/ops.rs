@@ -4375,7 +4375,7 @@ fn cleanup_deleted_gmail_label_sqlite_batched(
             }
             let rows: Vec<(String, String)> = mail_db
                 .prepare(
-                    "SELECT provider_id, labels_json
+                    "SELECT provider_id, COALESCE(labels_json, '')
                      FROM gmail_messages
                      WHERE account_id = ?1 AND provider_id > ?2
                      ORDER BY provider_id ASC
@@ -16055,6 +16055,85 @@ mod tests {
         assert_eq!(remaining_label_msgs, 0);
         assert_eq!(kept_inbox_msgs, 1);
         assert_eq!(sample_labels, "[\"INBOX\",\"UNREAD\"]");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleanup_deleted_gmail_label_sqlite_batched_handles_null_labels_across_batches() {
+        let dir = std::env::temp_dir().join(format!(
+            "morrow-gmail-label-null-batch-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        {
+            let conn = Connection::open(dir.join("mail.sqlite")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE folders (
+                     account_id TEXT NOT NULL, path TEXT NOT NULL, provider_id TEXT,
+                     PRIMARY KEY (account_id, path)
+                 );
+                 CREATE TABLE messages (
+                     id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL
+                 );
+                 CREATE TABLE gmail_messages (
+                     account_id TEXT NOT NULL, provider_id TEXT NOT NULL, labels_json TEXT,
+                     PRIMARY KEY (account_id, provider_id)
+                 );
+                 INSERT INTO folders VALUES
+                     ('g1', 'INBOX', 'INBOX'),
+                     ('g1', 'Projects', 'Label_Projects');",
+            )
+            .unwrap();
+            let tx = conn.unchecked_transaction().unwrap();
+            // Insert 450 rows spanning multiple 200-row batches; sprinkle NULL labels_json
+            // inside the first batch (e.g. indices 5, 100, 199) and later batches (250).
+            for i in 0..450usize {
+                let labels: Option<&str> = if matches!(i, 5 | 100 | 199 | 250) {
+                    None
+                } else {
+                    Some("[\"INBOX\",\"Label_Projects\",\"UNREAD\"]")
+                };
+                tx.execute(
+                    "INSERT INTO gmail_messages (account_id, provider_id, labels_json) VALUES ('g1', ?1, ?2)",
+                    params![format!("gm-{i:04}"), labels],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+
+        let (_deleted_msgs, updated_gm) = cleanup_deleted_gmail_label_sqlite_batched(
+            &dir,
+            "g1",
+            "Projects",
+            "Label_Projects",
+        );
+        assert_eq!(
+            updated_gm, 446,
+            "NULL labels_json must not truncate 200-row pagination; all 446 non-NULL rows must be updated"
+        );
+
+        let conn = Connection::open(dir.join("mail.sqlite")).unwrap();
+        let tail_labels: String = conn
+            .query_row(
+                "SELECT labels_json FROM gmail_messages WHERE account_id = 'g1' AND provider_id = 'gm-0449'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let null_labels: Option<String> = conn
+            .query_row(
+                "SELECT labels_json FROM gmail_messages WHERE account_id = 'g1' AND provider_id = 'gm-0005'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tail_labels, "[\"INBOX\",\"UNREAD\"]");
+        assert!(null_labels.is_none());
 
         let _ = fs::remove_dir_all(&dir);
     }
