@@ -4799,9 +4799,12 @@ function envelopeError(result) {
 }
 
 async function call(channel, payload, invoke, cancelToken) {
-  const wirePayload = cancelToken && typeof window !== "undefined" && window.morrowCancelClient?.withCancel
+  let wirePayload = cancelToken && typeof window !== "undefined" && window.morrowCancelClient?.withCancel
     ? window.morrowCancelClient.withCancel(cancelToken.surface, channel, payload, cancelToken)
     : payload;
+  if (cancelToken?.includeInterruptMeta === true && wirePayload && typeof wirePayload === "object" && !Array.isArray(wirePayload)) {
+    wirePayload = { ...wirePayload, includeInterruptMeta: true };
+  }
   const result = await (invoke ? invoke(wirePayload) : api.invoke(channel, wirePayload));
   const message = envelopeError(result);
   if (message) {
@@ -18347,8 +18350,10 @@ async function jumpToNextUnread() {
     : -1;
   const lookup = {};
   nextUnreadLookup = lookup;
+  const lookupToken = typeof window !== "undefined" ? window.morrowCancelClient?.begin?.("list", { keepEpoch: true }) : null;
   const current = () => nextUnreadLookup === lookup && generation === listGen && state.view === "mail"
-    && scope === currentMailListScope() && filter === currentListFilter() && offset === state.listOffset;
+    && scope === currentMailListScope() && filter === currentListFilter() && offset === state.listOffset
+    && (!lookupToken || lookupToken.isCurrent());
   try {
     const inPage = rows.slice(anchor + 1).find(email => email.unread);
     if (inPage && focusUnreadRow(inPage)) {
@@ -18359,15 +18364,44 @@ async function jumpToNextUnread() {
     nextUnreadStatus("Looking for unread messages…");
     let total = state.listTotal;
     let cursor = state.listCursors.find(entry => entry.offset === offset + LIST_PAGE_SIZE)?.cursor;
-    for (let page = offset + LIST_PAGE_SIZE; page < total; page += LIST_PAGE_SIZE) {
+    let tryOneRtt = true;
+    for (let page = offset + LIST_PAGE_SIZE; page < total; ) {
       const request = downloadedListRequest(filter, page, cursor, false, true);
-      const data = await call(request.channel, request.params);
+      const params = tryOneRtt
+        ? { ...request.params, findNextUnreadAfterOffset: page }
+        : request.params;
+      let data = await call(request.channel, params, undefined, lookupToken);
       if (!current()) return;
+      if (data?.interrupted === true) {
+        data = await call(request.channel, params, undefined, lookupToken);
+        if (!current()) return;
+        if (data?.interrupted === true) {
+          nextUnreadStatus("");
+          return;
+        }
+      }
+      const hasOneRttMeta = typeof data?.nextUnreadFound === "boolean";
+      if (hasOneRttMeta && data.nextUnreadFound === false) {
+        nextUnreadStatus("No next unread message in this downloaded view.");
+        return;
+      }
       if (!Array.isArray(data?.emails)) throw new Error("Could not check downloaded messages.");
+      const resolvedPageOffset = hasOneRttMeta && Number.isInteger(data.offset) && data.offset >= 0
+        ? data.offset
+        : page;
       const pageSize = data.geometry?.pageSize ?? data.emails.length;
-      const next = data.emails.slice(0, pageSize).find(email => email.unread && !optimisticRemovals.has(email.id));
+      const slice = data.emails.slice(0, pageSize);
+      const targetId = hasOneRttMeta && typeof data.nextUnreadId === "string" && data.nextUnreadId
+        ? data.nextUnreadId
+        : "";
+      let next = targetId
+        ? slice.find(email => email && email.id === targetId && email.unread && !optimisticRemovals.has(email.id))
+        : null;
+      if (!next) {
+        next = slice.find(email => email && email.unread && !optimisticRemovals.has(email.id));
+      }
       if (next) {
-        const loading = loadList(false, page, data);
+        const loading = loadList(false, resolvedPageOffset, data);
         const pageGeneration = listGen;
         const loaded = await loading;
         if (!loaded || pageGeneration !== listGen || state.view !== "mail" || scope !== currentMailListScope()) return;
@@ -18379,7 +18413,11 @@ async function jumpToNextUnread() {
       }
       if (Number.isFinite(data.total)) total = data.total;
       else if (pageSize < LIST_PAGE_SIZE) break;
-      cursor = data.nextCursor?.offset === page + LIST_PAGE_SIZE ? data.nextCursor : undefined;
+      if (!hasOneRttMeta) tryOneRtt = false;
+      const nextOffset = resolvedPageOffset + LIST_PAGE_SIZE;
+      if (nextOffset <= page) break;
+      page = nextOffset;
+      cursor = !hasOneRttMeta && data.nextCursor?.offset === page ? data.nextCursor : undefined;
     }
     nextUnreadStatus("No next unread message in this downloaded view.");
   } catch (error) {
@@ -18556,7 +18594,12 @@ async function loadList(fromNetwork, requestedOffset, options) {
       state.listOffset = prevListOffset;
       state.listCursors = prevListCursors;
       if (filterChanged) state.listFilterError = true;
-      if (scopeClearPending) {
+      if (state.query) {
+        state.listLoading = false;
+        state.listSearchError = "Search was interrupted. Retry to search downloaded mail.";
+        scopeClearPending = false;
+        renderList();
+      } else if (scopeClearPending) {
         scopeClearPending = false;
         state.emails = [];
         renderList();
@@ -18621,17 +18664,28 @@ async function loadList(fromNetwork, requestedOffset, options) {
     }
     if (state.query) {
       const searchToken = typeof window !== "undefined" ? window.morrowCancelClient?.begin?.("search") : null;
+      const searchCallToken = searchToken
+        ? Object.assign(searchToken, { includeInterruptMeta: true })
+        : { includeInterruptMeta: true };
       if (typeof window !== "undefined") window.morrowCancelClient?.bump?.("list");
+      const searchCurrent = () => gen === listGen && scope === currentMailListScope() && (!searchToken || searchToken.isCurrent());
       const request = mailListRequest(state, state.searchAccountId !== LOCAL_ACCOUNT_ID && $("search-match-previews")?.checked === true);
-      const data = await call(request.channel, request.params, undefined, searchToken);
-      if (gen !== listGen || scope !== currentMailListScope() || (searchToken && !searchToken.isCurrent())) return null;
+      let data = await call(request.channel, request.params, undefined, searchCallToken);
+      if (!searchCurrent()) return null;
+      if (data && !Array.isArray(data) && data.interrupted === true) {
+        data = await call(request.channel, request.params, undefined, searchCallToken);
+        if (!searchCurrent()) return null;
+        if (data && !Array.isArray(data) && data.interrupted === true) return bailInterrupted();
+      }
       scopeClearPending = false;
       completedSearchScope = scope;
       if (listFilterEditPending && state.selectedIds.length) {
         for (const email of selectedMessages()) filterSelection.set(String(email.id), email);
       }
       listFilterEditPending = false;
-      const searchRows = Array.isArray(data) ? data : [];
+      const searchRows = Array.isArray(data)
+        ? data
+        : (Array.isArray(data?.emails) ? data.emails : []);
       state.emails = takeEmails(searchRows);
       const loadedIds = new Set(state.emails.map((row) => row && String(row.id)).filter(Boolean));
       if (!scopeChanged && unfilteredView) {
