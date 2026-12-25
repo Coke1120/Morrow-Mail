@@ -1021,6 +1021,28 @@ fn handle_save_block_sender_rule(
     ok(mark_block_sender_reply(created, &addr, false))
 }
 
+fn cleanup_blocked_sender_rule_best_effort(
+    host: &mut dyn SpokeHost,
+    op: &str,
+    backend: &str,
+    account_id: &str,
+    rule_id: &str,
+) {
+    let acct_id = account_id.to_owned();
+    let rid = rule_id.to_owned();
+    if let Err(err) = with_mail_db_write(host, WritePriority::Foreground, move |db| {
+        delete_blocked_sender_rule(db, &acct_id, &rid)
+    }) {
+        host.diagnostics_note(
+            "mail_rules.blocked_sender_cleanup",
+            &format!(
+                "warning: {op} ({backend}) committed remotely, but local blocked_sender_rules cleanup failed ({}): {}",
+                err.code, err.message
+            ),
+        );
+    }
+}
+
 fn handle_save_inbox_rule(host: &mut dyn SpokeHost, payload: &Value) -> Value {
     let acct_id = account_id_param(payload).to_owned();
     let account = match with_mail_db_read(host, |db| Ok(account_by_id(db, &acct_id))) {
@@ -1068,15 +1090,13 @@ fn handle_save_inbox_rule(host: &mut dyn SpokeHost, payload: &Value) -> Value {
         return match save_gmail_rule(host, &account, &normalized, check_current) {
             Ok(saved) => {
                 if !normalized.id.is_empty() {
-                    let acct_id = account.id.clone();
-                    let rule_id = normalized.id.clone();
-                    if let Err(err) =
-                        with_mail_db_write(host, WritePriority::Foreground, move |db| {
-                            delete_blocked_sender_rule(db, &acct_id, &rule_id)
-                        })
-                    {
-                        return fail_api(err);
-                    }
+                    cleanup_blocked_sender_rule_best_effort(
+                        host,
+                        "mail:saveInboxRule",
+                        backend,
+                        &account.id,
+                        &normalized.id,
+                    );
                 }
                 ok(saved)
             }
@@ -1096,13 +1116,13 @@ fn handle_save_inbox_rule(host: &mut dyn SpokeHost, payload: &Value) -> Value {
     match save_graph_rule(host, &account, &normalized, &archive_id, check_current) {
         Ok(saved) => {
             if !normalized.id.is_empty() {
-                let acct_id = account.id.clone();
-                let rule_id = normalized.id.clone();
-                if let Err(err) = with_mail_db_write(host, WritePriority::Foreground, move |db| {
-                    delete_blocked_sender_rule(db, &acct_id, &rule_id)
-                }) {
-                    return fail_api(err);
-                }
+                cleanup_blocked_sender_rule_best_effort(
+                    host,
+                    "mail:saveInboxRule",
+                    backend,
+                    &account.id,
+                    &normalized.id,
+                );
             }
             ok(saved)
         }
@@ -1160,13 +1180,13 @@ fn handle_delete_inbox_rule(host: &mut dyn SpokeHost, payload: &Value) -> Value 
     };
     match res {
         Ok(()) => {
-            let acct_id = account.id.clone();
-            let rid = rule_id.clone();
-            if let Err(err) = with_mail_db_write(host, WritePriority::Foreground, move |db| {
-                delete_blocked_sender_rule(db, &acct_id, &rid)
-            }) {
-                return fail_api(err);
-            }
+            cleanup_blocked_sender_rule_best_effort(
+                host,
+                "mail:deleteInboxRule",
+                backend,
+                &account.id,
+                &rule_id,
+            );
             ok(json!({ "id": rule_id, "deleted": true }))
         }
         Err(err) => fail_api(err),
@@ -1191,6 +1211,7 @@ mod tests {
         dir: PathBuf,
         secrets: Mutex<HashMap<String, String>>,
         events: Vec<(String, Value)>,
+        diagnostics: Vec<(String, String)>,
         window: Window,
     }
 
@@ -1242,6 +1263,7 @@ mod tests {
                 dir,
                 secrets: Mutex::new(HashMap::new()),
                 events: Vec::new(),
+                diagnostics: Vec::new(),
                 window: Window::Main,
             }
         }
@@ -1279,7 +1301,9 @@ mod tests {
         fn delete_secret(&mut self, account: &str) -> Result<bool, String> {
             Ok(self.secrets.lock().unwrap().remove(account).is_some())
         }
-        fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
+        fn diagnostics_note(&mut self, stage: &str, message: &str) {
+            self.diagnostics.push((stage.to_owned(), message.to_owned()));
+        }
     }
 
     #[test]
@@ -2931,5 +2955,208 @@ mod tests {
 
         drop(host);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_save_and_delete_preserve_success_when_local_blocked_cleanup_fails() {
+        let _env_guard = ENV_LOCK.lock().unwrap();
+        let mut host = TestHost::new("remote-best-effort-cleanup");
+        {
+            let db = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+            db.execute_batch(
+                "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, created_at, auth_kind, mail_transport)
+                 VALUES ('g-clean', 'ada@gmail.com', 'ada@gmail.com', 'gmail', 'imap.gmail.com', 993, 1, 'smtp.gmail.com', 465, 1, 100, 'oauth2', 'gmail_api');
+                 INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, created_at, auth_kind, mail_transport)
+                 VALUES ('m-clean', 'bob@outlook.com', 'bob@outlook.com', 'outlook', 'outlook.office365.com', 993, 1, 'smtp.office365.com', 587, 1, 100, 'oauth2', 'imap');
+                 CREATE TABLE blocked_sender_rules (
+                    account_id TEXT NOT NULL,
+                    rule_id TEXT NOT NULL,
+                    sender_email TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (account_id, rule_id)
+                 );
+                 INSERT INTO blocked_sender_rules (account_id, rule_id, sender_email, created_at) VALUES
+                    ('g-clean', 'f1', 'spam@example.test', '2026-01-01T00:00:00Z'),
+                    ('m-clean', 'mr1', 'spam@example.test', '2026-01-01T00:00:00Z');
+                 CREATE TRIGGER fail_blocked_sender_delete
+                 BEFORE DELETE ON blocked_sender_rules
+                 BEGIN
+                    SELECT RAISE(ABORT, 'simulated local cleanup failure');
+                 END;",
+            )
+            .unwrap();
+        }
+        let cid = "clean-client.apps.googleusercontent.com";
+        host.write_secret(
+            "g-clean",
+            &json!({
+                "provider": "google",
+                "purpose": "imap",
+                "accessToken": "at-g",
+                "refreshToken": "rt-g",
+                "expiresAtMs": 9_999_999_999_999i64,
+                "grantedScopes": "https://www.googleapis.com/auth/gmail.settings.basic https://www.googleapis.com/auth/gmail.modify",
+                "googleClientId": cid,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        host.write_secret(
+            "m-clean:bundle",
+            &json!({
+                "provider": "microsoft",
+                "purpose": "bundle",
+                "accessToken": "at-m",
+                "refreshToken": "rt-m",
+                "expiresAtMs": 9_999_999_999_999i64,
+                "grantedScopes": "offline_access User.Read Mail.ReadWrite MailboxSettings.ReadWrite",
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let api_srv = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let api_port = api_srv.local_addr().unwrap().port();
+        // Requests:
+        // 1-3: Gmail save edit (GET f1, POST filters, DELETE f1)
+        // 4-7: Graph save edit (GET mailFolders, GET mr1, POST messageRules, DELETE mr1)
+        // 8: Gmail delete (DELETE f1)
+        // 9: Graph delete (DELETE mr1)
+        let a_handle = thread::spawn(move || {
+            for _ in 0..9 {
+                let (mut s, _) = api_srv.accept().unwrap();
+                let mut reader = BufReader::new(s.try_clone().unwrap());
+                let mut req_line = String::new();
+                reader.read_line(&mut req_line).unwrap();
+                let mut content_len = 0usize;
+                loop {
+                    let mut h = String::new();
+                    reader.read_line(&mut h).unwrap();
+                    if h == "\r\n" || h.is_empty() {
+                        break;
+                    }
+                    if let Some(rest) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                        content_len = rest.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body_bytes = vec![0u8; content_len];
+                if content_len > 0 {
+                    reader.read_exact(&mut body_bytes).unwrap();
+                }
+                let target = req_line.split_whitespace().nth(1).unwrap_or("");
+                let method = req_line.split_whitespace().next().unwrap_or("");
+                let (status, resp_body) = match (method, target) {
+                    ("GET", "/gmail/v1/users/me/settings/filters/f1") => (
+                        "200 OK",
+                        r#"{"id":"f1","criteria":{"from":"spam@example.test"},"action":{"removeLabelIds":["UNREAD"]}}"#,
+                    ),
+                    ("POST", "/gmail/v1/users/me/settings/filters") => (
+                        "200 OK",
+                        r#"{"id":"f2","criteria":{"from":"news@example.test"},"action":{"removeLabelIds":["UNREAD"]}}"#,
+                    ),
+                    ("DELETE", "/gmail/v1/users/me/settings/filters/f1") => ("204 No Content", ""),
+                    ("GET", "/v1.0/me/mailFolders?$top=100") => (
+                        "200 OK",
+                        r#"{"value":[{"id":"arch-1","displayName":"Archive","wellKnownName":"archive"},{"id":"inbox-1","displayName":"Inbox","wellKnownName":"inbox"}]}"#,
+                    ),
+                    ("GET", "/v1.0/me/mailFolders/inbox/messageRules/mr1") => (
+                        "200 OK",
+                        r#"{"id":"mr1","displayName":"Old","sequence":1,"isEnabled":true,"conditions":{"senderContains":["spam@example.test"]},"actions":{"markAsRead":true,"stopProcessingRules":true}}"#,
+                    ),
+                    ("POST", "/v1.0/me/mailFolders/inbox/messageRules") => (
+                        "201 Created",
+                        r#"{"id":"mr2","displayName":"Updated","sequence":1,"isEnabled":true,"conditions":{"senderContains":["news@example.test"]},"actions":{"markAsRead":true,"stopProcessingRules":true}}"#,
+                    ),
+                    ("DELETE", "/v1.0/me/mailFolders/inbox/messageRules/mr1") => {
+                        ("204 No Content", "")
+                    }
+                    _ => panic!("unexpected loopback request: {method} {target}"),
+                };
+                s.write_all(
+                    format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    )
+                    .as_bytes(),
+                )
+                .unwrap();
+            }
+        });
+
+        std::fs::write(
+            host.dir.join("google-oauth.json"),
+            json!({ "installed": { "client_id": cid, "client_secret": "g-sec" } }).to_string(),
+        )
+        .unwrap();
+        std::env::set_var(
+            "MORROW_MAIL_TEST_LOOPBACK_JSON",
+            json!({ "gmailPort": api_port, "graphPort": api_port, "nowMs": 10_000 }).to_string(),
+        );
+
+        let g_save = dispatch(
+            &mut host,
+            "mail:saveInboxRule",
+            &json!({
+                "accountId": "g-clean",
+                "rule": {
+                    "id": "f1",
+                    "match": { "from": "news@example.test" },
+                    "actions": { "markRead": true }
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(g_save["value"]["success"], true, "{g_save}");
+        assert_eq!(g_save["value"]["data"]["id"], "f2");
+
+        let m_save = dispatch(
+            &mut host,
+            "mail:saveInboxRule",
+            &json!({
+                "accountId": "m-clean",
+                "rule": {
+                    "id": "mr1",
+                    "name": "Updated",
+                    "match": { "from": "news@example.test" },
+                    "actions": { "markRead": true }
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(m_save["value"]["success"], true, "{m_save}");
+        assert_eq!(m_save["value"]["data"]["id"], "mr2");
+
+        let g_del = dispatch(
+            &mut host,
+            "mail:deleteInboxRule",
+            &json!({ "accountId": "g-clean", "ruleId": "f1" }),
+        )
+        .unwrap();
+        assert_eq!(g_del["value"]["success"], true, "{g_del}");
+        assert_eq!(g_del["value"]["data"]["deleted"], true);
+
+        let m_del = dispatch(
+            &mut host,
+            "mail:deleteInboxRule",
+            &json!({ "accountId": "m-clean", "ruleId": "mr1" }),
+        )
+        .unwrap();
+        assert_eq!(m_del["value"]["success"], true, "{m_del}");
+        assert_eq!(m_del["value"]["data"]["deleted"], true);
+
+        std::env::remove_var("MORROW_MAIL_TEST_LOOPBACK_JSON");
+        a_handle.join().unwrap();
+
+        assert_eq!(
+            host.diagnostics.len(),
+            4,
+            "expected 4 best-effort cleanup warnings, got {:?}",
+            host.diagnostics
+        );
+        for (stage, msg) in &host.diagnostics {
+            assert_eq!(stage, "mail_rules.blocked_sender_cleanup");
+            assert!(msg.contains("warning:"), "{msg}");
+            assert!(msg.contains("mail_db"), "{msg}");
+        }
     }
 }
