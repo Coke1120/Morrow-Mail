@@ -188,8 +188,20 @@ impl Conditions {
     }
 }
 
+pub struct CompiledRule(Conditions);
+
+impl CompiledRule {
+    pub fn compile(rule: &Value) -> Self {
+        Self(Conditions::new(rule))
+    }
+
+    pub fn matches_message(&self, message: &Value) -> bool {
+        self.0.matches(&Message::new(message))
+    }
+}
+
 pub fn matches(rule: &Value, message: &Value) -> bool {
-    Conditions::new(rule).matches(&Message::new(message))
+    CompiledRule::compile(rule).matches_message(message)
 }
 
 pub fn plan_imap<'a>(rules: &'a Value, messages: &Value) -> Vec<Step<'a>> {

@@ -6,7 +6,7 @@ use morrow_fs_guard::sqlite::{
 };
 use morrow_ipc_dispatcher::spoke::SpokeHost;
 use morrow_storage_core::{MailDbEngine, ReadLane, StorageError, WritePriority};
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
 use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -20,6 +20,8 @@ const MAX_LOCAL_RULES: i64 = 100;
 const MAX_REMOTE_RULES: usize = 200;
 const MAX_GMAIL_RULE_LABELS: usize = 1;
 const MAX_CACHED_TABLE_SCHEMAS: usize = 64;
+pub const MAX_BATCH_APPLY_LIMIT: usize = 200;
+const MAX_PREVIEW_SCAN_ROWS: usize = 10_000;
 static RULE_NONCE: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -88,7 +90,7 @@ fn table_column_cache_key(
 }
 
 fn table_columns(db: &Connection, table: &'static str) -> Arc<HashSet<String>> {
-    if !matches!(table, "accounts" | "folders") {
+    if !matches!(table, "accounts" | "folders" | "messages" | "gmail_messages") {
         return Arc::new(HashSet::new());
     }
     let cache_key = table_column_cache_key(db, table);
@@ -318,6 +320,7 @@ pub struct FolderRow {
     pub path: String,
     pub name: String,
     pub well_known: String,
+    pub provider_id: String,
     pub uid_cursor: i64,
 }
 
@@ -326,13 +329,18 @@ pub fn folders_for(db: &Connection, account_id: &str) -> Vec<FolderRow> {
     if cols.is_empty() {
         return Vec::new();
     }
+    let provider_id_expr = if cols.contains("provider_id") {
+        "COALESCE(provider_id, '')"
+    } else {
+        "''"
+    };
     let uid_cursor_expr = if cols.contains("uid_cursor") {
         "COALESCE(uid_cursor, 0)"
     } else {
         "0"
     };
     let sql = format!(
-        "SELECT path, COALESCE(name, path), COALESCE(well_known, ''), {uid_cursor_expr} FROM folders WHERE account_id = ?1 ORDER BY path ASC"
+        "SELECT path, COALESCE(name, path), COALESCE(well_known, ''), {provider_id_expr}, {uid_cursor_expr} FROM folders WHERE account_id = ?1 ORDER BY path ASC"
     );
     let Ok(mut stmt) = db.prepare(&sql) else {
         return Vec::new();
@@ -342,7 +350,8 @@ pub fn folders_for(db: &Connection, account_id: &str) -> Vec<FolderRow> {
             path: row.get(0)?,
             name: row.get(1)?,
             well_known: row.get(2)?,
-            uid_cursor: row.get(3)?,
+            provider_id: row.get(3)?,
+            uid_cursor: row.get(4)?,
         })
     })
     .ok()
@@ -1218,7 +1227,7 @@ pub fn list_local_rules(db: &Connection, account_id: &str) -> Result<Vec<Value>,
     Ok(rows)
 }
 
-fn local_rule_by_id(db: &Connection, account_id: &str, id: &str) -> Option<Value> {
+pub fn local_rule_by_id(db: &Connection, account_id: &str, id: &str) -> Option<Value> {
     let mut rule = db
         .query_row(
             "SELECT id, name, enabled, match_json, actions_json, since_uid, position, updated_at
@@ -2057,6 +2066,666 @@ pub fn delete_graph_rule(
         Err(err) if err.status == 404 => Ok(()),
         Err(err) => Err(err),
     }
+}
+
+fn is_truthy_flag(val: Option<&Value>) -> bool {
+    match val {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|v| v != 0.0),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            trimmed.eq_ignore_ascii_case("true") || trimmed == "1"
+        }
+        _ => false,
+    }
+}
+
+/// Rejects any attempt to request permanent deletion in rule actions or batch-apply payloads.
+pub fn reject_permanent_delete(value: &Value) -> Result<(), ApiError> {
+    const FORBIDDEN_KEYS: [&str; 5] = [
+        "permanentDelete",
+        "permanent_delete",
+        "deletePermanently",
+        "hardDelete",
+        "expunge",
+    ];
+    let has_forbidden = |obj: &Value| {
+        FORBIDDEN_KEYS
+            .iter()
+            .any(|key| is_truthy_flag(obj.get(*key)))
+    };
+    if has_forbidden(value)
+        || value.get("actions").is_some_and(has_forbidden)
+        || value
+            .get("rule")
+            .and_then(|r| r.get("actions"))
+            .is_some_and(has_forbidden)
+    {
+        return Err(ApiError::new(
+            "invalid",
+            "Permanent delete is not supported for inbox rule batch apply.",
+        ));
+    }
+    Ok(())
+}
+
+/// Returns the folder path(s) strictly corresponding to `INBOX` for `account_id`.
+/// Never includes `Sent`, `Archive`, `Trash`, `Junk`, or custom folders.
+pub fn inbox_folder_paths(db: &Connection, account_id: &str) -> Vec<String> {
+    let mut paths: Vec<String> = folders_for(db, account_id)
+        .into_iter()
+        .filter(|f| {
+            !f.path.is_empty()
+                && (f.well_known.eq_ignore_ascii_case("inbox")
+                    || (f.well_known.is_empty() && f.path.eq_ignore_ascii_case("inbox")))
+        })
+        .map(|f| f.path)
+        .collect();
+    if paths.is_empty() {
+        paths.push("INBOX".to_owned());
+    }
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
+#[derive(Debug, Clone)]
+pub struct DownloadedInboxMessage {
+    pub id: String,
+    pub uid: i64,
+    pub folder_path: String,
+    pub from_addr: String,
+    pub from_address: String,
+    pub from_display_name: String,
+    pub to_json: String,
+    pub cc_json: String,
+    pub subject: String,
+    pub snippet: String,
+    pub text_body: String,
+    pub date_iso: String,
+    pub unread: bool,
+    pub starred: bool,
+    pub has_attachments: bool,
+    pub gmail_id: String,
+}
+
+impl DownloadedInboxMessage {
+    pub fn to_matcher_value(&self) -> Value {
+        json!({
+            "id": self.id,
+            "uid": self.uid,
+            "from": self.from_addr,
+            "from_addr": self.from_addr,
+            "fromAddress": self.from_address,
+            "from_address": self.from_address,
+            "to_json": self.to_json,
+            "cc_json": self.cc_json,
+            "subject": self.subject,
+            "snippet": self.snippet,
+            "text_body": self.text_body,
+            "hasAttachments": self.has_attachments,
+            "has_attachments": i64::from(self.has_attachments),
+        })
+    }
+
+    pub fn to_preview_json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "uid": self.uid,
+            "folderPath": self.folder_path,
+            "from": self.from_addr,
+            "fromAddress": self.from_address,
+            "fromDisplayName": self.from_display_name,
+            "subject": self.subject,
+            "snippet": self.snippet,
+            "dateIso": self.date_iso,
+            "unread": self.unread,
+            "starred": self.starred,
+            "hasAttachments": self.has_attachments,
+        })
+    }
+}
+
+/// Pure read-only scan of downloaded `INBOX` headers for `account_id`.
+/// Strictly excludes drafts and all non-`INBOX` folders (`Sent`, `Archive`, `Trash`, etc.).
+pub fn list_downloaded_inbox_headers(
+    db: &Connection,
+    account_id: &str,
+    inbox_paths: &[String],
+    email_ids: Option<&[String]>,
+) -> Result<Vec<DownloadedInboxMessage>, ApiError> {
+    if inbox_paths.is_empty() || !table_exists(db, "messages") {
+        return Ok(Vec::new());
+    }
+    if email_ids.is_some_and(|ids| ids.is_empty()) {
+        return Ok(Vec::new());
+    }
+    let cols = table_columns(db, "messages");
+    if !cols.contains("id") || !cols.contains("account_id") || !cols.contains("folder_path") {
+        return Ok(Vec::new());
+    }
+    let col_or = |name: &str, fallback: &str| -> String {
+        if cols.contains(name) {
+            format!("COALESCE({name}, {fallback})")
+        } else {
+            fallback.to_owned()
+        }
+    };
+
+    let mut bound: Vec<rusqlite::types::Value> = Vec::new();
+    bound.push(rusqlite::types::Value::Text(account_id.to_owned()));
+
+    let mut folder_placeholders = Vec::with_capacity(inbox_paths.len());
+    for p in inbox_paths {
+        bound.push(rusqlite::types::Value::Text(p.clone()));
+        folder_placeholders.push(format!("?{}", bound.len()));
+    }
+
+    let mut where_clauses = vec![
+        "account_id = ?1".to_owned(),
+        format!("folder_path IN ({})", folder_placeholders.join(", ")),
+    ];
+    if cols.contains("is_draft") {
+        where_clauses.push("COALESCE(is_draft, 0) = 0".to_owned());
+    }
+    if cols.contains("draft_pending") {
+        where_clauses.push("COALESCE(draft_pending, 0) = 0".to_owned());
+    }
+    if let Some(ids) = email_ids {
+        let mut id_placeholders = Vec::with_capacity(ids.len());
+        for id in ids {
+            bound.push(rusqlite::types::Value::Text(id.clone()));
+            id_placeholders.push(format!("?{}", bound.len()));
+        }
+        where_clauses.push(format!("id IN ({})", id_placeholders.join(", ")));
+    }
+
+    let order_by = if cols.contains("list_sort_ts") && cols.contains("uid") {
+        "ORDER BY COALESCE(list_sort_ts, 0) DESC, COALESCE(uid, 0) DESC, id ASC"
+    } else if cols.contains("uid") {
+        "ORDER BY COALESCE(uid, 0) DESC, id ASC"
+    } else {
+        "ORDER BY id ASC"
+    };
+
+    bound.push(rusqlite::types::Value::Integer(
+        i64::try_from(MAX_PREVIEW_SCAN_ROWS).unwrap_or(10_000),
+    ));
+    let limit_param = bound.len();
+
+    let sql = format!(
+        "SELECT id, {}, folder_path, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}
+         FROM messages
+         WHERE {}
+         {}
+         LIMIT ?{limit_param}",
+        col_or("uid", "0"),
+        col_or("from_addr", "''"),
+        col_or("from_address", "''"),
+        col_or("from_display_name", "''"),
+        col_or("to_json", "'[]'"),
+        col_or("cc_json", "'[]'"),
+        col_or("subject", "''"),
+        col_or("snippet", "''"),
+        col_or("text_body", "''"),
+        col_or("date_iso", "''"),
+        col_or("unread", "0"),
+        col_or("starred", "0"),
+        col_or("has_attachments", "0"),
+        col_or("gmail_id", "''"),
+        where_clauses.join(" AND "),
+        order_by,
+    );
+
+    let mut stmt = db
+        .prepare(&sql)
+        .map_err(|_| ApiError::new("mail_db", "Inbox header query failed."))?;
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(bound.iter()), |row| {
+            Ok(DownloadedInboxMessage {
+                id: row.get(0)?,
+                uid: row.get(1)?,
+                folder_path: row.get(2)?,
+                from_addr: row.get(3)?,
+                from_address: row.get(4)?,
+                from_display_name: row.get(5)?,
+                to_json: row.get(6)?,
+                cc_json: row.get(7)?,
+                subject: row.get(8)?,
+                snippet: row.get(9)?,
+                text_body: row.get(10)?,
+                date_iso: row.get(11)?,
+                unread: row.get::<_, i64>(12)? != 0,
+                starred: row.get::<_, i64>(13)? != 0,
+                has_attachments: row.get::<_, i64>(14)? != 0,
+                gmail_id: row.get(15)?,
+            })
+        })
+        .map_err(|_| ApiError::new("mail_db", "Inbox header query failed."))?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|_| ApiError::new("mail_db", "Inbox header query failed."))?;
+    Ok(rows)
+}
+
+#[derive(Debug, Clone)]
+pub struct BatchApplyAction {
+    pub mark_read: bool,
+    pub star: bool,
+    pub archive: bool,
+    pub trash: bool,
+    pub move_to_id: String,
+    pub add_label_ids: Vec<String>,
+    pub target_folder: Option<String>,
+    pub remote_archive_dest_id: Option<String>,
+}
+
+pub fn resolve_batch_apply_action(
+    db: &Connection,
+    account_id: &str,
+    backend: &str,
+    rule: &Value,
+) -> Result<BatchApplyAction, ApiError> {
+    reject_permanent_delete(rule)?;
+    let actions = &rule["actions"];
+    let mark_read = actions["markRead"].as_bool() == Some(true);
+    let star = backend != "microsoft" && actions["star"].as_bool() == Some(true);
+    let archive = actions["archive"].as_bool() == Some(true);
+    let trash = actions["trash"].as_bool() == Some(true);
+    let move_to_id = clean_move_id(actions["moveToId"].as_str().unwrap_or(""), backend)?;
+    let mut add_label_ids = Vec::new();
+    if let Some(items) = actions.get("addLabelIds").and_then(Value::as_array) {
+        if backend != "gmail" && !items.is_empty() {
+            return Err(ApiError::new(
+                "invalid",
+                "Only Gmail rules can add a label.",
+            ));
+        }
+        for item in items {
+            let label = clean_move_id(item.as_str().unwrap_or(""), "gmail")?;
+            if !label.is_empty() && !add_label_ids.contains(&label) {
+                add_label_ids.push(label);
+            }
+        }
+    }
+    if trash && (archive || !move_to_id.is_empty() || !add_label_ids.is_empty()) {
+        return Err(ApiError::new(
+            "invalid",
+            "Trash cannot be combined with move, archive, or label.",
+        ));
+    }
+    if backend != "gmail" && archive && !move_to_id.is_empty() {
+        return Err(ApiError::new(
+            "invalid",
+            "Choose archive or a folder, not both.",
+        ));
+    }
+    if !mark_read
+        && !star
+        && !archive
+        && !trash
+        && move_to_id.is_empty()
+        && add_label_ids.is_empty()
+    {
+        return Err(ApiError::new("invalid", "Choose what the rule should do."));
+    }
+
+    let folders = folders_for(db, account_id);
+    let mut effective_move_to_id = move_to_id.clone();
+    let mut remote_archive_dest_id: Option<String> = None;
+
+    let target_folder = if trash {
+        let found = folders
+            .iter()
+            .find(|f| {
+                !f.path.is_empty()
+                    && (f.well_known.eq_ignore_ascii_case("deleteditems")
+                        || (backend == "gmail" && f.provider_id == "TRASH"))
+            })
+            .map(|f| f.path.clone());
+        let Some(path) = found else {
+            return Err(ApiError::new(
+                "invalid",
+                "This mailbox has no Trash folder for that rule.",
+            ));
+        };
+        Some(path)
+    } else if !move_to_id.is_empty() {
+        let found = folders
+            .iter()
+            .find(|f| !f.path.is_empty() && !f.provider_id.is_empty() && f.provider_id == move_to_id)
+            .or_else(|| folders.iter().find(|f| !f.path.is_empty() && f.path == move_to_id));
+        let Some(folder) = found else {
+            return Err(ApiError::new("invalid", "Choose a folder on this mailbox."));
+        };
+        if folder.well_known.eq_ignore_ascii_case("inbox") {
+            return Err(ApiError::new("invalid", "Choose a folder on this mailbox."));
+        }
+        if !folder.provider_id.is_empty() {
+            effective_move_to_id = folder.provider_id.clone();
+        }
+        Some(folder.path.clone())
+    } else if archive {
+        let found = folders
+            .iter()
+            .find(|f| !f.path.is_empty() && f.well_known.eq_ignore_ascii_case("archive"))
+            .or_else(|| {
+                folders
+                    .iter()
+                    .find(|f| !f.path.is_empty() && f.well_known.eq_ignore_ascii_case("all"))
+            })
+            .or_else(|| {
+                folders
+                    .iter()
+                    .find(|f| !f.path.is_empty() && f.provider_id == "__gmail_all__")
+            });
+        let Some(folder) = found else {
+            return Err(ApiError::new(
+                "invalid",
+                "This mailbox has no Archive folder for that rule.",
+            ));
+        };
+        remote_archive_dest_id = if !folder.provider_id.is_empty()
+            && folder.provider_id != "__gmail_all__"
+        {
+            Some(folder.provider_id.clone())
+        } else {
+            Some("archive".to_owned())
+        };
+        Some(folder.path.clone())
+    } else {
+        None
+    };
+
+    Ok(BatchApplyAction {
+        mark_read,
+        star,
+        archive,
+        trash,
+        move_to_id: effective_move_to_id,
+        add_label_ids,
+        target_folder,
+        remote_archive_dest_id,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalApplyOutcome {
+    Applied,
+    Skipped,
+}
+
+fn refresh_folder_counts_in_tx(tx: &Transaction<'_>, account_id: &str, folder_path: &str) {
+    if folder_path.is_empty() {
+        return;
+    }
+    let fcols = table_columns(tx, "folders");
+    if !fcols.contains("unread") || !fcols.contains("total") {
+        return;
+    }
+    let mcols = table_columns(tx, "messages");
+    let draft_guard = if mcols.contains("draft_pending") {
+        "AND COALESCE(draft_pending, 0) = 0"
+    } else {
+        ""
+    };
+    let unread_expr = if mcols.contains("unread") {
+        "COALESCE(SUM(CASE WHEN COALESCE(unread, 0) != 0 THEN 1 ELSE 0 END), 0)"
+    } else {
+        "0"
+    };
+    let sql = format!(
+        "SELECT COUNT(*), {unread_expr} FROM messages WHERE account_id = ?1 AND folder_path = ?2 {draft_guard}"
+    );
+    if let Ok((total, unread)) = tx.query_row(&sql, params![account_id, folder_path], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+    }) {
+        let _ = tx.execute(
+            "UPDATE folders SET total = ?1, unread = ?2 WHERE account_id = ?3 AND path = ?4",
+            params![total, unread, account_id, folder_path],
+        );
+    }
+}
+
+/// Applies a validated rule action to a single downloaded `INBOX` message inside an explicit
+/// `TransactionBehavior::Immediate` SQLite transaction. Never performs permanent deletion.
+pub fn apply_rule_action_local_tx(
+    db: &Connection,
+    account_id: &str,
+    message_id: &str,
+    gmail_id: &str,
+    inbox_paths: &[String],
+    action: &BatchApplyAction,
+) -> Result<LocalApplyOutcome, ApiError> {
+    let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)
+        .map_err(|_| ApiError::new("mail_db", "Could not start inbox rule write transaction."))?;
+
+    let mcols = table_columns(&tx, "messages");
+    if !mcols.contains("id") || !mcols.contains("account_id") || !mcols.contains("folder_path") {
+        return Ok(LocalApplyOutcome::Skipped);
+    }
+    let draft_expr = if mcols.contains("is_draft") {
+        "COALESCE(is_draft, 0)"
+    } else {
+        "0"
+    };
+    let pending_expr = if mcols.contains("draft_pending") {
+        "COALESCE(draft_pending, 0)"
+    } else {
+        "0"
+    };
+    let select_sql = format!(
+        "SELECT folder_path, {draft_expr}, {pending_expr} FROM messages WHERE account_id = ?1 AND id = ?2 LIMIT 1"
+    );
+    let current: Option<(String, i64, i64)> = tx
+        .query_row(&select_sql, params![account_id, message_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .optional()
+        .map_err(|_| ApiError::new("mail_db", "Could not verify inbox message before update."))?;
+
+    let Some((current_folder, is_draft, draft_pending)) = current else {
+        return Ok(LocalApplyOutcome::Skipped);
+    };
+    if is_draft != 0 || draft_pending != 0 || !inbox_paths.iter().any(|p| p == &current_folder) {
+        return Ok(LocalApplyOutcome::Skipped);
+    }
+
+    if action.mark_read && mcols.contains("unread") {
+        tx.execute(
+            "UPDATE messages SET unread = 0 WHERE account_id = ?1 AND id = ?2",
+            params![account_id, message_id],
+        )
+        .map_err(|_| ApiError::new("mail_db", "Could not mark message read."))?;
+    }
+    if action.star && mcols.contains("starred") {
+        tx.execute(
+            "UPDATE messages SET starred = 1 WHERE account_id = ?1 AND id = ?2",
+            params![account_id, message_id],
+        )
+        .map_err(|_| ApiError::new("mail_db", "Could not star message."))?;
+    }
+    let mut touched_dest: Option<&str> = None;
+    if let Some(ref dest) = action.target_folder {
+        if !dest.is_empty() && dest != &current_folder {
+            tx.execute(
+                "UPDATE messages SET folder_path = ?1 WHERE account_id = ?2 AND id = ?3",
+                params![dest, account_id, message_id],
+            )
+            .map_err(|_| ApiError::new("mail_db", "Could not move message."))?;
+            touched_dest = Some(dest.as_str());
+        }
+    }
+
+    if !gmail_id.is_empty() && table_exists(&tx, "gmail_messages") {
+        let existing_labels: Option<String> = tx
+            .query_row(
+                "SELECT labels_json FROM gmail_messages WHERE account_id = ?1 AND provider_id = ?2",
+                params![account_id, gmail_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|_| ApiError::new("mail_db", "Could not read Gmail labels."))?;
+        if let Some(raw) = existing_labels {
+            let mut labels: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
+            let push_uniq = |list: &mut Vec<String>, item: &str| {
+                if !item.is_empty() && !list.iter().any(|x| x == item) {
+                    list.push(item.to_owned());
+                }
+            };
+            if action.mark_read {
+                labels.retain(|l| l != "UNREAD");
+            }
+            if action.star {
+                push_uniq(&mut labels, "STARRED");
+            }
+            if action.trash {
+                labels.retain(|l| l != "INBOX");
+                push_uniq(&mut labels, "TRASH");
+            } else {
+                if action.archive || !action.move_to_id.is_empty() {
+                    labels.retain(|l| l != "INBOX");
+                }
+                if !action.move_to_id.is_empty() {
+                    push_uniq(&mut labels, &action.move_to_id);
+                }
+                for lbl in &action.add_label_ids {
+                    push_uniq(&mut labels, lbl);
+                }
+            }
+            let updated_json = serde_json::to_string(&labels).unwrap_or_else(|_| "[]".into());
+            tx.execute(
+                "UPDATE gmail_messages SET labels_json = ?1 WHERE account_id = ?2 AND provider_id = ?3",
+                params![updated_json, account_id, gmail_id],
+            )
+            .map_err(|_| ApiError::new("mail_db", "Could not update Gmail labels."))?;
+        }
+    }
+
+    refresh_folder_counts_in_tx(&tx, account_id, &current_folder);
+    if let Some(dest) = touched_dest {
+        refresh_folder_counts_in_tx(&tx, account_id, dest);
+    }
+
+    tx.commit()
+        .map_err(|_| ApiError::new("mail_db", "Could not commit inbox rule update."))?;
+    Ok(LocalApplyOutcome::Applied)
+}
+
+/// Applies a validated rule action remotely via Gmail `messages.modify` (strictly outside DB locks).
+/// Never invokes `DELETE` / permanent deletion.
+pub fn apply_gmail_message_action(
+    host: &mut dyn SpokeHost,
+    account: &AccountRow,
+    gmail_id: &str,
+    action: &BatchApplyAction,
+    check_current: impl Fn(&dyn SpokeHost) -> Result<(), ApiError> + Copy,
+) -> Result<(), ApiError> {
+    let clean_id = clean_rule_id(gmail_id);
+    if clean_id.is_empty() {
+        return Err(ApiError::new("invalid", "Invalid Gmail message id."));
+    }
+    let mut add: Vec<String> = Vec::new();
+    let mut remove: Vec<String> = Vec::new();
+    let push_uniq = |list: &mut Vec<String>, item: &str| {
+        if !item.is_empty() && !list.iter().any(|x| x == item) {
+            list.push(item.to_owned());
+        }
+    };
+    if action.mark_read {
+        push_uniq(&mut remove, "UNREAD");
+    }
+    if action.star {
+        push_uniq(&mut add, "STARRED");
+    }
+    if action.trash {
+        push_uniq(&mut add, "TRASH");
+        push_uniq(&mut remove, "INBOX");
+    } else {
+        if action.archive || !action.move_to_id.is_empty() {
+            push_uniq(&mut remove, "INBOX");
+        }
+        if !action.move_to_id.is_empty() {
+            push_uniq(&mut add, &action.move_to_id);
+        }
+        for lbl in &action.add_label_ids {
+            push_uniq(&mut add, lbl);
+        }
+    }
+    if add.is_empty() && remove.is_empty() {
+        return Ok(());
+    }
+    let overrides = TestLoopbackEndpoints::from_env();
+    let url = format!("{}/messages/{clean_id}/modify", gmail_root(&overrides));
+    let body = json!({
+        "addLabelIds": add,
+        "removeLabelIds": remove,
+    });
+    api_json(
+        host,
+        account,
+        "messages_modify",
+        &url,
+        "POST",
+        Some(&body),
+        check_current,
+    )?;
+    Ok(())
+}
+
+/// Applies a validated rule action remotely via Microsoft Graph (strictly outside DB locks).
+/// Never invokes `DELETE` / permanent deletion.
+pub fn apply_graph_message_action(
+    host: &mut dyn SpokeHost,
+    account: &AccountRow,
+    provider_msg_id: &str,
+    action: &BatchApplyAction,
+    check_current: impl Fn(&dyn SpokeHost) -> Result<(), ApiError> + Copy,
+) -> Result<(), ApiError> {
+    let clean_id = clean_rule_id(provider_msg_id);
+    if clean_id.is_empty() {
+        return Err(ApiError::new("invalid", "Invalid Outlook message id."));
+    }
+    let overrides = TestLoopbackEndpoints::from_env();
+    if action.mark_read {
+        let patch_url = format!("{}/messages/{clean_id}", graph_root(&overrides));
+        let body = json!({ "isRead": true });
+        api_json(
+            host,
+            account,
+            "messages_modify",
+            &patch_url,
+            "PATCH",
+            Some(&body),
+            check_current,
+        )?;
+    }
+    let dest = if action.trash {
+        Some("deleteditems".to_owned())
+    } else if action.archive {
+        action
+            .remote_archive_dest_id
+            .clone()
+            .filter(|s| !s.is_empty())
+            .or_else(|| Some("archive".to_owned()))
+    } else if !action.move_to_id.is_empty() {
+        Some(action.move_to_id.clone())
+    } else {
+        None
+    };
+    if let Some(destination_id) = dest {
+        let move_url = format!("{}/messages/{clean_id}/move", graph_root(&overrides));
+        let body = json!({ "destinationId": destination_id });
+        api_json(
+            host,
+            account,
+            "messages_modify",
+            &move_url,
+            "POST",
+            Some(&body),
+            check_current,
+        )?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
