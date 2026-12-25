@@ -3,10 +3,13 @@
 use std::{
     cmp::Ordering,
     fs,
-    io::{self, Read as _, Write as _},
+    io,
     path::Path,
 };
 
+use morrow_fs_guard::{
+    read_private_file_bounded, read_regular_file_bounded, write_file_atomic_nofollow,
+};
 use morrow_updater_policy::{
     execution::verify_artifact_file,
     manifest::{
@@ -17,83 +20,29 @@ use morrow_updater_policy::{
 use serde_json::{json, Value};
 
 pub const WINDOWS_REPLAY_FLOOR_FILE: &str = "windows-update-replay-floor.json";
-const MAX_SIG_BYTES: u64 = 128;
-const MAX_REPLAY_FLOOR_BYTES: u64 = 1024;
+const MAX_SIG_BYTES: usize = 128;
+const MAX_REPLAY_FLOOR_BYTES: usize = 1024;
 
-fn has_reparse_or_symlink(meta: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt as _;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return true;
-        }
-    }
-    meta.file_type().is_symlink()
-}
-
-fn open_file_nofollow(path: &Path) -> io::Result<fs::File> {
-    let mut opts = fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt as _;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    #[cfg(target_os = "macos")]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        const O_NOFOLLOW_MACOS: i32 = 0x0100;
-        opts.custom_flags(O_NOFOLLOW_MACOS);
-    }
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
-        const O_NOFOLLOW_LINUX: i32 = 0o100000;
-        #[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
-        const O_NOFOLLOW_LINUX: i32 = 0o400000;
-        opts.custom_flags(O_NOFOLLOW_LINUX);
-    }
-    opts.open(path)
-}
-
-fn read_bounded_regular_file(
+fn read_verified_file(
     path: &Path,
-    max_bytes: u64,
-    require_private_unix: bool,
+    max_bytes: usize,
+    require_private: bool,
     label: &str,
 ) -> Result<Vec<u8>, String> {
-    let lmeta = fs::symlink_metadata(path).map_err(|_| format!("Missing {label}"))?;
-    if !lmeta.is_file() || has_reparse_or_symlink(&lmeta) {
-        return Err(format!("Unsafe {label} file type"));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        if require_private_unix && (lmeta.nlink() != 1 || (lmeta.mode() & 0o077) != 0) {
-            return Err(format!("Unsafe {label} permissions"));
+    match fs::symlink_metadata(path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Err(format!("Missing {label}"));
         }
+        Err(_) => return Err(format!("Failed inspecting {label}")),
+        Ok(_) => {}
     }
-    #[cfg(not(unix))]
-    let _ = require_private_unix;
-
-    if lmeta.len() == 0 || lmeta.len() > max_bytes {
-        return Err(format!("{label} size out of bounds"));
+    let bytes = if require_private {
+        read_private_file_bounded(path, max_bytes)
+    } else {
+        read_regular_file_bounded(path, max_bytes)
     }
-    let file = open_file_nofollow(path).map_err(|_| format!("Failed opening {label}"))?;
-    let fmeta = file
-        .metadata()
-        .map_err(|_| format!("Failed reading {label} metadata"))?;
-    if !fmeta.is_file() || has_reparse_or_symlink(&fmeta) || fmeta.len() != lmeta.len() {
-        return Err(format!("{label} identity mismatch"));
-    }
-    let mut bytes = Vec::with_capacity(usize::try_from(lmeta.len()).unwrap_or(0));
-    file.take(max_bytes + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| format!("Failed reading {label}"))?;
-    if bytes.is_empty() || bytes.len() as u64 > max_bytes {
+    .map_err(|e| format!("Failed reading {label}: {}", e.message))?;
+    if bytes.is_empty() {
         return Err(format!("{label} size out of bounds"));
     }
     Ok(bytes)
@@ -108,7 +57,7 @@ pub fn read_replay_floor(updates_dir: &Path) -> Result<Option<String>, String> {
         Err(_) => return Err("Failed inspecting Windows update replay floor".to_owned()),
         Ok(_) => {}
     }
-    let bytes = read_bounded_regular_file(
+    let bytes = read_verified_file(
         &floor_path,
         MAX_REPLAY_FLOOR_BYTES,
         true,
@@ -126,18 +75,13 @@ pub fn read_replay_floor(updates_dir: &Path) -> Result<Option<String>, String> {
     Ok(Some(version.to_owned()))
 }
 
-/// Monotonically advance `updates/windows-update-replay-floor.json` after a verified update is dispatched.
+/// Monotonically advance `updates/windows-update-replay-floor.json` using atomic no-follow replacement.
 pub fn record_replay_floor(updates_dir: &Path, version: &str) -> Result<(), String> {
     compare_versions(version, "0.0.0").map_err(|e| e.to_string())?;
     if let Some(existing) = read_replay_floor(updates_dir)? {
         if compare_versions(version, &existing).map_err(|e| e.to_string())? != Ordering::Greater {
             return Ok(());
         }
-    }
-    let dir_meta = fs::symlink_metadata(updates_dir)
-        .map_err(|_| "Missing updates directory for replay floor".to_owned())?;
-    if !dir_meta.is_dir() || has_reparse_or_symlink(&dir_meta) {
-        return Err("Unsafe updates directory for replay floor".to_owned());
     }
 
     let payload = json!({
@@ -146,43 +90,9 @@ pub fn record_replay_floor(updates_dir: &Path, version: &str) -> Result<(), Stri
     });
     let bytes = serde_json::to_vec(&payload)
         .map_err(|_| "Failed serializing Windows update replay floor".to_owned())?;
-    let tmp_name = format!(
-        ".{WINDOWS_REPLAY_FLOOR_FILE}.tmp.{}",
-        std::process::id()
-    );
-    let tmp_path = updates_dir.join(tmp_name);
-    let _ = fs::remove_file(&tmp_path);
-
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.mode(0o600);
-    }
-    let mut file = opts
-        .open(&tmp_path)
-        .map_err(|_| "Failed creating Windows update replay floor temp file".to_owned())?;
-    file.write_all(&bytes)
-        .and_then(|()| file.sync_all())
-        .map_err(|_| {
-            let _ = fs::remove_file(&tmp_path);
-            "Failed writing Windows update replay floor".to_owned()
-        })?;
-    drop(file);
-
-    let floor_path = updates_dir.join(WINDOWS_REPLAY_FLOOR_FILE);
-    if let Ok(meta) = fs::symlink_metadata(&floor_path) {
-        if !meta.is_file() || has_reparse_or_symlink(&meta) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err("Refusing to overwrite unsafe Windows update replay floor".to_owned());
-        }
-        let _ = fs::remove_file(&floor_path);
-    }
-    fs::rename(&tmp_path, &floor_path).map_err(|_| {
-        let _ = fs::remove_file(&tmp_path);
-        "Failed persisting Windows update replay floor".to_owned()
-    })
+    write_file_atomic_nofollow(updates_dir, WINDOWS_REPLAY_FLOOR_FILE, &bytes)
+        .map(|_| ())
+        .map_err(|e| format!("Failed persisting Windows update replay floor: {}", e.message))
 }
 
 /// Fail-closed Ed25519 `.sig` + manifest + anti-replay + SHA-256 artifact verification
@@ -218,13 +128,13 @@ pub fn verify_staged_windows_signature_with_key(
     let manifest_path = staging_dir.join(WINDOWS_MANIFEST_NAME);
     let sig_path = staging_dir.join(WINDOWS_SIGNATURE_NAME);
 
-    let manifest_bytes = read_bounded_regular_file(
+    let manifest_bytes = read_verified_file(
         &manifest_path,
-        MANIFEST_LIMIT as u64,
+        MANIFEST_LIMIT,
         false,
         "Windows update manifest",
     )?;
-    let sig_bytes = read_bounded_regular_file(
+    let sig_bytes = read_verified_file(
         &sig_path,
         MAX_SIG_BYTES,
         false,
@@ -443,5 +353,46 @@ mod tests {
         let err = verify_staged_windows_signature_with_key(&u5, &s5, &a5, "2.2.0", "2.3.0", &key)
             .unwrap_err();
         assert!(err.contains("platform"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn replay_floor_atomic_overwrite_is_monotonic_and_rejects_symlinks() {
+        let (_root, updates_dir, _staging_dir, _artifact_path) = setup_stage(
+            Some(MANIFEST_V230_JSON),
+            Some(MANIFEST_V230_SIG),
+            SYNTHETIC_INSTALLER_BYTES,
+        );
+        assert_eq!(read_replay_floor(&updates_dir).unwrap(), None);
+
+        record_replay_floor(&updates_dir, "2.2.0").unwrap();
+        assert_eq!(
+            read_replay_floor(&updates_dir).unwrap().as_deref(),
+            Some("2.2.0")
+        );
+
+        // Atomic overwrite advances monotonically without deleting the old file first.
+        record_replay_floor(&updates_dir, "2.3.0").unwrap();
+        assert_eq!(
+            read_replay_floor(&updates_dir).unwrap().as_deref(),
+            Some("2.3.0")
+        );
+
+        // Lower version does not regress the floor.
+        record_replay_floor(&updates_dir, "2.1.0").unwrap();
+        assert_eq!(
+            read_replay_floor(&updates_dir).unwrap().as_deref(),
+            Some("2.3.0")
+        );
+
+        #[cfg(unix)]
+        {
+            let floor_path = updates_dir.join(WINDOWS_REPLAY_FLOOR_FILE);
+            let decoy = updates_dir.join("decoy.json");
+            fs::write(&decoy, b"{}").unwrap();
+            fs::remove_file(&floor_path).unwrap();
+            std::os::unix::fs::symlink(&decoy, &floor_path).unwrap();
+            assert!(read_replay_floor(&updates_dir).is_err());
+            assert!(record_replay_floor(&updates_dir, "2.4.0").is_err());
+        }
     }
 }

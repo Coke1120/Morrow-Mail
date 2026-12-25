@@ -9742,12 +9742,25 @@ fn bu4_updater_ephemeral_http_macos_preflight_cache_and_bu5_cancel_reset() {
 
 #[test]
 fn bu4_updater_windows_nsis_latest_yml_and_sha512_preflight() {
+    use morrow_updater_policy::manifest::{
+        verify_windows_manifest_with_key, Options as ManifestOptions, TrustedKey,
+        WINDOWS_MANIFEST_NAME, WINDOWS_SIGNATURE_NAME,
+    };
     use std::time::{Duration, Instant};
 
-    const WIN_EXE: &[u8] = b"morrow-win-setup-v9.9.0-payload-bytes";
-    const WIN_SHA512: &str = "0qhz57FRVi5bUpv/mdczvP3p7BFzx3r7Gwvwb2btCTLuDXlKdJ8iuWJY9fi5W9dSS6sHs9a1u1O/9GDlJbEwng==";
+    const WIN_TEST_SPKI: [u8; 44] = [
+        48, 42, 48, 5, 6, 3, 43, 101, 112, 3, 33, 0, 138, 102, 144, 154, 6, 195, 81, 190, 190, 41,
+        164, 35, 111, 37, 177, 105, 104, 136, 45, 108, 19, 178, 13, 19, 213, 47, 119, 53, 177, 198,
+        97, 63,
+    ];
+    const WIN_EXE: &[u8] = b"synthetic-nsis-installer-payload";
+    const WIN_SHA512: &str =
+        "rCh+wpt4JMa+WE9s1r26M2UKl3YO88Lyy9RttG9WCn2DMKk7Cyo+AmncV3XS9cQd7MkU1rw+8RjrCKZ75Qc3sw==";
+    const WIN_MANIFEST_JSON: &str = "{\"schemaVersion\":1,\"version\":\"2.3.0\",\"platform\":\"win32\",\"arch\":\"x64\",\"url\":\"https://github.com/Coke1120/Morrow-Mail/releases/download/v2.3.0/Morrow-Mail-Setup.exe\",\"size\":32,\"sha256\":\"6c0565a6aca4764e3d6f951437864f1d0c46ecf2b8f1bc90fcbb801e642a45ff\"}\n";
+    const WIN_MANIFEST_SIG: &str =
+        "DkxQHFYNlk/vP6K4B6ak0de9RI/2lrCUrFWRENhhTKEqTTC4UiRYYkr6nKwwuPkFMb6FCe15sTcGCecbXg8pAg==\n";
     let latest_yml = json!({
-        "version": "9.9.0",
+        "version": "2.3.0",
         "files": [{ "url": "Morrow-Mail-Setup.exe", "sha512": WIN_SHA512, "size": WIN_EXE.len() }],
         "path": "Morrow-Mail-Setup.exe",
         "sha512": WIN_SHA512,
@@ -9755,10 +9768,14 @@ fn bu4_updater_windows_nsis_latest_yml_and_sha512_preflight() {
     })
     .to_string();
 
-    let exe_route = "/download/v9.9.0/Morrow-Mail-Setup.exe".to_owned();
+    let exe_route = "/download/v2.3.0/Morrow-Mail-Setup.exe".to_owned();
+    let manifest_route = format!("/download/v2.3.0/{WINDOWS_MANIFEST_NAME}");
+    let sig_route = format!("/download/v2.3.0/{WINDOWS_SIGNATURE_NAME}");
     let srv = bu4_spawn_update_http_server(
         vec![
             ("/latest/download/latest.yml".to_owned(), latest_yml.into_bytes()),
+            (manifest_route, WIN_MANIFEST_JSON.as_bytes().to_vec()),
+            (sig_route, WIN_MANIFEST_SIG.as_bytes().to_vec()),
             (exe_route.clone(), WIN_EXE.to_vec()),
         ],
         exe_route,
@@ -9783,7 +9800,7 @@ fn bu4_updater_windows_nsis_latest_yml_and_sha512_preflight() {
         },
         srv.base_url.clone(),
         "2.2.0".to_owned(),
-        None,
+        TrustedKey::from_ed25519_spki(&WIN_TEST_SPKI),
         None,
     );
 
@@ -9812,12 +9829,38 @@ fn bu4_updater_windows_nsis_latest_yml_and_sha512_preflight() {
     let commit_path = dir.path().join("updates").join("pending-install-commit.json");
     let commit: Value = serde_json::from_slice(&std::fs::read(&commit_path).unwrap()).unwrap();
     assert_eq!(commit["platform"], "win32");
-    assert_eq!(commit["version"], "9.9.0");
+    assert_eq!(commit["version"], "2.3.0");
     assert_eq!(commit["expectedDigest"], WIN_SHA512);
     assert!(commit["artifactPath"]
         .as_str()
         .unwrap()
         .ends_with("Morrow-Mail-Setup.exe"));
+
+    // Verify signed manifest + .sig were atomically persisted into updates/v2.3.0/ and re-verify cleanly.
+    let staging_dir = std::path::PathBuf::from(commit["stagingDir"].as_str().unwrap());
+    let persisted_manifest = std::fs::read(staging_dir.join(WINDOWS_MANIFEST_NAME)).unwrap();
+    let persisted_sig = std::fs::read_to_string(staging_dir.join(WINDOWS_SIGNATURE_NAME)).unwrap();
+    assert_eq!(persisted_manifest, WIN_MANIFEST_JSON.as_bytes());
+    assert_eq!(persisted_sig, WIN_MANIFEST_SIG);
+    let key = TrustedKey::from_ed25519_spki(&WIN_TEST_SPKI).unwrap();
+    let verified = verify_windows_manifest_with_key(
+        &persisted_manifest,
+        &persisted_sig,
+        ManifestOptions {
+            platform: "win32",
+            arch: "x64",
+            current_version: "2.2.0",
+            expected_version: Some("2.3.0"),
+            highest_accepted_version: None,
+        },
+        &key,
+    )
+    .unwrap();
+    morrow_updater_policy::execution::verify_artifact_file(
+        std::path::Path::new(commit["artifactPath"].as_str().unwrap()),
+        &verified,
+    )
+    .unwrap();
 
     // Explicit cancel_pending_update clears commit & resets gate/installing cleanly.
     core.cancel_pending_update();
