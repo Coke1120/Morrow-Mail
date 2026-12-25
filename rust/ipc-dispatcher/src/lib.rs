@@ -169,7 +169,10 @@ pub fn route(
         _ => Surface::Renderer,
     };
     if operation == Operation::Subscribe {
-        surface.subscribe(channel).map_err(|_| UnsupportedChannel)?;
+        let event = surface.subscribe(channel).map_err(|_| UnsupportedChannel)?;
+        if !subscribe_allowed(window, event) {
+            return Err(UnsupportedChannel);
+        }
         return if payload == Payload::None {
             Ok(Owner::Event)
         } else {
@@ -236,6 +239,17 @@ pub fn route(
     }
 
     Ok(invoke_owner(invoke))
+}
+
+pub fn subscribe_allowed(window: Window, event: EventChannel) -> bool {
+    match window {
+        Window::Translate => matches!(
+            event,
+            EventChannel::TranslateUpdate | EventChannel::MailTranslateEvent
+        ),
+        Window::Main | Window::Reader | Window::Compose => true,
+        Window::AiSetup | Window::ReceiptPdf => false,
+    }
 }
 
 fn send_allowed(window: Window, channel: SendChannel) -> bool {
@@ -465,6 +479,68 @@ mod tests {
             call(Window::Compose, Operation::Send, "host:updateStartupReady", Payload::None),
             Err(Rejection::UnsupportedChannel)
         );
+
+        // Subscribe perimeter (D1-A): Window::Translate is locked to translate events only,
+        // while Main / Reader / Compose preserve their existing subscription permissions.
+        for allowed in ["translate:update", "mail:translate:event"] {
+            assert_eq!(
+                call(Window::Translate, Operation::Subscribe, allowed, Payload::None),
+                Ok(Owner::Event),
+                "expected Translate to allow subscribe {allowed}"
+            );
+            assert_eq!(
+                call(Window::Translate, Operation::Subscribe, allowed, Payload::Object),
+                Err(Rejection::InvalidPayload),
+                "expected Translate to reject non-none payload for {allowed}"
+            );
+        }
+        for blocked in [
+            "mail:bodyUpdated",
+            "mail:emailsUpdated",
+            "aiDraftWrite:event",
+            "emailBrain:updated",
+            "mail:accountsUpdated",
+            "mail:actionsSettled",
+            "host:updateState",
+            "compose:requestClose",
+            "reader:openFailed",
+            "nativeAgent:homeUpdated",
+            "timeline:progress",
+        ] {
+            assert_eq!(
+                call(Window::Translate, Operation::Subscribe, blocked, Payload::None),
+                Err(Rejection::UnsupportedChannel),
+                "expected Translate to reject subscribe {blocked}"
+            );
+            assert_eq!(
+                call(Window::Translate, Operation::Subscribe, blocked, Payload::Object),
+                Err(Rejection::UnsupportedChannel),
+                "expected Translate to reject subscribe {blocked} before payload check"
+            );
+        }
+        for win in [Window::Main, Window::Reader, Window::Compose] {
+            for ch in [
+                "translate:update",
+                "mail:translate:event",
+                "mail:bodyUpdated",
+                "mail:emailsUpdated",
+                "aiDraftWrite:event",
+                "emailBrain:updated",
+            ] {
+                assert_eq!(
+                    call(win, Operation::Subscribe, ch, Payload::None),
+                    Ok(Owner::Event),
+                    "expected {win:?} to keep subscribe permission for {ch}"
+                );
+            }
+        }
+        for win in [Window::AiSetup, Window::ReceiptPdf] {
+            assert_eq!(
+                call(win, Operation::Subscribe, "translate:update", Payload::None),
+                Err(Rejection::UnsupportedChannel),
+                "expected {win:?} to reject subscribe"
+            );
+        }
 
         // AI config/consent/ChatGPT payload shapes are enforced on Window::Main as well as Window::AiSetup.
         for ch in ["host:aiSaveConfig", "host:aiConsentGrant", "host:chatgptPreferences"] {

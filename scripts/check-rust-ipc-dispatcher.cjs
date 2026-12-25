@@ -87,6 +87,10 @@ async function check(decide) {
     "mail:translateStart",
     "mail:translateCancel",
   ]);
+  const translateAllowedEvents = new Set([
+    "translate:update",
+    "mail:translate:event",
+  ]);
   const mainBlockedInvokes = new Set([
     "reader:pullSeed",
   ]);
@@ -101,6 +105,10 @@ async function check(decide) {
     "host:chatgptPreferences",
   ]);
   function isWindowAllowed(window, operation, channel) {
+    if (operation === "subscribe") {
+      if (window === "translate") return translateAllowedEvents.has(channel);
+      return window === "main" || window === "reader" || window === "compose";
+    }
     if (operation === "send") {
       if (channel === "compose:allowClose") return window === "compose";
       return window === "main";
@@ -167,16 +175,28 @@ async function check(decide) {
     }
     for (const channel of events) {
       const deliveries = [];
-      const first = peer.ipc.subscribe(peer.event, channel, data => deliveries.push(data));
-      const second = peer.ipc.subscribe(peer.event, channel, data => deliveries.push(data));
-      for (const other of peers.filter(other => other !== peer)) await other.ipc.publish(channel, "other window");
-      first();
-      const data = { event: channel };
-      await peer.ipc.publish(channel, data);
-      assert.deepEqual(deliveries, [data], channel);
-      second();
-      await peer.ipc.publish(channel, "after removal");
-      assert.deepEqual(deliveries, [data], channel);
+      if (isWindowAllowed(peer.window, "subscribe", channel)) {
+        const first = peer.ipc.subscribe(peer.event, channel, data => deliveries.push(data));
+        const second = peer.ipc.subscribe(peer.event, channel, data => deliveries.push(data));
+        for (const other of peers.filter(other => other !== peer)) await other.ipc.publish(channel, "other window");
+        first();
+        const data = { event: channel };
+        await peer.ipc.publish(channel, data);
+        assert.deepEqual(deliveries, [data], `${peer.window} ${channel}`);
+        second();
+        await peer.ipc.publish(channel, "after removal");
+        assert.deepEqual(deliveries, [data], `${peer.window} ${channel}`);
+      } else {
+        assert.equal(
+          (await decide({ request: "route", window: peer.window, operation: "subscribe", channel, payload: "none" })).rejection,
+          "unsupportedChannel",
+          `${peer.window} must reject route subscribe ${channel}`,
+        );
+        const blocked = peer.ipc.subscribe(peer.event, channel, data => deliveries.push(data));
+        await peer.ipc.publish(channel, { event: channel });
+        assert.deepEqual(deliveries, [], `${peer.window} must not receive blocked event ${channel}`);
+        blocked();
+      }
     }
   }
   assert.equal(admittedInvokes.size, invokes.length);
@@ -261,12 +281,26 @@ async function check(decide) {
   const preview = bind("receiptPdf", { handlers: { receiptPdf: { invoke: () => bytes } } });
   assert.equal(await preview.ipc.invoke(preview.event, "receipt-pdf:bytes"), bytes);
 
-  // Exercise Rust EventBus (27 subscriptions, disposer, navigation cleanup, broadcast queue).
+  // Exercise Rust EventBus (27 subscriptions, Translate whitelist, disposer, navigation cleanup, broadcast queue).
   const mainDoc = (await decide({ request: "bindDocument", window: "main" })).documentId;
   const readerDoc = (await decide({ request: "bindDocument", window: "reader" })).documentId;
+  const composeDoc = (await decide({ request: "bindDocument", window: "compose" })).documentId;
+  const translateDoc = (await decide({ request: "bindDocument", window: "translate" })).documentId;
   const setupDoc = (await decide({ request: "bindDocument", window: "aiSetup" })).documentId;
   assert.equal((await decide({ request: "subscribe", documentId: setupDoc, channel: "mail:bodyUpdated" })).rejection, "unsupportedChannel");
   assert.equal((await decide({ request: "subscribe", documentId: mainDoc, channel: "mail:unknown" })).rejection, "unsupportedChannel");
+
+  for (const channel of events) {
+    const sub = await decide({ request: "subscribe", documentId: translateDoc, channel });
+    if (translateAllowedEvents.has(channel)) {
+      assert.ok(Number.isInteger(sub.subscriptionId), `translate must allow EventBus subscribe ${channel}`);
+    } else {
+      assert.equal(sub.rejection, "unsupportedChannel", `translate must reject EventBus subscribe ${channel}`);
+    }
+  }
+  assert.ok(Number.isInteger((await decide({ request: "subscribe", documentId: composeDoc, channel: "aiDraftWrite:event" })).subscriptionId));
+  assert.equal((await decide({ request: "disposeDocument", documentId: translateDoc })).disposed, true);
+  assert.equal((await decide({ request: "disposeDocument", documentId: composeDoc })).disposed, true);
 
   const subs = [];
   for (const channel of events) {
