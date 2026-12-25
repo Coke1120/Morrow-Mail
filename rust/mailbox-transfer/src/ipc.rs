@@ -1856,22 +1856,25 @@ mod tests {
         assert_eq!(move_res["value"]["data"]["sourceTrashed"], true);
 
         let verify_conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
-        let (moved_folder, moved_uid, moved_uv): (String, i64, i64) = verify_conn
+        let moved_count: i64 = verify_conn
             .query_row(
-                "SELECT folder_path, uid, uid_validity FROM messages WHERE id = 'im-1'",
+                "SELECT COUNT(*) FROM messages WHERE id = 'im-1'",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(moved_folder, "Trash");
         assert_eq!(
-            moved_uid, 0,
-            "Z1-11: uid must be zeroed after IMAP move to Trash"
+            moved_count, 0,
+            "moved source row must be deleted instead of leaving a uid=0 orphan in Trash"
         );
-        assert_eq!(
-            moved_uv, 0,
-            "Z1-11: uid_validity must be zeroed after IMAP move to Trash"
-        );
+        let orphan_count: i64 = verify_conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE uid = 0 OR uid_validity = 0",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(orphan_count, 0, "must not leave uid=0/uid_validity=0 orphans");
         drop(verify_conn);
 
         let src_cmds = src_log.lock().unwrap();
@@ -2082,22 +2085,25 @@ mod tests {
         assert_eq!(move_res["value"]["data"]["sourceTrashed"], true);
 
         let verify_conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
-        let (moved_folder, moved_uid, moved_uv): (String, i64, i64) = verify_conn
+        let moved_count: i64 = verify_conn
             .query_row(
-                "SELECT folder_path, uid, uid_validity FROM messages WHERE id = 'tm-1'",
+                "SELECT COUNT(*) FROM messages WHERE id = 'tm-1'",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(moved_folder, "Trash");
         assert_eq!(
-            moved_uid, 0,
-            "Z1-11: uid must be zeroed after IMAP move to Trash"
+            moved_count, 0,
+            "moved source row must be deleted instead of leaving a uid=0 orphan in Trash"
         );
-        assert_eq!(
-            moved_uv, 0,
-            "Z1-11: uid_validity must be zeroed after IMAP move to Trash"
-        );
+        let orphan_count: i64 = verify_conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE uid = 0 OR uid_validity = 0",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(orphan_count, 0, "must not leave uid=0/uid_validity=0 orphans");
         drop(verify_conn);
 
         assert!(transport

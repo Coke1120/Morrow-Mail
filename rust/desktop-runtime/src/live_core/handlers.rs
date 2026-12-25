@@ -10991,8 +10991,24 @@ mod transfer_to_local_tests {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
+        let oa_src_rows: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE id = 'm-oa' AND account_id = 'tls-oa'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let oa_orphan_rows: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE account_id = 'tls-oa' AND (uid = 0 OR uid_validity = 0)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
         assert_eq!((oa_inbox_tot, oa_inbox_unr), (0, 0));
-        assert_eq!((oa_trash_tot, oa_trash_unr), (1, 1));
+        assert_eq!((oa_trash_tot, oa_trash_unr), (0, 0));
+        assert_eq!(oa_src_rows, 0);
+        assert_eq!(oa_orphan_rows, 0);
 
         src_stop.store(true, Ordering::SeqCst);
         dst_stop.store(true, Ordering::SeqCst);

@@ -3512,48 +3512,6 @@ pub fn handle_modify_message_labels(
                 .map(str::to_owned)
                 .collect()
         });
-    let acc_id = account.id.clone();
-    let provider_id_w = provider_id.clone();
-    let labels_json = result.get("labelIds").unwrap_or(&json!([])).to_string();
-    let _ = with_mail_write(profile_dir, WritePriority::Foreground, move |conn| {
-        if table_exists(conn, "gmail_messages") {
-            let updated = conn
-                .execute(
-                    "UPDATE gmail_messages SET labels_json = ?3 WHERE account_id = ?1 AND provider_id = ?2",
-                    params![acc_id, provider_id_w, labels_json],
-                )
-                .unwrap_or(0);
-            if updated == 0 {
-                if column_exists(conn, "gmail_messages", "local_uid") {
-                    let next_uid: i64 = conn
-                        .query_row(
-                            "SELECT COALESCE(MAX(local_uid), 0) + 1 FROM gmail_messages WHERE account_id = ?1",
-                            [&acc_id],
-                            |r| r.get(0),
-                        )
-                        .unwrap_or(1);
-                    let _ = conn.execute(
-                        "INSERT INTO gmail_messages (account_id, provider_id, local_uid, labels_json) VALUES (?1, ?2, ?3, ?4)",
-                        params![acc_id, provider_id_w, next_uid, labels_json],
-                    );
-                } else {
-                    let _ = conn.execute(
-                        "INSERT INTO gmail_messages (account_id, provider_id, labels_json) VALUES (?1, ?2, ?3)",
-                        params![acc_id, provider_id_w, labels_json],
-                    );
-                }
-            }
-        }
-        Ok(())
-    });
-
-    let spam_added = add_labels
-        .as_array()
-        .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("SPAM")))
-        || result_labels
-            .as_ref()
-            .is_some_and(|arr| arr.iter().any(|l| l == "SPAM"));
-
     let acc_id_w = account.id.clone();
     let msg_w = msg.clone();
     let resolved_gid_w = resolved_gid.clone();
@@ -3562,13 +3520,65 @@ pub fn handle_modify_message_labels(
     let remove_labels_w = remove_labels.clone();
     let result_w = result.clone();
     let result_labels_w = result_labels.clone();
+    let labels_json = result.get("labelIds").unwrap_or(&json!([])).to_string();
+    let spam_added = add_labels
+        .as_array()
+        .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("SPAM")))
+        || result_labels
+            .as_ref()
+            .is_some_and(|arr| arr.iter().any(|l| l == "SPAM"));
+
     let affected_folders = with_mail_write(profile_dir, WritePriority::Foreground, move |conn| {
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|_| OpError::new("mail_db", "Gmail label update transaction failed."))?;
+        if table_exists(&tx, "gmail_messages") {
+            let updated = tx
+                .execute(
+                    "UPDATE gmail_messages SET labels_json = ?3 WHERE account_id = ?1 AND provider_id = ?2",
+                    params![acc_id_w, provider_id_w, labels_json],
+                )
+                .map_err(|_| {
+                    OpError::new("mail_db", "Failed to update Gmail message labels cache.")
+                })?;
+            if updated == 0 {
+                if column_exists(&tx, "gmail_messages", "local_uid") {
+                    let next_uid: i64 = tx
+                        .query_row(
+                            "SELECT COALESCE(MAX(local_uid), 0) + 1 FROM gmail_messages WHERE account_id = ?1",
+                            [&acc_id_w],
+                            |r| r.get(0),
+                        )
+                        .map_err(|_| {
+                            OpError::new(
+                                "mail_db",
+                                "Failed to allocate local UID for Gmail labels cache.",
+                            )
+                        })?;
+                    tx.execute(
+                        "INSERT INTO gmail_messages (account_id, provider_id, local_uid, labels_json) VALUES (?1, ?2, ?3, ?4)",
+                        params![acc_id_w, provider_id_w, next_uid, labels_json],
+                    )
+                    .map_err(|_| {
+                        OpError::new("mail_db", "Failed to insert Gmail message labels cache.")
+                    })?;
+                } else {
+                    tx.execute(
+                        "INSERT INTO gmail_messages (account_id, provider_id, labels_json) VALUES (?1, ?2, ?3)",
+                        params![acc_id_w, provider_id_w, labels_json],
+                    )
+                    .map_err(|_| {
+                        OpError::new("mail_db", "Failed to insert Gmail message labels cache.")
+                    })?;
+                }
+            }
+        }
         if spam_added {
-            ensure_gmail_spam_folder(conn, &acc_id_w);
+            ensure_gmail_spam_folder(&tx, &acc_id_w)?;
         }
         let mut affected_folders: Vec<String> = vec![msg_w.folder_path.clone()];
         project_added_gmail_labels(
-            conn,
+            &tx,
             &acc_id_w,
             &msg_w,
             &resolved_gid_w,
@@ -3577,7 +3587,7 @@ pub fn handle_modify_message_labels(
             &remove_labels_w,
             &result_w,
             &mut affected_folders,
-        );
+        )?;
         if let Some(ref labels) = result_labels_w {
             let new_labels: HashSet<&str> = labels.iter().map(String::as_str).collect();
             let is_trashed_or_spam = new_labels.contains("TRASH") || new_labels.contains("SPAM");
@@ -3590,7 +3600,7 @@ pub fn handle_modify_message_labels(
                         .collect()
                 })
                 .unwrap_or_default();
-            let folders = load_folders(conn, &acc_id_w).unwrap_or_default();
+            let folders = load_folders(&tx, &acc_id_w).unwrap_or_default();
             let mut by_path: HashMap<String, &FolderRow> = HashMap::new();
             for f in &folders {
                 by_path.insert(f.path.clone(), f);
@@ -3604,7 +3614,7 @@ pub fn handle_modify_message_labels(
                 }
             }
             let candidate_rows = load_gmail_sibling_message_rows(
-                conn,
+                &tx,
                 &acc_id_w,
                 &msg_w.id,
                 &resolved_gid_w,
@@ -3630,7 +3640,13 @@ pub fn handle_modify_message_labels(
                     requested_remove.contains(&row_fp)
                 };
                 if should_remove {
-                    let _ = conn.execute("DELETE FROM messages WHERE id = ?1", [row_id]);
+                    tx.execute("DELETE FROM messages WHERE id = ?1", [row_id])
+                        .map_err(|_| {
+                            OpError::new(
+                                "mail_db",
+                                "Failed to delete unlabelled sibling message row.",
+                            )
+                        })?;
                     if !affected_folders.contains(&row_fp) {
                         affected_folders.push(row_fp);
                     }
@@ -3638,7 +3654,9 @@ pub fn handle_modify_message_labels(
             }
         }
         let count_refs: Vec<&str> = affected_folders.iter().map(String::as_str).collect();
-        recompute_folder_counts(conn, &acc_id_w, &count_refs);
+        recompute_folder_counts(&tx, &acc_id_w, &count_refs);
+        tx.commit()
+            .map_err(|_| OpError::new("mail_db", "Gmail label update commit failed."))?;
         Ok(affected_folders)
     })?;
     emit(
@@ -3709,7 +3727,7 @@ fn project_added_gmail_labels(
     remove_labels: &Value,
     result: &Value,
     affected_paths: &mut Vec<String>,
-) {
+) -> Result<(), OpError> {
     let add_set: HashSet<&str> = add_labels
         .as_array()
         .into_iter()
@@ -3740,11 +3758,15 @@ fn project_added_gmail_labels(
     let has_gmail_col = column_exists(conn, "messages", "gmail_id");
     let sibling_rows =
         load_gmail_sibling_message_rows(conn, account_id, &msg.id, resolved_gid, true);
-    let update_sibling_flag = |col: &str, val: i64| {
+    let update_sibling_flag = |col: &str, val: i64| -> Result<(), OpError> {
         let sql = format!("UPDATE messages SET {col} = ?1 WHERE account_id = ?2 AND id = ?3");
         for (sib_id, _) in &sibling_rows {
-            let _ = conn.execute(&sql, params![val, account_id, sib_id]);
+            conn.execute(&sql, params![val, account_id, sib_id])
+                .map_err(|_| {
+                    OpError::new("mail_db", "Failed to update sibling message flags.")
+                })?;
         }
+        Ok(())
     };
 
     if effective_add.contains("UNREAD") || rem_set.contains("UNREAD") {
@@ -3753,7 +3775,7 @@ fn project_added_gmail_labels(
         } else {
             0
         };
-        update_sibling_flag("unread", val);
+        update_sibling_flag("unread", val)?;
         for (_, sib_fp) in &sibling_rows {
             if !affected_paths.contains(sib_fp) {
                 affected_paths.push(sib_fp.clone());
@@ -3762,9 +3784,9 @@ fn project_added_gmail_labels(
     }
 
     if effective_add.contains("STARRED") {
-        update_sibling_flag("starred", 1);
+        update_sibling_flag("starred", 1)?;
     } else if rem_set.contains("STARRED") {
-        update_sibling_flag("starred", 0);
+        update_sibling_flag("starred", 0)?;
     }
 
     if !effective_add.is_empty() || rem_set.contains("SPAM") || rem_set.contains("TRASH") {
@@ -3821,22 +3843,32 @@ fn project_added_gmail_labels(
                         "INSERT OR IGNORE INTO messages ({col_list}) SELECT {select_list} FROM messages WHERE id = ?1"
                     );
                     if write_resolved_gid {
-                        let _ = conn.execute(
+                        conn.execute(
                             &insert_sql,
                             params![msg.id, projected_id, f.path, resolved_gid],
-                        );
+                        )
+                        .map_err(|_| {
+                            OpError::new("mail_db", "Failed to project Gmail label message row.")
+                        })?;
                     } else {
-                        let _ = conn.execute(&insert_sql, params![msg.id, projected_id, f.path]);
+                        conn.execute(&insert_sql, params![msg.id, projected_id, f.path])
+                            .map_err(|_| {
+                                OpError::new(
+                                    "mail_db",
+                                    "Failed to project Gmail label message row.",
+                                )
+                            })?;
                     }
                 }
             }
         }
     }
+    Ok(())
 }
 
-fn ensure_gmail_spam_folder(conn: &Connection, account_id: &str) {
+fn ensure_gmail_spam_folder(conn: &Connection, account_id: &str) -> Result<(), OpError> {
     if !table_exists(conn, "folders") {
-        return;
+        return Ok(());
     }
     let folders = load_folders(conn, account_id).unwrap_or_default();
     if let Some(existing) = folders.iter().find(|f| {
@@ -3848,37 +3880,42 @@ fn ensure_gmail_spam_folder(conn: &Connection, account_id: &str) {
         if existing.provider_id.trim().is_empty() || existing.well_known.trim().is_empty() {
             let fcols: HashSet<String> = table_column_names(conn, "folders").into_iter().collect();
             if fcols.contains("provider_id") && fcols.contains("well_known") {
-                let _ = conn.execute(
+                conn.execute(
                     "UPDATE folders
                      SET provider_id = CASE WHEN COALESCE(TRIM(provider_id), '') = '' THEN 'SPAM' ELSE provider_id END,
                          well_known = CASE WHEN COALESCE(TRIM(well_known), '') = '' THEN 'junkemail' ELSE well_known END
                      WHERE account_id = ?1 AND path = ?2",
                     params![account_id, existing.path],
-                );
+                )
+                .map_err(|_| OpError::new("mail_db", "Failed to update Gmail Spam folder metadata."))?;
             }
         }
-        return;
+        return Ok(());
     }
     let fcols: HashSet<String> = table_column_names(conn, "folders").into_iter().collect();
     if fcols.contains("provider_id") && fcols.contains("well_known") && fcols.contains("name") {
-        let _ = conn.execute(
+        conn.execute(
             "INSERT OR IGNORE INTO folders (account_id, path, name, well_known, provider_id)
              VALUES (?1, 'SPAM', 'Spam', 'junkemail', 'SPAM')",
             [account_id],
-        );
+        )
+        .map_err(|_| OpError::new("mail_db", "Failed to insert Gmail Spam folder."))?;
     } else if fcols.contains("well_known") && fcols.contains("name") {
-        let _ = conn.execute(
+        conn.execute(
             "INSERT OR IGNORE INTO folders (account_id, path, name, well_known)
              VALUES (?1, 'SPAM', 'Spam', 'junkemail')",
             [account_id],
-        );
+        )
+        .map_err(|_| OpError::new("mail_db", "Failed to insert Gmail Spam folder."))?;
     } else {
-        let _ = conn.execute(
+        conn.execute(
             "INSERT OR IGNORE INTO folders (account_id, path, well_known)
              VALUES (?1, 'SPAM', 'junkemail')",
             [account_id],
-        );
+        )
+        .map_err(|_| OpError::new("mail_db", "Failed to insert Gmail Spam folder."))?;
     }
+    Ok(())
 }
 
 fn table_column_names(conn: &Connection, table: &str) -> Vec<String> {
@@ -9146,7 +9183,8 @@ fn update_mail_sqlite_after_gmail_unlabel(
     let provider_id = provider_id.to_owned();
     let removed_label = removed_label.to_owned();
     with_mail_write(profile_dir, WritePriority::Foreground, move |conn| {
-        let Ok(tx) = conn.transaction() else {
+        let Ok(tx) = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        else {
             return Ok((false, Vec::new()));
         };
         if tx
@@ -9209,17 +9247,43 @@ fn update_mail_sqlite_after_imap_move(
     let source_folder = source_folder.to_owned();
     let trash_folder = trash_folder.to_owned();
     with_mail_write(profile_dir, WritePriority::Foreground, move |conn| {
-        let Ok(tx) = conn.transaction() else {
+        let Ok(tx) = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        else {
             return Ok(false);
         };
         if tx
             .execute(
-                "UPDATE messages SET folder_path = ?1, uid = 0, uid_validity = 0 WHERE id = ?2 AND account_id = ?3 AND folder_path = ?4",
-                params![trash_folder, email_id, acc_id, source_folder],
+                "DELETE FROM messages WHERE id = ?1 AND account_id = ?2 AND folder_path = ?3",
+                params![email_id, acc_id, source_folder],
             )
             .is_err()
         {
             return Ok(false);
+        }
+        if table_exists(&tx, "folders") {
+            let fcols: HashSet<String> = table_column_names(&tx, "folders").into_iter().collect();
+            let mut fsets = Vec::new();
+            if fcols.contains("uid_cursor") {
+                fsets.push("uid_cursor = 0");
+            }
+            if fcols.contains("synced_at") {
+                fsets.push("synced_at = NULL");
+            }
+            if fcols.contains("initial_sync_done") {
+                fsets.push("initial_sync_done = 0");
+            }
+            if !fsets.is_empty() {
+                let resync_sql = format!(
+                    "UPDATE folders SET {} WHERE account_id = ?1 AND path = ?2",
+                    fsets.join(", ")
+                );
+                if tx
+                    .execute(&resync_sql, params![acc_id, trash_folder])
+                    .is_err()
+                {
+                    return Ok(false);
+                }
+            }
         }
         recompute_folder_counts(&tx, &acc_id, &[source_folder.as_str(), trash_folder.as_str()]);
         Ok(tx.commit().is_ok())
@@ -15571,5 +15635,237 @@ mod tests {
 
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn imap_move_sqlite_update_drops_source_without_uid0_orphan_and_resets_trash_cursor() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("morrow-ops-imap-move-atomicity-{unique}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let conn = Connection::open(dir.join("mail.sqlite")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE folders (
+                account_id TEXT NOT NULL,
+                path TEXT NOT NULL,
+                name TEXT NOT NULL,
+                well_known TEXT DEFAULT '',
+                provider_id TEXT DEFAULT '',
+                uid_validity INTEGER NOT NULL DEFAULT 0,
+                uid_cursor INTEGER NOT NULL DEFAULT 0,
+                synced_at TEXT,
+                initial_sync_done INTEGER NOT NULL DEFAULT 0,
+                unread INTEGER NOT NULL DEFAULT 0,
+                total INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (account_id, path)
+             );
+             CREATE TABLE messages (
+                id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL,
+                folder_path TEXT NOT NULL,
+                uid INTEGER NOT NULL DEFAULT 0,
+                uid_validity INTEGER NOT NULL DEFAULT 1,
+                unread INTEGER NOT NULL DEFAULT 1,
+                draft_pending INTEGER NOT NULL DEFAULT 0
+             );
+             INSERT INTO folders (account_id, path, name, well_known, uid_validity, uid_cursor, synced_at, initial_sync_done, unread, total) VALUES
+               ('imap1', 'INBOX', 'Inbox', 'inbox', 11, 42, '2026-12-01T00:00:00Z', 1, 1, 1),
+               ('imap1', 'Trash', 'Trash', 'trash', 99, 77, '2026-12-01T00:00:00Z', 1, 0, 1);
+             INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, unread) VALUES
+               ('m1', 'imap1', 'INBOX', 42, 11, 1),
+               ('m-trash', 'imap1', 'Trash', 77, 99, 0);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let ok = update_mail_sqlite_after_imap_move(&dir, "imap1", "m1", "INBOX", "Trash");
+        assert!(ok);
+
+        let verify = Connection::open(dir.join("mail.sqlite")).unwrap();
+        let m1_count: i64 = verify
+            .query_row("SELECT COUNT(*) FROM messages WHERE id = 'm1'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(m1_count, 0, "moved source row must be deleted, not left in Trash");
+
+        let orphan_count: i64 = verify
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE uid = 0 OR uid_validity = 0",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(orphan_count, 0, "must never create uid=0/uid_validity=0 orphan rows");
+
+        let trash_existing: i64 = verify
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE id = 'm-trash' AND folder_path = 'Trash' AND uid = 77",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(trash_existing, 1);
+
+        let (uid_cursor, synced_at, initial_sync_done, trash_total, trash_unread): (
+            i64,
+            Option<String>,
+            i64,
+            i64,
+            i64,
+        ) = verify
+            .query_row(
+                "SELECT uid_cursor, synced_at, initial_sync_done, total, unread
+                 FROM folders WHERE account_id = 'imap1' AND path = 'Trash'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(uid_cursor, 0);
+        assert!(synced_at.is_none());
+        assert_eq!(initial_sync_done, 0);
+        assert_eq!((trash_total, trash_unread), (1, 0));
+
+        let (inbox_total, inbox_unread): (i64, i64) = verify
+            .query_row(
+                "SELECT total, unread FROM folders WHERE account_id = 'imap1' AND path = 'INBOX'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((inbox_total, inbox_unread), (0, 0));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gmail_modify_labels_rolls_back_atomically_on_sibling_projection_error() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("morrow-ops-gmail-atomic-{unique}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let conn = Connection::open(dir.join("mail.sqlite")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, username TEXT, profile TEXT, auth_kind TEXT, delimiter TEXT, mail_transport TEXT, gmail_generation INTEGER, imap_host TEXT, imap_port INTEGER, imap_tls INTEGER);
+             CREATE TABLE folders (account_id TEXT NOT NULL, path TEXT NOT NULL, name TEXT NOT NULL, well_known TEXT DEFAULT '', provider_id TEXT DEFAULT '', uid_validity INTEGER NOT NULL DEFAULT 0, unread INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (account_id, path));
+             CREATE TABLE gmail_messages (account_id TEXT NOT NULL, provider_id TEXT NOT NULL, labels_json TEXT NOT NULL, PRIMARY KEY (account_id, provider_id));
+             CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL, uid INTEGER NOT NULL DEFAULT 0, uid_validity INTEGER NOT NULL DEFAULT 1, thread_id TEXT NOT NULL DEFAULT '', rfc_message_id TEXT DEFAULT '', gmail_id TEXT DEFAULT '', subject TEXT DEFAULT '', snippet TEXT DEFAULT '', from_addr TEXT DEFAULT '', date_iso TEXT DEFAULT '', list_sort_ts INTEGER DEFAULT 0, unread INTEGER NOT NULL DEFAULT 1, starred INTEGER NOT NULL DEFAULT 0, is_draft INTEGER NOT NULL DEFAULT 0, draft_pending INTEGER NOT NULL DEFAULT 0);
+             INSERT INTO accounts VALUES ('g1', 'u@gmail.com', 'u@gmail.com', 'gmail', 'oauth2', '/', 'gmail_api', 1, 'imap.gmail.com', 993, 1);
+             INSERT INTO folders (account_id, path, name, well_known, provider_id, unread, total) VALUES
+               ('g1', 'INBOX', 'Inbox', 'inbox', 'INBOX', 1, 1),
+               ('g1', '[Gmail]/All Mail', 'All Mail', 'all', '__gmail_all__', 1, 1);
+             INSERT INTO gmail_messages VALUES ('g1', 'gm-a1', '[\"INBOX\",\"UNREAD\"]');
+             INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, gmail_id, subject, unread) VALUES
+               ('g1:INBOX:gm-a1', 'g1', 'INBOX', 10, 1, 'th-1', 'gm-a1', 'Atomic check', 1),
+               ('g1:all:gm-a1', 'g1', '[Gmail]/All Mail', 10, 1, 'th-1', 'gm-a1', 'Atomic check', 1);
+             CREATE TRIGGER fail_msg_delete BEFORE DELETE ON messages
+             BEGIN
+               SELECT RAISE(ABORT, 'injected sibling delete failure');
+             END;",
+        )
+        .unwrap();
+        drop(conn);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_srv = std::sync::Arc::clone(&stop);
+        let srv = std::thread::spawn(move || {
+            while !stop_srv.load(std::sync::atomic::Ordering::SeqCst) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let mut reader = BufReader::new(s.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let mut clen = 0usize;
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                        break;
+                    }
+                    if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                        clen = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; clen];
+                if clen > 0 {
+                    let _ = reader.read_exact(&mut body);
+                }
+                let resp = json!({
+                    "id": "gm-a1",
+                    "labelIds": ["UNREAD"]
+                })
+                .to_string();
+                let _ = s.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp.len(),
+                        resp
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+
+        let secret_json = json!({
+            "accessToken": "tok-atomic",
+            "apiBaseUrl": format!("http://127.0.0.1:{port}/gmail/v1/users/me")
+        })
+        .to_string();
+        let read_secret = |_k: &str| Ok(Some(secret_json.clone()));
+        let mut emitted = Vec::new();
+        let err = handle_modify_message_labels(
+            &dir,
+            &json!({
+                "accountId": "g1",
+                "emailId": "g1:INBOX:gm-a1",
+                "addLabelIds": [],
+                "removeLabelIds": ["INBOX"]
+            }),
+            &read_secret,
+            &mut |ev, _| emitted.push(ev.to_owned()),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "mail_db");
+        assert!(emitted.is_empty(), "must not emit update event when tx rolls back");
+
+        let verify = Connection::open(dir.join("mail.sqlite")).unwrap();
+        let labels_json: String = verify
+            .query_row(
+                "SELECT labels_json FROM gmail_messages WHERE account_id = 'g1' AND provider_id = 'gm-a1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            labels_json, "[\"INBOX\",\"UNREAD\"]",
+            "gmail_messages update must roll back when sibling projection fails"
+        );
+        let msg_count: i64 = verify
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE account_id = 'g1' AND gmail_id = 'gm-a1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(msg_count, 2, "messages rows must remain intact after rollback");
+
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        srv.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
     }
 }
