@@ -3772,6 +3772,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    if let Backend::Live(live) = &backend {
+        live.clear_event_wake();
+        live.close_cached_db();
+    }
     if exit_code != 0 {
         return Err(format!("Native window exited with status {exit_code}").into());
     }
