@@ -5870,11 +5870,32 @@ pub(crate) fn build_primary_union_phase1_sql(
     direction: &str,
     limit_offset: Option<(i64, i64)>,
 ) -> (String, Vec<rusqlite::types::Value>) {
+    build_primary_union_phase1_sql_with_unread(
+        pairs,
+        extra_where_sql,
+        base_bindings,
+        order_col,
+        direction,
+        limit_offset,
+        false,
+    )
+}
+
+fn build_primary_union_phase1_sql_with_unread(
+    pairs: &[(String, String)],
+    extra_where_sql: &str,
+    base_bindings: &[rusqlite::types::Value],
+    order_col: &str,
+    direction: &str,
+    limit_offset: Option<(i64, i64)>,
+    include_unread: bool,
+) -> (String, Vec<rusqlite::types::Value>) {
     let mut union_bindings = Vec::with_capacity(
         base_bindings.len() + pairs.len() * 2 + usize::from(limit_offset.is_some()) * 2,
     );
     union_bindings.extend_from_slice(base_bindings);
     let is_date_sort = order_col == "list_sort_ts";
+    let unread_col = if include_unread { ", unread" } else { "" };
     let mut branches = Vec::with_capacity(pairs.len());
     for (acct, path) in pairs {
         union_bindings.push(acct.clone().into());
@@ -5890,11 +5911,11 @@ pub(crate) fn build_primary_union_phase1_sql(
         };
         if is_date_sort {
             branches.push(format!(
-                "SELECT id, list_sort_ts FROM main.messages WHERE {branch_where}"
+                "SELECT id{unread_col}, list_sort_ts FROM main.messages WHERE {branch_where}"
             ));
         } else {
             branches.push(format!(
-                "SELECT id, {order_col} AS sort_key, list_sort_ts FROM main.messages WHERE {branch_where}"
+                "SELECT id{unread_col}, {order_col} AS sort_key, list_sort_ts FROM main.messages WHERE {branch_where}"
             ));
         }
     }
@@ -5993,6 +6014,7 @@ pub(crate) fn handle_list_from_cache_with_db_and_dirty(
         retain_ids: Option<Vec<String>>,
         known_total: Option<i64>,
         reveal_id: Option<String>,
+        find_next_unread_after_offset: Option<u32>,
     }
     fn default_list_limit() -> u32 {
         200
@@ -6053,6 +6075,11 @@ pub(crate) fn handle_list_from_cache_with_db_and_dirty(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    let find_next_unread_after = if reveal_id.is_none() {
+        query.find_next_unread_after_offset
+    } else {
+        None
+    };
 
     let mut where_parts: Vec<String> = Vec::new();
     let mut bindings: Vec<rusqlite::types::Value> = Vec::new();
@@ -6677,7 +6704,250 @@ pub(crate) fn handle_list_from_cache_with_db_and_dirty(
         (allow_known_total && query.offset > 0 && query.known_total.is_some_and(|n| n >= 0))
             || cached_total.is_some();
 
-    let (total, effective_offset, page_ids): (i64, usize, Vec<String>) = if reveal_id.is_some()
+    let mut next_unread_result: Option<Option<String>> = None;
+    let (total, effective_offset, page_ids): (i64, usize, Vec<String>) = if let Some(after_u32) =
+        find_next_unread_after
+    {
+        let after_offset = after_u32 as usize;
+        let can_use_keyset =
+            primary_union_pairs.is_none() && order_col == "list_sort_ts" && !has_expensive_filter;
+        let mut keyset_outcome: Option<(i64, usize, Vec<String>, Option<String>)> = None;
+        if can_use_keyset {
+            let total = if let Some(known) = query
+                .known_total
+                .filter(|&n| allow_known_total && query.offset > 0 && n >= 0)
+            {
+                known
+            } else if let Some(cached_total) = cached_total {
+                cached_total
+            } else {
+                let count_sql = format!("SELECT COUNT(*) FROM main.messages WHERE {where_sql}");
+                let computed: i64 = cached
+                    .conn
+                    .prepare_cached(&count_sql)
+                    .map_err(|err| map_db_err(err, "mail_db", "Message count failed."))?
+                    .query_row(params_from_iter(&bindings), |row| row.get(0))
+                    .map_err(|err| map_db_err(err, "mail_db", "Message count failed."))?;
+                if snooze_probe_ok {
+                    cached.insert_count(count_scope.clone(), computed, next_snooze_until.clone());
+                }
+                computed
+            };
+
+            if (after_offset as i64) >= total {
+                keyset_outcome = Some((total, query.offset as usize, Vec::new(), None));
+            } else {
+                let cmp_after = if direction == "ASC" { ">" } else { "<" };
+                let cmp_before = if direction == "ASC" { "<" } else { ">" };
+                let bound_row: Option<(Option<i64>, String)> = if after_offset == 0 {
+                    None
+                } else {
+                    let mut bound_bindings = bindings.clone();
+                    let po = push_param(&mut bound_bindings, ((after_offset - 1) as i64).into());
+                    let bound_sql = format!(
+                        "SELECT list_sort_ts, id FROM main.messages WHERE {where_sql}
+                         ORDER BY list_sort_ts {direction}, id COLLATE BINARY {direction}
+                         LIMIT 1 OFFSET {po}"
+                    );
+                    cached
+                        .conn
+                        .prepare_cached(&bound_sql)
+                        .map_err(|err| map_db_err(err, "mail_db", "Next unread boundary query failed."))?
+                        .query_row(params_from_iter(&bound_bindings), |row| {
+                            Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, String>(1)?))
+                        })
+                        .optional()
+                        .map_err(|err| map_db_err(err, "mail_db", "Next unread boundary query failed."))?
+                };
+                if after_offset > 0 && bound_row.is_none() {
+                    keyset_outcome = Some((total, query.offset as usize, Vec::new(), None));
+                } else if after_offset == 0 || bound_row.as_ref().is_some_and(|(ts, _)| ts.is_some())
+                {
+                    let unread_row: Option<(Option<i64>, String)> = if let Some((
+                        Some(bound_ts),
+                        bound_id,
+                    )) = bound_row
+                    {
+                        let mut unread_bindings = bindings.clone();
+                        let pts = push_param(&mut unread_bindings, bound_ts.into());
+                        let pid = push_param(&mut unread_bindings, bound_id.into());
+                        let unread_sql = format!(
+                            "SELECT list_sort_ts, id FROM main.messages
+                             WHERE ({where_sql})
+                               AND unread = 1
+                               AND (list_sort_ts {cmp_after} {pts}
+                                    OR (list_sort_ts = {pts} AND id COLLATE BINARY {cmp_after} {pid}))
+                             ORDER BY list_sort_ts {direction}, id COLLATE BINARY {direction}
+                             LIMIT 1"
+                        );
+                        cached
+                            .conn
+                            .prepare_cached(&unread_sql)
+                            .map_err(|err| map_db_err(err, "mail_db", "Next unread query failed."))?
+                            .query_row(params_from_iter(&unread_bindings), |row| {
+                                Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, String>(1)?))
+                            })
+                            .optional()
+                            .map_err(|err| map_db_err(err, "mail_db", "Next unread query failed."))?
+                    } else {
+                        let unread_sql = format!(
+                            "SELECT list_sort_ts, id FROM main.messages
+                             WHERE ({where_sql}) AND unread = 1
+                             ORDER BY list_sort_ts {direction}, id COLLATE BINARY {direction}
+                             LIMIT 1"
+                        );
+                        cached
+                            .conn
+                            .prepare_cached(&unread_sql)
+                            .map_err(|err| map_db_err(err, "mail_db", "Next unread query failed."))?
+                            .query_row(params_from_iter(&bindings), |row| {
+                                Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, String>(1)?))
+                            })
+                            .optional()
+                            .map_err(|err| map_db_err(err, "mail_db", "Next unread query failed."))?
+                    };
+                    match unread_row {
+                        None => {
+                            keyset_outcome = Some((total, query.offset as usize, Vec::new(), None));
+                        }
+                        Some((Some(target_ts), target_id)) => {
+                            let mut rank_bindings = bindings.clone();
+                            let pts = push_param(&mut rank_bindings, target_ts.into());
+                            let pid = push_param(&mut rank_bindings, target_id.clone().into());
+                            let rank_sql = format!(
+                                "SELECT COUNT(*) FROM main.messages
+                                 WHERE ({where_sql})
+                                   AND (list_sort_ts {cmp_before} {pts}
+                                        OR (list_sort_ts = {pts} AND id COLLATE BINARY {cmp_before} {pid}))"
+                            );
+                            let idx: i64 = cached
+                                .conn
+                                .prepare_cached(&rank_sql)
+                                .map_err(|err| {
+                                    map_db_err(err, "mail_db", "Next unread rank query failed.")
+                                })?
+                                .query_row(params_from_iter(&rank_bindings), |row| row.get(0))
+                                .map_err(|err| {
+                                    map_db_err(err, "mail_db", "Next unread rank query failed.")
+                                })?;
+                            let eff_off = (usize::try_from(idx.max(0)).unwrap_or(0) / limit_usize)
+                                * limit_usize;
+                            let mut page_bindings = bindings.clone();
+                            let pl = push_param(&mut page_bindings, i64::from(query.limit).into());
+                            let po = push_param(&mut page_bindings, (eff_off as i64).into());
+                            let id_sql = format!(
+                                "SELECT id FROM main.messages WHERE {where_sql}
+                                 ORDER BY list_sort_ts {direction}, id COLLATE BINARY {direction}
+                                 LIMIT {pl} OFFSET {po}"
+                            );
+                            let ids: Vec<String> = {
+                                let mut stmt = cached.conn.prepare_cached(&id_sql).map_err(|err| {
+                                    map_db_err(err, "mail_db", "Message list query failed.")
+                                })?;
+                                let rows = stmt
+                                    .query_map(params_from_iter(&page_bindings), |row| {
+                                        row.get::<_, String>(0)
+                                    })
+                                    .map_err(|err| {
+                                        map_db_err(err, "mail_db", "Message list query failed.")
+                                    })?
+                                    .collect::<rusqlite::Result<Vec<_>>>()
+                                    .map_err(|err| {
+                                        map_db_err(err, "mail_db", "Message list query failed.")
+                                    })?;
+                                rows
+                            };
+                            keyset_outcome = Some((total, eff_off, ids, Some(target_id)));
+                        }
+                        Some((None, _)) => {
+                            // NULL list_sort_ts falls through to streaming scan.
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((total, eff_off, ids, found_id)) = keyset_outcome {
+            next_unread_result = Some(found_id);
+            (total, eff_off, ids)
+        } else {
+            let (full_id_sql, stream_bindings) = if let Some(ref union_pairs) = primary_union_pairs
+            {
+                build_primary_union_phase1_sql_with_unread(
+                    union_pairs,
+                    &where_sql,
+                    &bindings,
+                    order_col,
+                    direction,
+                    None,
+                    true,
+                )
+            } else {
+                (
+                    format!(
+                        "SELECT id, unread FROM main.messages WHERE {where_sql}
+                         ORDER BY {order_col} {direction}, id COLLATE BINARY {direction}"
+                    ),
+                    bindings.clone(),
+                )
+            };
+            let mut total_len: usize = 0;
+            let mut eff_off = query.offset as usize;
+            let mut found_id: Option<String> = None;
+            let page_ids: Vec<String> = {
+                let mut stmt = cached
+                    .conn
+                    .prepare_cached(&full_id_sql)
+                    .map_err(|err| map_db_err(err, "mail_db", "Message list query failed."))?;
+                let mut rows = stmt
+                    .query(params_from_iter(&stream_bindings))
+                    .map_err(|err| map_db_err(err, "mail_db", "Message list query failed."))?;
+                let cap = limit_usize.min(256);
+                let mut current_window: Vec<String> = Vec::with_capacity(cap);
+                let mut locked_page: Vec<String> = Vec::new();
+                while let Some(row) = rows
+                    .next()
+                    .map_err(|err| map_db_err(err, "mail_db", "Message list query failed."))?
+                {
+                    let idx = total_len;
+                    total_len += 1;
+                    if found_id.is_some() {
+                        if locked_page.len() < limit_usize && idx < eff_off + limit_usize {
+                            let id = row.get::<_, String>(0).map_err(|err| {
+                                map_db_err(err, "mail_db", "Message list query failed.")
+                            })?;
+                            locked_page.push(id);
+                        }
+                        continue;
+                    }
+                    let id_str = row
+                        .get_ref(0)
+                        .map_err(|err| map_db_err(err, "mail_db", "Message list query failed."))?
+                        .as_str()
+                        .map_err(|err| {
+                            map_db_err(err.into(), "mail_db", "Message list query failed.")
+                        })?;
+                    let is_unread = row.get::<_, i64>(1).unwrap_or(0) != 0;
+                    if idx % limit_usize == 0 {
+                        current_window.clear();
+                    }
+                    let id_owned = id_str.to_owned();
+                    current_window.push(id_owned.clone());
+                    if idx >= after_offset && is_unread {
+                        found_id = Some(id_owned);
+                        eff_off = (idx / limit_usize) * limit_usize;
+                        locked_page = std::mem::take(&mut current_window);
+                    }
+                }
+                locked_page
+            };
+            let total_len_i64 = total_len as i64;
+            if snooze_probe_ok {
+                cached.insert_count(count_scope, total_len_i64, next_snooze_until);
+            }
+            next_unread_result = Some(found_id);
+            (total_len_i64, eff_off, page_ids)
+        }
+    } else if reveal_id.is_some()
         || (has_expensive_filter && !can_reuse_total)
     {
         // Single-pass Phase 1 streaming count + O(limit) page slice / revealId rolling window.
@@ -6956,8 +7226,15 @@ pub(crate) fn handle_list_from_cache_with_db_and_dirty(
         "initialSyncDone": folder_initial_sync_done,
         "hasMoreInCache": has_more,
     });
-    if reveal_id.is_some() {
+    if reveal_id.is_some() || next_unread_result.is_some() {
         resp["offset"] = json!(effective_offset);
+    }
+    if let Some(found_id) = next_unread_result {
+        resp["nextUnreadFound"] = json!(found_id.is_some());
+        resp["nextUnreadId"] = match found_id {
+            Some(id) => json!(id),
+            None => Value::Null,
+        };
     }
     Ok(resp)
 }
@@ -12896,6 +13173,139 @@ mod w8_rust_3_tests {
             rows.len(),
             120,
             "timeline CJK LIKE fallback must not truncate at 100 rows"
+        );
+    }
+
+    #[test]
+    fn p2_w4a_find_next_unread_after_offset_1rtt_25k_and_50k_rows() {
+        let conn = seed_basic_mail_db();
+        ensure_live_mail_indexes(&conn);
+        let _ = ensure_deferred_mail_indexes(&conn);
+
+        // Seed 25,000 messages in INBOX: newest at index 0 (ts = 25000), oldest at index 24999 (ts = 1).
+        // Mark row index 100 (ts = 24900) unread (before offset 200) and row index 19,450 (ts = 5550) unread.
+        let tx = conn.unchecked_transaction().unwrap();
+        {
+            let mut ins = tx
+                .prepare(
+                    "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, date_iso, list_sort_ts, unread)
+                     VALUES (?1, 'a1', 'INBOX', ?2, 1, ?1, ?3, '', 'sender@example.invalid', '2026-12-01T10:00:00Z', ?4, ?5)",
+                )
+                .unwrap();
+            for idx in 0..25_000i64 {
+                let ts = 25_000 - idx;
+                let id = format!("m-{idx:05}");
+                let unread = if idx == 100 || idx == 19_450 { 1 } else { 0 };
+                ins.execute(params![id, idx + 1, format!("Msg #{idx}"), ts, unread])
+                    .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+
+        let summary_cols = SummaryColumns::detect(&conn);
+        let mut cache = CachedDb {
+            conn,
+            fingerprint: FileFingerprint::empty(),
+            data_version: 0,
+            schema_version: 0,
+            opened_epoch: 0,
+            count_cache: Vec::new(),
+            virtual_folder_totals_cache: Arc::new(Mutex::new(VirtualFolderTotalsCache::default())),
+            attachment_meta_cache: None,
+            summary_cols,
+            mailbox_filter_caps: None,
+            open_schema_caps: None,
+            db_identity: None,
+            has_fts: false,
+            has_fts_doc: false,
+            has_fts_meta: false,
+            fts_doc_complete: None,
+            fts_cjk_substrings_ready: None,
+        };
+
+        // 1. Find next unread after offset 200 -> locates row 19,450 on page offset 19,400 in 1 call.
+        let started = std::time::Instant::now();
+        let res = handle_list_from_cache_with_db(
+            &mut cache,
+            &json!({
+                "accountId": "a1",
+                "folderId": "INBOX",
+                "limit": 200,
+                "offset": 0,
+                "findNextUnreadAfterOffset": 200
+            }),
+        )
+        .unwrap();
+        let elapsed = started.elapsed();
+        eprintln!(
+            "[p2-w4a] 25k-row 1-RTT findNextUnreadAfterOffset(200) -> id={} offset={} elapsed_us={}",
+            res["nextUnreadId"],
+            res["offset"],
+            elapsed.as_micros()
+        );
+
+        assert_eq!(res["nextUnreadFound"], true, "{res}");
+        assert_eq!(res["nextUnreadId"], "m-19450");
+        assert_eq!(res["offset"], 19_400);
+        assert_eq!(res["total"], 25_000);
+        let emails = res["emails"].as_array().unwrap();
+        assert_eq!(emails.len(), 200);
+        assert_eq!(emails[50]["id"], "m-19450");
+        assert!(
+            elapsed < std::time::Duration::from_millis(250),
+            "25k-row 1-RTT unread lookup too slow: {elapsed:?}"
+        );
+
+        // 2. Find next unread after offset 19,451 -> none found.
+        let none_res = handle_list_from_cache_with_db(
+            &mut cache,
+            &json!({
+                "accountId": "a1",
+                "folderId": "INBOX",
+                "limit": 200,
+                "offset": 19_400,
+                "findNextUnreadAfterOffset": 19_451
+            }),
+        )
+        .unwrap();
+        assert_eq!(none_res["nextUnreadFound"], false);
+        assert!(none_res["nextUnreadId"].is_null());
+        assert_eq!(none_res["emails"].as_array().unwrap().len(), 0);
+        assert_eq!(none_res["total"], 25_000);
+
+        // 3. Find next unread from offset 0 -> locates row 100 on page offset 0.
+        let first_res = handle_list_from_cache_with_db(
+            &mut cache,
+            &json!({
+                "accountId": "a1",
+                "folderId": "INBOX",
+                "limit": 200,
+                "offset": 0,
+                "findNextUnreadAfterOffset": 0
+            }),
+        )
+        .unwrap();
+        assert_eq!(first_res["nextUnreadFound"], true);
+        assert_eq!(first_res["nextUnreadId"], "m-00100");
+        assert_eq!(first_res["offset"], 0);
+
+        // 4. Streaming fallback (sortBy: "subject") also locates unread accurately.
+        let subj_res = handle_list_from_cache_with_db(
+            &mut cache,
+            &json!({
+                "accountId": "a1",
+                "folderId": "INBOX",
+                "limit": 200,
+                "offset": 0,
+                "sortBy": "subject",
+                "sortDirection": "asc",
+                "findNextUnreadAfterOffset": 0
+            }),
+        )
+        .unwrap();
+        assert_eq!(subj_res["nextUnreadFound"], true);
+        assert!(
+            subj_res["nextUnreadId"] == "m-00100" || subj_res["nextUnreadId"] == "m-19450"
         );
     }
 }

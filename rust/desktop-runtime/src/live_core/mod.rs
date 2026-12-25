@@ -1208,6 +1208,28 @@ impl Default for BgDbGate {
 
 thread_local! {
     static IN_BG_DB_TICK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static ACTIVE_REQUEST_CANCEL_TOKEN: std::cell::RefCell<Option<CancelToken>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) struct RequestCancelScope {
+    prev: Option<CancelToken>,
+}
+
+impl RequestCancelScope {
+    pub(crate) fn enter(token: Option<CancelToken>) -> Self {
+        let prev = ACTIVE_REQUEST_CANCEL_TOKEN.with(|cell| cell.replace(token));
+        Self { prev }
+    }
+}
+
+impl Drop for RequestCancelScope {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        ACTIVE_REQUEST_CANCEL_TOKEN.with(|cell| {
+            *cell.borrow_mut() = prev;
+        });
+    }
 }
 
 pub(crate) struct BgDbTickGuard {
@@ -1727,6 +1749,26 @@ impl<E: PlatformEffects> LiveCore<E> {
         self.app_runtime.root_cancel_token()
     }
 
+    /// Cancels all in-flight tokens scoped to `key` (strictly isolated to that window's subtree).
+    pub fn cancel_window(&self, key: WindowKey) -> usize {
+        self.app_runtime.cancel_tree().cancel_window(key)
+    }
+
+    /// Cancels all in-flight tokens scoped to `account_id`.
+    pub fn cancel_account(&self, account_id: &str) -> bool {
+        self.app_runtime.cancel_tree().cancel_account(account_id)
+    }
+
+    pub(crate) fn current_request_cancel_token() -> Option<CancelToken> {
+        ACTIVE_REQUEST_CANCEL_TOKEN.with(|cell| cell.borrow().clone())
+    }
+
+    pub(crate) fn is_active_request_cancelled(&self) -> bool {
+        Self::current_request_cancel_token()
+            .as_ref()
+            .is_some_and(CancelToken::is_cancelled)
+    }
+
     pub(crate) fn is_bg_db_detached(&self) -> bool {
         self.bg_db_gate.detached.load(Ordering::SeqCst)
     }
@@ -2141,7 +2183,7 @@ impl<E: PlatformEffects> LiveCore<E> {
     }
 
     pub fn close_window(&self, key: WindowKey) -> bool {
-        self.app_runtime.cancel_tree().cancel_window(key);
+        self.cancel_window(key);
         ai_draft_write::cancel_window_drafts(self, key);
         ai_summary_translate::cancel_window_tasks(self, key);
         if matches!(key, WindowKey::Reader(_)) {
@@ -2191,6 +2233,7 @@ impl<E: PlatformEffects> LiveCore<E> {
                 "Local mail is temporarily unavailable.",
             ));
         }
+        let cancel_token = Self::current_request_cancel_token();
         let mut guard = self.lock_fast_cache();
         let current_epoch = self.db_cache_epoch.load(Ordering::SeqCst);
         let open_file = |dir: &Path, name: &str| {
@@ -2201,7 +2244,18 @@ impl<E: PlatformEffects> LiveCore<E> {
             &self.active_spokes,
             &self.directory,
             current_epoch,
-            f,
+            |cached| {
+                let _cancel_cb = cancel_token.as_ref().map(|tok| {
+                    let handle = cached.conn.get_interrupt_handle();
+                    tok.on_cancel(move || handle.interrupt())
+                });
+                let res = f(cached);
+                drop(_cancel_cb);
+                if cancel_token.as_ref().is_some_and(CancelToken::is_cancelled) {
+                    let _ = cached.conn.query_row("SELECT 1", [], |_| Ok(()));
+                }
+                res
+            },
         )
     }
 
@@ -2248,7 +2302,12 @@ impl<E: PlatformEffects> LiveCore<E> {
         on_interrupt: impl FnOnce() -> Value,
         f: impl FnOnce(&mut db::CachedDb) -> Result<Value, Value>,
     ) -> Result<Value, Value> {
-        if self.query_interrupts.is_stale(lane, gen) {
+        let cancel_token = Self::current_request_cancel_token();
+        let is_cancelled = || {
+            self.query_interrupts.is_stale(lane, gen)
+                || cancel_token.as_ref().is_some_and(CancelToken::is_cancelled)
+        };
+        if is_cancelled() {
             return Ok(on_interrupt());
         }
         let mut guard = match lane {
@@ -2257,7 +2316,7 @@ impl<E: PlatformEffects> LiveCore<E> {
                 self.lock_slow_cache()
             }
         };
-        if self.query_interrupts.is_stale(lane, gen) {
+        if is_cancelled() {
             return Ok(on_interrupt());
         }
         let current_epoch = self.db_cache_epoch.load(Ordering::SeqCst);
@@ -2272,7 +2331,7 @@ impl<E: PlatformEffects> LiveCore<E> {
             current_epoch,
             |cached| {
                 opened_mail = true;
-                if self.query_interrupts.is_stale(lane, gen) {
+                if is_cancelled() {
                     return Ok(on_interrupt());
                 }
                 let slot = self.query_interrupts.slot(lane);
@@ -2282,15 +2341,20 @@ impl<E: PlatformEffects> LiveCore<E> {
                         Ok(guard) => guard,
                         Err(poisoned) => poisoned.into_inner(),
                     };
-                    if self.query_interrupts.is_stale(lane, gen) {
+                    if is_cancelled() {
                         return Ok(on_interrupt());
                     }
                     *active = Some((gen, handle));
                 }
                 let _active_guard = ActiveQueryGuard { slot, gen };
+                let _cancel_cb = cancel_token.as_ref().map(|tok| {
+                    let cancel_handle = cached.conn.get_interrupt_handle();
+                    tok.on_cancel(move || cancel_handle.interrupt())
+                });
                 let res = f(cached);
+                drop(_cancel_cb);
                 drop(_active_guard);
-                if self.query_interrupts.is_stale(lane, gen) {
+                if is_cancelled() {
                     // Drain any late sqlite3_interrupt flag that landed after the statement stepped
                     // so the cached connection starts clean for the next query.
                     let _ = cached.conn.query_row("SELECT 1", [], |_| Ok(()));
@@ -2883,7 +2947,7 @@ impl<E: PlatformEffects> LiveCore<E> {
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
             if let Some(account_id) = removed_id {
-                self.app_runtime.cancel_tree().cancel_account(account_id);
+                self.cancel_account(account_id);
                 ai_summary_translate::invalidate_account_ai_tasks(self, account_id);
             }
         }

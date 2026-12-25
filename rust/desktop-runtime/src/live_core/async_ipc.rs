@@ -7,7 +7,7 @@ use std::{
     thread::{self, JoinHandle},
 };
 
-use morrow_ipc_dispatcher::{domain, Window};
+use morrow_ipc_dispatcher::{cancel::CancelToken, domain, Window};
 use serde_json::Value;
 
 use super::handlers::window_boot_read;
@@ -324,6 +324,23 @@ impl SpokePool {
         }
     }
 
+    pub fn spawn_on_lane_with_cancel(
+        &self,
+        ai_lane: bool,
+        cancel_token: Option<CancelToken>,
+        job: impl FnOnce() + Send + 'static,
+    ) -> Result<(), &'static str> {
+        if cancel_token.as_ref().is_some_and(CancelToken::is_cancelled) {
+            return Ok(());
+        }
+        self.spawn_on_lane(ai_lane, move || {
+            if cancel_token.as_ref().is_some_and(CancelToken::is_cancelled) {
+                return;
+            }
+            job();
+        })
+    }
+
     pub fn shutdown(&mut self) {
         if self.workers.is_empty() {
             return;
@@ -481,5 +498,20 @@ mod tests {
                 "mail:cancelAttachmentRequest must remain on fast lane in {window:?}"
             );
         }
+    }
+
+    #[test]
+    fn p2_w4a_spawn_on_lane_with_cancel_skips_cancelled_token() {
+        let pool = SpokePool::new(1);
+        let tok = CancelToken::new_root();
+        tok.cancel();
+        let ran = Arc::new(AtomicUsize::new(0));
+        let ran_clone = Arc::clone(&ran);
+        pool.spawn_on_lane_with_cancel(false, Some(tok), move || {
+            ran_clone.fetch_add(1, Ordering::SeqCst);
+        })
+        .unwrap();
+        drop(pool);
+        assert_eq!(ran.load(Ordering::SeqCst), 0);
     }
 }
