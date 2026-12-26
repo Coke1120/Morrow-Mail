@@ -89,6 +89,8 @@ const syntax = [
   "scripts/check-compose-recipient-paste.js",
   "scripts/check-compose-recipient-paste-browser.js",
   "renderer/motion-ui.js",
+  "renderer/cursor-companion.js",
+  "scripts/check-cursor-companion-browser.js",
   "scripts/bake-google-desktop-oauth.js",
   "scripts/check-bake-google-oauth.js",
   "scripts/start-rust.js",

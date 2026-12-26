@@ -1,0 +1,147 @@
+/* In-window cursor companion overlay and Settings controls */
+#cursor-companion {
+  position: fixed;
+  top: 0;
+  left: 0;
+  width: 44px;
+  height: 44px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  overflow: visible;
+  pointer-events: none !important;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-user-drag: none;
+  z-index: 10090;
+  contain: layout style size;
+  transform-origin: center center;
+}
+
+#cursor-companion:popover-open {
+  position: fixed;
+  inset: 0 auto auto 0;
+  width: 44px;
+  height: 44px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  overflow: visible;
+  pointer-events: none !important;
+}
+
+#cursor-companion[hidden] {
+  display: none !important;
+}
+
+#cursor-companion.is-walking {
+  will-change: transform;
+}
+
+#cursor-companion .cursor-companion-img {
+  display: block;
+  width: 44px;
+  height: 44px;
+  object-fit: contain;
+  pointer-events: none !important;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-user-drag: none;
+  transform-origin: center center;
+}
+
+#cursor-companion .cursor-companion-img.is-flipped {
+  transform: scaleX(-1);
+}
+
+#cursor-companion.is-reduced-motion,
+:root[data-reduced-motion="1"] #cursor-companion {
+  top: auto;
+  left: auto;
+  right: 20px;
+  bottom: 16px;
+  inset: auto 20px 16px auto;
+  transform: none !important;
+  opacity: 0.92;
+  will-change: auto;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #cursor-companion {
+    top: auto;
+    left: auto;
+    right: 20px;
+    bottom: 16px;
+    inset: auto 20px 16px auto;
+    transform: none !important;
+    opacity: 0.92;
+    will-change: auto;
+  }
+}
+
+/* Settings -> General -> Appearance -> Cursor companion custom GIF & prompt helper */
+.cursor-companion-custom {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cursor-companion-custom-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.cursor-companion-preview {
+  width: 32px;
+  height: 32px;
+  object-fit: contain;
+  border-radius: 6px;
+  border: 1px solid var(--line, rgba(128, 128, 128, 0.25));
+  background: var(--surface, transparent);
+  flex: none;
+}
+
+.cursor-companion-custom-name {
+  margin: 0;
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cursor-companion-prompt {
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--line, rgba(128, 128, 128, 0.25));
+  background: var(--surface-2, rgba(128, 128, 128, 0.06));
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.cursor-companion-prompt-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.cursor-companion-prompt-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink, inherit);
+}
+
+.cursor-companion-prompt-text {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--ink-muted, inherit);
+  user-select: text;
+  -webkit-user-select: text;
+}

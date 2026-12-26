@@ -23,6 +23,7 @@
     <link rel="stylesheet" href="./spam-block.css" />
   <link rel="stylesheet" href="./icon-motion.css" />
   <link rel="stylesheet" href="./agent-workspace.css" />
+  <link rel="stylesheet" href="./cursor-companion.css" />
     <script src="./compose-role.js"></script>
   </head>
   <body data-ui="first-party">
@@ -1671,6 +1672,39 @@
               <p class="hint" id="pref-accent-help">Colors highlights and buttons, such as the unread dot, avatars, and primary buttons. Theme sets the light or dark shell, including the rail and canvas.</p>
             </div>
             <div class="field">
+              <label for="pref-cursor-companion">Cursor companion</label>
+              <select id="pref-cursor-companion" aria-describedby="pref-cursor-companion-help">
+                <option value="morrow" selected>Morrow Mail (Default)</option>
+                <option value="dog">Dog</option>
+                <option value="cat">Cat</option>
+                <option value="lion">Lion</option>
+                <option value="tiger">Tiger</option>
+                <option value="elephant">Elephant</option>
+                <option value="panda">Panda</option>
+                <option value="custom" disabled>Custom GIF</option>
+                <option value="off">Off</option>
+              </select>
+              <p class="hint" id="pref-cursor-companion-help">Small animated companion that follows your pointer inside Morrow Mail windows and rests when idle or under reduced motion.</p>
+              <div class="cursor-companion-custom">
+                <input id="pref-cursor-companion-file" type="file" accept="image/gif,.gif" hidden />
+                <div class="cursor-companion-custom-row">
+                  <button type="button" class="ghost" id="pref-cursor-companion-import">Import GIF…</button>
+                  <button type="button" class="ghost" id="pref-cursor-companion-remove" hidden>Remove</button>
+                  <img id="pref-cursor-companion-preview" class="cursor-companion-preview" width="32" height="32" alt="" aria-hidden="true" hidden />
+                  <span id="pref-cursor-companion-custom-name" class="hint cursor-companion-custom-name" hidden></span>
+                </div>
+                <p id="pref-cursor-companion-custom-status" class="hint settings-inline-status" role="status" hidden></p>
+                <div class="cursor-companion-prompt">
+                  <div class="cursor-companion-prompt-head">
+                    <span class="cursor-companion-prompt-label">Suggested AI prompt for custom GIF</span>
+                    <button type="button" class="ghost" id="pref-cursor-companion-copy-prompt">Copy prompt</button>
+                  </div>
+                  <p id="pref-cursor-companion-prompt-text" class="cursor-companion-prompt-text">Cute chibi character side-profile walking to the right (+X), 6-8 frame seamless walk cycle, transparent or solid neutral background, clean silhouette readable on light and dark themes, lightweight 88x88 animated GIF.</p>
+                  <p id="pref-cursor-companion-copy-status" class="hint settings-inline-status" role="status" hidden></p>
+                </div>
+              </div>
+            </div>
+            <div class="field">
               <label for="pref-time-format">Time</label>
               <select id="pref-time-format" aria-describedby="pref-time-format-help">
                 <option value="system">System</option>
@@ -2817,6 +2851,7 @@
     { "src": "./spam-block.js", "roles": ["reader"] },
     { "src": "./eml-export.js", "roles": ["reader"] },
     { "src": "./selection-digest.js" },
+    { "src": "./cursor-companion.js", "roles": ["reader", "compose"] },
     { "src": "./app.js", "roles": ["reader", "compose", "translate"] }
   ]
 }
