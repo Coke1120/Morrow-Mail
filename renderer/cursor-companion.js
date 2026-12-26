@@ -132,21 +132,19 @@
             reject(new Error("Could not read GIF dimensions."));
             return;
           }
+          const scale = Math.min(CANVAS_SIZE / nw, CANVAS_SIZE / nh, 1);
+          const drawW = Math.max(1, Math.round(nw * scale));
+          const drawH = Math.max(1, Math.round(nh * scale));
           const canvas = doc.createElement("canvas");
-          canvas.width = CANVAS_SIZE;
-          canvas.height = CANVAS_SIZE;
+          canvas.width = drawW;
+          canvas.height = drawH;
           const ctx = canvas.getContext("2d");
           if (!ctx) {
             reject(new Error("Canvas 2D context is unavailable."));
             return;
           }
-          ctx.clearRect(0, 0, CANVAS_SIZE, CANVAS_SIZE);
-          const scale = Math.min(CANVAS_SIZE / nw, CANVAS_SIZE / nh, 1);
-          const drawW = Math.max(1, Math.round(nw * scale));
-          const drawH = Math.max(1, Math.round(nh * scale));
-          const dx = Math.floor((CANVAS_SIZE - drawW) / 2);
-          const dy = Math.floor((CANVAS_SIZE - drawH) / 2);
-          ctx.drawImage(img, dx, dy, drawW, drawH);
+          ctx.clearRect(0, 0, drawW, drawH);
+          ctx.drawImage(img, 0, 0, drawW, drawH);
           const pngUrl = canvas.toDataURL("image/png");
           if (!pngUrl || !pngUrl.startsWith("data:image/png;base64,")) {
             reject(new Error("Failed to extract static rest frame from GIF."));
@@ -215,6 +213,7 @@
   let hasPointer = false;
   let facingLeft = false;
   let isDragging = false;
+  let dragDepth = 0;
   let reducedMotion = false;
   let mediaQuery = null;
   let attrObserver = null;
@@ -355,6 +354,19 @@
     setSpriteImage(false);
   }
 
+  function updateFacingFromPointer() {
+    const pointerDx = pointerX - (x + SPRITE_SIZE / 2);
+    if (Math.abs(pointerDx) > FLIP_DEADZONE) {
+      facingLeft = pointerDx < 0;
+      if (imgEl) imgEl.classList.toggle("is-flipped", facingLeft);
+    }
+  }
+
+  function resetDragState() {
+    dragDepth = 0;
+    isDragging = false;
+  }
+
   function step(now) {
     rafId = 0;
     frameCount += 1;
@@ -367,15 +379,11 @@
       return;
     }
 
+    updateFacingFromPointer();
     const { gx, gy } = computeGoal(pointerX, pointerY);
     const dx = gx - x;
     const dy = gy - y;
     const dist = Math.hypot(dx, dy);
-
-    if (Math.abs(dx) > FLIP_DEADZONE) {
-      facingLeft = dx < 0;
-      if (imgEl) imgEl.classList.toggle("is-flipped", facingLeft);
-    }
 
     if (dist <= STOP_RADIUS) {
       stopToRest();
@@ -399,19 +407,17 @@
     pointerX = e.clientX;
     pointerY = e.clientY;
     hasPointer = true;
-    if (!active || reducedMotion || isDragging || state === "dormant") return;
+    resetDragState();
+    if (!active || reducedMotion || state === "dormant") return;
     if (vw < MIN_VIEWPORT_W || vh < MIN_VIEWPORT_H) return;
     if (rafId !== 0) return;
 
+    updateFacingFromPointer();
     const { gx, gy } = computeGoal(pointerX, pointerY);
     const dx = gx - x;
     const dy = gy - y;
     const dist = Math.hypot(dx, dy);
     if (dist > WAKE_RADIUS) {
-      if (Math.abs(dx) > FLIP_DEADZONE) {
-        facingLeft = dx < 0;
-        if (imgEl) imgEl.classList.toggle("is-flipped", facingLeft);
-      }
       state = "walking";
       setSpriteImage(true);
       lastTs = win.performance && typeof win.performance.now === "function" ? win.performance.now() : Date.now();
@@ -420,6 +426,11 @@
   }
 
   function onLeave() {
+    stopToRest();
+  }
+
+  function onBlur() {
+    resetDragState();
     stopToRest();
   }
 
@@ -446,12 +457,24 @@
   }
 
   function onDragEnter() {
+    dragDepth += 1;
     isDragging = true;
     stopToRest();
   }
 
+  function onDragLeave(e) {
+    if (!e || !e.relatedTarget) {
+      resetDragState();
+      return;
+    }
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) {
+      isDragging = false;
+    }
+  }
+
   function onDragEnd() {
-    isDragging = false;
+    resetDragState();
   }
 
   function onResize() {
@@ -497,9 +520,10 @@
     win.addEventListener("pointermove", onPointerMove, { passive: true });
     doc.addEventListener("pointerleave", onLeave, { passive: true });
     win.addEventListener("mouseout", onMouseOut, { passive: true });
-    win.addEventListener("blur", onLeave);
+    win.addEventListener("blur", onBlur);
     doc.addEventListener("visibilitychange", onVisibilityChange);
     win.addEventListener("dragenter", onDragEnter, { passive: true });
+    win.addEventListener("dragleave", onDragLeave, { passive: true });
     win.addEventListener("dragend", onDragEnd, { passive: true });
     win.addEventListener("drop", onDragEnd, { passive: true });
     win.addEventListener("resize", onResize, { passive: true });
@@ -524,9 +548,10 @@
     win.removeEventListener("pointermove", onPointerMove);
     doc.removeEventListener("pointerleave", onLeave);
     win.removeEventListener("mouseout", onMouseOut);
-    win.removeEventListener("blur", onLeave);
+    win.removeEventListener("blur", onBlur);
     doc.removeEventListener("visibilitychange", onVisibilityChange);
     win.removeEventListener("dragenter", onDragEnter);
+    win.removeEventListener("dragleave", onDragLeave);
     win.removeEventListener("dragend", onDragEnd);
     win.removeEventListener("drop", onDragEnd);
     win.removeEventListener("resize", onResize);
@@ -546,6 +571,7 @@
   }
 
   function applyState() {
+    resetDragState();
     currentPref = getPreference();
     if (isExcludedRole() || isNonVisualTestEnv() || currentPref === "off") {
       cancelFrame();
@@ -577,9 +603,14 @@
     reducedMotion = readReducedMotion();
     const okViewport = readViewport();
 
+    const maxX = Math.max(EDGE_PAD, vw - SPRITE_SIZE - EDGE_PAD);
+    const maxY = Math.max(EDGE_PAD, vh - SPRITE_SIZE - EDGE_PAD);
     if (!hasPointer && x === 0 && y === 0) {
-      x = clamp(vw - 64, EDGE_PAD, Math.max(EDGE_PAD, vw - SPRITE_SIZE - EDGE_PAD));
-      y = clamp(vh - 60, EDGE_PAD, Math.max(EDGE_PAD, vh - SPRITE_SIZE - EDGE_PAD));
+      x = clamp(vw - 64, EDGE_PAD, maxX);
+      y = clamp(vh - 60, EDGE_PAD, maxY);
+    } else {
+      x = clamp(x, EDGE_PAD, maxX);
+      y = clamp(y, EDGE_PAD, maxY);
     }
 
     container.classList.toggle("is-reduced-motion", reducedMotion);
@@ -638,8 +669,14 @@
   }
 
   function removeCustomGif() {
+    const wasCustom = getPreference() === "custom";
     safeStorageRemove(CUSTOM_STORAGE_KEY);
-    return setPreference(DEFAULT_PREF);
+    if (wasCustom) {
+      return setPreference(DEFAULT_PREF);
+    }
+    applyState();
+    emitChange();
+    return getPreference();
   }
 
   function syncFromStorage() {
@@ -679,6 +716,7 @@
       x,
       y,
       facingLeft,
+      isDragging,
       reducedMotion,
       hidden: container ? !!container.hidden : true,
       src: imgEl ? (imgEl.getAttribute("src") || "") : "",

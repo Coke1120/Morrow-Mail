@@ -5337,7 +5337,9 @@ function installDialogFocusRestore(win = typeof window !== "undefined" ? window 
     const origShowModal = proto.showModal;
     proto.showModal = function showModal() {
       rememberDialogReturnFocus(this);
-      return origShowModal.call(this);
+      const result = origShowModal.call(this);
+      win?.morrowCursorCompanion?.promoteTopLayer?.();
+      return result;
     };
     proto.__morrowFocusRestoreShim = true;
   }
@@ -44363,6 +44365,9 @@ function wire() {
     const copyPromptBtn = $("pref-cursor-companion-copy-prompt");
     if (importBtn && fileInput) {
       importBtn.addEventListener("click", () => fileInput.click());
+      fileInput.addEventListener("cancel", (event) => {
+        event.stopPropagation();
+      });
       fileInput.addEventListener("change", async () => {
         const file = fileInput.files && fileInput.files[0];
         fileInput.value = "";

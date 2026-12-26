@@ -301,6 +301,29 @@ async function run() {
       { label: "walking right with facingLeft=false" }
     );
     assert.equal(walkingRight.facingLeft, false);
+
+    // Wait until resting, then move cursor near companion center to ensure no left/right oscillation.
+    const restedBeforeCenter = await waitFor(
+      () => evalPage(`(() => {
+        const s = window.morrowCursorCompanion.getDebugState();
+        return s.state === "resting" && s.rafId === 0 && !s.isWalkSrc ? s : null;
+      })()`),
+      { timeoutMs: 5000, label: "resting before center-hover check" }
+    );
+    const centerX = Math.round(restedBeforeCenter.x + 22);
+    const centerY = Math.round(restedBeforeCenter.y + 22);
+    await cdp("Input.dispatchMouseEvent", { type: "mouseMoved", x: centerX + 8, y: centerY });
+    const settledAfterCenter = await waitFor(
+      () => evalPage(`(() => {
+        const s = window.morrowCursorCompanion.getDebugState();
+        return s.state === "resting" && s.rafId === 0 && !s.isWalkSrc ? s : null;
+      })()`),
+      { timeoutMs: 4000, label: "converge to resting after center-hover" }
+    );
+    const centerRestFrames = settledAfterCenter.frameCount;
+    await sleep(260);
+    const centerIdleFrames = await evalPage(`window.morrowCursorCompanion.getDebugState().frameCount`);
+    assert.equal(centerIdleFrames, centerRestFrames, "Center-hover must converge to 0 idle frames without oscillation");
     pass("chase-flip-and-zero-cpu-rest");
 
     // 4. pointerleave / blur / visibilitychange immediate sleep.
@@ -333,6 +356,25 @@ async function run() {
     const afterVisible = await evalPage(`window.morrowCursorCompanion.getDebugState()`);
     assert.equal(afterVisible.hidden, false, "visibilitychange visible must restore container");
     assert.equal(afterVisible.isWalkSrc, false, "visibilitychange visible must stay on static PNG until pointermove");
+
+    // External dragenter without drop -> dragleave (or mouseMoved) must unlock chasing.
+    await evalPage(`window.dispatchEvent(new Event("dragenter"))`);
+    const duringDrag = await evalPage(`window.morrowCursorCompanion.getDebugState()`);
+    assert.equal(duringDrag.isDragging, true, "dragenter must set isDragging=true");
+    assert.equal(duringDrag.rafId, 0, "dragenter must stop rAF");
+    await evalPage(`window.dispatchEvent(new Event("dragleave"))`);
+    const afterDragLeave = await evalPage(`window.morrowCursorCompanion.getDebugState()`);
+    assert.equal(afterDragLeave.isDragging, false, "dragleave without relatedTarget must clear isDragging");
+    await cdp("Input.dispatchMouseEvent", { type: "mouseMoved", x: 180, y: 640 });
+    const resumedAfterDrag = await waitFor(
+      () => evalPage(`(() => {
+        const s = window.morrowCursorCompanion.getDebugState();
+        return s.state === "walking" && !s.isDragging ? s : null;
+      })()`),
+      { label: "resume chasing after dragenter+dragleave without drop" }
+    );
+    assert.equal(resumedAfterDrag.state, "walking");
+    await evalPage(`document.dispatchEvent(new Event("pointerleave"))`);
     pass("leave-blur-visibility-sleep");
 
     // 5. Custom GIF import: reject invalid magic bytes, reject >512KiB, accept valid GIF + extract PNG rest frame, then Remove.
@@ -423,7 +465,7 @@ async function run() {
     assert.ok(customRest.src.startsWith("data:image/png;base64,"), "Custom GIF must return to extracted PNG on leave");
     assert.equal(customRest.rafId, 0);
 
-    // Remove custom GIF -> reverts to morrow and clears custom storage key.
+    // Remove custom GIF while active pref is "custom" -> reverts to morrow and clears custom storage key.
     const afterRemove = await evalPage(`(() => {
       document.getElementById("pref-cursor-companion-remove").click();
       return {
@@ -437,6 +479,33 @@ async function run() {
     assert.equal(afterRemove.customKey, null);
     assert.equal(afterRemove.customDisabled, true);
     assert.equal(afterRemove.removeHidden, true);
+
+    // Small (<88x88) custom GIF must extract exact natural dimensions without transparent padding,
+    // and removing it while another pref ("cat") is selected must preserve "cat".
+    const smallGifAndPreservePref = await evalPage(`(async () => {
+      // Minimal valid 2x2 GIF89a (1x1/2x2)
+      const smallGifBytes = new Uint8Array([
+        0x47,0x49,0x46,0x38,0x39,0x61, 0x02,0x00, 0x02,0x00, 0x80,0x00,0x00,
+        0xff,0x00,0x00, 0x00,0x00,0x00, 0x2c,0x00,0x00,0x00,0x00, 0x02,0x00,0x02,0x00,0x00,
+        0x02,0x02,0x4c,0x01,0x00, 0x3b
+      ]);
+      const file = new File([smallGifBytes], "tiny.gif", { type: "image/gif" });
+      const imported = await window.morrowCursorCompanion.importCustomGif(file);
+      const dims = await new Promise((resolve, reject) => {
+        const im = new Image();
+        im.onload = () => resolve({ w: im.naturalWidth, h: im.naturalHeight });
+        im.onerror = () => reject(new Error("failed to load extracted rest PNG"));
+        im.src = imported.custom.restDataUrl;
+      });
+      window.morrowCursorCompanion.setPreference("cat");
+      window.morrowCursorCompanion.removeCustomGif();
+      const preservedPref = window.morrowCursorCompanion.getPreference();
+      window.morrowCursorCompanion.setPreference("morrow");
+      return { dims, preservedPref };
+    })()`);
+    assert.equal(smallGifAndPreservePref.dims.w, 2, "Small custom GIF rest PNG width must not pad to 88");
+    assert.equal(smallGifAndPreservePref.dims.h, 2, "Small custom GIF rest PNG height must not pad to 88");
+    assert.equal(smallGifAndPreservePref.preservedPref, "cat", "Removing custom GIF when another pet is active must preserve current preference");
     pass("custom-gif-import-validation-and-remove");
 
     // 6. Suggested Prompt copy button.
