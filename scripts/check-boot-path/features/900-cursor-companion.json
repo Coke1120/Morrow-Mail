@@ -1,0 +1,6 @@
+[
+  "cursor-companion",
+  "In-window cursor companion",
+  "Mail",
+  "An optional animated companion follows your pointer inside Morrow Mail main, Reader, and Compose windows, defaulting to the Morrow Mail mascot with six built-in animals, custom GIF import (up to 512 KiB), and a one-click AI prompt helper in Settings -> General -> Appearance. It switches to a static resting frame and cancels animation frames whenever idle, outside the window, unfocused, hidden, or under reduced motion, and never intercepts clicks, text selection, context menus, or drag-and-drop."
+]
