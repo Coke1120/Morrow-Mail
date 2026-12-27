@@ -59,15 +59,17 @@ Errors use fixed diagnostics; credentials and mail are never diagnostic logs.
 Settings copies a common `mcpServers` JSON entry with `command` and `args`.
 Client formats vary: configure those values as a stdio server if your client
 uses another format. Merge the entry with existing servers instead of replacing
-the client's configuration. For example, replacing all paths/UUID locally:
+the client's configuration. Packaged `v2.0.0+` native Rust builds point
+`command` directly to `morrow-mcp-native` (or `morrow-mcp-native.exe` on
+Windows) with `--token-file` and `--installation` in `args`; for example,
+replacing all paths/UUID locally:
 
 ```json
 {
   "mcpServers": {
     "morrow-mail": {
-      "command": "/absolute/path/to/node",
+      "command": "/Applications/Morrow Mail.app/Contents/MacOS/morrow-mcp-native",
       "args": [
-        "/absolute/path/to/resources/morrow-mcp.cjs",
         "--token-file", "/absolute/path/to/private-agent-token",
         "--installation", "11111111-1111-4111-8111-111111111111"
       ]
@@ -75,6 +77,10 @@ the client's configuration. For example, replacing all paths/UUID locally:
   }
 }
 ```
+
+For Node / source-checkout builds using the bundled JS adapter, set `command`
+to `/absolute/path/to/node` and prepend
+`/absolute/path/to/resources/morrow-mcp.cjs` to `args`.
 
 Put the one-time secret into that file yourself, outside chat and command
 arguments. On macOS/Linux restrict it to your owner, mode `0600`; the adapter

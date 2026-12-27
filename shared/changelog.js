@@ -9,7 +9,7 @@
   const NOTES = {
     "2.4.2": [
       "Transition Morrow Mail to the source-available Apache 2.0-NC license (LicenseRef-Apache-2.0-NC) while preserving earlier MIT and Apache-2.0 grants in LICENSE-MIT and LICENSE-APACHE-2.0 without withdrawing rights for prior releases.",
-      "Update in-app About, What's new, Support, and native macOS/Windows packaged license notices to reflect Apache 2.0-NC and commercial-use contact details.",
+      "Update in-app About, What's new, Support, and native macOS/Windows packaged license notices to reflect the source-available Apache 2.0-NC license.",
       "Synchronize project documentation (README, MCP guide, and packaging notes) for the v2.4.x native Rust architecture and release history.",
     ],
     "2.4.1": [
