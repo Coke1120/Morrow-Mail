@@ -24,25 +24,24 @@ remain unverified.
 
 ## What actually runs
 
-This iteration provides **local stdio**, on the computer running Morrow. The MCP
-client launches a separate **Node.js 20+** process. Morrow does not include or
-install that Node runtime, verify the configured executable, automatically edit
-an agent's configuration, or turn the Morrow executable into an MCP server.
-Morrow must stay open with Agent access enabled. Another computer's localhost
-does not reach Morrow, and there is no remote HTTP/SSE MCP endpoint.
+This integration provides **local stdio**, on the computer running Morrow.
+Packaged `v2.0.0+` native Rust builds include the standalone zero-Node Rust
+adapter (`morrow-mcp-native`) so installed builds do not require Node.js on the
+user's machine:
 
-Installed builds containing this change include a standalone, bundled adapter:
-
-- macOS: `Morrow Mail.app/Contents/Resources/morrow-mcp.cjs`.
-- Windows: the installation's `resources\morrow-mcp.cjs` (portable extraction
+- macOS: `Morrow Mail.app/Contents/MacOS/morrow-mcp-native`.
+- Windows: the installation's `morrow-mcp-native.exe` (portable extraction
   paths can change; use a stable installed build for saved client configuration).
 
-Settings supplies the actual full path. Older installations do not gain an
-adapter just by copying a config. Use an absolute Node executable path if a GUI
-agent does not inherit the terminal's PATH. The bundled adapter needs no source
-checkout, npm install or external MCP SDK. It is generated during `npm ci` /
-postinstall by `scripts/bundle-mcp.js` using the already locked esbuild/Ajv
-dependencies, then included by the existing `resources/` packaging rule.
+Morrow does not automatically edit an agent's configuration or turn the main
+desktop executable into an MCP server. Morrow must stay open with Agent access
+enabled. Another computer's localhost does not reach Morrow, and there is no
+remote HTTP/SSE MCP endpoint.
+
+Settings supplies the actual full path for the installed build. Older
+installations do not gain an adapter just by copying a config. For source
+checkouts or environments using the Node.js 20+ adapter, `npm ci` / postinstall
+also generates `resources/morrow-mcp.cjs` via `scripts/bundle-mcp.js`.
 
 A **source checkout** instead needs `npm ci` and uses this command:
 
@@ -60,15 +59,17 @@ Errors use fixed diagnostics; credentials and mail are never diagnostic logs.
 Settings copies a common `mcpServers` JSON entry with `command` and `args`.
 Client formats vary: configure those values as a stdio server if your client
 uses another format. Merge the entry with existing servers instead of replacing
-the client's configuration. For example, replacing all paths/UUID locally:
+the client's configuration. Packaged `v2.0.0+` native Rust builds point
+`command` directly to `morrow-mcp-native` (or `morrow-mcp-native.exe` on
+Windows) with `--token-file` and `--installation` in `args`; for example,
+replacing all paths/UUID locally:
 
 ```json
 {
   "mcpServers": {
     "morrow-mail": {
-      "command": "/absolute/path/to/node",
+      "command": "/Applications/Morrow Mail.app/Contents/MacOS/morrow-mcp-native",
       "args": [
-        "/absolute/path/to/resources/morrow-mcp.cjs",
         "--token-file", "/absolute/path/to/private-agent-token",
         "--installation", "11111111-1111-4111-8111-111111111111"
       ]
@@ -76,6 +77,10 @@ the client's configuration. For example, replacing all paths/UUID locally:
   }
 }
 ```
+
+For Node / source-checkout builds using the bundled JS adapter, set `command`
+to `/absolute/path/to/node` and prepend
+`/absolute/path/to/resources/morrow-mcp.cjs` to `args`.
 
 Put the one-time secret into that file yourself, outside chat and command
 arguments. On macOS/Linux restrict it to your owner, mode `0600`; the adapter
@@ -102,7 +107,7 @@ API/Tailscale/CLI connection controls stay under **Compatibility**.
 
 ## Operations and results
 
-Tools project the existing [bridge catalog](../host/bot/catalog.js), without
+Tools project the existing [v1 bot contract](../shared/bot-contract-v1.json), without
 opening the database, provider credentials, Keychain or a parallel dispatcher.
 `tools/list` authenticates a fresh `bridge.describe` call and lists only currently
 granted operations. A cached tool list is never authority: all calls use the

@@ -37,7 +37,7 @@ const { extractZip, verifyBundle } = require("./lib/update-installer");
 const { macZipName, verifyManifest, validateArtifact } = require("./lib/update-manifest");
 
 const ROOT = path.resolve(__dirname, "..");
-const ROOT_NOTICES = ["LICENSE", "LICENSE-MIT", "NOTICE", "THIRD_PARTY_NOTICES.md"];
+const ROOT_NOTICES = ["LICENSE", "LICENSE-APACHE-2.0", "LICENSE-MIT", "NOTICE", "THIRD_PARTY_NOTICES.md"];
 const FORBIDDEN_ARTIFACT_NAMES = new Set([
   "node",
   "node.exe",
@@ -309,6 +309,8 @@ function runNegativeSelfTests() {
     const fallbackApache = fs.readFileSync(path.join(minimalDest, "licenses", "Apache-2.0.txt"), "utf8");
     const fallbackMit = fs.readFileSync(path.join(minimalDest, "licenses", "MIT.txt"), "utf8");
     assert.match(fallbackApache, /Apache License/);
+    assert.ok(!fallbackApache.includes("Apache 2.0-NC"), "Rust stdlib fallback Apache notice must not copy project Apache 2.0-NC LICENSE");
+    assert.ok(!fallbackApache.includes("Leo Ho"), "Rust stdlib fallback Apache notice must not misattribute Leo Ho copyright");
     assert.match(fallbackMit, /The Rust Project Developers/);
 
     const partialSysroot = path.join(scratch, "sysroot-partial");

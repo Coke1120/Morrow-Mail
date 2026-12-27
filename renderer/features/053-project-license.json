@@ -2,5 +2,5 @@
   "id": "project-license",
   "title": "Version, source and license",
   "category": "Support",
-  "blurb": "The opening screen, What's new, and About & updates show the installed version, GitHub source and Apache License 2.0 links. What's new appears once per app version; About & updates stays available from the sidebar. Earlier MIT-licensed code and third-party libraries, fonts and assets retain their own notices, included with the app."
+  "blurb": "The opening screen, What's new, and About & updates show the installed version, GitHub source and Apache 2.0-NC links. What's new appears once per app version; About & updates stays available from the sidebar. Earlier MIT- and Apache-2.0-licensed code and third-party libraries, fonts and assets retain their own notices, included with the app."
 }

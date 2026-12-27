@@ -29,7 +29,7 @@ const PORTABLE_NAME = "Morrow-Mail.exe";
 const UNINSTALL_REG_KEY = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\MorrowMail";
 const WEBVIEW2_CLIENT_GUID = "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}";
 const WEBVIEW2_DOWNLOAD_URL = "https://developer.microsoft.com/en-us/microsoft-edge/webview2/";
-const ROOT_NOTICES = ["LICENSE", "LICENSE-MIT", "NOTICE", "THIRD_PARTY_NOTICES.md"];
+const ROOT_NOTICES = ["LICENSE", "LICENSE-APACHE-2.0", "LICENSE-MIT", "NOTICE", "THIRD_PARTY_NOTICES.md"];
 
 const WINDOWS_CRATES = [
   ["desktop-windows", ["morrow-desktop-windows", "morrow-template-list"]],

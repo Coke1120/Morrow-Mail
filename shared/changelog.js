@@ -7,6 +7,11 @@
   else root.morrowChangelog = api;
 })(typeof window === "object" ? window : globalThis, function () {
   const NOTES = {
+    "2.4.2": [
+      "Transition Morrow Mail to the source-available Apache 2.0-NC license (LicenseRef-Apache-2.0-NC) while preserving earlier MIT and Apache-2.0 grants in LICENSE-MIT and LICENSE-APACHE-2.0 without withdrawing rights for prior releases.",
+      "Update in-app About, What's new, Support, and native macOS/Windows packaged license notices to reflect the source-available Apache 2.0-NC license.",
+      "Synchronize project documentation (README, MCP guide, and packaging notes) for the v2.4.x native Rust architecture and release history.",
+    ],
     "2.4.1": [
       "Introduce the in-window chibi cursor companion (enabled by default with the Morrow Mail mascot), plus 6 switchable animal presets (Dog, Cat, Lion, Tiger, Elephant, and Panda) under Settings -> General -> Appearance.",
       "Keep background CPU usage at 0% by automatically switching to a static rest frame and pausing animations when the pointer is idle, leaves the window, loses focus, drags, or when Reduced Motion is active.",

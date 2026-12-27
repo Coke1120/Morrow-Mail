@@ -1,6 +1,6 @@
 # Morrow Mail
 
-[![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![License: Apache 2.0-NC](https://img.shields.io/badge/License-Apache_2.0--NC-blue.svg)](LICENSE)
 [![Website](https://img.shields.io/badge/Website-hwl--hk.com-193c34)](https://hwl-hk.com/en/morrow-mail)
 [![GitHub Sponsors](https://img.shields.io/badge/Sponsors-Coke1120-ea4aaa)](https://github.com/sponsors/Coke1120)
 [![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-coke1120-FFDD00)](https://buymeacoffee.com/coke1120)
@@ -9,7 +9,7 @@ Website: [https://hwl-hk.com/en/morrow-mail](https://hwl-hk.com/en/morrow-mail)
 
 Support: [GitHub Sponsors](https://github.com/sponsors/Coke1120) · [Buy Me a Coffee](https://buymeacoffee.com/coke1120)
 
-Morrow Mail is an open-source, lightweight native Rust desktop email and calendar client for macOS and Windows. It uses native Rust shells backed by the operating system's own webview — **AppKit + WebKit** on macOS and **Microsoft Edge WebView2** on Windows — with **zero bundled Node.js, Electron, or Chromium runtime**. Connect your own mailboxes, read and send mail locally, manage calendars, and optionally use AI or MCP tools on your terms.
+Morrow Mail is a source-available (Apache 2.0-NC), lightweight native Rust desktop email and calendar client for macOS and Windows. It uses native Rust shells backed by the operating system's own webview — **AppKit + WebKit** on macOS and **Microsoft Edge WebView2** on Windows — with **zero bundled Node.js, Electron, or Chromium runtime**. Connect your own mailboxes, read and send mail locally, manage calendars, and optionally use AI or MCP tools on your terms.
 
 Download the desktop app from [GitHub Releases](https://github.com/Coke1120/Morrow-Mail/releases). Ordinary mail works without AI, Bot access, or MCP.
 
@@ -20,12 +20,12 @@ Starting with **[v2.0.0](https://github.com/Coke1120/Morrow-Mail/releases/tag/v2
 - **~15–16 MiB installers without Chromium/Node.js:** Release packages drop from full Electron/Chromium bundles to `15.83 MiB` on macOS ARM64 (`Morrow-Mail-arm64-mac.zip`), `14.75 MiB` for the Windows x64 NSIS installer (`Morrow-Mail-Setup.exe`), and `14.71 MiB` for the Windows x64 portable executable (`Morrow-Mail.exe`).
 - **Measured lower memory & 100k+ mailbox scale:** Verified in dual-OS installed-default testing at **10,000** and **100,000** messages (`12/12` kernel SHA-256 parity digests across macOS ARM64 and Windows x64). At **100k messages**, packaged macOS ARM64 warm memory measured **108.48 MiB** (`2,648.92 ms`, vs **553.75 MiB** on Electron) and packaged Windows x64 warm memory measured **232.71 MiB** peak Job commit / **31.12 MiB** main working set (`5,491.47 ms`, vs **423.22 MiB** / **128.76 MiB** on Electron). See [cutover readiness & measurements](docs/adr/ADR-rust-cutover-readiness.md) and the [100k performance baseline](docs/performance/rust-874-baseline.md).
 - **Native OS credential storage:** Mailbox secrets and OAuth tokens use native FFI to **macOS Keychain** (`SecItem*`) and **Windows DPAPI** (`CryptProtectData` / `CryptUnprotectData`), preserving compatibility with existing DPAPI v1/v2 profiles.
-- **Atomic signed update staging & rollback:** `rust/updater-policy` stages updates with SHA-256 / Ed25519 manifest verification (macOS) and `.morrow-update-*/journal.json` atomic swap and rollback recovery.
+- **Atomic signed update staging & rollback:** `rust/updater-policy` stages updates with SHA-256 / Ed25519 cryptographic verification (macOS manifests and Windows updater `.sig` files with anti-replay protection) and `.morrow-update-*/journal.json` atomic swap and rollback recovery.
 - **Zero-Node local MCP (`morrow-mcp-native`):** Packaged builds include the standalone native Rust MCP stdio adapter (`morrow-mcp-native`) forwarding to the opt-in loopback bridge without requiring Node.js on the user's machine.
 
 ## Features
 
-The features below are shipped in **[v2.0.0](https://github.com/Coke1120/Morrow-Mail/releases/tag/v2.0.0)**, incorporating the full feature set through the `v1.0.x` releases alongside the native Rust runtime cutover. Development happens on `dev`, so unreleased branch proposals should not be assumed available in an installed release. The app's **Features** page includes the capability catalog, **Shortcuts**, and **CLI** tabs.
+The features below are shipped in **[v2.4.x](https://github.com/Coke1120/Morrow-Mail/releases)** (building on the **[v2.0.0](https://github.com/Coke1120/Morrow-Mail/releases/tag/v2.0.0)** native Rust cutover and subsequent releases through `v2.4.2`). Development happens on `dev`, so unreleased branch proposals should not be assumed available in an installed release. The app's **Features** page includes the capability catalog, **Shortcuts**, and **CLI** tabs.
 
 ### Mail, accounts, and calendar
 
@@ -42,6 +42,7 @@ The features below are shipped in **[v2.0.0](https://github.com/Coke1120/Morrow-
 | Inbox rules and Out of Office | Manage Gmail filters and Outlook inbox rules with provider permission; other mailboxes use local rules on newly downloaded Inbox mail. Confirmed Out of Office changes use Gmail vacation settings, Microsoft automatic replies, or supported IMAP ManageSieve (`morrow-vacation`). |
 | Calendar | Google Calendar and Microsoft Graph month/agenda views, multiple checked calendars, **Jump to date**, event create/edit/delete with **overlap warnings**, insert available slots from checked calendars into replies, and create an editable calendar draft from selected email text. |
 | New-mail notifications & setup | Native Windows/macOS notifications for recent unread Inbox arrivals while Morrow is running, awake, and syncing (sender/content hidden by default). A resumable first-use guide covers mailbox, calendar, sender names, signatures, and optional AI; off-hours body fill runs 00:00–07:00 local time. |
+| Appearance & cursor companion | Optional in-window chibi cursor companion (enabled by default with the Morrow Mail mascot) with 7 built-in presets, 0% CPU idle/sleep rest frames, Reduced Motion support, and custom animated GIF import (up to 512 KiB) under Settings → General → Appearance. |
 | Updates and help | About & updates checks for releases and offers supported download/install flows. Features documents capabilities and shortcuts; Debug log offers a support-copy preview. Review diagnostic content before sharing it. |
 
 Use **Continue with Google** for the default browser sign-in, using the bundled client when present. A personal Google Desktop client is optional under Settings → Accounts → Advanced; see the [personal-client guide](docs/bring-your-own-google-oauth.md). Existing Google OAuth IMAP accounts require a reviewed Gmail API migration. Google Calendar has a separate grant; Microsoft uses a separate Graph bundle for calendar, organize, Out of Office, and rules. Provider publishing, verification, and organization consent requirements still apply. See [OAuth setup and limitations](docs/OAUTH.md).
@@ -172,16 +173,17 @@ npm run dist:win
 
 See [packaging and updater notes](docs/PACKAGING.md).
 
-The package name is `morrow-mail`. Active native desktop and core modules live under `rust/` (44 Cargo manifests across desktop shells, storage/FTS, MIME/MBOX/ZIP, updater, credentials, and `morrow-mcp-native`), the first-party UI lives in `renderer/`, and shared specifications live in `shared/` (the former Electron `host/` runtime was retired after `v2.0.0`). Project guidance is in [AGENTS.md](AGENTS.md) and `.agents/skills/`. The old pre-Electron snapshot in [`legacy.zip`](legacy.zip) is archival only; see [LEGACY.md](LEGACY.md).
+The package name is `morrow-mail`. Active native desktop and core modules live under `rust/` (46 Cargo manifests across desktop shells, storage/FTS, MIME/MBOX/ZIP, updater, credentials, and `morrow-mcp-native`), the first-party UI lives in `renderer/`, and shared specifications live in `shared/` (the former Electron `host/` runtime was retired after `v2.0.0`). Project guidance is in [AGENTS.md](AGENTS.md) and `.agents/skills/`. The old pre-Electron snapshot (`legacy.zip`) is archival only; see [LEGACY.md](LEGACY.md).
 
-Source: [Coke1120/Morrow-Mail](https://github.com/Coke1120/Morrow-Mail). Downloads: [Releases](https://github.com/Coke1120/Morrow-Mail/releases). License: [Apache License 2.0](LICENSE). Copyright (c) 2026 Leo Ho / HWL-HK. [Code of Conduct](CODE_OF_CONDUCT.md).
+Source: [Coke1120/Morrow-Mail](https://github.com/Coke1120/Morrow-Mail). Downloads: [Releases](https://github.com/Coke1120/Morrow-Mail/releases). License: [Apache 2.0-NC](LICENSE). Copyright (c) 2026 Leo Ho / HWL-HK. [Code of Conduct](CODE_OF_CONDUCT.md).
 
 The opening screen, What's new, and About & updates show the installed version,
 GitHub source and license links. What's new appears once for each app version;
 About & updates remains available from the sidebar.
 
-Earlier releases and previously MIT-licensed portions retain their MIT terms and
-notices in [LICENSE-MIT](LICENSE-MIT). Dependencies, bundled libraries, fonts and
+Earlier releases and previously MIT- or Apache-2.0-licensed portions retain their
+original terms and notices in [LICENSE-MIT](LICENSE-MIT) and
+[LICENSE-APACHE-2.0](LICENSE-APACHE-2.0). Dependencies, bundled libraries, fonts and
 other third-party material keep their own licenses; see [NOTICE](NOTICE) and
 [third-party notices](THIRD_PARTY_NOTICES.md).
 
