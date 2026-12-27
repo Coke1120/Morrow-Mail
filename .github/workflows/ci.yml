@@ -21,6 +21,7 @@ jobs:
       windows_full: ${{ steps.classify.outputs.windows_full }}
       windows_boot: ${{ steps.classify.outputs.windows_boot }}
       windows_shards: ${{ steps.classify.outputs.windows_shards }}
+      macos_release_gate: ${{ steps.classify.outputs.macos_release_gate }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -29,6 +30,11 @@ jobs:
           persist-credentials: false
       - id: classify
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_REF: ${{ github.head_ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
           write_outputs() {
@@ -37,27 +43,37 @@ jobs:
               echo "windows_full=$2"
               echo "windows_boot=$3"
               echo "windows_shards=$4"
+              echo "macos_release_gate=$5"
             } >> "$GITHUB_OUTPUT"
-            echo "Classification: docs_only=$1 windows_full=$2 windows_boot=$3 windows_shards=$4" >> "$GITHUB_STEP_SUMMARY"
+            echo "Classification: docs_only=$1 windows_full=$2 windows_boot=$3 windows_shards=$4 macos_release_gate=$5" >> "$GITHUB_STEP_SUMMARY"
           }
 
-          if [ "${{ github.event_name }}" != "pull_request" ] || [ "${{ github.base_ref }}" = "main" ]; then
-            write_outputs false true true '["mailbox","startup","integration","boot"]'
+          macos_release_gate=false
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            write_outputs false true true '["mailbox","startup","integration","boot"]' false
             exit 0
           fi
 
-          BASE_SHA="${{ github.event.pull_request.base.sha }}"
+          if [ "$BASE_REF" = "main" ]; then
+            case "$HEAD_REF" in
+              release/*)
+                write_outputs false true true '["mailbox","startup","integration","boot"]' true
+                exit 0
+                ;;
+            esac
+          fi
+
           if [ -z "$BASE_SHA" ]; then
-            write_outputs false true true '["mailbox","startup","integration","boot"]'
+            write_outputs false true true '["mailbox","startup","integration","boot"]' false
             exit 0
           fi
 
           if ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
-            git fetch --no-tags origin "${{ github.base_ref }}" || git fetch --no-tags origin "$BASE_SHA" || true
+            git fetch --no-tags origin "$BASE_REF" || git fetch --no-tags origin "$BASE_SHA" || true
           fi
 
           if ! CHANGED=$(git diff --name-only "${BASE_SHA}...HEAD"); then
-            write_outputs false true true '["mailbox","startup","integration","boot"]'
+            write_outputs false true true '["mailbox","startup","integration","boot"]' false
             exit 0
           fi
 
@@ -67,6 +83,11 @@ jobs:
 
           while IFS= read -r file; do
             [ -z "$file" ] && continue
+            case "$file" in
+              .github/workflows/ci.yml|.github/workflows/release.yml)
+                macos_release_gate=true
+                ;;
+            esac
             case "$file" in
               docs/*|*.md|.agents/*|.cursor/*|skills-lock.json|.env.example)
                 ;;
@@ -82,12 +103,12 @@ jobs:
             esac
           done <<< "$CHANGED"
 
-          if [ "$windows_full" = true ]; then
-            write_outputs false true true '["mailbox","startup","integration","boot"]'
+          if [ "$BASE_REF" = "main" ] || [ "$windows_full" = true ]; then
+            write_outputs false true true '["mailbox","startup","integration","boot"]' "$macos_release_gate"
           elif [ "$docs_only" = true ]; then
-            write_outputs true false false '["boot"]'
+            write_outputs true false false '["boot"]' "$macos_release_gate"
           else
-            write_outputs false false true '["boot"]'
+            write_outputs false false true '["boot"]' "$macos_release_gate"
           fi
 
   docs-check:
@@ -186,6 +207,71 @@ jobs:
         run: npm run check -- --shard boot
       - if: matrix.shard != 'boot'
         run: npm run check -- --shard ${{ matrix.shard }} --rust-only
+
+  macos-release-gate:
+    name: macOS / release-gate
+    needs: changes
+    if: needs.changes.result == 'success' && needs.changes.outputs.macos_release_gate == 'true'
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - name: Verify native ARM64 toolchain
+        run: node -e "const assert = require('node:assert/strict'); assert.equal(process.platform, 'darwin'); assert.equal(process.arch, 'arm64');"
+      - run: npm ci
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: ${{ runner.os }}-cargo-reg-${{ hashFiles('rust/**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-reg-
+      - uses: actions/cache@v4
+        with:
+          path: |
+            rust/desktop-macos/target/aarch64-apple-darwin/release/deps
+            rust/desktop-macos/target/aarch64-apple-darwin/release/build
+            rust/desktop-macos/target/aarch64-apple-darwin/release/.fingerprint
+            rust/desktop-macos/target/release/deps
+            rust/desktop-macos/target/release/build
+            rust/desktop-macos/target/release/.fingerprint
+            rust/local-folder-list/target/aarch64-apple-darwin/release/deps
+            rust/local-folder-list/target/aarch64-apple-darwin/release/build
+            rust/local-folder-list/target/aarch64-apple-darwin/release/.fingerprint
+            rust/local-folder-list/target/release/deps
+            rust/local-folder-list/target/release/build
+            rust/local-folder-list/target/release/.fingerprint
+            rust/startup-upgrade-fixture/target/aarch64-apple-darwin/release/deps
+            rust/startup-upgrade-fixture/target/aarch64-apple-darwin/release/build
+            rust/startup-upgrade-fixture/target/aarch64-apple-darwin/release/.fingerprint
+            rust/startup-upgrade-fixture/target/release/deps
+            rust/startup-upgrade-fixture/target/release/build
+            rust/startup-upgrade-fixture/target/release/.fingerprint
+            rust/morrow-mcp-native/target/aarch64-apple-darwin/release/deps
+            rust/morrow-mcp-native/target/aarch64-apple-darwin/release/build
+            rust/morrow-mcp-native/target/aarch64-apple-darwin/release/.fingerprint
+            rust/morrow-mcp-native/target/release/deps
+            rust/morrow-mcp-native/target/release/build
+            rust/morrow-mcp-native/target/release/.fingerprint
+          key: ${{ runner.os }}-cargo-mac-rel-${{ hashFiles('rust/desktop-macos/Cargo.lock', 'rust/local-folder-list/Cargo.lock', 'rust/startup-upgrade-fixture/Cargo.lock', 'rust/morrow-mcp-native/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-mac-rel-
+      - run: node scripts/check-release-gate.js
+      - name: Ad hoc sign and verify macOS ARM64 bundle without publishing
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: npm run dist:mac -- --arm64 --publish never
+      - name: Verify final macOS integrity and report platform trust
+        run: node scripts/verify-release-macos.js
 
   # Keep the existing required check names. Each depends only on its own OS.
   ubuntu-result:
