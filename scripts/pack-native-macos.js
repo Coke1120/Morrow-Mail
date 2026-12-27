@@ -24,7 +24,7 @@ const PRODUCT_NAME = "Morrow Mail";
 const APP_BUNDLE_NAME = `${PRODUCT_NAME}.app`;
 const EXECUTABLE_NAME = "morrow-desktop-macos";
 const MIN_MACOS_VERSION = "13.0";
-const ROOT_NOTICES = ["LICENSE", "LICENSE-MIT", "NOTICE", "THIRD_PARTY_NOTICES.md"];
+const ROOT_NOTICES = ["LICENSE", "LICENSE-APACHE-2.0", "LICENSE-MIT", "NOTICE", "THIRD_PARTY_NOTICES.md"];
 const BLOCK_SIZE = 64 * 1024;
 
 const MACOS_CRATES = [

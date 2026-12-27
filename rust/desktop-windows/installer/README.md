@@ -48,6 +48,7 @@ The build embeds the staging tree with the same relative paths. The installed la
     rust\desktop-fixture\profile\settings.json
   licenses\
     LICENSE
+    LICENSE-APACHE-2.0
     LICENSE-MIT
     NOTICE
     THIRD_PARTY_NOTICES.md
