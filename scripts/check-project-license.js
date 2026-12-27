@@ -29,6 +29,8 @@ async function run() {
   assert.match(noticeText, /does not withdraw rights/);
 
   const readmeText = read("README.md");
+  assert.ok(readmeText.includes("[![License: Apache 2.0-NC](https://img.shields.io/badge/License-Apache_2.0--NC-blue.svg)](LICENSE)"));
+  assert.ok(!/License-Apache_2\.0-(?!-NC)/.test(readmeText));
   assert.match(readmeText, /\[Apache 2\.0-NC\]\(LICENSE\)/);
   assert.match(readmeText, /Commercial use is welcome/);
   assert.match(readmeText, /mailto:leo@hwl-hk\.com/);

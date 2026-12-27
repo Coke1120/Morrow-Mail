@@ -309,6 +309,8 @@ function runNegativeSelfTests() {
     const fallbackApache = fs.readFileSync(path.join(minimalDest, "licenses", "Apache-2.0.txt"), "utf8");
     const fallbackMit = fs.readFileSync(path.join(minimalDest, "licenses", "MIT.txt"), "utf8");
     assert.match(fallbackApache, /Apache License/);
+    assert.ok(!fallbackApache.includes("Apache 2.0-NC"), "Rust stdlib fallback Apache notice must not copy project Apache 2.0-NC LICENSE");
+    assert.ok(!fallbackApache.includes("Leo Ho"), "Rust stdlib fallback Apache notice must not misattribute Leo Ho copyright");
     assert.match(fallbackMit, /The Rust Project Developers/);
 
     const partialSysroot = path.join(scratch, "sysroot-partial");
