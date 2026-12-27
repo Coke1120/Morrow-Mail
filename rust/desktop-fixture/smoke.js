@@ -245,7 +245,16 @@ const body = await wait(() => {
   const element = document.querySelector(readerBody);
   return visible(element) && element;
 }, "Fixture Reader body did not render");
-assert(body.innerText === expectedBody, "Fixture Reader body mismatch");
+if (body.innerText !== expectedBody) {
+  const companion = window.morrowCursorCompanion?.getDebugState?.();
+  assert(
+    false,
+    `Fixture Reader body mismatch (innerText=${JSON.stringify(body.innerText)}, ` +
+    `textContent=${JSON.stringify(body.textContent)}, ` +
+    `viewport=${window.innerWidth}x${window.innerHeight}, ` +
+    `popoverOpen=${companion ? companion.popoverOpen : "n/a"})`,
+  );
+}
 
 assert(document.querySelector('#folders button[aria-current="true"]')?.dataset.folderId === "fixture-archive",
   "Fixture Archive was not selected");
