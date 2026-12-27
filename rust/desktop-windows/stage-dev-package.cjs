@@ -38,7 +38,7 @@ const crates = [
 if (includeWriter) crates.push(['startup-upgrade-fixture', ['morrow-startup-upgrade-fixture']]);
 
 const theme = 'rust/desktop-fixture/profile/settings.json';
-const noticeFiles = ['LICENSE', 'LICENSE-MIT', 'NOTICE', 'THIRD_PARTY_NOTICES.md'];
+const noticeFiles = ['LICENSE', 'LICENSE-APACHE-2.0', 'LICENSE-MIT', 'NOTICE', 'THIRD_PARTY_NOTICES.md'];
 for (const file of [
   ...prebuiltBinaries.map((name) => path.resolve(resolvedBinDir, name)),
   path.join(root, 'renderer/features-catalog.js'),

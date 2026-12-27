@@ -204,7 +204,7 @@ function copyRustStandardLibraryNotices(cwd, destination, options = {}) {
 
   const apacheDest = path.join(licensesOut, "Apache-2.0.txt");
   if (!isNonEmptyRegularFile(fsModule, apacheDest)) {
-    const repoApache = path.join(cwd, "LICENSE");
+    const repoApache = path.join(cwd, "LICENSE-APACHE-2.0");
     if (isNonEmptyRegularFile(fsModule, repoApache)) {
       fsModule.copyFileSync(repoApache, apacheDest);
     } else {

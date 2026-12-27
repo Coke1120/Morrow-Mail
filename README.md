@@ -1,6 +1,6 @@
 # Morrow Mail
 
-[![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![License: Apache 2.0-NC](https://img.shields.io/badge/License-Apache_2.0--NC-blue.svg)](LICENSE)
 [![Website](https://img.shields.io/badge/Website-hwl--hk.com-193c34)](https://hwl-hk.com/en/morrow-mail)
 [![GitHub Sponsors](https://img.shields.io/badge/Sponsors-Coke1120-ea4aaa)](https://github.com/sponsors/Coke1120)
 [![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-coke1120-FFDD00)](https://buymeacoffee.com/coke1120)
@@ -9,7 +9,7 @@ Website: [https://hwl-hk.com/en/morrow-mail](https://hwl-hk.com/en/morrow-mail)
 
 Support: [GitHub Sponsors](https://github.com/sponsors/Coke1120) · [Buy Me a Coffee](https://buymeacoffee.com/coke1120)
 
-Morrow Mail is an open-source, lightweight native Rust desktop email and calendar client for macOS and Windows. It uses native Rust shells backed by the operating system's own webview — **AppKit + WebKit** on macOS and **Microsoft Edge WebView2** on Windows — with **zero bundled Node.js, Electron, or Chromium runtime**. Connect your own mailboxes, read and send mail locally, manage calendars, and optionally use AI or MCP tools on your terms.
+Morrow Mail is a source-available (Apache 2.0-NC), lightweight native Rust desktop email and calendar client for macOS and Windows. It uses native Rust shells backed by the operating system's own webview — **AppKit + WebKit** on macOS and **Microsoft Edge WebView2** on Windows — with **zero bundled Node.js, Electron, or Chromium runtime**. Connect your own mailboxes, read and send mail locally, manage calendars, and optionally use AI or MCP tools on your terms.
 
 Download the desktop app from [GitHub Releases](https://github.com/Coke1120/Morrow-Mail/releases). Ordinary mail works without AI, Bot access, or MCP.
 
@@ -174,14 +174,15 @@ See [packaging and updater notes](docs/PACKAGING.md).
 
 The package name is `morrow-mail`. Active native desktop and core modules live under `rust/` (44 Cargo manifests across desktop shells, storage/FTS, MIME/MBOX/ZIP, updater, credentials, and `morrow-mcp-native`), the first-party UI lives in `renderer/`, and shared specifications live in `shared/` (the former Electron `host/` runtime was retired after `v2.0.0`). Project guidance is in [AGENTS.md](AGENTS.md) and `.agents/skills/`. The old pre-Electron snapshot in [`legacy.zip`](legacy.zip) is archival only; see [LEGACY.md](LEGACY.md).
 
-Source: [Coke1120/Morrow-Mail](https://github.com/Coke1120/Morrow-Mail). Downloads: [Releases](https://github.com/Coke1120/Morrow-Mail/releases). License: [Apache License 2.0](LICENSE). Copyright (c) 2026 Leo Ho / HWL-HK. [Code of Conduct](CODE_OF_CONDUCT.md).
+Source: [Coke1120/Morrow-Mail](https://github.com/Coke1120/Morrow-Mail). Downloads: [Releases](https://github.com/Coke1120/Morrow-Mail/releases). License: [Apache 2.0-NC](LICENSE). Copyright (c) 2026 Leo Ho / HWL-HK. [Code of Conduct](CODE_OF_CONDUCT.md).
 
 The opening screen, What's new, and About & updates show the installed version,
 GitHub source and license links. What's new appears once for each app version;
 About & updates remains available from the sidebar.
 
-Earlier releases and previously MIT-licensed portions retain their MIT terms and
-notices in [LICENSE-MIT](LICENSE-MIT). Dependencies, bundled libraries, fonts and
+Earlier releases and previously MIT- or Apache-2.0-licensed portions retain their
+original terms and notices in [LICENSE-MIT](LICENSE-MIT) and
+[LICENSE-APACHE-2.0](LICENSE-APACHE-2.0). Dependencies, bundled libraries, fonts and
 other third-party material keep their own licenses; see [NOTICE](NOTICE) and
 [third-party notices](THIRD_PARTY_NOTICES.md).
 

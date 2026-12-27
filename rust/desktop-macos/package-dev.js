@@ -68,7 +68,7 @@ try {
   }
   generateFeatureCatalog(path.join(resources, "renderer/features"), path.join(resources, "renderer/features-catalog.js"));
 
-  for (const file of ["LICENSE", "LICENSE-MIT", "NOTICE", "THIRD_PARTY_NOTICES.md"]) {
+  for (const file of ["LICENSE", "LICENSE-APACHE-2.0", "LICENSE-MIT", "NOTICE", "THIRD_PARTY_NOTICES.md"]) {
     copy(path.join(root, file), path.join(licenses, file));
   }
   copyRustStandardLibraryNotices(root, path.join(licenses, "rust-standard-library"));

@@ -35,6 +35,7 @@ function checkPackagingContracts() {
 
   for (const needle of [
     "LICENSE",
+    "LICENSE-APACHE-2.0",
     "LICENSE-MIT",
     "NOTICE",
     "THIRD_PARTY_NOTICES.md",
@@ -90,7 +91,7 @@ function checkPackagingContracts() {
 }
 
 function checkNotices(licensesDir) {
-  for (const rootNotice of ["LICENSE", "LICENSE-MIT", "NOTICE", "THIRD_PARTY_NOTICES.md"]) {
+  for (const rootNotice of ["LICENSE", "LICENSE-APACHE-2.0", "LICENSE-MIT", "NOTICE", "THIRD_PARTY_NOTICES.md"]) {
     const bundled = path.join(licensesDir, rootNotice);
     assert.ok(fs.statSync(bundled, { throwIfNoEntry: false })?.isFile(), `Missing bundled notice: ${bundled}`);
     assert.equal(

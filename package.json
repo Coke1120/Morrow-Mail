@@ -1,10 +1,10 @@
 {
   "name": "morrow-mail",
   "version": "2.4.1",
-  "description": "Morrow Mail. Open-source native Rust mail client for Windows and macOS. Connect your own accounts, read and send mail, and install from GitHub Releases.",
+  "description": "Morrow Mail. Source-available (Apache 2.0-NC) native Rust mail client for Windows and macOS. Connect your own accounts, read and send mail, and install from GitHub Releases.",
   "private": true,
   "author": "Leo Ho",
-  "license": "Apache-2.0",
+  "license": "SEE LICENSE IN LICENSE",
   "scripts": {
     "prestart": "node scripts/check-boot-path/feature-catalog.js",
     "start": "node scripts/start-rust.js",
