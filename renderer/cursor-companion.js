@@ -44,6 +44,19 @@
     }
   }
 
+  function isPureAppleWebKit() {
+    try {
+      const ua = win && win.navigator && typeof win.navigator.userAgent === "string" ? win.navigator.userAgent : "";
+      return /AppleWebKit/.test(ua) && !/Chrome|Chromium|Edg|jsdom/i.test(ua);
+    } catch {
+      return false;
+    }
+  }
+
+  function shouldUsePopover(el = container) {
+    return !isPureAppleWebKit() && !!(el && typeof el.showPopover === "function");
+  }
+
   function safeStorageGet(key) {
     try {
       if (!win || !win.localStorage) return null;
@@ -291,11 +304,14 @@
     return { gx, gy };
   }
 
-  function promoteTopLayer() {
+  function promoteTopLayer(options) {
     if (!active || !container || container.hidden) return;
-    if (typeof container.showPopover !== "function") return;
+    if (!shouldUsePopover(container)) return;
+    const forceReopen = !options || options.force !== false;
     try {
-      if (typeof container.matches === "function" && container.matches(":popover-open")) {
+      const isOpen = typeof container.matches === "function" && container.matches(":popover-open");
+      if (isOpen) {
+        if (!forceReopen) return;
         if (typeof container.hidePopover === "function") container.hidePopover();
       }
       container.showPopover();
@@ -315,7 +331,7 @@
         container = doc.createElement("div");
         container.id = "cursor-companion";
         container.setAttribute("aria-hidden", "true");
-        if (typeof container.showPopover === "function") {
+        if (shouldUsePopover(container)) {
           container.setAttribute("popover", "manual");
         }
         imgEl = doc.createElement("img");
@@ -452,7 +468,7 @@
       const okViewport = readViewport();
       container.hidden = !okViewport;
       setSpriteImage(false);
-      if (okViewport) promoteTopLayer();
+      if (okViewport) promoteTopLayer({ force: false });
     }
   }
 
@@ -488,7 +504,7 @@
     }
     if (!doc || !doc.hidden) {
       container.hidden = false;
-      promoteTopLayer();
+      promoteTopLayer({ force: false });
     }
     if (!reducedMotion) {
       x = clamp(x, EDGE_PAD, Math.max(EDGE_PAD, vw - SPRITE_SIZE - EDGE_PAD));
@@ -625,7 +641,7 @@
       applyTransform();
     }
     if (!container.hidden) {
-      promoteTopLayer();
+      promoteTopLayer({ force: false });
     }
   }
 
