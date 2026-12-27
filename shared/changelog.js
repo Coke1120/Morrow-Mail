@@ -7,6 +7,10 @@
   else root.morrowChangelog = api;
 })(typeof window === "object" ? window : globalThis, function () {
   const NOTES = {
+    "2.4.4": [
+      "Stabilize macOS-15 AppleWebKit desktop smoke checks by trimming Reader body innerText before comparing rendered text in rust/desktop-fixture/smoke.js (#1609).",
+      "First published release carrying the Apache 2.0-NC source-available license (LicenseRef-Apache-2.0-NC, where -NC denotes the No Claude exclusion and commercial use remains welcome, preserving earlier MIT and Apache-2.0 grants in LICENSE-MIT and LICENSE-APACHE-2.0), synchronized v2.4.x documentation, and the macOS AppleWebKit cursor-companion top-layer fix (#1605, #1607).",
+    ],
     "2.4.3": [
       "Fix macOS AppleWebKit cursor-companion top-layer stability by skipping redundant manual popover promotion on pure AppleWebKit (where the companion already sits above the modal dialog shim) and deduplicating internal promotion calls, alongside stricter Reader body smoke diagnostics (#1607).",
       "Include the v2.4.2 Apache 2.0-NC source-available license transition (LicenseRef-Apache-2.0-NC, preserving earlier MIT and Apache-2.0 grants in LICENSE-MIT and LICENSE-APACHE-2.0) and v2.4.x documentation sync (README, MCP guide, and packaging notes), as v2.4.2 was held by the macOS release gate and not published.",

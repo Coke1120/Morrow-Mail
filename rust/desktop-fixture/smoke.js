@@ -70,7 +70,7 @@ if (location.search === "?role=reader") {
   }, "Standalone Reader body did not render");
   assert(window === window.top && document.documentElement.dataset.window === "reader" &&
     !location.hash, "Expected the standalone Reader document");
-  assert(body.innerText === expectedBody, "Standalone Reader Unicode body mismatch");
+  assert(body.innerText.trim() === expectedBody, "Standalone Reader Unicode body mismatch");
   const seed = await morrow.pullReaderSeed();
   assert(seed.accountId === readerSeed.accountId && seed.messageId === readerSeed.messageId,
     "Standalone Reader seed mismatch");
@@ -245,7 +245,7 @@ const body = await wait(() => {
   const element = document.querySelector(readerBody);
   return visible(element) && element;
 }, "Fixture Reader body did not render");
-if (body.innerText !== expectedBody) {
+if (body.innerText.trim() !== expectedBody) {
   const companion = window.morrowCursorCompanion?.getDebugState?.();
   assert(
     false,
@@ -289,7 +289,7 @@ assert(visible(openReader), "Reader toolbar open control is hidden");
 openReader.click();
 await waitForReaderClose(1);
 assert(location.search === "" && document.title === "Morrow Mail" &&
-  document.querySelector(readerBody)?.innerText === expectedBody, "Main window changed after closing the Reader");
+  document.querySelector(readerBody)?.innerText.trim() === expectedBody, "Main window changed after closing the Reader");
 
 const previousMailView = state.prefs.mailView;
 state.prefs.mailView = { ...previousMailView, layout: "window" };
