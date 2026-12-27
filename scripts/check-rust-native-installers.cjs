@@ -37,7 +37,7 @@ const { extractZip, verifyBundle } = require("./lib/update-installer");
 const { macZipName, verifyManifest, validateArtifact } = require("./lib/update-manifest");
 
 const ROOT = path.resolve(__dirname, "..");
-const ROOT_NOTICES = ["LICENSE", "LICENSE-MIT", "NOTICE", "THIRD_PARTY_NOTICES.md"];
+const ROOT_NOTICES = ["LICENSE", "LICENSE-APACHE-2.0", "LICENSE-MIT", "NOTICE", "THIRD_PARTY_NOTICES.md"];
 const FORBIDDEN_ARTIFACT_NAMES = new Set([
   "node",
   "node.exe",

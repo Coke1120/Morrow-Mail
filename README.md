@@ -174,14 +174,15 @@ See [packaging and updater notes](docs/PACKAGING.md).
 
 The package name is `morrow-mail`. Active native desktop and core modules live under `rust/` (44 Cargo manifests across desktop shells, storage/FTS, MIME/MBOX/ZIP, updater, credentials, and `morrow-mcp-native`), the first-party UI lives in `renderer/`, and shared specifications live in `shared/` (the former Electron `host/` runtime was retired after `v2.0.0`). Project guidance is in [AGENTS.md](AGENTS.md) and `.agents/skills/`. The old pre-Electron snapshot in [`legacy.zip`](legacy.zip) is archival only; see [LEGACY.md](LEGACY.md).
 
-Source: [Coke1120/Morrow-Mail](https://github.com/Coke1120/Morrow-Mail). Downloads: [Releases](https://github.com/Coke1120/Morrow-Mail/releases). License: [Apache License 2.0](LICENSE). Copyright (c) 2026 Leo Ho / HWL-HK. [Code of Conduct](CODE_OF_CONDUCT.md).
+Source: [Coke1120/Morrow-Mail](https://github.com/Coke1120/Morrow-Mail). Downloads: [Releases](https://github.com/Coke1120/Morrow-Mail/releases). License: [Apache 2.0-NC](LICENSE). Copyright (c) 2026 Leo Ho / HWL-HK. [Code of Conduct](CODE_OF_CONDUCT.md).
 
 The opening screen, What's new, and About & updates show the installed version,
 GitHub source and license links. What's new appears once for each app version;
 About & updates remains available from the sidebar.
 
-Earlier releases and previously MIT-licensed portions retain their MIT terms and
-notices in [LICENSE-MIT](LICENSE-MIT). Dependencies, bundled libraries, fonts and
+Earlier releases and previously MIT- or Apache-2.0-licensed portions retain their
+original terms and notices in [LICENSE-MIT](LICENSE-MIT) and
+[LICENSE-APACHE-2.0](LICENSE-APACHE-2.0). Dependencies, bundled libraries, fonts and
 other third-party material keep their own licenses; see [NOTICE](NOTICE) and
 [third-party notices](THIRD_PARTY_NOTICES.md).
 

@@ -4,7 +4,7 @@
 
 The packaged app boots the first-party renderer shipped in `renderer/` (see [INDEPENDENT_UI.md](INDEPENDENT_UI.md)). The default desktop packagers (`npm run dist:mac` → `scripts/pack-native-macos.js` and `npm run dist:win` → `scripts/pack-native-windows.js`) output native Rust bundles directly to `dist/` with zero Node.js or Electron runtime dependencies and bundle `morrow-mcp-native`.
 
-The native packagers copy the Apache 2.0 `LICENSE`, the unchanged earlier `LICENSE-MIT`, `NOTICE`, `THIRD_PARTY_NOTICES.md`, Cargo crate license notices (`scripts/rust-crate-licenses.js`), and Rust standard library notices into each distribution's `licenses` directory (`Contents/Resources/licenses` on macOS). `npm ci` regenerates the bundled Motion/PDF.js license text in `THIRD_PARTY_NOTICES.md` from the locked installed packages, while PDF font/character-map license files stay in `renderer/vendor/pdfjs` unchanged. Packaging must retain these files; project metadata does not relicense those components.
+The native packagers copy the Apache 2.0-NC `LICENSE`, the unchanged earlier `LICENSE-APACHE-2.0` and `LICENSE-MIT`, `NOTICE`, `THIRD_PARTY_NOTICES.md`, Cargo crate license notices (`scripts/rust-crate-licenses.js`), and Rust standard library notices into each distribution's `licenses` directory (`Contents/Resources/licenses` on macOS). `npm ci` regenerates the bundled Motion/PDF.js license text in `THIRD_PARTY_NOTICES.md` from the locked installed packages, while PDF font/character-map license files stay in `renderer/vendor/pdfjs` unchanged. Packaging must retain these files; project metadata does not relicense those components.
 
 ## Windows packaging
 

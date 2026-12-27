@@ -186,10 +186,10 @@ function checkFrontendAssetsAndNotices(load = readText, fileExists = isRegularFi
     assert.equal(Object.hasOwn(lock.packages, `node_modules/${retiredPkg}`), false,
       `package-lock.json must not retain retired package ${retiredPkg}`);
   }
-  assert.equal(pkg.license, "Apache-2.0", "package.json license must remain Apache-2.0");
-  assert.equal(lock.packages[""].license, "Apache-2.0", "package-lock root license must remain Apache-2.0");
+  assert.equal(pkg.license, "SEE LICENSE IN LICENSE", "package.json license must reference root LICENSE");
+  assert.equal(lock.packages[""].license, "SEE LICENSE IN LICENSE", "package-lock root license must reference root LICENSE");
 
-  for (const noticeFile of ["LICENSE", "LICENSE-MIT", "NOTICE", "THIRD_PARTY_NOTICES.md"]) {
+  for (const noticeFile of ["LICENSE", "LICENSE-APACHE-2.0", "LICENSE-MIT", "NOTICE", "THIRD_PARTY_NOTICES.md"]) {
     assert.ok(fileExists(noticeFile) && load(noticeFile).trim().length > 0, `Missing/empty root notice: ${noticeFile}`);
   }
 
@@ -254,7 +254,7 @@ function checkFrontendAssetsAndNotices(load = readText, fileExists = isRegularFi
 
   const winStage = load("rust/desktop-windows/stage-dev-package.cjs");
   for (const required of [
-    "LICENSE", "LICENSE-MIT", "NOTICE", "THIRD_PARTY_NOTICES.md",
+    "LICENSE", "LICENSE-APACHE-2.0", "LICENSE-MIT", "NOTICE", "THIRD_PARTY_NOTICES.md",
     "copyCrateLicenses", "copyRustStandardLibraryNotices", "morrow-mcp-native",
   ]) {
     assert.ok(winStage.includes(required), `rust/desktop-windows/stage-dev-package.cjs omits notice or native MCP step: ${required}`);
