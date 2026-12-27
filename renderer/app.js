@@ -64,6 +64,7 @@ function installWebkitDialogModalShim(win = typeof window !== "undefined" ? wind
       const parent = cur.parentElement;
       for (const sib of [...parent.children]) {
         if (sib === cur || skipTags.has(sib.tagName)) continue;
+        if (sib.id === "cursor-companion") continue;
         if (sib.classList && sib.classList.contains("wk-dialog-backdrop")) continue;
         hiddenNodes.push({
           el: sib,
@@ -138,6 +139,9 @@ function installWebkitDialogModalShim(win = typeof window !== "undefined" ? wind
     modalStack.push({ dialog: this, backdrop, hiddenNodes, prevFocus, prevAriaModal });
     origShow.call(this);
     applyOutsideInert(this, hiddenNodes);
+    if (win && win.morrowCursorCompanion && typeof win.morrowCursorCompanion.promoteTopLayer === "function") {
+      win.morrowCursorCompanion.promoteTopLayer();
+    }
     this.addEventListener("close", () => cleanupEntry(this), { once: true });
     touchAxTree();
 
@@ -5333,7 +5337,9 @@ function installDialogFocusRestore(win = typeof window !== "undefined" ? window 
     const origShowModal = proto.showModal;
     proto.showModal = function showModal() {
       rememberDialogReturnFocus(this);
-      return origShowModal.call(this);
+      const result = origShowModal.call(this);
+      win?.morrowCursorCompanion?.promoteTopLayer?.();
+      return result;
     };
     proto.__morrowFocusRestoreShim = true;
   }
@@ -5365,6 +5371,7 @@ function openDialog(id) {
   rememberDialogReturnFocus(dialog);
   if (motion) motion.prepare(dialog);
   dialog.showModal();
+  if (typeof window !== "undefined") window.morrowCursorCompanion?.promoteTopLayer?.();
   if (motion) motion.dialogIn(dialog);
 }
 
@@ -31370,6 +31377,39 @@ function syncAccentPicker(value) {
   if (reset) reset.disabled = clean === "#193c34";
 }
 
+let cursorCompanionCopyTimer = 0;
+function syncCursorCompanionSettingsUi() {
+  const apiCompanion = typeof window !== "undefined" ? window.morrowCursorCompanion : null;
+  const select = $("pref-cursor-companion");
+  if (!select || !apiCompanion) return;
+  const custom = typeof apiCompanion.getCustomGif === "function" ? apiCompanion.getCustomGif() : null;
+  const customOpt = select.querySelector('option[value="custom"]');
+  if (customOpt) customOpt.disabled = !custom;
+  select.value = typeof apiCompanion.getPreference === "function" ? apiCompanion.getPreference() : "morrow";
+  const removeBtn = $("pref-cursor-companion-remove");
+  const preview = $("pref-cursor-companion-preview");
+  const nameNode = $("pref-cursor-companion-custom-name");
+  if (removeBtn) removeBtn.hidden = !custom;
+  if (preview) {
+    if (custom && custom.restDataUrl) {
+      preview.src = custom.restDataUrl;
+      preview.hidden = false;
+    } else {
+      preview.removeAttribute("src");
+      preview.hidden = true;
+    }
+  }
+  if (nameNode) {
+    if (custom && custom.name) {
+      nameNode.textContent = custom.name;
+      nameNode.hidden = false;
+    } else {
+      nameNode.textContent = "";
+      nameNode.hidden = true;
+    }
+  }
+}
+
 async function loadSettings() {
   const status = $("settings-status");
   status.textContent = "";
@@ -31389,6 +31429,7 @@ async function loadSettings() {
   if (triagePreference && typeof mailTriage !== "undefined") triagePreference.checked = mailTriage.keepInboxUnread();
   paintMailDateSeparatorsControl();
   syncAccentPicker(state.prefs.accent);
+  syncCursorCompanionSettingsUi();
   paintScheduleDelay(state.prefs.scheduleDelay);
   if (!$("settings-prefs").hidden) await paintAgentLearned();
 }
@@ -44304,6 +44345,76 @@ function wire() {
       $("pref-accent").value = "#193C34";
       savePref(accentRow);
     });
+  }
+  if ($("pref-cursor-companion") && typeof window !== "undefined" && window.morrowCursorCompanion) {
+    const companionApi = window.morrowCursorCompanion;
+    syncCursorCompanionSettingsUi();
+    if (typeof companionApi.onChange === "function") {
+      companionApi.onChange(() => syncCursorCompanionSettingsUi());
+    }
+    $("pref-cursor-companion").addEventListener("change", (event) => {
+      const next = companionApi.setPreference(event.currentTarget.value);
+      event.currentTarget.value = next;
+      settingsInlineStatus($("pref-cursor-companion-custom-status"), "", false);
+      syncCursorCompanionSettingsUi();
+      setPrefSaveStatus("pref-cursor-companion", "Saved.", false);
+    });
+    const importBtn = $("pref-cursor-companion-import");
+    const fileInput = $("pref-cursor-companion-file");
+    const removeBtn = $("pref-cursor-companion-remove");
+    const copyPromptBtn = $("pref-cursor-companion-copy-prompt");
+    if (importBtn && fileInput) {
+      importBtn.addEventListener("click", () => fileInput.click());
+      fileInput.addEventListener("cancel", (event) => {
+        event.stopPropagation();
+      });
+      fileInput.addEventListener("change", async () => {
+        const file = fileInput.files && fileInput.files[0];
+        fileInput.value = "";
+        if (!file) return;
+        try {
+          await companionApi.importCustomGif(file);
+          settingsInlineStatus($("pref-cursor-companion-custom-status"), "", false);
+          syncCursorCompanionSettingsUi();
+          setPrefSaveStatus("pref-cursor-companion", "Saved.", false);
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err || "Could not import custom GIF.");
+          settingsInlineStatus($("pref-cursor-companion-custom-status"), message, true);
+        }
+      });
+    }
+    if (removeBtn) {
+      removeBtn.addEventListener("click", () => {
+        companionApi.removeCustomGif();
+        settingsInlineStatus($("pref-cursor-companion-custom-status"), "", false);
+        syncCursorCompanionSettingsUi();
+        setPrefSaveStatus("pref-cursor-companion", "Saved.", false);
+      });
+    }
+    if (copyPromptBtn) {
+      copyPromptBtn.addEventListener("click", async () => {
+        const promptText = ($("pref-cursor-companion-prompt-text") && $("pref-cursor-companion-prompt-text").textContent || "").trim()
+          || companionApi.SUGGESTED_PROMPT;
+        const copyStatus = $("pref-cursor-companion-copy-status");
+        if (cursorCompanionCopyTimer) {
+          clearTimeout(cursorCompanionCopyTimer);
+          cursorCompanionCopyTimer = 0;
+        }
+        try {
+          if (!navigator.clipboard || typeof navigator.clipboard.writeText !== "function") {
+            throw new Error("Clipboard unavailable");
+          }
+          await navigator.clipboard.writeText(promptText);
+          settingsInlineStatus(copyStatus, "Copied.", false);
+          cursorCompanionCopyTimer = setTimeout(() => {
+            cursorCompanionCopyTimer = 0;
+            settingsInlineStatus($("pref-cursor-companion-copy-status"), "", false);
+          }, 1800);
+        } catch {
+          settingsInlineStatus(copyStatus, "Could not copy automatically. Select and copy the prompt text above.", true);
+        }
+      });
+    }
   }
   $("signatures-open").addEventListener("click", openSignatures);
   const composeSignatures = $("brain-compose-signatures");

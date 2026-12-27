@@ -1652,7 +1652,7 @@ static NSString *attachmentPanelKey(BOOL isReader, id rawRequestId) {
     NSDictionary *mimeTypes = @{
         @"html": @"text/html", @"js": @"application/javascript", @"css": @"text/css",
         @"svg": @"image/svg+xml", @"json": @"application/json", @"png": @"image/png",
-        @"woff2": @"font/woff2"
+        @"gif": @"image/gif", @"woff2": @"font/woff2"
     };
     NSString *file = path.length > 1
         ? [[self.root stringByAppendingPathComponent:[path substringFromIndex:1]]

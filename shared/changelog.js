@@ -7,6 +7,11 @@
   else root.morrowChangelog = api;
 })(typeof window === "object" ? window : globalThis, function () {
   const NOTES = {
+    "2.4.1": [
+      "Introduce the in-window chibi cursor companion (enabled by default with the Morrow Mail mascot), plus 6 switchable animal presets (Dog, Cat, Lion, Tiger, Elephant, and Panda) under Settings -> General -> Appearance.",
+      "Keep background CPU usage at 0% by automatically switching to a static rest frame and pausing animations when the pointer is idle, leaves the window, loses focus, drags, or when Reduced Motion is active.",
+      "Support importing custom animated GIFs (up to 512 KiB with automatic static rest-frame extraction and cross-window sync), one-click copying of a Suggested AI Prompt, and native .gif MIME allowlisting across macOS and Windows WebViews.",
+    ],
     "2.4.0": [
       "Unify mail database access, runtime lifecycle, and file safety across all core and spoke crates with MailDbEngine dual-priority R/W routing, shared AppRuntime, morrow-fs-guard, IMMEDIATE write transactions, and SQLite hotspot/partial-index optimizations with incremental DomainMutation push updates.",
       "Deliver near-instant browsing, search, and triage with 60ms host push deltas, 0ms optimistic local Move with Undo grace window, ±2 neighbor message prefetching, FTS Top-K early termination, 1-RTT next-unread jump, hierarchical CancelTree request cancellation, and modular mail-list, reader, and attachment-preview controllers.",

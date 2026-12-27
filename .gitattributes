@@ -6,3 +6,7 @@ renderer/vendor/** linguist-vendored=true
 scripts/** linguist-vendored=true
 .agents/** linguist-vendored=true
 .cursor/** linguist-vendored=true
+
+# Binary image assets
+*.gif binary
+*.png binary

@@ -336,6 +336,7 @@ pub fn read_asset_bytes(
         "json" => "application/json; charset=utf-8",
         "svg" => "image/svg+xml",
         "png" => "image/png",
+        "gif" => "image/gif",
         "woff2" => "font/woff2",
         ext => pdfjs_asset_mime(uri_path, ext)?,
     };
@@ -685,6 +686,58 @@ mod tests {
             let sym = dir.path().join("link.pdf");
             std::os::unix::fs::symlink(&target_file, &sym).expect("symlink");
             assert!(write_pdf_bytes_safely(&sym, b"%PDF-1.4\n").is_err());
+        }
+    }
+
+    #[test]
+    fn read_asset_serves_cursor_pet_gif_and_png_with_strict_boundary() {
+        let root = repo_root();
+        let (gif_mime, gif_bytes) = read_asset_bytes(
+            &root,
+            "GET",
+            Some("morrow"),
+            Some("localhost"),
+            "/renderer/assets/cursor-pets/morrow-walk.gif",
+            None,
+        )
+        .expect("expected 200 OK for morrow-walk.gif");
+        assert_eq!(gif_mime, "image/gif");
+        assert!(
+            gif_bytes.starts_with(b"GIF89a") || gif_bytes.starts_with(b"GIF87a"),
+            "cursor-pet gif must have valid GIF header"
+        );
+
+        let (png_mime, png_bytes) = read_asset_bytes(
+            &root,
+            "GET",
+            Some("morrow"),
+            Some("localhost"),
+            "/renderer/assets/cursor-pets/morrow-rest.png",
+            None,
+        )
+        .expect("expected 200 OK for morrow-rest.png");
+        assert_eq!(png_mime, "image/png");
+        assert!(
+            png_bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]),
+            "cursor-pet png must have valid PNG header"
+        );
+
+        for blocked in [
+            "/renderer/assets/cursor-pets/../../package.json",
+            "/renderer/assets/cursor-pets/../index.html",
+        ] {
+            assert!(
+                read_asset_bytes(
+                    &root,
+                    "GET",
+                    Some("morrow"),
+                    Some("localhost"),
+                    blocked,
+                    None
+                )
+                .is_none(),
+                "traversal path must be blocked: {blocked}"
+            );
         }
     }
 }
