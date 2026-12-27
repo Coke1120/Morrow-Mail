@@ -14,6 +14,8 @@ async function run() {
   const lock = require("../package-lock.json");
   assert.equal(pkg.license, "SEE LICENSE IN LICENSE");
   assert.equal(lock.packages[""].license, pkg.license);
+  assert.match(pkg.description, /Source-available \(Apache 2\.0-NC\)/);
+  assert.ok(!/open[- ]source/i.test(pkg.description));
 
   const rootLicense = read("LICENSE").replace(/\r\n/g, "\n");
   assert.match(rootLicense, /^Apache 2\.0-NC License\nSPDX-License-Identifier: LicenseRef-Apache-2\.0-NC/m);
@@ -32,6 +34,8 @@ async function run() {
   assert.ok(readmeText.includes("[![License: Apache 2.0-NC](https://img.shields.io/badge/License-Apache_2.0--NC-blue.svg)](LICENSE)"));
   assert.ok(!/License-Apache_2\.0-(?!-NC)/.test(readmeText));
   assert.match(readmeText, /\[Apache 2\.0-NC\]\(LICENSE\)/);
+  assert.match(readmeText, /source-available \(Apache 2\.0-NC\)/);
+  assert.ok(!/Morrow Mail is an open[- ]source/i.test(readmeText));
   assert.match(readmeText, /Commercial use is welcome/);
   assert.match(readmeText, /mailto:leo@hwl-hk\.com/);
   assert.ok(!readmeText.includes("no-claude.com/pixel.gif"));
@@ -56,9 +60,22 @@ async function run() {
   assert.match(read("renderer/vendor/pdfjs/standard_fonts/LICENSE_LIBERATION"), /SIL OPEN FONT LICENSE Version 1\.1/);
   assert.match(read("renderer/vendor/pdfjs/cmaps/LICENSE"), /Adobe Systems Incorporated/);
 
+  const sponsorFeature = JSON.parse(read("renderer/features/058-sponsor-support.json"));
+  assert.match(sponsorFeature.blurb, /free and source-available \(Apache 2\.0-NC\)/);
+  assert.ok(!/open[- ]source/i.test(sponsorFeature.blurb));
+  const expectedSponsorFeature = JSON.parse(read("scripts/check-boot-path/features/058-sponsor-support.json"));
+  assert.match(expectedSponsorFeature[3], /free and source-available \(Apache 2\.0-NC\)/);
+  assert.ok(!/open[- ]source/i.test(expectedSponsorFeature[3]));
+
   const indexHtml = read("renderer/index.html");
   assert.ok(!indexHtml.includes("no-claude.com/pixel.gif"));
   const html = new JSDOM(indexHtml);
+  const aboutSummaryText = html.window.document.getElementById("about-summary").textContent;
+  assert.match(aboutSummaryText, /source-available desktop mail client/);
+  assert.ok(!/open[- ]source/i.test(aboutSummaryText));
+  const supportText = html.window.document.getElementById("settings-support").textContent;
+  assert.match(supportText, /free and source-available \(Apache 2\.0-NC\)/);
+  assert.ok(!/open[- ]source/i.test(supportText));
   for (const id of ["about-dialog", "changelog"]) {
     const dialog = html.window.document.getElementById(id);
     const links = [...dialog.querySelectorAll("a")];

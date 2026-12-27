@@ -9,7 +9,7 @@ Website: [https://hwl-hk.com/en/morrow-mail](https://hwl-hk.com/en/morrow-mail)
 
 Support: [GitHub Sponsors](https://github.com/sponsors/Coke1120) · [Buy Me a Coffee](https://buymeacoffee.com/coke1120)
 
-Morrow Mail is an open-source, lightweight native Rust desktop email and calendar client for macOS and Windows. It uses native Rust shells backed by the operating system's own webview — **AppKit + WebKit** on macOS and **Microsoft Edge WebView2** on Windows — with **zero bundled Node.js, Electron, or Chromium runtime**. Connect your own mailboxes, read and send mail locally, manage calendars, and optionally use AI or MCP tools on your terms.
+Morrow Mail is a source-available (Apache 2.0-NC), lightweight native Rust desktop email and calendar client for macOS and Windows. It uses native Rust shells backed by the operating system's own webview — **AppKit + WebKit** on macOS and **Microsoft Edge WebView2** on Windows — with **zero bundled Node.js, Electron, or Chromium runtime**. Connect your own mailboxes, read and send mail locally, manage calendars, and optionally use AI or MCP tools on your terms.
 
 Download the desktop app from [GitHub Releases](https://github.com/Coke1120/Morrow-Mail/releases). Ordinary mail works without AI, Bot access, or MCP.
 

@@ -731,7 +731,7 @@ assert.ok(html.includes('aria-label="Settings sections"'));
 assert.ok(html.includes('id="product-name"') && html.includes('class="product-name"') && html.includes(">Morrow Mail</p>"));
 const aboutSummary = html.match(/id="about-summary">([^<]+)</);
 assert.ok(aboutSummary, "About dialog needs a product summary");
-assert.match(aboutSummary[1], /open-source desktop mail client/);
+assert.match(aboutSummary[1], /source-available desktop mail client/);
 assert.match(aboutSummary[1], /IMAP or OAuth/);
 assert.match(aboutSummary[1], /GitHub Releases/);
 assert.match(aboutSummary[1], /Apache 2\.0-NC/);

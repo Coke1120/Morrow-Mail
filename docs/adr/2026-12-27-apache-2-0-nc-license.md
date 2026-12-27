@@ -31,6 +31,12 @@ and aligning repository metadata, packaging notices, and in-app license links.
   `renderer/features/053-project-license.json`, and documentation/test scripts to
   display `Apache 2.0-NC` and link to
   `https://github.com/Coke1120/Morrow-Mail/blob/main/LICENSE`.
+- Replace project self-descriptions of "open-source" / "free and open source" in
+  `README.md`, `package.json`, `renderer/index.html`, and
+  `renderer/features/058-sponsor-support.json` (plus mirrored boot-path and
+  license checks) with "source-available" / "free and source-available
+  (Apache 2.0-NC)" so project wording stays strictly consistent with
+  `Apache 2.0-NC`.
 
 ## Non-revocation of historical releases
 
