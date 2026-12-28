@@ -292,7 +292,16 @@ async function verifyReadingLayouts(page) {
    await choose(label);const d=await dimensions();assert.ok(d.messages.x>=0&&d.messages.right<=viewport.width,JSON.stringify({viewport,d}));
    if(viewport.width<=800&&layout!=='window')assert.ok(d.reader.y>=d.messages.bottom,JSON.stringify(d));
    const button=await page.locator('#mail-view-open').boundingBox();assert.ok(button.x>=0&&button.x+button.width<=viewport.width);
-   assert.ok(await page.locator('#message-list').evaluate(node=>node.scrollHeight>node.clientHeight));
+   assert.ok(await page.locator(viewport.width<=800?'#messages':'#message-list').evaluate(node=>node.scrollHeight>node.clientHeight));
+   if(viewport.width<=800){
+    const scrolledAway=await page.evaluate(()=>{
+     const m=document.getElementById('messages'),h=document.getElementById('list-head'),prev=m.scrollTop;
+     m.scrollTop=Math.ceil(h.getBoundingClientRect().height);
+     const away=m.scrollTop>0&&h.getBoundingClientRect().bottom<=m.getBoundingClientRect().top+2;
+     m.scrollTop=prev;return away;
+    });
+    assert.equal(scrolledAway,true,JSON.stringify({viewport,layout}));
+   }
    if(viewport.width<=900)assert.ok(await page.locator('#message-list').evaluate(node=>node.scrollWidth>node.clientWidth));
    await page.screenshot({path:path.join(output,`${layout}-${viewport.width}.png`)});
   }

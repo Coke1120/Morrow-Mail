@@ -7482,8 +7482,6 @@ textarea { min-height: 140px; resize: vertical; }
   html[data-nav="expanded"] {
     --rail-w: min(160px, 28vw);
   }
-  /* The stacked list can be shorter than its controls. Let them scroll away. */
-  .list-head { position: static; }
   .app { flex-direction: row; overflow-x: hidden; }
   .rail {
     flex-direction: column;
@@ -7502,7 +7500,8 @@ textarea { min-height: 140px; resize: vertical; }
   .actions { margin-left: auto; }
   .shell {
     grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: 180px 220px minmax(240px, 1fr);
+    grid-template-rows: 120px minmax(320px, 1.35fr) minmax(180px, 1fr);
+    overflow: auto;
     padding: 0 8px 8px;
     min-width: 0;
   }
@@ -7861,9 +7860,6 @@ textarea { min-height: 140px; resize: vertical; }
   :is(#message-list, #reader, #folders)::-webkit-scrollbar-thumb { background: ButtonText; }
 }
 @media (prefers-contrast: more) { #message-list, #reader, #folders { --scroll-thumb: var(--ink, #1a2420); } }
-@media (max-width: 800px) {
-  .shell { grid-template-rows: 120px minmax(320px, auto) minmax(240px, 1fr); }
-}
 @supports selector(::-webkit-scrollbar) {
   #message-list, #reader, #folders { scrollbar-color: auto; }
 }
@@ -7871,6 +7867,9 @@ textarea { min-height: 140px; resize: vertical; }
   .side { overflow-x: hidden; overflow-y: auto; }
   #side-mail { flex: 0 0 auto; min-width: 0; }
   #folders { overflow-x: hidden; overflow-y: visible; }
+  /* The stacked list can be shorter than its controls. Let them scroll away with #messages. */
+  #messages { overflow-x: hidden; overflow-y: auto; }
+  #message-list { flex: 1 0 auto; min-height: 0; overflow-x: auto; overflow-y: visible; }
 }
 
 .delivery-receipt { width: min(760px, 90vw); padding: 24px; max-height: 85vh; overflow: auto; }
@@ -8489,11 +8488,11 @@ html[data-window="translate"] #reader .translate-column h2 {
 @media (max-width: 800px) {
   #shell[data-mail-layout] {
     grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: 120px minmax(var(--mail-list-min-height, 200px), 1fr) minmax(180px, 1fr);
+    grid-template-rows: 120px minmax(max(var(--mail-list-min-height, 200px), 320px), 1.35fr) minmax(180px, 1fr);
     overflow: auto;
   }
   #shell[data-mail-layout] > .side, #shell[data-mail-layout] > #messages, #shell[data-mail-layout] > #reader-area { grid-column: 1; grid-row: auto; }
-  #shell[data-mail-layout="window"] { grid-template-rows: 120px minmax(var(--mail-list-min-height, 200px), 1fr); }
+  #shell[data-mail-layout="window"] { grid-template-rows: 120px minmax(max(var(--mail-list-min-height, 200px), 320px), 1fr); }
 }
 
 /* First-use guide shares the shell's native dialog, theme, and motion. */
