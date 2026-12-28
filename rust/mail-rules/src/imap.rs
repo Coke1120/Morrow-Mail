@@ -3,6 +3,7 @@
 use crate::js;
 use serde::Serialize;
 use serde_json::Value;
+use std::borrow::Cow;
 
 #[derive(Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -17,24 +18,118 @@ pub struct Step<'a> {
     pub move_to_id: Value,
 }
 
+fn joined_json_items(items: &[Value]) -> String {
+    items
+        .iter()
+        .map(js::string_or_empty)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn text_of(value: &Value) -> String {
-    fn joined(items: &[Value]) -> String {
-        items
-            .iter()
-            .map(js::string_or_empty)
-            .collect::<Vec<_>>()
-            .join(" ")
-    }
     if let Value::Array(items) = value {
-        return joined(items);
+        return joined_json_items(items);
     }
     let raw = js::string_or_empty(value);
     if raw.starts_with('[') {
+        if raw == "[]" {
+            return String::new();
+        }
         if let Ok(Value::Array(items)) = serde_json::from_str(&raw) {
-            return joined(&items);
+            return joined_json_items(&items);
         }
     }
     raw
+}
+
+fn text_of_str(raw: &str) -> Cow<'_, str> {
+    if raw.is_empty() || raw == "[]" {
+        return Cow::Borrowed("");
+    }
+    if raw.starts_with('[') {
+        if let Ok(Value::Array(items)) = serde_json::from_str(raw) {
+            return Cow::Owned(joined_json_items(&items));
+        }
+    }
+    Cow::Borrowed(raw)
+}
+
+#[inline]
+fn contains_ascii_ci(haystack: &str, needle_lower_ascii: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower_ascii.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    let nlen = n.len();
+    if nlen > h.len() {
+        return false;
+    }
+    let first_lo = n[0];
+    let first_hi = first_lo.to_ascii_uppercase();
+    let limit = h.len() - nlen;
+    let mut i = 0;
+    while i <= limit {
+        let b = h[i];
+        if (b == first_lo || b == first_hi)
+            && h[i + 1..i + nlen].eq_ignore_ascii_case(&n[1..])
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[inline]
+fn contains_ci_single(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.is_empty() {
+        return false;
+    }
+    if needle_lower.is_ascii() && haystack.is_ascii() {
+        return contains_ascii_ci(haystack, needle_lower);
+    }
+    haystack.to_lowercase().contains(needle_lower)
+}
+
+#[inline]
+fn contains_ci_joined2(a: &str, b: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if needle_lower.is_ascii() && !needle_lower.contains(' ') {
+        return contains_ci_single(a, needle_lower) || contains_ci_single(b, needle_lower);
+    }
+    format!("{a} {b}").to_lowercase().contains(needle_lower)
+}
+
+#[inline]
+fn contains_ci_joined3(a: &str, b: &str, c: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if needle_lower.is_ascii() && !needle_lower.contains(' ') {
+        return contains_ci_single(a, needle_lower)
+            || contains_ci_single(b, needle_lower)
+            || contains_ci_single(c, needle_lower);
+    }
+    format!("{a} {b} {c}").to_lowercase().contains(needle_lower)
+}
+
+/// Borrowed message view for zero-JSON-allocation inbox rule matching.
+#[derive(Debug, Clone, Copy)]
+pub struct BorrowedMessage<'a> {
+    pub from_addr: &'a str,
+    pub from_address: &'a str,
+    pub to_json: &'a str,
+    pub cc_json: &'a str,
+    pub subject: &'a str,
+    pub snippet: &'a str,
+    pub text_body: &'a str,
+    pub has_attachments: bool,
 }
 
 fn first_non_empty(values: &[&Value]) -> String {
@@ -186,6 +281,75 @@ impl Conditions {
             .enumerate()
             .all(|(index, needle)| needle.is_empty() || message.field(index).contains(needle))
     }
+
+    fn matches_borrowed_field(&self, index: usize, message: BorrowedMessage<'_>) -> bool {
+        let needle = &self.needles[index];
+        if needle.is_empty() {
+            return true;
+        }
+        match index {
+            0 => {
+                let from_raw = text_of_str(message.from_addr);
+                let from_part = if from_raw.trim().is_empty() {
+                    ""
+                } else {
+                    from_raw.as_ref()
+                };
+                let addr_raw = text_of_str(message.from_address);
+                let addr_part = if addr_raw.trim().is_empty() {
+                    ""
+                } else {
+                    addr_raw.as_ref()
+                };
+                if from_part.is_empty() {
+                    contains_ci_single(addr_part, needle)
+                } else if addr_part.is_empty() || from_part == addr_part {
+                    contains_ci_single(from_part, needle)
+                } else {
+                    contains_ci_joined2(from_part, addr_part, needle)
+                }
+            }
+            1 => {
+                let to_part = text_of_str(message.to_json);
+                let cc_part = text_of_str(message.cc_json);
+                contains_ci_joined2(&to_part, &cc_part, needle)
+            }
+            2 => {
+                let subj = text_of_str(message.subject);
+                contains_ci_single(&subj, needle)
+            }
+            _ => {
+                let subj = text_of_str(message.subject);
+                let body = text_of_str(message.text_body);
+                contains_ci_joined3(&subj, message.snippet, &body, needle)
+            }
+        }
+    }
+
+    fn matches_borrowed(&self, message: BorrowedMessage<'_>) -> bool {
+        if !self
+            .attachment
+            .is_none_or(|expected| expected == message.has_attachments)
+        {
+            return false;
+        }
+        if let Some(ref target) = self.block_sender_addr {
+            if target.is_empty() {
+                return false;
+            }
+            let msg_addr = [message.from_address, message.from_addr]
+                .into_iter()
+                .find_map(|raw| extract_bare_email(&text_of_str(raw)));
+            let Some(msg_addr) = msg_addr else {
+                return false;
+            };
+            if !msg_addr.eq_ignore_ascii_case(target) {
+                return false;
+            }
+            return (1..4).all(|index| self.matches_borrowed_field(index, message));
+        }
+        (0..4).all(|index| self.matches_borrowed_field(index, message))
+    }
 }
 
 pub struct CompiledRule(Conditions);
@@ -197,6 +361,18 @@ impl CompiledRule {
 
     pub fn matches_message(&self, message: &Value) -> bool {
         self.0.matches(&Message::new(message))
+    }
+
+    pub fn matches_borrowed(&self, message: BorrowedMessage<'_>) -> bool {
+        self.0.matches_borrowed(message)
+    }
+
+    pub fn needs_recipients(&self) -> bool {
+        !self.0.needles[1].is_empty()
+    }
+
+    pub fn needs_text_body(&self) -> bool {
+        !self.0.needles[3].is_empty()
     }
 }
 
@@ -495,5 +671,176 @@ mod tests {
         let msg = Message::new(&msg_row);
         assert!(msg.field(1).contains("[\"alpha\","), "field(1)={}", msg.field(1));
         assert!(msg.field(3).contains("[\"part1\","), "field(3)={}", msg.field(3));
+    }
+
+    #[test]
+    fn perf4_matches_borrowed_exact_parity_with_matches_message() {
+        let messages = vec![
+            crate::rules_store::DownloadedInboxMessage {
+                id: "m-1".into(),
+                uid: 1,
+                folder_path: "INBOX".into(),
+                from_addr: "Billing Team <billing@Vendor.Example>".into(),
+                from_address: "billing@vendor.example".into(),
+                from_display_name: "Billing Team".into(),
+                to_json: r#"["alice@example.com","Bob <bob@example.com>"]"#.into(),
+                cc_json: r#"["cc-team@example.com"]"#.into(),
+                subject: "Quarterly Invoice #42 — Café 東京".into(),
+                snippet: "Please review attached PDF".into(),
+                text_body: "Total due: 1200 USD (Kelvin K check)".into(),
+                date_iso: "2026-12-01T10:00:00Z".into(),
+                unread: true,
+                starred: false,
+                has_attachments: true,
+                gmail_id: "g-1".into(),
+            },
+            crate::rules_store::DownloadedInboxMessage {
+                id: "m-2".into(),
+                uid: 2,
+                folder_path: "INBOX".into(),
+                from_addr: "undisclosed".into(),
+                from_address: "Scammer <scammer@evil.example>".into(),
+                from_display_name: "".into(),
+                to_json: "[]".into(),
+                cc_json: "[]".into(),
+                subject: r#"["unclosed"#.into(),
+                snippet: "   ".into(),
+                text_body: "".into(),
+                date_iso: "2026-12-01T09:00:00Z".into(),
+                unread: false,
+                starred: false,
+                has_attachments: false,
+                gmail_id: "g-2".into(),
+            },
+            crate::rules_store::DownloadedInboxMessage {
+                id: "m-3".into(),
+                uid: 3,
+                folder_path: "INBOX".into(),
+                from_addr: "Alpha".into(),
+                from_address: "beta@example.com".into(),
+                from_display_name: "Alpha".into(),
+                to_json: r#"["one@example.com"]"#.into(),
+                cc_json: r#"["two@example.com"]"#.into(),
+                subject: "SubjPart".into(),
+                snippet: "SnipPart".into(),
+                text_body: "BodyPart".into(),
+                date_iso: "2026-12-01T08:00:00Z".into(),
+                unread: false,
+                starred: true,
+                has_attachments: false,
+                gmail_id: "g-3".into(),
+            },
+        ];
+
+        let rules = vec![
+            json!({ "kind": "general", "match": { "from": "vendor.example" } }),
+            json!({ "kind": "general", "match": { "from": "alpha beta@example.com" } }),
+            json!({ "kind": "block_sender", "match": { "from": "scammer@evil.example" } }),
+            json!({ "kind": "block_sender", "match": { "from": "billing@vendor.example", "hasAttachment": true } }),
+            json!({ "kind": "general", "match": { "to": "cc-team@example.com" } }),
+            json!({ "kind": "general", "match": { "to": "one@example.com two@example.com" } }),
+            json!({ "kind": "general", "match": { "to": " " } }),
+            json!({ "kind": "general", "match": { "subject": "café 東京" } }),
+            json!({ "kind": "general", "match": { "subject": "[\"unclosed" } }),
+            json!({ "kind": "general", "match": { "text": "k check" } }),
+            json!({ "kind": "general", "match": { "text": "subjpart snippart" } }),
+            json!({ "kind": "general", "match": { "text": "bodypart", "hasAttachment": false } }),
+        ];
+
+        for rule in &rules {
+            let compiled = CompiledRule::compile(rule);
+            for msg in &messages {
+                let expected = compiled.matches_message(&msg.to_matcher_value());
+                let actual = compiled.matches_borrowed(msg.as_borrowed_message());
+                assert_eq!(actual, expected, "mismatch for rule={rule} msg={}", msg.id);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "10k INBOX rule-match microbenchmark (run with --release -- --ignored --nocapture)"]
+    fn perf4_bench_10k_inbox_borrowed_vs_matcher_value() {
+        use std::time::Instant;
+
+        let body_pad = "Lorem ipsum dolor sit amet, consectetur adipiscing elit. ".repeat(32);
+        let messages: Vec<crate::rules_store::DownloadedInboxMessage> = (0..10_000i64)
+            .map(|i| {
+                let is_hit = i % 100 == 0;
+                crate::rules_store::DownloadedInboxMessage {
+                    id: format!("m-{i:05}"),
+                    uid: i + 1,
+                    folder_path: "INBOX".into(),
+                    from_addr: if is_hit {
+                        "Billing Team <billing@vendor.example>".into()
+                    } else {
+                        "Newsletter <news@digest.example>".into()
+                    },
+                    from_address: if is_hit {
+                        "billing@vendor.example".into()
+                    } else {
+                        "news@digest.example".into()
+                    },
+                    from_display_name: if is_hit {
+                        "Billing Team".into()
+                    } else {
+                        "Newsletter".into()
+                    },
+                    to_json: r#"["me@example.test"]"#.into(),
+                    cc_json: "[]".into(),
+                    subject: if is_hit {
+                        format!("Invoice #{i} ready")
+                    } else {
+                        format!("Daily digest #{i}")
+                    },
+                    snippet: "short snippet text".into(),
+                    text_body: body_pad.clone(),
+                    date_iso: "2026-12-01T10:00:00Z".into(),
+                    unread: true,
+                    starred: false,
+                    has_attachments: is_hit,
+                    gmail_id: format!("gm-{i}"),
+                }
+            })
+            .collect();
+
+        let rule = json!({
+            "kind": "general",
+            "match": { "from": "billing@vendor.example", "subject": "invoice" }
+        });
+        let compiled = CompiledRule::compile(&rule);
+
+        let rounds = 5;
+        let mut before_ms = Vec::with_capacity(rounds);
+        let mut after_ms = Vec::with_capacity(rounds);
+        for _ in 0..rounds {
+            let t0 = Instant::now();
+            let mut hits_before = 0usize;
+            for msg in &messages {
+                if compiled.matches_message(&msg.to_matcher_value()) {
+                    hits_before += 1;
+                }
+            }
+            before_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+
+            let t1 = Instant::now();
+            let mut hits_after = 0usize;
+            for msg in &messages {
+                if compiled.matches_borrowed(msg.as_borrowed_message()) {
+                    hits_after += 1;
+                }
+            }
+            after_ms.push(t1.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(hits_before, 100);
+            assert_eq!(hits_after, 100);
+        }
+        before_ms.sort_by(f64::total_cmp);
+        after_ms.sort_by(f64::total_cmp);
+        let b_med = before_ms[rounds / 2];
+        let a_med = after_ms[rounds / 2];
+        eprintln!(
+            "PERF4_10K_MATCH before_median_ms={b_med:.3} after_median_ms={a_med:.3} speedup={:.1}x reduction_pct={:.1}%",
+            b_med / a_med.max(1e-6),
+            (1.0 - a_med / b_med) * 100.0
+        );
     }
 }
