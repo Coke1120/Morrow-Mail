@@ -70,6 +70,10 @@
   }
 }
 
+:root[data-reduced-motion="1"] .reader-find:not([hidden]) {
+  animation: none !important;
+}
+
 @media (forced-colors: active) {
   .reader-find {
     border-bottom: 1px solid CanvasText;

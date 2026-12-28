@@ -343,12 +343,175 @@ async function testReaderFindPaintSkipsNullRange() {
   }
 }
 
+
+async function testReaderQuoteFoldAndFindAutoReveal() {
+  const dom = new JSDOM(`<!doctype html><html><body>
+    <article id="reader">
+      <div class="reader-actions" style="height:44px"></div>
+      <div id="controls"></div>
+      <div id="body" class="body is-html"></div>
+    </article>
+  </body></html>`, { url: "https://fixture.invalid", runScripts: "outside-only", pretendToBeVisual: true });
+
+  try {
+    const { window } = dom;
+    const { document } = window;
+    const highlights = createStrictHighlightPolyfill(window);
+    const raf = makeManualRaf(window);
+    const reader = document.getElementById("reader");
+    const actions = reader.querySelector(".reader-actions");
+    const controls = document.getElementById("controls");
+    const body = document.getElementById("body");
+
+    reader.scrollTop = 0;
+    reader.getBoundingClientRect = () => ({ top: 0, bottom: 320, height: 320 });
+    actions.getBoundingClientRect = () => ({ top: 0, bottom: 44, height: 44 });
+    window.HTMLElement.prototype.scrollIntoView = () => {};
+    window.HTMLElement.prototype.getClientRects = () => [{ top: 0, bottom: 20, height: 20 }];
+    window.Range.prototype.getClientRects = () => [{ top: 260, bottom: 280, height: 20 }];
+    window.Range.prototype.getBoundingClientRect = () => ({ top: 260, bottom: 280, height: 20 });
+
+    const quoteFoldSrc = fs.readFileSync(path.join(root, "renderer/reader-quote-fold.js"), "utf8");
+    const readerFindSrc = fs.readFileSync(path.join(root, "renderer/reader-find.js"), "utf8");
+    vm.runInContext(quoteFoldSrc, dom.getInternalVMContext(), { filename: "reader-quote-fold.js" });
+    vm.runInContext(readerFindSrc, dom.getInternalVMContext(), { filename: "reader-find.js" });
+
+    // 1. Short inline quote (<12 lines), signature, and code-only quote stay open (0 toggles)
+    body.innerHTML =
+      "<p>Short reply</p>" +
+      "<blockquote><p>Line 1</p><p>Line 2</p><p>Line 3</p></blockquote>" +
+      "<p>Inline comment</p>" +
+      "<blockquote><pre><code>" + Array.from({ length: 16 }, (_, i) => "const x" + i + " = " + i + ";").join("\n") + "</code></pre></blockquote>" +
+      "<p>-- \nAlice</p>";
+    window.morrowReaderQuoteFold.mount(body, null);
+    assert.equal(body.querySelectorAll("[data-quote-toggle]").length, 0, "short inline quote, code-only quote, and signature stay expanded");
+
+    // 2. Long trailing HTML quote (>=12 lines) folds behind Show quoted history (N lines) & toggles via click/Enter/Space
+    let deepNested = "<p>Round 20: Clause 14.3 indemnity cap</p>";
+    for (let i = 19; i >= 1; i--) {
+      deepNested = `<p>Round ${i}: review note</p><blockquote>${deepNested}</blockquote>`;
+    }
+    body.innerHTML =
+      "<p>Latest legal reply.</p>" +
+      "<blockquote><p>Short inline quote stays open</p></blockquote>" +
+      "<p>Follow-up comment after short quote.</p>" +
+      `<blockquote>${deepNested}</blockquote>`;
+    window.morrowReaderQuoteFold.mount(body, null);
+
+    const toggles = body.querySelectorAll("[data-quote-toggle]");
+    assert.equal(toggles.length, 1, "only long trailing quote folds; short inline quote stays open");
+    const toggle = toggles[0];
+    const panel = body.querySelector("[data-quote-panel]");
+    assert.equal(toggle.getAttribute("aria-expanded"), "false");
+    assert.equal(toggle.getAttribute("aria-controls"), panel.id);
+    assert.equal(toggle.textContent, "Show quoted history (20 lines)");
+    assert.equal(panel.hidden, true);
+    assert.equal(body.querySelector("blockquote.reader-quote-block").closest("[hidden]"), null, "short inline quote remains visible");
+
+    // Click expands and collapses
+    toggle.click();
+    assert.equal(toggle.getAttribute("aria-expanded"), "true");
+    assert.equal(toggle.textContent, "Hide quoted history");
+    assert.equal(panel.hidden, false);
+    toggle.click();
+    assert.equal(toggle.getAttribute("aria-expanded"), "false");
+    assert.equal(panel.hidden, true);
+
+    // Enter and Space toggle cleanly
+    toggle.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    assert.equal(toggle.getAttribute("aria-expanded"), "true");
+    assert.equal(panel.hidden, false);
+    toggle.dispatchEvent(new window.KeyboardEvent("keydown", { key: " ", bubbles: true, cancelable: true }));
+    assert.equal(toggle.getAttribute("aria-expanded"), "false");
+    assert.equal(panel.hidden, true);
+
+    // 3. Find in this email matches inside folded quote, skips toggle UI label, auto-expands, and scrolls below sticky find bar
+    window.morrowReaderFind.mount(reader, controls, body, () => true);
+    controls.querySelector("button").click();
+    const form = reader.querySelector("form.reader-find");
+    form.getBoundingClientRect = () => ({ top: 44, bottom: 84, height: 40 });
+    const input = form.querySelector('input[type="search"]');
+    const status = form.querySelector('[role="status"]');
+
+    // Toggle UI button text itself must not pollute search matches
+    input.value = "Show quoted history";
+    input.dispatchEvent(new window.Event("input", { bubbles: true }));
+    raf.flush();
+    assert.equal(status.textContent, "No matches", "quote toggle button text must not be indexed as email content");
+    assert.equal(panel.hidden, true, "no match keeps folded quote collapsed");
+
+    // Match inside folded trailing quote auto-expands and scrolls into view below sticky chrome (44+40=84px)
+    input.value = "indemnity cap";
+    input.dispatchEvent(new window.Event("input", { bubbles: true }));
+    raf.flush();
+    assert.equal(status.textContent, "1 of 1");
+    assert.equal(panel.hidden, false, "match inside folded quote auto-expands panel");
+    assert.equal(toggle.getAttribute("aria-expanded"), "true");
+    assert.equal(toggle.textContent, "Hide quoted history");
+    assert.equal([...highlights.get("reader-find-current")][0].toString(), "indemnity cap");
+    // Sticky chrome = 44 + 40 = 84px -> visible center in [84, 320] is 202; match center = 270 -> scrollTop += 68
+    assert.equal(reader.scrollTop, 68, "scrolls revealed match below sticky action + find bar");
+
+    // 4. Plain-text long trailing quote (>=12 lines) also folds while signature stays unquoted & expanded
+    window.morrowReaderFind.clear();
+    body.className = "body is-plain";
+    const plainLines = [
+      "Thanks for the draft.",
+      "",
+      "On Mon, Alice wrote:",
+      ...Array.from({ length: 14 }, (_, i) => `> Quoted clause line ${i + 1}`),
+      "",
+      "-- ",
+      "> Not a quote inside signature",
+    ];
+    const plainText = plainLines.join("\n");
+    body.replaceChildren();
+    for (const part of plainText.split(/\n\s*\n/).filter(s => s.trim())) {
+      const p = document.createElement("p");
+      p.textContent = part;
+      body.appendChild(p);
+    }
+    window.morrowReaderQuoteFold.mount(body, plainText);
+    const plainToggle = body.querySelector("[data-quote-toggle]");
+    assert.ok(plainToggle, "long plain-text trailing quote folds");
+    assert.equal(plainToggle.textContent, "Show quoted history (14 lines)");
+    assert.equal(plainToggle.getAttribute("aria-expanded"), "false");
+    const sigParagraph = Array.from(body.children).at(-1);
+    assert.match(sigParagraph.textContent, /Not a quote inside signature/);
+    assert.equal(sigParagraph.closest("[hidden]"), null, "signature after trailing quote stays visible and expanded");
+  } finally {
+    dom.window.close();
+  }
+}
+
+async function testReaderReducedMotionCssParity() {
+  const findCss = fs.readFileSync(path.join(root, "renderer/reader-find.css"), "utf8");
+  const quoteCss = fs.readFileSync(path.join(root, "renderer/reader-quote-fold.css"), "utf8");
+  assert.match(
+    findCss,
+    /:root\[data-reduced-motion="1"\]\s+\.reader-find:not\(\[hidden\]\)\s*\{[^}]*animation:\s*none\s*!important;/s,
+    'reader-find.css must align :root[data-reduced-motion="1"] with prefers-reduced-motion: reduce',
+  );
+  assert.match(
+    quoteCss,
+    /:root\[data-reduced-motion="1"\]\s+\.body\s+\.reader-quote-panel:not\(\[hidden\]\)\s*\{[^}]*animation:\s*none\s*!important;/s,
+    'reader-quote-fold.css must disable panel reveal animation under :root[data-reduced-motion="1"]',
+  );
+  assert.match(
+    quoteCss,
+    /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[\s\S]*?\.reader-quote-panel:not\(\[hidden\]\)\s*\{[^}]*animation:\s*none\s*!important;/,
+    "reader-quote-fold.css must disable animations under prefers-reduced-motion: reduce",
+  );
+}
+
 (async () => {
   await testComposeFindRestoresReplyQuoteStyles();
   await testComposeSelectionFormatRestoresReplyQuoteStyles();
   await testReaderFindNullRangeGuard();
   await testReaderFindImgStyleFilter();
   await testReaderFindPaintSkipsNullRange();
+  await testReaderQuoteFoldAndFindAutoReveal();
+  await testReaderReducedMotionCssParity();
   console.log("w9-fe-1-compose-reader-find-ok");
 })().catch(err => {
   console.error(err);
