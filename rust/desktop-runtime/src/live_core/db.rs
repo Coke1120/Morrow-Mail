@@ -1708,6 +1708,26 @@ pub(crate) fn ensure_body_fill_mail_index(conn: &Connection) -> Result<usize, St
     Ok(1)
 }
 
+pub(crate) fn ensure_attachments_meta_mail_index(conn: &Connection) -> Result<usize, String> {
+    if !has_column(conn, "messages", "account_id")
+        || !has_column(conn, "messages", "folder_path")
+        || !has_column(conn, "messages", "list_sort_ts")
+        || !has_column(conn, "messages", "id")
+        || !has_column(conn, "messages", "date_source")
+        || !has_column(conn, "messages", "is_draft")
+        || !has_column(conn, "messages", "has_attachments")
+    {
+        return Ok(0);
+    }
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS messages_attachments_meta \
+         ON messages(account_id, folder_path, list_sort_ts DESC, id, date_source, is_draft) \
+         WHERE has_attachments = 1;",
+    )
+    .map_err(|err| format!("Failed to ensure attachments-meta mail index: {err}"))?;
+    Ok(1)
+}
+
 pub(crate) fn ensure_delete_journal_mode(
     conn: &Connection,
     directory: &Path,
@@ -13983,5 +14003,256 @@ mod p3_w2a_2_pooled_prefetch_tests {
                 Ok(())
             })
             .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod attachments_meta_index_tests {
+    use super::*;
+
+    const WARM_ATTACHMENT_META_SQL: &str =
+        "SELECT m.id, m.account_id, m.folder_path, m.list_sort_ts,                 CASE WHEN m.date_source IS 'unknown' THEN 1 ELSE 0 END,                 COALESCE(m.is_draft, 0)          FROM main.messages m          CROSS JOIN main.accounts connected ON connected.id = m.account_id          WHERE m.has_attachments = 1";
+
+    fn explain_query_plan(conn: &Connection, sql: &str) -> String {
+        let mut stmt = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .expect("prepare EXPLAIN QUERY PLAN");
+        stmt.query_map([], |row| row.get::<_, String>(3))
+            .expect("query EXPLAIN QUERY PLAN")
+            .map(Result::unwrap)
+            .collect::<Vec<_>>()
+            .join(" | ")
+    }
+
+    fn seed_messages_db(total_rows: usize, attachment_every: usize) -> Connection {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "trusted_schema", false).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT NOT NULL);
+             CREATE TABLE messages (
+                 id TEXT PRIMARY KEY,
+                 account_id TEXT NOT NULL,
+                 folder_path TEXT NOT NULL,
+                 list_sort_ts INTEGER NOT NULL,
+                 date_source TEXT,
+                 is_draft INTEGER NOT NULL DEFAULT 0,
+                 has_attachments INTEGER NOT NULL DEFAULT 0,
+                 attachments_json TEXT NOT NULL DEFAULT '[]'
+             );
+             INSERT INTO accounts (id, email) VALUES ('acct-1', 'user@example.invalid');",
+        )
+        .unwrap();
+        let tx = conn.transaction().unwrap();
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO messages
+                        (id, account_id, folder_path, list_sort_ts, date_source, is_draft, has_attachments, attachments_json)
+                     VALUES (?1, 'acct-1', 'INBOX', ?2, ?3, ?4, ?5, ?6)",
+                )
+                .unwrap();
+            for i in 0..total_rows {
+                let has_att = if attachment_every > 0 && i % attachment_every == 0 {
+                    1
+                } else {
+                    0
+                };
+                let date_src = if i % 7 == 0 { "unknown" } else { "header" };
+                let is_draft = if i % 50 == 0 { 1 } else { 0 };
+                let att_json = if has_att == 1 {
+                    r#"[{"filename":"invoice.pdf","contentType":"application/pdf","size":1024}]"#
+                } else {
+                    "[]"
+                };
+                stmt.execute(rusqlite::params![
+                    format!("msg-{i}"),
+                    (1_700_000_000_000_i64) + (i as i64) * 1000,
+                    date_src,
+                    is_draft,
+                    has_att,
+                    att_json
+                ])
+                .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+        conn
+    }
+
+    #[test]
+    fn warm_attachment_meta_cache_uses_covering_partial_index() {
+        let mut conn = seed_messages_db(200, 10);
+
+        let before_plan = explain_query_plan(&conn, WARM_ATTACHMENT_META_SQL);
+        assert!(
+            !before_plan.contains("USING COVERING INDEX messages_attachments_meta"),
+            "unexpected covering index before DDL: {before_plan}"
+        );
+        assert!(
+            before_plan.contains("SCAN m"),
+            "expected full table scan before DDL, got: {before_plan}"
+        );
+
+        assert_eq!(ensure_attachments_meta_mail_index(&conn).unwrap(), 1);
+
+        let after_plan = explain_query_plan(&conn, WARM_ATTACHMENT_META_SQL);
+        assert!(
+            after_plan.contains("USING COVERING INDEX messages_attachments_meta"),
+            "expected covering partial index after DDL, got: {after_plan}"
+        );
+
+        // Verify warm_attachment_meta_cache executes cleanly against the covering index.
+        let cols = SummaryColumns::detect(&conn);
+        let cache = Arc::new(Mutex::new(AttachmentMetaCache::default()));
+        {
+            let tx = conn.transaction().unwrap();
+            let warmed = warm_attachment_meta_cache(&tx, cols, &cache, 1).unwrap();
+            assert!(warmed, "warm_attachment_meta_cache should succeed");
+            tx.commit().unwrap();
+        }
+        let guard = cache.lock().unwrap();
+        assert_eq!(guard.entries.len(), 20);
+        assert!(guard.entries.contains_key("msg-0"));
+        assert!(!guard.entries.contains_key("msg-1"));
+    }
+
+    #[test]
+    fn ensure_attachments_meta_mail_index_skips_minimal_schema_missing_any_required_column() {
+        let all_cols = [
+            ("account_id", "TEXT NOT NULL"),
+            ("folder_path", "TEXT NOT NULL"),
+            ("list_sort_ts", "INTEGER NOT NULL"),
+            ("id", "TEXT PRIMARY KEY"),
+            ("date_source", "TEXT"),
+            ("is_draft", "INTEGER NOT NULL DEFAULT 0"),
+            ("has_attachments", "INTEGER NOT NULL DEFAULT 0"),
+        ];
+
+        for omit_idx in 0..all_cols.len() {
+            let conn = Connection::open_in_memory().unwrap();
+            conn.pragma_update(None, "trusted_schema", false).unwrap();
+            let cols_ddl = all_cols
+                .iter()
+                .enumerate()
+                .filter(|(idx, _)| *idx != omit_idx)
+                .map(|(_, (name, ty))| format!("{name} {ty}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            conn.execute_batch(&format!("CREATE TABLE messages ({cols_ddl});"))
+                .unwrap();
+
+            assert_eq!(
+                ensure_attachments_meta_mail_index(&conn).unwrap(),
+                0,
+                "expected Ok(0) when omitting column {}",
+                all_cols[omit_idx].0
+            );
+            let exists: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'messages_attachments_meta'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                exists, 0,
+                "index must not be created when omitting column {}",
+                all_cols[omit_idx].0
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "synthetic 10k/50k/100k warm_attachment_meta_cache benchmark; run with --ignored --nocapture"]
+    fn bench_warm_attachment_meta_cache_10k_50k_100k() {
+        use std::time::Instant;
+
+        let body_pad = "x".repeat(1024);
+        for total_rows in [10_000_usize, 50_000_usize, 100_000_usize] {
+            let dir = tempfile::tempdir().unwrap();
+            let db_file = dir.path().join("bench-mail.sqlite");
+            let mut conn = Connection::open(&db_file).unwrap();
+            conn.pragma_update(None, "trusted_schema", false).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT NOT NULL);
+                 CREATE TABLE messages (
+                     id TEXT PRIMARY KEY,
+                     account_id TEXT NOT NULL,
+                     folder_path TEXT NOT NULL,
+                     list_sort_ts INTEGER NOT NULL,
+                     date_source TEXT,
+                     is_draft INTEGER NOT NULL DEFAULT 0,
+                     has_attachments INTEGER NOT NULL DEFAULT 0,
+                     attachments_json TEXT NOT NULL DEFAULT '[]',
+                     text_body TEXT
+                 );
+                 INSERT INTO accounts (id, email) VALUES ('acct-1', 'user@example.invalid');",
+            )
+            .unwrap();
+            {
+                let tx = conn.transaction().unwrap();
+                let mut stmt = tx
+                    .prepare(
+                        "INSERT INTO messages
+                            (id, account_id, folder_path, list_sort_ts, date_source, is_draft, has_attachments, attachments_json, text_body)
+                         VALUES (?1, 'acct-1', 'INBOX', ?2, 'header', 0, ?3, ?4, ?5)",
+                    )
+                    .unwrap();
+                for i in 0..total_rows {
+                    let has_att = if i % 20 == 0 { 1 } else { 0 };
+                    let att_json = if has_att == 1 {
+                        r#"[{"filename":"invoice.pdf","contentType":"application/pdf","size":1024}]"#
+                    } else {
+                        "[]"
+                    };
+                    stmt.execute(rusqlite::params![
+                        format!("msg-{i}"),
+                        (1_700_000_000_000_i64) + (i as i64) * 1000,
+                        has_att,
+                        att_json,
+                        &body_pad
+                    ])
+                    .unwrap();
+                }
+                drop(stmt);
+                tx.commit().unwrap();
+            }
+
+            let cols = SummaryColumns::detect(&conn);
+            let before_plan = explain_query_plan(&conn, WARM_ATTACHMENT_META_SQL);
+
+            let measure_warm = |conn: &mut Connection| -> f64 {
+                let cache = Arc::new(Mutex::new(AttachmentMetaCache::default()));
+                {
+                    let tx = conn.transaction().unwrap();
+                    let ok = warm_attachment_meta_cache(&tx, cols, &cache, 1).unwrap();
+                    assert!(ok);
+                    tx.commit().unwrap();
+                }
+                let mut samples_ms = Vec::with_capacity(7);
+                for run in 2..=8_i64 {
+                    let tx = conn.transaction().unwrap();
+                    let t0 = Instant::now();
+                    let ok = warm_attachment_meta_cache(&tx, cols, &cache, run).unwrap();
+                    let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    assert!(ok);
+                    tx.commit().unwrap();
+                    samples_ms.push(dt_ms);
+                }
+                samples_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                samples_ms[samples_ms.len() / 2]
+            };
+
+            let before_ms = measure_warm(&mut conn);
+            assert_eq!(ensure_attachments_meta_mail_index(&conn).unwrap(), 1);
+            let after_plan = explain_query_plan(&conn, WARM_ATTACHMENT_META_SQL);
+            assert!(after_plan.contains("USING COVERING INDEX messages_attachments_meta"));
+            let after_ms = measure_warm(&mut conn);
+            let speedup = before_ms / after_ms.max(0.001);
+            println!(
+                "BENCH rows={total_rows} att_rows={} before_ms={before_ms:.3} after_ms={after_ms:.3} speedup={speedup:.2}x before_plan=[{before_plan}] after_plan=[{after_plan}]",
+                total_rows / 20
+            );
+        }
     }
 }
