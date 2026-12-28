@@ -266,6 +266,23 @@ async function testMotionPrimitivesJsdom() {
       assert.equal(dlg.open, false, "reducedMotion closeModal closes synchronously");
       assert.equal(dlg.dataset.closing, undefined);
       await cRed;
+
+      // App-level data-reduced-motion="1" attribute mutation cancels active animations & clears tokens
+      f.setReducedMotion(false);
+      const attrBox = f.document.createElement("div");
+      const attrBtn = f.document.createElement("button");
+      attrBtn.className = "is-btn-activated";
+      f.document.body.append(attrBox, attrBtn);
+      const pAttr = m.swapContent(attrBox, { duration: 1 });
+      const activeAnims = attrBox.getAnimations();
+      assert.ok(attrBox.dataset.motion && activeAnims.length > 0, "swapContent starts active animation before attribute toggle");
+      f.document.documentElement.dataset.reducedMotion = "1";
+      await tick(0);
+      assert.equal(attrBox.dataset.motion, undefined, "data-reduced-motion=1 clears [data-motion]");
+      assert.equal(activeAnims.every(a => a.cancelled), true, "data-reduced-motion=1 cancels in-flight WAAPI animations");
+      assert.equal(attrBtn.classList.contains("is-btn-activated"), false, "data-reduced-motion=1 clears .is-btn-activated");
+      await pAttr;
+      delete f.document.documentElement.dataset.reducedMotion;
     } finally {
       f.close();
     }
@@ -824,7 +841,16 @@ async function testRealChromiumSubmodulesAndPreview() {
       assert.ok(geom.dx <= 4, `receipt spinner X delta (${viewport.width}x${viewport.height}): ${geom.dx}`);
       assert.ok(geom.dy <= 16, `receipt spinner Y delta (${viewport.width}x${viewport.height}): ${geom.dy}`);
       if (reduced === "reduce") assert.equal(geom.spinAnim, "none");
-      else assert.notEqual(geom.spinAnim, "none");
+      else {
+        assert.notEqual(geom.spinAnim, "none");
+        const attrSpinAnim = await pdfPage.evaluate(() => {
+          document.documentElement.dataset.reducedMotion = "1";
+          const res = getComputedStyle(document.querySelector(".stage-busy-spin")).animationName;
+          delete document.documentElement.dataset.reducedMotion;
+          return res;
+        });
+        assert.equal(attrSpinAnim, "none", "receipt-pdf-preview stage-busy-spin must stop under data-reduced-motion=1");
+      }
 
       await pdfPage.evaluate(() => window.__releasePdf());
       await pdfPage.waitForFunction(() => document.getElementById("stage-busy").hidden === true && !document.getElementById("save").disabled);

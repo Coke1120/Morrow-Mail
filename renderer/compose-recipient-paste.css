@@ -45,3 +45,10 @@
     transition: none !important;
   }
 }
+
+:root[data-reduced-motion="1"] #compose-recipient-paste,
+:root[data-reduced-motion="1"] #compose-recipient-paste::backdrop,
+:root[data-reduced-motion="1"] #compose-recipient-paste-preview {
+  animation: none !important;
+  transition: none !important;
+}

@@ -37,3 +37,9 @@
     transition: none !important;
   }
 }
+
+:root[data-reduced-motion="1"] .compose-draft-comparison,
+:root[data-reduced-motion="1"] .compose-draft-comparison::backdrop {
+  animation: none !important;
+  transition: none !important;
+}

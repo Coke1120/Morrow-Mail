@@ -192,3 +192,14 @@
     transition: none !important;
   }
 }
+
+:root[data-reduced-motion="1"] #spam-block-dialog,
+:root[data-reduced-motion="1"] #spam-block-dialog::backdrop,
+:root[data-reduced-motion="1"] .spam-block-preview,
+:root[data-reduced-motion="1"] .spam-block-alert,
+:root[data-reduced-motion="1"] .blocked-sender-row,
+:root[data-reduced-motion="1"] #blocked-senders-list > .body-pending,
+:root[data-reduced-motion="1"] #blocked-senders-list > .body-pending .page-busy-spin {
+  animation: none !important;
+  transition: none !important;
+}

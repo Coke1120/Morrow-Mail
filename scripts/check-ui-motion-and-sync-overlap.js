@@ -126,9 +126,29 @@ function checkStylesheetContracts() {
   assert.match(css, /--motion-holdover:\s*180ms;/);
   assert.match(css, /--ease-icon-spring:\s*cubic-bezier\(0\.22,\s*1\.18,\s*0\.36,\s*1\);/);
   assert.match(css, /:root\[data-reduced-motion="1"\]/);
+  assert.match(css, /:root\[data-reduced-motion="1"\]\s+button:is\(\.is-syncing,\s*\.is-fetching,\s*\.is-loading,\s*\[aria-busy="true"\]\)::after/);
+  assert.match(css, /:root\[data-reduced-motion="1"\]\s+dialog::backdrop/);
+  assert.match(css, /:root\[data-reduced-motion="1"\]\s+\.row-actions\s*\{[^}]*opacity:\s*1;/);
+  for (const subCss of [
+    "renderer/timeline.css",
+    "renderer/ai-consent.css",
+    "renderer/reader-links.css",
+    "renderer/receipt-pdf-preview.css",
+    "renderer/spam-block.css",
+    "renderer/compose-draft-tools.css",
+    "renderer/compose-recipient-paste.css",
+  ]) {
+    const subSheet = fs.readFileSync(path.join(root, subCss), "utf8");
+    assert.match(subSheet, /:root\[data-reduced-motion="1"\]/, `${subCss} missing :root[data-reduced-motion="1"] parity rule`);
+  }
   const motionSrc = fs.readFileSync(path.join(root, "renderer/motion-ui.js"), "utf8");
   const motionBundle = fs.readFileSync(path.join(root, "renderer/motion.bundle.js"), "utf8");
-  for (const [label, pattern] of [["reducedMotion", /reducedMotion/], ["0.965", /(?:^|[^\d.])0?\.965\b/], ["0.982", /(?:^|[^\d.])0?\.982\b/]]) {
+  for (const [label, pattern] of [
+    ["reducedMotion", /reducedMotion/],
+    ["data-reduced-motion MutationObserver", /data-reduced-motion/],
+    ["0.965", /(?:^|[^\d.])0?\.965\b/],
+    ["0.982", /(?:^|[^\d.])0?\.982\b/],
+  ]) {
     assert.match(motionSrc, pattern, `motion-ui.js missing ${label}`);
     assert.match(motionBundle, pattern, `motion.bundle.js out of sync (missing ${label})`);
   }
@@ -258,11 +278,22 @@ async function run() {
     assert.equal(viewOpen.classList.contains("is-btn-activated"), false, "Reduced motion suppresses new button pulses");
     f.run("closeMailViewMenu()");
 
-    // App-level data-reduced-motion="1" toggle also short-circuits morrowMotion.reduced() and button pulses.
+    // App-level data-reduced-motion="1" toggle also short-circuits morrowMotion.reduced(),
+    // immediately clears in-flight [data-motion] / .is-btn-activated via MutationObserver, and suppresses new pulses.
     f.setReducedMotion(false);
     assert.equal(f.window.morrowMotion.reduced(), false);
+    pulseBtn.click();
+    await new Promise((r) => setTimeout(r, 35));
+    assert.equal(pulseBtn.classList.contains("is-btn-activated"), true);
+    const liveProbe = doc.createElement("div");
+    liveProbe.dataset.motion = "999";
+    doc.body.appendChild(liveProbe);
     doc.documentElement.dataset.reducedMotion = "1";
+    await tick();
     assert.equal(f.window.morrowMotion.reduced(), true, "data-reduced-motion=1 must enable reduced()");
+    assert.equal(liveProbe.dataset.motion, undefined, "data-reduced-motion=1 MutationObserver must clear active [data-motion]");
+    assert.equal(pulseBtn.classList.contains("is-btn-activated"), false, "data-reduced-motion=1 MutationObserver must clear .is-btn-activated");
+    liveProbe.remove();
     viewOpen.click();
     await new Promise((r) => setTimeout(r, 30));
     assert.equal(viewOpen.classList.contains("is-btn-activated"), false, "data-reduced-motion=1 suppresses button pulse");
@@ -1257,11 +1288,28 @@ async function checkHoverHoldoverCdp() {
     assert.equal(c5Media.twistFound, true);
     assert.match(c5Media.twistTransform, /^matrix\([^,]+,\s*-1,\s*1,\s*[^,]+,\s*0,\s*0\)$/, `Collapsed twist must retain -90deg matrix under reduced motion (got ${c5Media.twistTransform})`);
 
-    // Verify :root[data-reduced-motion="1"] also enforces reduced motion when OS media is no-preference.
+    // Verify :root[data-reduced-motion="1"] also enforces reduced motion when OS media is no-preference,
+    // including shimmer, notice, rail, timeline-spin, and live MutationObserver cleanup in motion-ui.js.
     await cdp.send("Emulation.setEmulatedMedia", {
       features: [{ name: "prefers-reduced-motion", value: "no-preference" }],
     });
-    await page.evaluate(() => { document.documentElement.dataset.reducedMotion = "1"; });
+    const attrClear = await page.evaluate(async () => {
+      delete document.documentElement.dataset.reducedMotion;
+      const box = document.createElement("div");
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "is-btn-activated";
+      document.body.append(box, btn);
+      window.morrowMotion.swapContent(box, { duration: 1.2, y: 10 });
+      const hadToken = Boolean(box.dataset.motion);
+      document.documentElement.dataset.reducedMotion = "1";
+      await new Promise((r) => setTimeout(r, 20));
+      const cleared = hadToken && !box.dataset.motion && box.getAnimations().length === 0 && !btn.classList.contains("is-btn-activated");
+      box.remove();
+      btn.remove();
+      return cleared;
+    });
+    assert.equal(attrClear, true, "Setting data-reduced-motion=1 must immediately clear active motion-ui animations and .is-btn-activated");
     await page.locator("#rail-calendar").hover();
     const c5Attr = await page.evaluate(() => {
       const cal = document.getElementById("rail-calendar");
@@ -1270,7 +1318,18 @@ async function checkHoverHoldoverCdp() {
       const railMail = document.getElementById("rail-mail");
       const mailPart = railMail.querySelector(".ico-flap");
       const collapsedTwistSvg = document.querySelector('button.folder-twist[aria-expanded="false"] svg');
-      return {
+      const refresh = document.getElementById("refresh");
+      refresh.classList.add("is-syncing");
+      const notice = document.getElementById("notice");
+      const rail = document.querySelector(".rail");
+      const tlDlg = document.getElementById("timeline-dialog");
+      const tlPending = document.createElement("div");
+      tlPending.className = "body-pending";
+      const tlSpin = document.createElement("span");
+      tlSpin.className = "page-busy-spin";
+      tlPending.appendChild(tlSpin);
+      tlDlg.appendChild(tlPending);
+      const res = {
         reduced: window.morrowMotion.reduced(),
         railTransition: getComputedStyle(cal).transitionDuration,
         railBg: getComputedStyle(cal).backgroundColor,
@@ -1280,7 +1339,16 @@ async function checkHoverHoldoverCdp() {
         partTransform: getComputedStyle(calPart).transform,
         mailPartTransform: getComputedStyle(mailPart).transform,
         twistTransform: collapsedTwistSvg ? getComputedStyle(collapsedTwistSvg).transform : null,
+        refreshAfterAnim: getComputedStyle(refresh, "::after").animationName,
+        refreshSvgAnim: getComputedStyle(refresh.querySelector("svg")).animationName,
+        noticeAnim: getComputedStyle(notice).animationName,
+        noticeTrans: getComputedStyle(notice).transitionDuration,
+        railPanelTrans: getComputedStyle(rail).transitionDuration,
+        timelineSpinAnim: getComputedStyle(tlSpin).animationName,
       };
+      refresh.classList.remove("is-syncing");
+      tlPending.remove();
+      return res;
     });
     assert.equal(c5Attr.reduced, true);
     assert.equal(c5Attr.railTransition, "0s");
@@ -1290,6 +1358,12 @@ async function checkHoverHoldoverCdp() {
     assert.equal(c5Attr.partAnim, "none");
     assert.equal(c5Attr.partTransform, "none");
     assert.equal(c5Attr.mailPartTransform, "none");
+    assert.equal(c5Attr.refreshAfterAnim, "none");
+    assert.equal(c5Attr.refreshSvgAnim, "none");
+    assert.equal(c5Attr.noticeAnim, "none");
+    assert.equal(c5Attr.noticeTrans, "0s");
+    assert.equal(c5Attr.railPanelTrans, "0s");
+    assert.equal(c5Attr.timelineSpinAnim, "none");
     assert.match(c5Attr.twistTransform, /^matrix\([^,]+,\s*-1,\s*1,\s*[^,]+,\s*0,\s*0\)$/);
     assert.deepEqual(errors, [], `CDP browser errors: ${JSON.stringify(errors)}`);
 
