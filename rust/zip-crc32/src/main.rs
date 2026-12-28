@@ -22,7 +22,7 @@ fn checksums(mut input: impl Read, mut output: impl Write) -> io::Result<()> {
         return Err(invalid());
     }
     let mut output_bytes = Vec::with_capacity(count as usize * 4);
-    let mut buffer = [0; 32 * 1024];
+    let mut buffer = [0; 64 * 1024];
     let mut budget = MAX_ZIP_BYTES;
     for _ in 0..count {
         let size = read_u32(&mut input)?;
