@@ -725,3 +725,169 @@ test('renderer/app.js registers #message-list and document capture scroll listen
   assert.match(src, /\$\("message-list"\)\.addEventListener\("scroll",[\s\S]*?,\s*\{\s*passive:\s*true\s*\}\);/);
   assert.match(src, /document\.addEventListener\("scroll",[\s\S]*?closeOrganizeMenu\(\);[\s\S]*?\},\s*\{\s*capture:\s*true,\s*passive:\s*true\s*\}\);/);
 });
+
+test('applyMailColumnWidths re-measures automatic columns on resize, ResizeObserver width change, hidden-to-visible transition, and handle focus without redundant style writes', t => {
+  const f = uiFixture(t);
+  const queuedFrames = [];
+  let frameSeq = 0;
+  f.window.requestAnimationFrame = cb => {
+    const id = ++frameSeq;
+    queuedFrames.push({ id, cb });
+    return id;
+  };
+  f.window.cancelAnimationFrame = id => {
+    const idx = queuedFrames.findIndex(item => item.id === id);
+    if (idx >= 0) queuedFrames.splice(idx, 1);
+  };
+  const flushFrames = () => {
+    while (queuedFrames.length) queuedFrames.shift().cb(16);
+  };
+
+  let roCallback = null;
+  f.window.ResizeObserver = class FakeResizeObserver {
+    constructor(cb) { roCallback = cb; }
+    observe() {}
+    disconnect() {}
+  };
+  f.ui.run("wireMailView();");
+  assert.equal(typeof roCallback, "function", "wireMailView registers ResizeObserver");
+
+  const list = f.get('message-list');
+  const subjectCell = list.querySelector('[data-sort-key="subject"]');
+  const subjectHandle = subjectCell.querySelector('[data-resize-column="subject"]');
+  let visibleWidth = 520;
+  let rectReads = 0;
+  for (const cell of list.querySelectorAll('[data-sort-key]')) {
+    const key = cell.dataset.sortKey;
+    cell.getBoundingClientRect = () => {
+      rectReads += 1;
+      if (visibleWidth === 0) return { width: 0 };
+      if (key === 'subject') return { width: visibleWidth };
+      return { width: key === 'star' ? 40 : 120 };
+    };
+  }
+
+  Object.defineProperty(f.window, 'innerWidth', { configurable: true, writable: true, value: 1400 });
+  f.ui.run("state.mailColumnWidths = {}; applyMailColumnWidths($('message-list'), true);");
+  flushFrames();
+  assert.equal(subjectHandle.getAttribute('aria-valuenow'), '520');
+  assert.equal(subjectHandle.getAttribute('aria-valuetext'), '520 pixels, automatic width');
+
+  let styleWrites = 0;
+  const origSetProp = list.style.setProperty.bind(list.style);
+  list.style.setProperty = (...args) => { styleWrites += 1; return origSetProp(...args); };
+
+  // 1) Same-breakpoint window resize (1400 -> 1100, CSS vars unchanged) defers re-measurement via rAF without style writes.
+  f.window.innerWidth = 1100;
+  visibleWidth = 360;
+  const readsBeforeResize = rectReads;
+  f.ui.run("applyMailColumnWidths($('message-list'), true);");
+  assert.equal(styleWrites, 0, 'same-breakpoint resize skips redundant CSS property writes');
+  assert.equal(rectReads, readsBeforeResize, 'same-breakpoint resize defers measurement to rAF');
+  assert.equal(queuedFrames.length, 1);
+  flushFrames();
+  assert.equal(subjectHandle.getAttribute('aria-valuenow'), '360');
+  assert.equal(subjectHandle.getAttribute('aria-valuetext'), '360 pixels, automatic width');
+
+  // 2) ResizeObserver #messages width change (splitter drag with same innerWidth) re-measures via rAF; unchanged width stays memoized.
+  visibleWidth = 310;
+  const readsBeforeRo = rectReads;
+  roCallback([{ target: f.get('messages'), contentRect: { width: 780 } }]);
+  assert.equal(styleWrites, 0, 'ResizeObserver width change skips redundant CSS property writes');
+  assert.equal(rectReads, readsBeforeRo, 'ResizeObserver width change performs zero sync column reflow');
+  assert.equal(queuedFrames.length, 1);
+  flushFrames();
+  assert.equal(subjectHandle.getAttribute('aria-valuenow'), '310');
+
+  const readsAfterRo = rectReads;
+  roCallback([{ target: f.get('messages'), contentRect: { width: 780 } }]);
+  assert.equal(queuedFrames.length, 0, 'unchanged ResizeObserver width remains memoized');
+  assert.equal(rectReads, readsAfterRo);
+
+  // 3) Hidden (0px) measurement must not lock cached.measured=true, so hidden->visible always re-measures.
+  visibleWidth = 0;
+  roCallback([{ target: f.get('messages'), contentRect: { width: 0 } }]);
+  flushFrames();
+  assert.equal(subjectHandle.getAttribute('aria-valuenow'), '140');
+  visibleWidth = 480;
+  // Even without another ResizeObserver width change, cached.measured=false ensures re-measurement once visible.
+  f.ui.run("applyMailColumnWidths($('message-list'), true);");
+  assert.equal(queuedFrames.length, 1, 'hidden 0px measurement must not mark entry measured');
+  flushFrames();
+  assert.equal(subjectHandle.getAttribute('aria-valuenow'), '480');
+  assert.equal(subjectHandle.getAttribute('aria-valuetext'), '480 pixels, automatic width');
+
+  // 4) handle.focus explicitly forces fresh automatic measurement without redundant style writes.
+  visibleWidth = 415;
+  subjectHandle.dispatchEvent(new f.window.Event('focus'));
+  assert.equal(styleWrites, 0, 'handle.focus skips redundant CSS property writes');
+  assert.equal(subjectHandle.getAttribute('aria-valuenow'), '415');
+  assert.equal(subjectHandle.getAttribute('aria-valuetext'), '415 pixels, automatic width');
+});
+
+test('applyMailColumnWidths updates aria-valuetext when toggling between automatic and default-pixel saved widths (date/star)', t => {
+  const f = uiFixture(t);
+  const queuedFrames = [];
+  let frameSeq = 0;
+  f.window.requestAnimationFrame = cb => {
+    const id = ++frameSeq;
+    queuedFrames.push({ id, cb });
+    return id;
+  };
+  f.window.cancelAnimationFrame = id => {
+    const idx = queuedFrames.findIndex(item => item.id === id);
+    if (idx >= 0) queuedFrames.splice(idx, 1);
+  };
+  const flushFrames = () => {
+    while (queuedFrames.length) queuedFrames.shift().cb(16);
+  };
+
+  const list = f.get('message-list');
+  const dateHandle = list.querySelector('[data-resize-column="date"]');
+  const starHandle = list.querySelector('[data-resize-column="star"]');
+  for (const cell of list.querySelectorAll('[data-sort-key]')) {
+    const key = cell.dataset.sortKey;
+    cell.getBoundingClientRect = () => ({ width: key === 'star' ? 40 : key === 'date' ? (f.window.innerWidth <= 960 ? 100 : 80) : 220 });
+  }
+
+  Object.defineProperty(f.window, 'innerWidth', { configurable: true, writable: true, value: 1280 });
+  f.ui.run("state.mailColumnWidths = {}; applyMailColumnWidths($('message-list'));");
+  assert.equal(dateHandle.getAttribute('aria-valuenow'), '80');
+  assert.equal(dateHandle.getAttribute('aria-valuetext'), '80 pixels, automatic width');
+  assert.equal(starHandle.getAttribute('aria-valuenow'), '40');
+  assert.equal(starHandle.getAttribute('aria-valuetext'), '40 pixels, automatic width');
+
+  let styleWrites = 0;
+  const origSetProp = list.style.setProperty.bind(list.style);
+  list.style.setProperty = (...args) => { styleWrites += 1; return origSetProp(...args); };
+
+  // {} -> { date: 80 } (matches default 80px) must remove ", automatic width" without rewriting CSS vars.
+  f.ui.run("state.mailColumnWidths = { date: 80 }; applyMailColumnWidths($('message-list'));");
+  assert.equal(styleWrites, 0, 'default-pixel saved width skips redundant CSS property writes');
+  assert.equal(dateHandle.getAttribute('aria-valuenow'), '80');
+  assert.equal(dateHandle.getAttribute('aria-valuetext'), '80 pixels');
+
+  // { date: 80 } -> {} must restore ", automatic width".
+  f.ui.run("state.mailColumnWidths = {}; applyMailColumnWidths($('message-list'));");
+  assert.equal(dateHandle.getAttribute('aria-valuenow'), '80');
+  assert.equal(dateHandle.getAttribute('aria-valuetext'), '80 pixels, automatic width');
+
+  // {} <-> { star: 40 } in deferred mode must also toggle ", automatic width".
+  f.ui.run("state.mailColumnWidths = { star: 40 }; applyMailColumnWidths($('message-list'), true);");
+  assert.equal(starHandle.getAttribute('aria-valuetext'), '40 pixels');
+  flushFrames();
+  f.ui.run("state.mailColumnWidths = {}; applyMailColumnWidths($('message-list'), true);");
+  flushFrames();
+  assert.equal(starHandle.getAttribute('aria-valuetext'), '40 pixels, automatic width');
+
+  // Narrow viewport (<=960px, default date 100px): {} <-> { date: 100 }.
+  f.window.innerWidth = 900;
+  f.ui.run("state.mailColumnWidths = {}; applyMailColumnWidths($('message-list'));");
+  assert.equal(dateHandle.getAttribute('aria-valuenow'), '100');
+  assert.equal(dateHandle.getAttribute('aria-valuetext'), '100 pixels, automatic width');
+  f.ui.run("state.mailColumnWidths = { date: 100 }; applyMailColumnWidths($('message-list'));");
+  assert.equal(dateHandle.getAttribute('aria-valuenow'), '100');
+  assert.equal(dateHandle.getAttribute('aria-valuetext'), '100 pixels');
+  f.ui.run("state.mailColumnWidths = {}; applyMailColumnWidths($('message-list'));");
+  assert.equal(dateHandle.getAttribute('aria-valuetext'), '100 pixels, automatic width');
+});
