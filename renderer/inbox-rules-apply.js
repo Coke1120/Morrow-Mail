@@ -72,15 +72,54 @@
     return str.length;
   }
 
+  function splitAddressTokens(input) {
+    const tokens = [];
+    let cur = "";
+    let inQuotes = false;
+    let escaped = false;
+    let angleDepth = 0;
+    for (let i = 0; i < input.length; i += 1) {
+      const ch = input[i];
+      if (escaped) {
+        cur += ch;
+        escaped = false;
+        continue;
+      }
+      if (inQuotes && ch === "\\") {
+        cur += ch;
+        escaped = true;
+        continue;
+      }
+      if (ch === '"') {
+        inQuotes = !inQuotes;
+        cur += ch;
+        continue;
+      }
+      if (!inQuotes) {
+        if (ch === "<") angleDepth += 1;
+        else if (ch === ">" && angleDepth > 0) angleDepth -= 1;
+        else if (angleDepth === 0 && (ch === "," || ch === ";")) {
+          if (cur.trim()) tokens.push(cur.trim());
+          cur = "";
+          continue;
+        }
+      }
+      cur += ch;
+    }
+    if (cur.trim()) tokens.push(cur.trim());
+    return tokens;
+  }
+
   function normalizeBareEmail(raw) {
     const cleaned = String(raw || "").replace(/[\u0000-\u001f\u007f]/g, " ").trim();
     if (!cleaned) return "";
-    const first = cleaned.split(/[,;]/)[0].trim();
-    const angle = first.match(/<([^<>]+)>/);
-    const candidate = (angle ? angle[1] : first).replace(/^["'\s]+|["'\s]+$/g, "").trim().toLowerCase();
-    if (!candidate || candidate.length > 254) return "";
-    if (!/^[^\s@<>",;:\\/()[\]]+@[^\s@<>",;:\\/()[\]]+\.[^\s@<>",;:\\/()[\]]+$/.test(candidate)) return "";
-    return candidate;
+    const emailRe = /^[^\s@<>",;:\\/()[\]]+@[^\s@<>",;:\\/()[\]]+\.[^\s@<>",;:\\/()[\]]+$/;
+    for (const token of splitAddressTokens(cleaned)) {
+      const angle = token.match(/<([^<>]+)>/);
+      const candidate = (angle ? angle[1] : token).replace(/^["'\s]+|["'\s]+$/g, "").trim().toLowerCase();
+      if (candidate && candidate.length <= 254 && emailRe.test(candidate)) return candidate;
+    }
+    return "";
   }
 
   function extractSenderAddress(email) {
@@ -408,15 +447,23 @@
       if (getAccountGen() !== startGen || host?.getInboxRulesAccountId?.() !== account.id) {
         return false;
       }
-    } else if (host?.getInboxRulesState?.()?.accountId !== account.id) {
-      await host?.loadInboxRules?.();
-      if (getAccountGen() !== startGen || host?.getInboxRulesAccountId?.() !== account.id) {
-        return false;
+    } else {
+      const st = host?.getInboxRulesState?.();
+      const destMissing = Array.isArray(st?.destinations) && st.destinations.length > 0
+        && (el("inbox-rule-label")?.options?.length || 0) <= 1
+        && (el("inbox-rule-move")?.options?.length || 0) <= 1;
+      const loaded = !!(st && st.accountId === account.id && st.api && !st.loading && !destMissing);
+      if (!loaded) {
+        host?.clearInboxRuleForm?.();
+        await host?.loadInboxRules?.();
+        if (getAccountGen() !== startGen || host?.getInboxRulesAccountId?.() !== account.id) {
+          return false;
+        }
       }
     }
 
-    if (host?.state?.view !== "brain") host?.openBrain?.("rules");
-    else host?.showBrainPane?.("rules");
+    if (host?.state?.view !== "brain") host?.openBrain?.("rules", { skipRulesLoad: true });
+    else host?.showBrainPane?.("rules", { skipRulesLoad: true });
 
     host?.clearInboxRuleForm?.();
 
@@ -531,8 +578,15 @@
       guidance.hidden = !showGuidance;
       guidance.textContent = showGuidance ? IMAP_GUIDANCE_MESSAGE : "";
     }
-    if (postSaveState && (!account || postSaveState.accountId !== account.id)) {
-      clearPostSavePrompt();
+    if (postSaveState) {
+      if (!account || postSaveState.accountId !== account.id) {
+        clearPostSavePrompt();
+      } else if (state && state.api && !state.loading && Array.isArray(state.rules)) {
+        const savedId = String(postSaveState.rule?.id || "").trim();
+        if (savedId && !state.rules.some(row => row && String(row.id || "").trim() === savedId)) {
+          clearPostSavePrompt();
+        }
+      }
     }
     if (prefillState && (!account || prefillState.accountId !== account.id)) {
       clearPrefill();
@@ -803,9 +857,10 @@
 
     const dialog = el("inbox-rule-apply-dialog");
     paintApplyDialog();
-    if (dialog && !dialog.open) {
-      if (host && typeof host.openDialog === "function") host.openDialog("inbox-rule-apply-dialog");
-      else if (typeof dialog.showModal === "function") dialog.showModal();
+    if (host && typeof host.openDialog === "function") {
+      host.openDialog("inbox-rule-apply-dialog");
+    } else if (dialog && !dialog.open && typeof dialog.showModal === "function") {
+      dialog.showModal();
     }
 
     try {

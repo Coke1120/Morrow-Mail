@@ -581,3 +581,162 @@ test("Stylesheet and feature manifests satisfy CSP, unicode-bidi, dark-mode, red
   assert.match(rendererJson.blurb, /Stop cancellation/);
   assert.match(rendererJson.blurb, /never permanent delete/);
 });
+
+test("FIX-ONCE P1-1: openCreateRuleFromMessage runs a single awaited load with 50ms delay, keeps form visible with destinations and #inbox-rule-from focused", async t => {
+  let listCount = 0;
+  const f = setupFixture(t, {
+    customCall: async (channel, payload) => {
+      if (channel === "mail:listInboxRules" && !payload?.action && payload?.accountId === "gm") {
+        listCount += 1;
+        await new Promise(resolve => setTimeout(resolve, 50));
+        return {
+          api: true,
+          backend: "gmail",
+          accountId: "gm",
+          rules: [
+            { id: "g-bills", kind: "general", name: "Power Bills", match: { from: "billing@power-co.example" }, actions: { markRead: true, addLabelIds: ["Label_Bills"] } },
+          ],
+          destinations: [{ id: "Label_Bills", name: "Bills" }, { id: "Label_Updates", name: "Updates" }],
+        };
+      }
+      return undefined;
+    },
+  });
+  const api = f.window.morrowInboxRulesApply;
+
+  // Case A: initial inboxRulesAccountId is empty (cross-account load)
+  const gmMsg = {
+    id: "m-async-1",
+    accountId: "gm",
+    from: "Power Billing <billing@power-co.example>",
+    subject: "Monthly Statement",
+  };
+  const okA = await api.openCreateRuleFromMessage(gmMsg);
+  assert.equal(okA, true);
+  assert.equal(listCount, 1, "must trigger exactly one mail:listInboxRules load, not a duplicate unawaited load");
+  assert.equal(f.document.getElementById("inbox-rule-form").hidden, false, "form must stay visible after openCreateRuleFromMessage");
+  assert.equal(f.document.getElementById("inbox-rule-from").value, "billing@power-co.example");
+  assert.equal(f.document.activeElement, f.document.getElementById("inbox-rule-from"), "focus must land on #inbox-rule-from");
+  const labelValues = [...f.document.getElementById("inbox-rule-label").options].map(o => o.value);
+  assert.ok(labelValues.includes("Label_Bills") && labelValues.includes("Label_Updates"), "destinations must be populated in #inbox-rule-label");
+
+  // Case B: inboxRulesAccountId === 'gm' already, but state was unloaded (api: false, destinations: [])
+  listCount = 0;
+  f.ui.run(`
+    inboxRulesAccountId = 'gm';
+    inboxRulesState = { api: false, backend: '', accountId: 'gm', rules: [], destinations: [], loading: false };
+    fillInboxRuleSelect('inbox-rule-label', [], 'Pick a label, or add none');
+  `);
+  const okB = await api.openCreateRuleFromMessage(gmMsg);
+  assert.equal(okB, true);
+  assert.equal(listCount, 1, "same-account unloaded path must await single mail:listInboxRules load");
+  assert.equal(f.document.getElementById("inbox-rule-form").hidden, false);
+  assert.equal(f.document.activeElement, f.document.getElementById("inbox-rule-from"));
+  const labelValuesB = [...f.document.getElementById("inbox-rule-label").options].map(o => o.value);
+  assert.ok(labelValuesB.includes("Label_Bills"), "same-account path must populate #inbox-rule-label destinations");
+});
+
+test("FIX-ONCE P1-2: openApplyDialog always invokes host.openDialog even when dialog is open with dataset.closing=1", async t => {
+  const f = setupFixture(t);
+  const api = f.window.morrowInboxRulesApply;
+  const dialog = f.document.getElementById("inbox-rule-apply-dialog");
+  let openDialogCalls = 0;
+
+  f.ui.run(`
+    inboxRulesAccountId = 'gm';
+    const origOpenDialog = openDialog;
+    globalThis.__openDialogCalls = 0;
+    openDialog = (id) => {
+      globalThis.__openDialogCalls += 1;
+      const d = $(id);
+      if (d) delete d.dataset.closing;
+      return origOpenDialog(id);
+    };
+    window.morrowInboxRulesApply.resetForTests();
+    window.morrowInboxRulesApply.wire({
+      call: (...a) => call(...a), state, accountLabel, isLocalMail, isReaderWindow, bareSenderAddress,
+      getAccountGen: () => accountGen, getInboxRulesAccountId: () => inboxRulesAccountId, getInboxRulesState: () => inboxRulesState, getInboxRuleSummary: inboxRuleSummary,
+      changeInboxRulesAccount, loadInboxRules, clearInboxRuleForm, showInboxRuleStatus, openBrain, showBrainPane, openDialog, closeDialog,
+      loadList: (...a) => loadList(...a), renderReader: (...a) => renderReader(...a),
+    });
+  `);
+
+  // Simulate mid-close animation state: dialog still open with dataset.closing = "1"
+  dialog.setAttribute("open", "");
+  dialog.dataset.closing = "1";
+
+  const gmAcct = f.ui.run("state.accounts[0]");
+  const ok = await api.openApplyDialog({
+    account: gmAcct,
+    backend: "gmail",
+    rule: { id: "g-bills", kind: "general", match: { from: "billing@power-co.example" }, actions: { markRead: true } },
+  });
+  assert.equal(ok, true);
+  openDialogCalls = f.ui.run("globalThis.__openDialogCalls");
+  assert.equal(openDialogCalls, 1, "openApplyDialog must call host.openDialog unconditionally to cancel closing animation");
+  assert.equal(dialog.dataset.closing, undefined);
+  assert.equal(dialog.open, true);
+});
+
+test("FIX-ONCE P1-3: normalizeBareEmail handles RFC 5322 quoted-comma display names and multi-recipient lists", async t => {
+  const f = setupFixture(t);
+  const api = f.window.morrowInboxRulesApply;
+
+  assert.equal(api.normalizeBareEmail('"Doe, Jane" <Jane@Example.COM>'), "jane@example.com");
+  assert.equal(api.normalizeBareEmail('"Doe, Jane" <jane@example.com>, "Smith, Bob" <bob@example.org>'), "jane@example.com");
+  assert.equal(api.normalizeBareEmail('"Escaped \\"Quote\\", Team" <Alerts@Tracker.Example>; other@foo.test'), "alerts@tracker.example");
+  assert.equal(api.normalizeBareEmail("invalid-token, \"Smith, Bob\" <bob@example.org>"), "bob@example.org");
+  assert.equal(api.normalizeBareEmail('"Doe, Jane" <not-valid>'), "");
+
+  const gmAcct = f.ui.run("state.accounts[0]");
+  const elig = api.createRuleEligibility({
+    id: "m-rfc",
+    accountId: "gm",
+    from: '"Doe, Jane" <Jane@Example.COM>',
+    to: '"Ops, Team" <ops@company.example>, "Other, User" <other@company.example>',
+    subject: "Quarterly Report",
+  }, gmAcct);
+  assert.equal(elig.allowed, true);
+  assert.equal(elig.sender, "jane@example.com");
+  assert.equal(elig.to, "ops@company.example");
+});
+
+test("FIX-ONCE P2-1 & P2-2: editing an existing rule clears prefill bar and deleting saved rule clears post-save banner", async t => {
+  const f = setupFixture(t);
+  const api = f.window.morrowInboxRulesApply;
+
+  // P2-1: pre-fill from message, then click Edit on an existing rule -> prefill bar must clear
+  await api.openCreateRuleFromMessage({
+    id: "m-p2",
+    accountId: "gm",
+    from: "billing@power-co.example",
+    subject: "Invoice 42",
+    to: "me@gmail.test",
+  });
+  assert.equal(f.document.getElementById("inbox-rule-prefill-bar").hidden, false);
+  f.ui.run(`startInboxRuleEdit({ id: 'g-bills', kind: 'general', name: 'Power Bills', match: { from: 'billing@power-co.example' }, actions: { markRead: true } })`);
+  assert.equal(f.document.getElementById("inbox-rule-prefill-bar").hidden, true, "startInboxRuleEdit must clear #inbox-rule-prefill-bar");
+  assert.equal(f.document.getElementById("inbox-rule-include-subject"), null);
+
+  // P2-2: save rule -> post-save banner shows; delete that rule and sync loaded rules -> banner clears
+  f.ui.run("inboxRulesAccountId = 'ms';");
+  await f.ui.run("loadInboxRules()");
+  f.document.getElementById("inbox-rule-from").value = "noreply@tracker.example";
+  f.document.getElementById("inbox-rule-read").checked = true;
+  await f.ui.run("submitInboxRule({ preventDefault() {} })");
+  assert.equal(f.document.getElementById("inbox-rule-post-save").hidden, false);
+
+  // Saved rule returned id 'saved-rule-99'; syncPanelState with loaded rules NOT containing 'saved-rule-99' must clear banner
+  const msAcct = f.ui.run("state.accounts[1]");
+  api.syncPanelState({
+    account: msAcct,
+    state: {
+      accountId: "ms",
+      api: true,
+      loading: false,
+      backend: "microsoft",
+      rules: [{ id: "m-updates", kind: "general", match: { from: "noreply@tracker.example" }, actions: { markRead: true } }],
+    },
+  });
+  assert.equal(f.document.getElementById("inbox-rule-post-save").hidden, true, "post-save banner must clear once saved rule is deleted from state.rules");
+});

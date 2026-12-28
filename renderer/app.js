@@ -33686,6 +33686,7 @@ function paintInboxRules() {
 
 function startInboxRuleEdit(row) {
   if (!row || row.editable === false) return;
+  window.morrowInboxRulesApply?.clearPrefill?.();
   inboxRuleEditId = row.id || "";
   const match = row.match || {};
   const actions = row.actions || {};
@@ -33841,7 +33842,7 @@ async function openInboxRules() {
   else showBrainPane("rules");
 }
 
-function showBrainPane(name) {
+function showBrainPane(name, { skipRulesLoad = false } = {}) {
   const panes = brainPaneIds();
   const known = panes.some((row) => row[0] === name);
   const next = known ? name : "profile";
@@ -33863,7 +33864,7 @@ function showBrainPane(name) {
     }
   }
   if (next === "rules") {
-    loadInboxRules().catch((error) => {
+    if (!skipRulesLoad) loadInboxRules().catch((error) => {
       showInboxRuleStatus(error instanceof Error ? error.message : String(error), true);
     });
   } else if (next === "blocked") {
@@ -34401,10 +34402,10 @@ function brainIsOpen() {
   return !!(node && !node.hidden);
 }
 
-function openBrain(pane) {
+function openBrain(pane, options) {
   const name = typeof pane === "string" ? pane : "profile";
   showPrimary("brain", "brain");
-  showBrainPane(name);
+  showBrainPane(name, options);
   brainCategoriesReady = false;
   brainCategories = [];
   brainCategoryDefaults = [];
@@ -44161,12 +44162,10 @@ function wire() {
     showGmailSpamUndo: (text, plan) => showReadUndo(text, [plan], "gmail_spam"),
   });
   window.morrowInboxRulesApply?.wire?.({
-    call: (...args) => call(...args), state, accountLabel, isLocalMail, isReaderWindow, bareSenderAddress,
-    getAccountGen: () => accountGen, getInboxRulesAccountId: () => inboxRulesAccountId,
-    getInboxRulesState: () => inboxRulesState, getInboxRuleSummary: (rule) => inboxRuleSummary(rule),
-    changeInboxRulesAccount, loadInboxRules, clearInboxRuleForm, showInboxRuleStatus,
-    openBrain, showBrainPane, openDialog, closeDialog,
-    loadList: (...args) => loadList(...args), renderReader: (...args) => renderReader(...args),
+    call: (...a) => call(...a), state, accountLabel, isLocalMail, isReaderWindow, bareSenderAddress,
+    getAccountGen: () => accountGen, getInboxRulesAccountId: () => inboxRulesAccountId, getInboxRulesState: () => inboxRulesState, getInboxRuleSummary: inboxRuleSummary,
+    changeInboxRulesAccount, loadInboxRules, clearInboxRuleForm, showInboxRuleStatus, openBrain, showBrainPane, openDialog, closeDialog,
+    loadList: (...a) => loadList(...a), renderReader: (...a) => renderReader(...a),
   });
   $("inbox-rule-form").addEventListener("submit", (event) => {
     submitInboxRule(event).catch((error) => {
