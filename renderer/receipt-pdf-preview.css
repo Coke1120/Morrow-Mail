@@ -1,8 +1,36 @@
+/* Receipt PDF preview window stylesheet. */
 :root {
   color-scheme: light dark;
+  --surface: Canvas;
+  --surface-stage: color-mix(in srgb, Canvas 92%, CanvasText);
+  --ink: CanvasText;
+  --border: GrayText;
+  --control-bg: ButtonFace;
+  --control-border: ButtonBorder;
+  --control-hover: color-mix(in srgb, CanvasText 8%, ButtonFace);
   font: 15px/1.45 system-ui, sans-serif;
-  background: Canvas;
-  color: CanvasText;
+  background: var(--surface);
+  color: var(--ink);
+}
+:root[data-theme="light"] {
+  color-scheme: light;
+  --surface: #ffffff;
+  --surface-stage: #eef2ef;
+  --ink: #102822;
+  --border: #d7e6dc;
+  --control-bg: #f6faf7;
+  --control-border: #b7cfc0;
+  --control-hover: #e7f0e4;
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --surface: #141414;
+  --surface-stage: #1f1f1f;
+  --ink: #ffffff;
+  --border: rgba(255, 255, 255, 0.16);
+  --control-bg: #242927;
+  --control-border: rgba(255, 255, 255, 0.24);
+  --control-hover: #303734;
 }
 body {
   margin: 0;
@@ -11,7 +39,7 @@ body {
   grid-template-rows: auto auto minmax(0, 1fr);
 }
 header {
-  border-bottom: 1px solid GrayText;
+  border-bottom: 1px solid var(--border);
   padding: 12px 18px;
   display: flex;
   flex-wrap: wrap;
@@ -23,7 +51,9 @@ h1 { margin: 0 auto 0 0; font-size: 1.1rem; }
 button {
   font: inherit;
   padding: 5px 12px;
-  border: 1px solid ButtonBorder;
+  background: var(--control-bg);
+  color: var(--ink);
+  border: 1px solid var(--control-border);
   border-radius: 6px;
   cursor: pointer;
   transition: background-color 120ms cubic-bezier(0.22, 1, 0.36, 1),
@@ -31,7 +61,7 @@ button {
     transform 120ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 button:hover:not(:disabled) {
-  background: color-mix(in srgb, CanvasText 8%, ButtonFace);
+  background: var(--control-hover);
 }
 button:active:not(:disabled) {
   transform: scale(0.97);
@@ -40,12 +70,12 @@ button:active:not(:disabled) {
 button:disabled { opacity: .65; cursor: default; }
 button:focus-visible,
 input:focus-visible {
-  outline: 2px solid CanvasText;
+  outline: 2px solid var(--ink);
   outline: 2px solid AccentColor;
   outline-offset: 2px;
 }
 #stage:focus-visible {
-  outline: 2px solid CanvasText;
+  outline: 2px solid var(--ink);
   outline: 2px solid AccentColor;
   outline-offset: -2px;
 }
@@ -62,7 +92,7 @@ input:focus-visible {
   grid-row: 2;
   row-gap: 4px;
   padding: 8px 18px;
-  border-bottom: 1px solid GrayText;
+  border-bottom: 1px solid var(--border);
 }
 .pdf-preview-controls :is(input, button) {
   font: inherit;
@@ -73,7 +103,9 @@ input:focus-visible {
   width: auto;
   max-width: 100%;
   padding: 4px 8px;
-  border: 1px solid ButtonBorder;
+  background: var(--surface);
+  color: var(--ink);
+  border: 1px solid var(--control-border);
   border-radius: 6px;
 }
 .pdf-preview-controls input[inputmode="numeric"] { width: 4em; }
@@ -84,7 +116,7 @@ input:focus-visible {
   grid-row: 3;
   min-height: 0;
   overflow: auto;
-  background: color-mix(in srgb, Canvas 92%, CanvasText);
+  background: var(--surface-stage);
 }
 #pages {
   max-width: 680px;
@@ -125,8 +157,8 @@ input:focus-visible {
 .stage-busy-spin {
   width: 28px;
   height: 28px;
-  border: 3px solid color-mix(in srgb, CanvasText 18%, transparent);
-  border-top-color: CanvasText;
+  border: 3px solid color-mix(in srgb, var(--ink) 18%, transparent);
+  border-top-color: var(--ink);
   border-radius: 50%;
   animation: receipt-stage-spin 0.8s linear infinite;
 }

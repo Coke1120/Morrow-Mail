@@ -442,6 +442,105 @@ async function testSubmodulesAndSpinnersJsdom() {
   }
 }
 
+async function testReceiptPdfThemeReducedMotionAndFocusJsdom() {
+  const receiptCss = fs.readFileSync(path.join(rendererRoot, "receipt-pdf-preview.css"), "utf8");
+  assert.match(receiptCss, /:root\[data-theme="light"\]\s*\{[^}]*color-scheme:\s*light;/s, "receipt-pdf-preview.css must override light color-scheme");
+  assert.match(receiptCss, /:root\[data-theme="dark"\]\s*\{[^}]*color-scheme:\s*dark;/s, "receipt-pdf-preview.css must override dark color-scheme");
+  assert.match(receiptCss, /:root\[data-reduced-motion="1"\]/, "receipt-pdf-preview.css must guard data-reduced-motion=1");
+
+  const receiptHtml = fs.readFileSync(path.join(rendererRoot, "receipt-pdf-preview.html"), "utf8");
+  const receiptJs = fs.readFileSync(path.join(rendererRoot, "receipt-pdf-preview.js"), "utf8");
+
+  // 1. Storage read + live storage sync + pagehide cleanup + focus #retry on failure (when focus is on BODY)
+  {
+    const dom = new JSDOM(receiptHtml, { url: "https://morrow.localhost/renderer/receipt-pdf-preview.html", runScripts: "outside-only" });
+    try {
+      const { window } = dom;
+      const { document } = window;
+      window.localStorage.setItem("morrow.lookSync", JSON.stringify({ theme: "dark", accent: "#193C34", t: 1000 }));
+      window.localStorage.setItem("morrow.reducedMotion", "1");
+      let attempt = 0;
+      window.receiptPdf = {
+        bytes: async () => {
+          attempt += 1;
+          if (attempt === 1) throw new Error("transient preview error");
+          return new Uint8Array([37, 80, 68, 70]);
+        },
+        ready: async () => true,
+        save: async () => ({ ok: true }),
+        cancel: async () => {},
+      };
+      window.morrowPdf = {
+        render: async ({ onFirstPage }) => { onFirstPage(); },
+      };
+      vm.runInContext(receiptJs, dom.getInternalVMContext(), { filename: "receipt-pdf-preview.js" });
+      await tick(10);
+
+      assert.equal(document.documentElement.dataset.theme, "dark", "initial boot must sync dark theme from morrow.lookSync");
+      assert.equal(document.documentElement.dataset.reducedMotion, "1", "initial boot must sync data-reduced-motion=1");
+      const retry = document.getElementById("retry");
+      assert.ok(retry && !retry.hidden, "preview failure must reveal #retry");
+      assert.equal(document.activeElement, retry, "preview failure must move focus from BODY to #retry");
+
+      // Live storage updates: theme dark -> light, reducedMotion "1" -> "0", then morrow.lookSync reducedMotion: true
+      const lightPayload = JSON.stringify({ theme: "light", accent: "#193C34", t: 2000 });
+      window.localStorage.setItem("morrow.lookSync", lightPayload);
+      window.dispatchEvent(new window.StorageEvent("storage", { key: "morrow.lookSync", newValue: lightPayload }));
+      assert.equal(document.documentElement.dataset.theme, "light", "storage event must hot-switch theme to light");
+
+      window.localStorage.setItem("morrow.reducedMotion", "0");
+      window.dispatchEvent(new window.StorageEvent("storage", { key: "morrow.reducedMotion", newValue: "0" }));
+      assert.equal(document.documentElement.dataset.reducedMotion, undefined, "storage event=0 must clear data-reduced-motion");
+
+      window.localStorage.removeItem("morrow.reducedMotion");
+      const lookRmPayload = JSON.stringify({ theme: "dark", reducedMotion: true, t: 3000 });
+      window.localStorage.setItem("morrow.lookSync", lookRmPayload);
+      window.dispatchEvent(new window.StorageEvent("storage", { key: "morrow.lookSync", newValue: lookRmPayload }));
+      assert.equal(document.documentElement.dataset.theme, "dark");
+      assert.equal(document.documentElement.dataset.reducedMotion, "1", "morrow.lookSync reducedMotion=true must enable data-reduced-motion=1");
+
+      // pagehide aborts listeners so later storage events are ignored cleanly
+      window.dispatchEvent(new window.Event("pagehide"));
+      const postHide = JSON.stringify({ theme: "light", reducedMotion: false, t: 4000 });
+      window.dispatchEvent(new window.StorageEvent("storage", { key: "morrow.lookSync", newValue: postHide }));
+      assert.equal(document.documentElement.dataset.theme, "dark", "pagehide must detach storage listener");
+    } finally {
+      dom.window.close();
+    }
+  }
+
+  // 2. SecurityError resilience when localStorage throws + focus preserved on #cancel during failure
+  {
+    const dom = new JSDOM(receiptHtml, { url: "https://morrow.localhost/renderer/receipt-pdf-preview.html", runScripts: "outside-only" });
+    try {
+      const { window } = dom;
+      const { document } = window;
+      Object.defineProperty(window, "localStorage", {
+        configurable: true,
+        get() { throw new Error("SecurityError: storage blocked"); },
+      });
+      let failBytes;
+      window.receiptPdf = {
+        bytes: () => new Promise((_, rej) => { failBytes = () => rej(new Error("boom")); }),
+        ready: async () => true,
+        save: async () => ({ ok: true }),
+        cancel: async () => {},
+      };
+      window.morrowPdf = { render: async () => {} };
+      vm.runInContext(receiptJs, dom.getInternalVMContext(), { filename: "receipt-pdf-preview.js" });
+      const cancelBtn = document.getElementById("cancel");
+      cancelBtn.focus();
+      assert.equal(document.activeElement, cancelBtn);
+      failBytes();
+      await tick(10);
+      assert.equal(document.getElementById("retry").hidden, false);
+      assert.equal(document.activeElement, cancelBtn, "preview failure must not steal focus already on #cancel");
+    } finally {
+      dom.window.close();
+    }
+  }
+}
+
 async function testRealChromiumSubmodulesAndPreview() {
   const pw = resolvePlaywright();
   if (!pw) {
@@ -858,6 +957,100 @@ async function testRealChromiumSubmodulesAndPreview() {
       await ctxPdf.close();
     }
 
+
+    // Part B2: receipt-pdf-preview.html persisted in-app theme + data-reduced-motion="1" + live storage sync + error focus #retry
+    {
+      const ctxSync = await browser.newContext({
+        viewport: { width: 1024, height: 768 },
+        colorScheme: "light",
+        reducedMotion: "no-preference",
+      });
+      const syncPage = await ctxSync.newPage();
+      syncPage.setDefaultTimeout(8000);
+      syncPage.on("pageerror", err => errors.push(`pdf(sync) pageerror: ${err.message}`));
+      syncPage.on("console", msg => { if (msg.type() === "error") errors.push(`pdf(sync) console: ${msg.text()}`); });
+      await syncPage.route("**/*", route => {
+        const url = new URL(route.request().url());
+        if (url.origin === baseUrl) return route.continue();
+        external.push(url.href);
+        return route.abort();
+      });
+      await syncPage.addInitScript(() => {
+        localStorage.setItem("morrow.lookSync", JSON.stringify({ theme: "dark", accent: "#193C34", t: 1000 }));
+        localStorage.setItem("morrow.reducedMotion", "1");
+        window.__failPdf = null;
+        window.receiptPdf = {
+          bytes: () => new Promise((_, rej) => { window.__failPdf = () => rej(new Error("synthetic preview failure")); }),
+          ready: async () => true,
+          save: async () => ({}),
+          cancel: async () => {},
+        };
+      });
+      await syncPage.goto(`${baseUrl}/renderer/receipt-pdf-preview.html`);
+      await syncPage.waitForSelector("#stage-busy .stage-busy-spin");
+
+      const darkRm = await syncPage.evaluate(() => {
+        const root = document.documentElement;
+        const rs = getComputedStyle(root);
+        return {
+          theme: root.dataset.theme,
+          reducedMotion: root.dataset.reducedMotion,
+          colorScheme: rs.colorScheme,
+          bg: rs.backgroundColor,
+          color: rs.color,
+          spinAnim: getComputedStyle(document.querySelector(".stage-busy-spin")).animationName,
+          btnTransition: getComputedStyle(document.getElementById("cancel")).transitionDuration,
+        };
+      });
+      assert.equal(darkRm.theme, "dark", "receipt-pdf-preview must read dark theme from morrow.lookSync");
+      assert.equal(darkRm.reducedMotion, "1", "receipt-pdf-preview must set data-reduced-motion=1 from storage");
+      assert.equal(darkRm.colorScheme, "dark", "dark theme must force color-scheme: dark even under light OS");
+      assert.equal(darkRm.bg, "rgb(20, 20, 20)", "dark theme must apply Morrow dark surface");
+      assert.equal(darkRm.color, "rgb(255, 255, 255)", "dark theme must apply Morrow dark ink");
+      assert.equal(darkRm.spinAnim, "none", "persisted data-reduced-motion=1 must stop .stage-busy-spin animation");
+      assert.equal(darkRm.btnTransition, "0s", "persisted data-reduced-motion=1 must disable button transitions");
+
+      // Live storage hot-sync: switch to light theme & disable reduced motion
+      const lightLive = await syncPage.evaluate(() => {
+        const payload = JSON.stringify({ theme: "light", accent: "#193C34", t: 2000 });
+        localStorage.setItem("morrow.lookSync", payload);
+        window.dispatchEvent(new StorageEvent("storage", { key: "morrow.lookSync", newValue: payload }));
+        localStorage.setItem("morrow.reducedMotion", "0");
+        window.dispatchEvent(new StorageEvent("storage", { key: "morrow.reducedMotion", newValue: "0" }));
+        const root = document.documentElement;
+        const rs = getComputedStyle(root);
+        return {
+          theme: root.dataset.theme,
+          reducedMotion: root.dataset.reducedMotion ?? null,
+          colorScheme: rs.colorScheme,
+          bg: rs.backgroundColor,
+          color: rs.color,
+          spinAnim: getComputedStyle(document.querySelector(".stage-busy-spin")).animationName,
+          btnTransition: getComputedStyle(document.getElementById("cancel")).transitionDuration,
+        };
+      });
+      assert.equal(lightLive.theme, "light", "storage event must switch data-theme to light");
+      assert.equal(lightLive.reducedMotion, null, "storage event=0 must clear data-reduced-motion");
+      assert.equal(lightLive.colorScheme, "light", "light theme must force color-scheme: light");
+      assert.equal(lightLive.bg, "rgb(255, 255, 255)", "light theme must apply Morrow light surface");
+      assert.equal(lightLive.color, "rgb(16, 40, 34)", "light theme must apply Morrow light ink");
+      assert.notEqual(lightLive.spinAnim, "none", "clearing reduced motion must resume spinner animation");
+      assert.notEqual(lightLive.btnTransition, "0s", "clearing reduced motion must restore button transitions");
+
+      // Preview failure must disable #save, show #retry, and move focus to #retry
+      await syncPage.evaluate(() => window.__failPdf());
+      await syncPage.waitForSelector("#retry:not([hidden])");
+      const errFocus = await syncPage.evaluate(() => ({
+        activeId: document.activeElement?.id || "",
+        saveDisabled: document.getElementById("save").disabled,
+        retryHidden: document.getElementById("retry").hidden,
+      }));
+      assert.equal(errFocus.saveDisabled, true, "#save must remain disabled on preview error");
+      assert.equal(errFocus.retryHidden, false, "#retry must be visible on preview error");
+      assert.equal(errFocus.activeId, "retry", "preview failure must move keyboard focus to #retry");
+      await ctxSync.close();
+    }
+
     // Part C: ai-setup.html button transitions & reduced-motion guard
     for (const reduced of ["no-preference", "reduce"]) {
       const ctxSetup = await browser.newContext({ viewport: { width: 800, height: 700 }, reducedMotion: reduced });
@@ -900,6 +1093,7 @@ async function testRealChromiumSubmodulesAndPreview() {
 async function run() {
   await testMotionPrimitivesJsdom();
   await testSubmodulesAndSpinnersJsdom();
+  await testReceiptPdfThemeReducedMotionAndFocusJsdom();
   await testRealChromiumSubmodulesAndPreview();
   console.log("motion-submodules-and-preview-ok");
 }
