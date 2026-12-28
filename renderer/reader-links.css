@@ -52,3 +52,9 @@
     transition: none !important;
   }
 }
+
+:root[data-reduced-motion="1"] .reader-links-dialog,
+:root[data-reduced-motion="1"] .reader-links-dialog::backdrop {
+  animation: none !important;
+  transition: none !important;
+}
