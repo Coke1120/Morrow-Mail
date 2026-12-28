@@ -2582,6 +2582,7 @@ let mailColumnResize = null;
 let mailColumnWidthSave = Promise.resolve();
 let mailColumnWidthRevision = 0;
 let mailColumnMeasureFrame = null;
+let mailColumnObservedWidth = null;
 const mailColumnDefaultMinimum = { star: 40, date: 80, recipient: 80, sender: 84, subject: 112, location: 100 };
 function mailColumnDefaultsForViewport() {
   const width = typeof window !== "undefined" ? Number(window.innerWidth) || 0 : 0;
@@ -2598,10 +2599,12 @@ function mailColumnWidthBounds(key) {
 }
 function paintMailColumnWidthValues(handles, saved) {
   // Collect all automatic widths before updating any accessible values.
+  let allAutomaticMeasured = true;
   const widths = handles.map(handle => {
     const key = handle.dataset.resizeColumn;
     if (Object.hasOwn(saved, key)) return saved[key];
     const measured = handle.parentElement.getBoundingClientRect?.().width || 0;
+    if (!handle.parentElement.hidden && !(measured > 0)) allAutomaticMeasured = false;
     const [min, max] = mailColumnWidthBounds(key);
     return Math.max(min, Math.min(max, Math.round(measured || mailColumnDefaultMinimum[key])));
   });
@@ -2610,14 +2613,26 @@ function paintMailColumnWidthValues(handles, saved) {
     handle.setAttribute("aria-valuenow", String(width));
     handle.setAttribute("aria-valuetext", width + " pixels" + (Object.hasOwn(saved, handle.dataset.resizeColumn) ? "" : ", automatic width"));
   });
+  return allAutomaticMeasured;
 }
-function applyMailColumnWidths(list = $("message-list"), deferMeasurements = false) {
-  if (mailColumnMeasureFrame !== null) {
-    if (typeof window.cancelAnimationFrame === "function") window.cancelAnimationFrame(mailColumnMeasureFrame);
-    mailColumnMeasureFrame = null;
+const mailColumnAppliedState = new WeakMap();
+function sameMailColumnHandles(prevHandles, nextHandles) {
+  if (!Array.isArray(prevHandles) || prevHandles.length !== nextHandles.length) return false;
+  for (let i = 0; i < nextHandles.length; i += 1) {
+    if (prevHandles[i] !== nextHandles[i]) return false;
   }
-  if (!list) return;
+  return true;
+}
+function applyMailColumnWidths(list = $("message-list"), deferMeasurements = false, forceMeasure = false) {
+  if (!list) {
+    if (mailColumnMeasureFrame !== null) {
+      if (typeof window.cancelAnimationFrame === "function") window.cancelAnimationFrame(mailColumnMeasureFrame);
+      mailColumnMeasureFrame = null;
+    }
+    return;
+  }
   const saved = normalizedMailColumnWidths();
+  const viewportWidth = typeof window !== "undefined" ? (Number(window.innerWidth) || 0) : 0;
   const minWidths = mailColumnDefaultsForViewport();
   const defaults = {
     star: "40px",
@@ -2628,21 +2643,74 @@ function applyMailColumnWidths(list = $("message-list"), deferMeasurements = fal
     location: `minmax(${minWidths.location}px, 1fr)`,
   };
   const visible = visibleMailColumns();
-  list.style.setProperty("--mail-star-column", String(visible.indexOf("star") + 1));
-  list.style.setProperty("--mail-columns", visible.map(key => Object.hasOwn(saved, key) ? saved[key] + "px" : defaults[key]).join(" "));
-  list.style.setProperty("--mail-columns-min", (visible.reduce((sum, key) => sum + (saved[key] ?? minWidths[key]), 54) + (visible.length - 1) * 10) + "px");
+  const starColumn = String(visible.indexOf("star") + 1);
+  const columns = visible.map(key => Object.hasOwn(saved, key) ? saved[key] + "px" : defaults[key]).join(" ");
+  const columnsMin = (visible.reduce((sum, key) => sum + (saved[key] ?? minWidths[key]), 54) + (visible.length - 1) * 10) + "px";
+  const savedKey = visible.filter(key => Object.hasOwn(saved, key)).map(key => `${key}:${saved[key]}`).join(",");
   const handles = [...list.querySelectorAll("[data-resize-column]")];
+  const automaticHandles = handles.filter(handle => !Object.hasOwn(saved, handle.dataset.resizeColumn));
+  const cached = mailColumnAppliedState.get(list);
+  const styleMatches = typeof list.style?.getPropertyValue === "function"
+    ? (list.style.getPropertyValue("--mail-star-column") === starColumn
+      && list.style.getPropertyValue("--mail-columns") === columns
+      && list.style.getPropertyValue("--mail-columns-min") === columnsMin)
+    : true;
+  const varsMatch = Boolean(
+    cached
+    && cached.starColumn === starColumn
+    && cached.columns === columns
+    && cached.columnsMin === columnsMin
+    && styleMatches
+  );
+  const tupleMatches = Boolean(
+    varsMatch
+    && cached.savedKey === savedKey
+    && sameMailColumnHandles(cached.handles, handles)
+  );
+  const measureContextMatches = Boolean(
+    cached
+    && cached.viewportWidth === viewportWidth
+    && cached.observedWidth === mailColumnObservedWidth
+  );
+  if (tupleMatches) {
+    if (!automaticHandles.length) return;
+    if (!forceMeasure && cached.measured && measureContextMatches) return;
+    if (!forceMeasure && deferMeasurements && mailColumnMeasureFrame !== null && measureContextMatches) return;
+  }
+  if (mailColumnMeasureFrame !== null) {
+    if (typeof window.cancelAnimationFrame === "function") window.cancelAnimationFrame(mailColumnMeasureFrame);
+    mailColumnMeasureFrame = null;
+  }
+  if (!varsMatch) {
+    list.style.setProperty("--mail-star-column", starColumn);
+    list.style.setProperty("--mail-columns", columns);
+    list.style.setProperty("--mail-columns-min", columnsMin);
+  }
+  const entry = {
+    starColumn,
+    columns,
+    columnsMin,
+    savedKey,
+    handles,
+    viewportWidth,
+    observedWidth: mailColumnObservedWidth,
+    measured: false,
+  };
+  mailColumnAppliedState.set(list, entry);
   if (!deferMeasurements || typeof window.requestAnimationFrame !== "function") {
-    paintMailColumnWidthValues(handles, saved);
+    entry.measured = paintMailColumnWidthValues(handles, saved);
     return;
   }
   paintMailColumnWidthValues(handles.filter(handle => Object.hasOwn(saved, handle.dataset.resizeColumn)), saved);
-  const automaticHandles = handles.filter(handle => !Object.hasOwn(saved, handle.dataset.resizeColumn));
-  if (!automaticHandles.length) return;
+  if (!automaticHandles.length) {
+    entry.measured = true;
+    return;
+  }
   // Layout can settle between frames before measuring the automatic columns.
   mailColumnMeasureFrame = window.requestAnimationFrame(() => {
     mailColumnMeasureFrame = null;
-    paintMailColumnWidthValues(automaticHandles, saved);
+    const allMeasured = paintMailColumnWidthValues(automaticHandles, saved);
+    if (mailColumnAppliedState.get(list) === entry) entry.measured = allMeasured;
   });
 }
 async function loadMailColumnWidths() {
@@ -2651,7 +2719,7 @@ async function loadMailColumnWidths() {
     const saved = await api.invoke("morrow:configGetMailColumnWidths");
     if (revision !== mailColumnWidthRevision) return;
     state.mailColumnWidths = normalizedMailColumnWidths(saved);
-    applyMailColumnWidths();
+    applyMailColumnWidths(undefined, true);
   } catch { /* Unavailable settings keep the responsive default. */ }
 }
 function saveMailColumnWidths(key) {
@@ -2699,7 +2767,7 @@ function wireMailColumnResize(cell, key) {
   handle.setAttribute("aria-valuemin", String(min));
   handle.setAttribute("aria-valuemax", String(max));
   handle.title = "Drag to resize. Left / Right: 10 pixels; Shift: 50 pixels. Home / End: minimum / maximum. Double-click or Delete: automatic width. Escape cancels a drag.";
-  handle.addEventListener("focus", () => { if (!mailColumnResize) applyMailColumnWidths(); });
+  handle.addEventListener("focus", () => { if (!mailColumnResize) applyMailColumnWidths(undefined, false, true); });
   handle.addEventListener("click", event => { event.preventDefault(); event.stopPropagation(); });
   handle.addEventListener("dragstart", event => { event.preventDefault(); event.stopPropagation(); });
   handle.addEventListener("dblclick", event => {
@@ -2973,7 +3041,7 @@ function wireMailColumns() {
   document.addEventListener("pointerdown", event => { if (!event.target.closest?.("#mail-column-menu")) closeMailColumnMenu(); }, true);
   window.addEventListener("resize", () => closeMailColumnMenu(true));
   window.addEventListener("blur", () => closeMailColumnMenu(true));
-  $("message-list").addEventListener("scroll", () => { if (Date.now() >= mailColumnLayoutScrollUntil) closeMailColumnMenu(true); });
+  $("message-list").addEventListener("scroll", () => { if (Date.now() >= mailColumnLayoutScrollUntil) closeMailColumnMenu(true); }, { passive: true });
   document.addEventListener("keydown", event => {
     if (event.key !== "Escape" || isImeComposing(event)) return;
     if (mailColumnDrag) { event.preventDefault(); event.stopPropagation(); cancelMailColumnDrag(); return; }
@@ -6103,7 +6171,23 @@ function wireMailView() {
   document.addEventListener("pointerdown", event => { if (!control.contains(event.target)) closeMailViewMenu(); });
   control.addEventListener("focusout", event => { if (!control.contains(event.relatedTarget)) closeMailViewMenu(); });
   if (typeof window.ResizeObserver === "function") {
-    const observer = new window.ResizeObserver(() => { syncMailListMinimum(); syncMailSplitterValues(); if (!mailColumnResize) applyMailColumnWidths(); });
+    const observer = new window.ResizeObserver((entries) => {
+      syncMailListMinimum();
+      syncMailSplitterValues();
+      const messagesEl = $("messages");
+      const messagesEntry = Array.isArray(entries)
+        ? entries.find(item => item && item.target === messagesEl)
+        : null;
+      if (messagesEntry?.contentRect) {
+        const observedWidth = messagesEntry.contentRect.width;
+        if (observedWidth !== mailColumnObservedWidth) {
+          mailColumnObservedWidth = observedWidth;
+          const cached = mailColumnAppliedState.get($("message-list"));
+          if (cached) cached.measured = false;
+        }
+      }
+      if (!mailColumnResize) applyMailColumnWidths(undefined, true);
+    });
     observer.observe($("list-head"));
     observer.observe($("list-paging"));
     observer.observe($("messages"));
@@ -21869,7 +21953,7 @@ function wireOrganize() {
     if (!menu || menu.hidden || menu.dataset.open !== "1") return;
     if (event.target === menu || (event.target && menu.contains && menu.contains(event.target))) return;
     closeOrganizeMenu();
-  }, true);
+  }, { capture: true, passive: true });
 }
 
 function clearSearchDateRange() {
@@ -43846,15 +43930,26 @@ function wire() {
       sub.className = "search-suggest-sub";
       sub.textContent = item.subtitle;
       btn.append(title, sub);
-      btn.addEventListener("mousedown", (event) => {
-        event.preventDefault();
+      let activated = false;
+      const activate = () => {
+        if (activated || box.hidden || (typeof box.contains === "function" && !box.contains(btn))) return;
+        activated = true;
         selectSearchSuggestItem(item);
+      };
+      btn.addEventListener("mousedown", (event) => {
+        if (event.button !== 0) return;
+        event.preventDefault();
+        activate();
+      });
+      btn.addEventListener("click", () => {
+        activate();
       });
       return btn;
     });
     box.replaceChildren(...nodes);
     box.hidden = false;
     searchQuery?.setAttribute?.("aria-expanded", "true");
+    searchQuery?.removeAttribute?.("aria-activedescendant");
   }
 
   function scheduleSearchSuggest(event) {

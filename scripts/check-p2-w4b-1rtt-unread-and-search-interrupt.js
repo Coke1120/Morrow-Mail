@@ -292,3 +292,76 @@ test("morrowCancelClient preserves G2 deny_unknown_fields default and expands sa
   client.reset();
   assert.equal(client.isHostIngressStripSupported(), false);
 });
+
+test("#search-query exposes WAI-ARIA 1.2 combobox attributes and search suggestions guard mousedown+click against double trigger", async (t) => {
+  const f = createRendererFixture(t);
+  const searchInput = f.document.getElementById("search-query");
+  assert.equal(searchInput.getAttribute("role"), "combobox");
+  assert.equal(searchInput.getAttribute("aria-controls"), "search-instant-suggest");
+  assert.equal(searchInput.getAttribute("aria-autocomplete"), "list");
+  assert.equal(searchInput.getAttribute("aria-expanded"), "false");
+
+  const opened = [];
+  const appliedQueries = [];
+  f.run(`
+    openMessage = async (id) => { globalThis.__testOpened.push(id); };
+    applySearch = () => { globalThis.__testApplied.push(document.getElementById("search-query").value); };
+  `);
+  f.window.__testOpened = opened;
+  f.window.__testApplied = appliedQueries;
+  f.setInvokeHandler(async (channel) => {
+    if (channel === "mail:suggestRecipients") {
+      return { success: true, data: { suggestions: [{ name: "Alice", address: "alice@fixture.invalid" }] } };
+    }
+    if (channel === "mail:searchLocal") {
+      return { success: true, data: { emails: [makeEmail("sug-1", { subject: "Quarterly Plan" })], interrupted: false } };
+    }
+    return { success: true, data: null };
+  });
+
+  const triggerSuggest = async (val) => {
+    searchInput.value = val;
+    searchInput.dispatchEvent(new f.window.Event("input", { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 170));
+  };
+
+  // Keyboard ArrowDown -> aria-activedescendant, Escape -> closes cleanly
+  await triggerSuggest("alice");
+  const box = f.document.getElementById("search-instant-suggest");
+  assert.equal(box.hidden, false);
+  assert.equal(searchInput.getAttribute("aria-expanded"), "true");
+  searchInput.dispatchEvent(new f.window.KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true }));
+  assert.equal(searchInput.getAttribute("aria-activedescendant"), "search-instant-option-0");
+  searchInput.dispatchEvent(new f.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+  assert.equal(box.hidden, true);
+  assert.equal(searchInput.getAttribute("aria-expanded"), "false");
+  assert.equal(searchInput.getAttribute("aria-activedescendant"), null);
+
+  // Keyboard ArrowDown x2 + Enter -> opens message once
+  await triggerSuggest("alice");
+  searchInput.dispatchEvent(new f.window.KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true }));
+  searchInput.dispatchEvent(new f.window.KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true }));
+  searchInput.dispatchEvent(new f.window.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+  assert.deepEqual(opened, ["sug-1"]);
+
+  // Synthetic click only (touch / assistive tech) -> opens once even if clicked twice on stale node
+  await triggerSuggest("alice");
+  const optClick = box.querySelectorAll("[role=option]")[1];
+  optClick.click();
+  optClick.click();
+  assert.deepEqual(opened, ["sug-1", "sug-1"]);
+
+  // mousedown + click sequence -> prevents default on mousedown and opens once (zero double trigger)
+  await triggerSuggest("alice");
+  const optBoth = box.querySelectorAll("[role=option]")[1];
+  const md = new f.window.MouseEvent("mousedown", { bubbles: true, cancelable: true });
+  optBoth.dispatchEvent(md);
+  optBoth.dispatchEvent(new f.window.MouseEvent("click", { bubbles: true, cancelable: true }));
+  assert.equal(md.defaultPrevented, true);
+  assert.deepEqual(opened, ["sug-1", "sug-1", "sug-1"]);
+
+  // Synthetic click on contact suggestion applies contact address search once
+  await triggerSuggest("alice");
+  box.querySelectorAll("[role=option]")[0].click();
+  assert.deepEqual(appliedQueries, ["alice@fixture.invalid"]);
+});
