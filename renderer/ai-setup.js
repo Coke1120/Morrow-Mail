@@ -7,6 +7,150 @@ const saveBtn = document.getElementById("save");
 const fetchBtn = document.getElementById("fetch");
 const testBtn = document.getElementById("test");
 const bridge = window.aiSetup;
+
+const LOOK_SYNC_KEY = "morrow.lookSync";
+const REDUCED_MOTION_KEY = "morrow.reducedMotion";
+let lastLookSyncStamp = 0;
+const appearanceSyncController = typeof AbortController === "function" ? new AbortController() : null;
+
+function readStorageItem(key) {
+  try {
+    const storage = typeof window !== "undefined" && window && "localStorage" in window
+      ? window.localStorage
+      : (typeof localStorage !== "undefined" ? localStorage : null);
+    if (!storage || typeof storage.getItem !== "function") return null;
+    return storage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function parseLookSync(raw) {
+  if (!raw) return null;
+  try {
+    const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function normalizeTheme(value) {
+  if (typeof value !== "string") return null;
+  const mode = value.trim().toLowerCase();
+  if (mode === "dark") return "dark";
+  if (mode === "light") return "light";
+  return null;
+}
+
+function parseReducedMotionValue(value) {
+  if (value === true || value === 1) return true;
+  if (value === false || value === 0) return false;
+  if (typeof value === "string") {
+    const normalized = value.trim().toLowerCase();
+    if (normalized === "1" || normalized === "true" || normalized === "reduce" || normalized === "on") return true;
+    if (normalized === "0" || normalized === "false" || normalized === "no-preference" || normalized === "off") return false;
+  }
+  return null;
+}
+
+function applyTheme(theme) {
+  const root = document.documentElement;
+  if (!root?.dataset) return;
+  if (theme === "dark" || theme === "light") root.dataset.theme = theme;
+  else delete root.dataset.theme;
+}
+
+function applyReducedMotion(enabled) {
+  const root = document.documentElement;
+  if (!root?.dataset) return;
+  if (enabled) root.dataset.reducedMotion = "1";
+  else delete root.dataset.reducedMotion;
+}
+
+function applyLookSyncPayload(raw, { allowMissingClear = false } = {}) {
+  if (raw == null) {
+    if (allowMissingClear) {
+      lastLookSyncStamp = 0;
+      applyTheme(null);
+      if (parseReducedMotionValue(readStorageItem(REDUCED_MOTION_KEY)) === null) {
+        applyReducedMotion(false);
+      }
+    }
+    return;
+  }
+  const parsed = parseLookSync(raw);
+  if (!parsed) return;
+  if (typeof parsed.t === "number" && parsed.t < lastLookSyncStamp) return;
+  if (typeof parsed.t === "number") lastLookSyncStamp = parsed.t;
+  if ("theme" in parsed) applyTheme(normalizeTheme(parsed.theme));
+  if ("reducedMotion" in parsed && readStorageItem(REDUCED_MOTION_KEY) === null) {
+    const flag = parseReducedMotionValue(parsed.reducedMotion);
+    if (flag !== null) applyReducedMotion(flag);
+  }
+}
+
+function syncReducedMotionFromStorage({ allowMissingClear = false } = {}) {
+  const raw = readStorageItem(REDUCED_MOTION_KEY);
+  if (raw !== null) {
+    const flag = parseReducedMotionValue(raw);
+    if (flag !== null) {
+      applyReducedMotion(flag);
+      return;
+    }
+  }
+  const look = parseLookSync(readStorageItem(LOOK_SYNC_KEY));
+  if (look && "reducedMotion" in look) {
+    const flag = parseReducedMotionValue(look.reducedMotion);
+    if (flag !== null) {
+      applyReducedMotion(flag);
+      return;
+    }
+  }
+  if (allowMissingClear) applyReducedMotion(false);
+}
+
+function syncAppearanceFromStorage({ allowMissingClear = false } = {}) {
+  applyLookSyncPayload(readStorageItem(LOOK_SYNC_KEY), { allowMissingClear });
+  syncReducedMotionFromStorage({ allowMissingClear });
+}
+
+function onStorageSync(event) {
+  if (!event || event.key === null) {
+    lastLookSyncStamp = 0;
+    applyTheme(null);
+    applyReducedMotion(false);
+    syncAppearanceFromStorage({ allowMissingClear: true });
+    return;
+  }
+  if (event.key === LOOK_SYNC_KEY) {
+    applyLookSyncPayload(event.newValue, { allowMissingClear: true });
+    return;
+  }
+  if (event.key === REDUCED_MOTION_KEY) {
+    if (event.newValue !== null) {
+      const flag = parseReducedMotionValue(event.newValue);
+      if (flag !== null) {
+        applyReducedMotion(flag);
+        return;
+      }
+    }
+    const look = parseLookSync(readStorageItem(LOOK_SYNC_KEY));
+    const fallback = look && "reducedMotion" in look ? parseReducedMotionValue(look.reducedMotion) : null;
+    applyReducedMotion(fallback === true);
+  }
+}
+
+function onWindowFocus() {
+  syncAppearanceFromStorage({ allowMissingClear: false });
+}
+
+syncAppearanceFromStorage({ allowMissingClear: false });
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+  const listenerOptions = appearanceSyncController ? { signal: appearanceSyncController.signal } : undefined;
+  window.addEventListener("storage", onStorageSync, listenerOptions);
+  window.addEventListener("focus", onWindowFocus, listenerOptions);
+}
 let operation = 0;
 let viewRevision = 0;
 let editRevision = 0;
@@ -172,6 +316,11 @@ testBtn.onclick = async () => {
   }
 };
 window.addEventListener("pagehide", () => {
+  appearanceSyncController?.abort();
+  if (typeof window.removeEventListener === "function") {
+    window.removeEventListener("storage", onStorageSync);
+    window.removeEventListener("focus", onWindowFocus);
+  }
   viewRevision++; operation++;
   accountSettings.dispose();
 });

@@ -273,13 +273,18 @@ async function testSaveListEscapeAndFocus() {
 async function testAiSetupDarkThemeAndGuards() {
   const html = fs.readFileSync(path.join(root, "renderer/ai-setup.html"), "utf8").replace(/\r\n/g, "\n");
   assert.match(html, /@media\s*\(prefers-color-scheme:\s*dark\)/, "ai-setup.html must support prefers-color-scheme: dark");
-  assert.match(html, /:root\[data-theme="dark"\]/, "ai-setup.html must support :root[data-theme=\"dark\"]");
+  assert.match(html, /:root\[data-theme="light"\]\s*\{[^}]*color-scheme:\s*light;/s, "ai-setup.html must set color-scheme: light for :root[data-theme=\"light\"]");
+  assert.match(html, /:root\[data-theme="dark"\]\s*\{[^}]*color-scheme:\s*dark;/s, "ai-setup.html must set color-scheme: dark for :root[data-theme=\"dark\"]");
+  assert.match(html, /a,\s*\n\s*a:visited\s*\{[^}]*color:\s*var\(--accent-ink\)/s, "ai-setup.html must style a and a:visited with --accent-ink");
+  assert.match(html, /a:hover\s*\{[^}]*color:\s*var\(--ink\)/s, "ai-setup.html must style a:hover with --ink");
+  assert.match(html, /a:focus-visible\s*\{[^}]*outline:\s*2px solid var\(--accent-ink\)/s, "ai-setup.html must style a:focus-visible outline");
   assert.match(html, /input:focus-visible/, "ai-setup.html must style input:focus-visible");
   assert.match(html, /select:focus-visible/, "ai-setup.html must style select:focus-visible");
   assert.match(html, /<datalist\s+id="model-options"/, "ai-setup.html must include <datalist id=\"model-options\">");
   assert.match(html, /id="model"[^>]*list="model-options"/, "model input must bind list=\"model-options\"");
   assert.match(html, /transition:/, "ai-setup.html must keep button transitions");
   assert.match(html, /@media\s*\(prefers-reduced-motion:\s*reduce\)/, "ai-setup.html must keep reduced-motion guard");
+  assert.match(html, /:root\[data-reduced-motion="1"\]\s+button/, "ai-setup.html must guard :root[data-reduced-motion=\"1\"] buttons");
 
   // Check WCAG AA contrast for light and dark tokens in ai-setup.html.
   const lightBlock = html.match(/:root\s*\{([^}]+)\}/);
@@ -291,18 +296,25 @@ async function testAiSetupDarkThemeAndGuards() {
     return m[1];
   };
   const lBg = grabVar(lightBlock[1], "--bg");
+  const lPaper = grabVar(lightBlock[1], "--paper");
   const lMuted = grabVar(lightBlock[1], "--muted");
   const lInk = grabVar(lightBlock[1], "--ink");
+  const lAccentInk = grabVar(lightBlock[1], "--accent-ink");
   assert.ok(contrastRatio(lMuted, lBg) >= 4.5, `Light --muted on --bg must be >= 4.5:1 (got ${contrastRatio(lMuted, lBg).toFixed(2)})`);
   assert.ok(contrastRatio(lInk, lBg) >= 4.5, "Light --ink on --bg must be >= 4.5:1");
+  assert.ok(contrastRatio(lAccentInk, lBg) >= 4.5, `Light --accent-ink link on --bg must be >= 4.5:1 (got ${contrastRatio(lAccentInk, lBg).toFixed(2)})`);
+  assert.ok(contrastRatio(lAccentInk, lPaper) >= 4.5, `Light --accent-ink link on --paper must be >= 4.5:1 (got ${contrastRatio(lAccentInk, lPaper).toFixed(2)})`);
 
   const dBg = grabVar(darkBlock[1], "--bg");
   const dPaper = grabVar(darkBlock[1], "--paper");
   const dMuted = grabVar(darkBlock[1], "--muted");
   const dInk = grabVar(darkBlock[1], "--ink");
+  const dAccentInk = grabVar(darkBlock[1], "--accent-ink");
   assert.ok(contrastRatio(dMuted, dBg) >= 4.5, `Dark --muted on --bg must be >= 4.5:1 (got ${contrastRatio(dMuted, dBg).toFixed(2)})`);
   assert.ok(contrastRatio(dMuted, dPaper) >= 4.5, `Dark --muted on --paper must be >= 4.5:1 (got ${contrastRatio(dMuted, dPaper).toFixed(2)})`);
   assert.ok(contrastRatio(dInk, dBg) >= 4.5, "Dark --ink on --bg must be >= 4.5:1");
+  assert.ok(contrastRatio(dAccentInk, dBg) >= 4.5, `Dark --accent-ink link on --bg must be >= 4.5:1 (got ${contrastRatio(dAccentInk, dBg).toFixed(2)})`);
+  assert.ok(contrastRatio(dAccentInk, dPaper) >= 4.5, `Dark --accent-ink link on --paper must be >= 4.5:1 (got ${contrastRatio(dAccentInk, dPaper).toFixed(2)})`);
 
   // Runtime test for fetch/test re-entrancy guard + datalist population.
   const { doc, makeEl } = createFakeDom();
@@ -331,8 +343,19 @@ async function testAiSetupDarkThemeAndGuards() {
     chatgptPreferences: async () => ({}), chatgptResumeUsage: async () => ({}),
     consentStatus: async () => ({}), consentGrant: async () => ({}), consentRevoke: async () => ({}),
   };
+  const store = new Map([
+    ["morrow.lookSync", JSON.stringify({ theme: "dark", accent: "#193C34", t: 1000 })],
+    ["morrow.reducedMotion", "1"],
+  ]);
+  const winListeners = new Map();
+  doc.documentElement = { dataset: {} };
   const win = {
     aiSetup: bridge,
+    localStorage: {
+      getItem: key => (store.has(key) ? store.get(key) : null),
+      setItem: (key, val) => { store.set(key, String(val)); },
+      removeItem: key => { store.delete(key); },
+    },
     morrowChatgptSettings: {
       mount: () => ({
         draft: () => ({ authMode: "api_key", chatgptModel: "" }),
@@ -346,11 +369,36 @@ async function testAiSetupDarkThemeAndGuards() {
       }),
       connectionSaveInput: input => input,
     },
-    addEventListener() {},
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, new Set());
+      winListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      winListeners.get(type)?.delete(fn);
+    },
+    dispatchEvent(ev) {
+      for (const fn of [...(winListeners.get(ev.type) || [])]) fn(ev);
+    },
   };
   const ctx = vm.createContext({ document: doc, window: win });
   vm.runInContext(fs.readFileSync(path.join(root, "renderer/ai-setup.js"), "utf8"), ctx, { filename: "ai-setup.js" });
   await flush();
+
+  // Persisted theme & reduced-motion boot sync, live storage/focus sync, and pagehide detachment.
+  assert.equal(doc.documentElement.dataset.theme, "dark", "ai-setup.js must sync data-theme on boot from morrow.lookSync");
+  assert.equal(doc.documentElement.dataset.reducedMotion, "1", "ai-setup.js must sync data-reduced-motion on boot from morrow.reducedMotion");
+  const lightLook = JSON.stringify({ theme: "light", accent: "#193C34", t: 2000 });
+  store.set("morrow.lookSync", lightLook);
+  win.dispatchEvent({ type: "storage", key: "morrow.lookSync", newValue: lightLook });
+  store.set("morrow.reducedMotion", "0");
+  win.dispatchEvent({ type: "storage", key: "morrow.reducedMotion", newValue: "0" });
+  assert.equal(doc.documentElement.dataset.theme, "light", "storage event must switch ai-setup data-theme to light");
+  assert.equal(doc.documentElement.dataset.reducedMotion, undefined, "storage event=0 must clear ai-setup data-reduced-motion");
+  store.set("morrow.lookSync", JSON.stringify({ theme: "dark", reducedMotion: true, t: 3000 }));
+  store.delete("morrow.reducedMotion");
+  win.dispatchEvent({ type: "focus" });
+  assert.equal(doc.documentElement.dataset.theme, "dark", "focus event must re-sync theme from storage");
+  assert.equal(doc.documentElement.dataset.reducedMotion, "1", "focus event must re-sync reducedMotion from morrow.lookSync");
 
   // Double-click Fetch models while in-flight -> only 1 call, disabled + aria-busy.
   const fetchP1 = fetchBtn.onclick();
@@ -382,6 +430,13 @@ async function testAiSetupDarkThemeAndGuards() {
   assert.equal(testBtn.disabled, false, "#test must re-enable after test completes");
   assert.equal(testBtn.getAttribute("aria-busy"), null, "#test must clear aria-busy after test completes");
   assert.equal(statusNode.textContent, "Connected. OK");
+
+  // pagehide must detach storage/focus listeners cleanly.
+  win.dispatchEvent({ type: "pagehide" });
+  const postHideLook = JSON.stringify({ theme: "light", t: 4000 });
+  store.set("morrow.lookSync", postHideLook);
+  win.dispatchEvent({ type: "storage", key: "morrow.lookSync", newValue: postHideLook });
+  assert.equal(doc.documentElement.dataset.theme, "dark", "pagehide must detach storage listener in ai-setup.js");
 }
 
 async function testReceiptPdfPreviewFeedbackAndRetry() {

@@ -1051,7 +1051,7 @@ async function testRealChromiumSubmodulesAndPreview() {
       await ctxSync.close();
     }
 
-    // Part C: ai-setup.html button transitions & reduced-motion guard
+    // Part C: ai-setup.html OS x in-app theme sync, link contrast >= 4.5:1, and reduced-motion guard
     for (const reduced of ["no-preference", "reduce"]) {
       const ctxSetup = await browser.newContext({ viewport: { width: 800, height: 700 }, reducedMotion: reduced });
       const setupPage = await ctxSetup.newPage();
@@ -1080,6 +1080,75 @@ async function testRealChromiumSubmodulesAndPreview() {
       if (reduced === "reduce") assert.equal(saveBtnTransition, "0s");
       else assert.notEqual(saveBtnTransition, "0s");
       await ctxSetup.close();
+    }
+
+    for (const [osScheme, appTheme] of [
+      ["light", "light"],
+      ["light", "dark"],
+      ["dark", "light"],
+      ["dark", "dark"],
+    ]) {
+      const ctxAiSync = await browser.newContext({
+        viewport: { width: 800, height: 700 },
+        colorScheme: osScheme,
+        reducedMotion: "no-preference",
+      });
+      const aiPage = await ctxAiSync.newPage();
+      aiPage.on("pageerror", err => errors.push(`ai-setup(${osScheme}/${appTheme}) pageerror: ${err.message}`));
+      aiPage.on("console", msg => { if (msg.type() === "error") errors.push(`ai-setup(${osScheme}/${appTheme}) console: ${msg.text()}`); });
+      await aiPage.route("**/*", route => {
+        const url = new URL(route.request().url());
+        if (url.origin === baseUrl) return route.continue();
+        external.push(url.href);
+        return route.abort();
+      });
+      await aiPage.addInitScript(({ theme }) => {
+        localStorage.setItem("morrow.lookSync", JSON.stringify({ theme, accent: "#193C34", t: 1000 }));
+        localStorage.setItem("morrow.reducedMotion", "1");
+        window.aiSetup = {
+          get: async () => ({ authMode: "chatgpt", baseUrl: "", model: "", hasKey: false, chatgptModel: "gpt-5" }),
+          save: async c => c,
+          listModels: async () => ({ ok: true, models: [], choices: [] }),
+          test: async () => ({ ok: true, preview: "ok" }),
+          consentStatus: async () => ({ ready: true, manual: true, background: false, token: "t" }),
+          consentGrant: async () => ({}),
+          consentRevoke: async () => ({}),
+          chatgptStatus: async () => ({ available: true, connected: true, activeId: "c1", planEnabled: true, accounts: [{ id: "c1", label: "a@b.test", connected: true }] }),
+        };
+      }, { theme: appTheme });
+      await aiPage.goto(`${baseUrl}/renderer/ai-setup.html`);
+      await aiPage.waitForSelector('a[href*="chatgpt.com"]');
+      const metrics = await aiPage.evaluate(() => {
+        const parseRgb = s => (s.match(/\d+(\.\d+)?/g) || [0, 0, 0]).slice(0, 3).map(Number);
+        const lum = ([r, g, b]) => [r, g, b].map(v => {
+          v /= 255;
+          return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+        }).reduce((acc, v, i) => acc + v * [0.2126, 0.7152, 0.0722][i], 0);
+        const contrast = (c1, c2) => {
+          const l1 = lum(parseRgb(c1)), l2 = lum(parseRgb(c2));
+          return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+        };
+        const root = document.documentElement;
+        const a = document.querySelector('a[href*="chatgpt.com"]');
+        const bg = getComputedStyle(document.body).backgroundColor;
+        const btnLeaks = [...document.querySelectorAll("button")].filter(b => {
+          const st = getComputedStyle(b);
+          return st.transitionDuration !== "0s" || st.transform !== "none";
+        }).map(b => b.id);
+        return {
+          theme: root.dataset.theme,
+          reducedMotion: root.dataset.reducedMotion,
+          colorScheme: getComputedStyle(root).colorScheme,
+          linkContrast: contrast(getComputedStyle(a).color, bg),
+          btnLeaks,
+        };
+      });
+      assert.equal(metrics.theme, appTheme, `ai-setup(${osScheme}/${appTheme}) must sync data-theme`);
+      assert.equal(metrics.reducedMotion, "1", `ai-setup(${osScheme}/${appTheme}) must sync data-reduced-motion=1`);
+      assert.equal(metrics.colorScheme, appTheme, `ai-setup(${osScheme}/${appTheme}) must force color-scheme=${appTheme}`);
+      assert.ok(metrics.linkContrast >= 4.5, `ai-setup(${osScheme}/${appTheme}) link contrast must be >= 4.5:1 (got ${metrics.linkContrast.toFixed(2)})`);
+      assert.deepEqual(metrics.btnLeaks, [], `ai-setup(${osScheme}/${appTheme}) reduced-motion button leaks: ${JSON.stringify(metrics.btnLeaks)}`);
+      await ctxAiSync.close();
     }
 
     assert.deepEqual(errors, [], `Browser errors: ${JSON.stringify(errors)}`);
