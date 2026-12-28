@@ -1,6 +1,6 @@
 [
   "reader-quote-fold",
-  "Quoted history bars in the Reader",
+  "Quoted history bars and deep-quote folding in the Reader",
   "Mail",
-  "HTML and clearly marked plain-text quotes stay open in the main and detached Readers with level-colored vertical quote bars and compact indentation, so nested replies and indented layouts remain readable immediately without extra clicks. Signatures and indented code blocks stay unquoted, and Find and Links include visible quoted text."
+  "Short inline HTML and plain-text quotes stay open in the main and detached Readers with level-colored vertical quote bars and compact indentation, while long trailing quoted history (12 or more lines) folds behind a keyboard-accessible Show/Hide quoted history button. Signatures and code blocks stay expanded, and Find in this email automatically expands folded quotes to reveal matches."
 ]

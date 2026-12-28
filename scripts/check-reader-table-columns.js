@@ -139,3 +139,70 @@ test("keeps controls outside mail and invalidates stale previews across Reader p
   copy.click();
   assert.deepEqual(f.clipboard, []);
 });
+
+test("Select all and Clear pick 9 of 10 columns in 2 clicks with sticky headers and formula/leading-zero safety", async t => {
+  const f = fixture(t);
+  const cols = ["SKU", "Region", "Warehouse", "Waybill", "Cartons", "Weight", "Status", "Carrier", "ETA", "Notes"];
+  const header = cols.map(c => `<th>${c}</th>`).join("");
+  const dataRows = Array.from({ length: 12 }, (_, r) =>
+    "<tr>" + cols.map((c, ci) => `<td>${ci === 3 ? "0081" + r : c + "-" + r}</td>`).join("") + "</tr>"
+  ).join("");
+  const formulaTable = table("<tr><td>0042</td><td>=SUM(A1:A2)</td><td>North</td></tr>", "<th>Waybill</th><th>Formula</th><th>Bay</th>");
+  const [opsEntry, formulaEntry] = f.paint(table(dataRows, header) + formulaTable);
+
+  const ops = await open(opsEntry);
+  const selectAll = opsEntry.querySelector('[data-table-action="select-all"]');
+  const clearBtn = opsEntry.querySelector('[data-table-action="clear"]');
+  assert.ok(selectAll, "Select all button renders");
+  assert.ok(clearBtn, "Clear button renders");
+  assert.equal(ops.copy.dataset.tableAction, "copy", "Copy button stays first button in DOM order");
+  assert.equal(selectAll.disabled, false);
+  assert.equal(clearBtn.disabled, true);
+  assert.equal(ops.copy.disabled, true);
+
+  // Click 1: Select all 10 columns
+  selectAll.click();
+  assert.equal(selectAll.disabled, true);
+  assert.equal(clearBtn.disabled, false);
+  assert.equal(ops.checks.every(c => c.checked), true);
+  assert.equal(ops.copy.disabled, false);
+
+  // Click 2: Uncheck Notes -> 9 of 10 selected in exact paste order
+  ops.checks[9].click();
+  assert.equal(selectAll.disabled, false);
+  assert.match(opsEntry.textContent, /1\. SKU → 2\. Region → 3\. Warehouse → 4\. Waybill → 5\. Cartons → 6\. Weight → 7\. Status → 8\. Carrier → 9\. ETA/);
+  assert.doesNotMatch(opsEntry.querySelector(".reader-table-order").textContent, /Notes/);
+  const previewWrap = opsEntry.querySelector(".reader-table-preview");
+  const previewGrid = opsEntry.querySelector(".reader-table-preview-grid");
+  assert.ok(previewWrap && previewGrid, "styled preview wrapper and grid render");
+  assert.equal(previewGrid.querySelector("thead th").style.position, "sticky");
+  assert.equal(previewGrid.querySelector("thead th").style.top, "0px");
+  assert.equal(ops.preview().length, 10, "preview stays capped at 10 rows");
+  assert.equal(ops.preview()[0][3], "00810", "leading zeros preserved in preview");
+
+  ops.copy.click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.clipboard.length, 1);
+  const copiedLines = f.clipboard[0].split("\n");
+  assert.equal(copiedLines.length, 12, "all 12 data rows copied");
+  assert.equal(copiedLines[0].split("\t")[3], "00810", "leading zeros preserved in copied TSV");
+  assert.equal(copiedLines[0].split("\t").length, 9, "9 selected columns copied");
+
+  // Clear resets everything cleanly
+  clearBtn.click();
+  assert.equal(ops.checks.every(c => !c.checked), true);
+  assert.equal(clearBtn.disabled, true);
+  assert.equal(selectAll.disabled, false);
+  assert.equal(ops.copy.disabled, true);
+
+  // Formula safety holds with Select all, then recovers once formula column is deselected
+  const formulaPanel = await open(formulaEntry);
+  formulaEntry.querySelector('[data-table-action="select-all"]').click();
+  assert.equal(formulaPanel.copy.disabled, true, "Select all must not enable copy when a formula column is selected");
+  assert.match(formulaEntry.querySelector('[role="status"]').textContent, /cannot be copied/);
+  formulaPanel.checks[1].click(); // deselect Formula column
+  assert.equal(formulaPanel.copy.disabled, false);
+  formulaPanel.copy.click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.clipboard.at(-1), "0042\tNorth");
+});

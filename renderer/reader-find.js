@@ -61,32 +61,41 @@
       }
     }
 
-    function walk(node, visibility = "visible") {
+    function walk(node, visibility = "visible", insideFoldedQuote = false) {
       if (node.nodeType === 3) {
         if (visibility === "visible") addText(node);
         return;
       }
-      if (node.nodeType !== 1 || node.hidden || SKIP.has(node.tagName)) return;
+      if (node.nodeType !== 1 || SKIP.has(node.tagName)) return;
+      if (node.hasAttribute("data-quote-toggle")) return;
+      const isFoldedPanel = node.hasAttribute("data-quote-panel") && node.hidden;
+      if (node.hidden && !isFoldedPanel) return;
+      if (isFoldedPanel) {
+        space({ node, offset: 0 });
+        for (const child of node.childNodes) walk(child, "visible", true);
+        space({ node, offset: 0 });
+        return;
+      }
       if (!hasCustomStyle && PLAIN_INLINE.has(node.tagName)
           && !node.hasAttribute("class") && !node.hasAttribute("style")
           && !(node.style && node.style.length) && !node.hasAttribute("hidden")) {
-        for (const child of node.childNodes) walk(child, visibility);
+        for (const child of node.childNodes) walk(child, visibility, insideFoldedQuote);
         return;
       }
       const style = win.getComputedStyle(node);
       if (style.display === "none" || style.contentVisibility === "hidden" || style.opacity === "0") return;
       // HTML mail often hides preheader text in a zero-height clipping box.
       // Inline boxes report 0 for clientWidth/clientHeight even when visible.
-      if (style.display !== "" && style.display !== "inline"
+      if (!insideFoldedQuote && style.display !== "" && style.display !== "inline"
           && ((CLIPPED.test(style.overflowY) && node.clientHeight === 0)
               || (CLIPPED.test(style.overflowX) && node.clientWidth === 0))) return;
       const boundary = node.tagName === "BR" || BLOCK_DISPLAY.test(style.display);
       if (boundary) space({ node, offset: 0 });
       if (node.tagName === "DETAILS" && !node.open) {
         const summary = Array.from(node.children).find(child => child.tagName === "SUMMARY");
-        if (summary) walk(summary, style.visibility);
+        if (summary) walk(summary, style.visibility, insideFoldedQuote);
       } else {
-        for (const child of node.childNodes) walk(child, style.visibility);
+        for (const child of node.childNodes) walk(child, style.visibility, insideFoldedQuote);
       }
       if (boundary) space({ node, offset: 0 });
     }
@@ -119,11 +128,17 @@
   }
 
   function isRelevantMutation(record) {
-    if (record.type !== "attributes") return true;
     const target = record.target;
-    if (!target || target.nodeType !== 1) return true;
-    if (SKIP.has(target.tagName)) return false;
-    if (target.tagName === "IMG" && record.attributeName === "style") return false;
+    if (record.type === "attributes") {
+      if (!target || target.nodeType !== 1) return true;
+      if (SKIP.has(target.tagName)) return false;
+      if (target.tagName === "IMG" && record.attributeName === "style") return false;
+      if (target.hasAttribute("data-quote-panel") && record.attributeName === "hidden") return false;
+      if (target.hasAttribute("data-quote-toggle")) return false;
+      return true;
+    }
+    if (target?.nodeType === 1 && target.hasAttribute("data-quote-toggle")) return false;
+    if (target?.parentElement?.hasAttribute?.("data-quote-toggle")) return false;
     return true;
   }
 
@@ -167,6 +182,34 @@
       if (Number.isFinite(height) && height > 0) total += height;
     }
     return total;
+  }
+
+  function expandFoldedQuotes(range) {
+    const win = range?.startContainer?.ownerDocument?.defaultView;
+    let expanded = false;
+    for (const container of [range?.startContainer, range?.endContainer]) {
+      if (!container) continue;
+      if (typeof win?.morrowReaderQuoteFold?.reveal === "function") {
+        if (win.morrowReaderQuoteFold.reveal(container)) expanded = true;
+        continue;
+      }
+      let cur = container.nodeType === 1 ? container : container.parentElement;
+      while (cur) {
+        if (cur.classList?.contains("reader-quote-history") && cur.dataset.quoteFolded === "true") {
+          const panel = cur.querySelector(":scope > [data-quote-panel]") || cur.querySelector("[data-quote-panel]");
+          const toggle = cur.querySelector(":scope > [data-quote-toggle]") || cur.querySelector("[data-quote-toggle]");
+          cur.dataset.quoteFolded = "false";
+          if (panel) panel.hidden = false;
+          if (toggle) {
+            toggle.setAttribute("aria-expanded", "true");
+            toggle.textContent = "Hide quoted history";
+          }
+          expanded = true;
+        }
+        cur = cur.parentElement;
+      }
+    }
+    return expanded;
   }
 
   function reveal(root, range) {
@@ -269,6 +312,7 @@
       const match = offsets[selected - paintedFrom];
       const range = match ? rangeAt(index, match.start, match.length) : null;
       if (!range) return;
+      if (show && expandFoldedQuotes(range)) observer.takeRecords();
       highlights.set(ACTIVE_MARK, new win.Highlight(range));
       if (show) reveal(root, range);
     }
