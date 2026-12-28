@@ -39,6 +39,12 @@ html[data-window="reader"] #reader-area { flex: 1 1 auto; width: 100%; }
 html[data-window="compose"] #reader-area { display: none !important; }
 html[data-window="translate"] #reader-area { flex: 1 1 auto; }
 @media (prefers-reduced-motion: reduce) { #reader-area *, #timeline-dialog *, #timeline-dialog::backdrop { animation: none !important; transition: none !important; } }
+:root[data-reduced-motion="1"] #reader-area *,
+:root[data-reduced-motion="1"] #timeline-dialog *,
+:root[data-reduced-motion="1"] #timeline-dialog::backdrop {
+  animation: none !important;
+  transition: none !important;
+}
 
 .timeline-sequence { list-style: none; padding: 0 0 0 10px; }
 .timeline-event { position: relative; }

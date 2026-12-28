@@ -162,3 +162,16 @@ input:focus-visible {
     transform: none !important;
   }
 }
+
+:root[data-reduced-motion="1"] :is(
+  button,
+  button:hover,
+  button:active,
+  .stage-busy,
+  .stage-busy-spin,
+  #pages.is-revealed
+) {
+  animation: none !important;
+  transition: none !important;
+  transform: none !important;
+}
