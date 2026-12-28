@@ -67,26 +67,74 @@
         start = false;
       }
     }
-    const width = rows[0]?.length || 0;
+
+    if (!rows.length || (rows[0].length === 1 && !rows[0][0].trim())) {
+      return { error: noTable };
+    }
+
+    let width = 0;
+    for (const row of rows) {
+      if (row.length > width) width = row.length;
+    }
     if (width < 2) return { error: noTable };
-    const uneven = rows.findIndex(row => row.length !== width);
-    if (uneven !== -1) return { error: `Row ${uneven + 1} has ${rows[uneven].length} cells. Expected ${width}.` };
-    return { rows };
+
+    const blankRow = rows.findIndex(row => row.length === 1 && !row[0].trim());
+    if (blankRow !== -1) {
+      return { error: `Row ${blankRow + 1} has ${rows[blankRow].length} cells. Expected ${width}.` };
+    }
+
+    if (width > MAX_COLUMNS || rows.length * width > MAX_CELLS) {
+      return { error: tooLarge };
+    }
+
+    let paddedRows = 0;
+    const normalized = rows.map(row => {
+      if (row.length === width) return row;
+      paddedRows += 1;
+      return row.concat(Array(width - row.length).fill(""));
+    });
+    return { rows: normalized, columns: width, paddedRows };
   }
 
-  function createTable(rows) {
+  function fillCell(cell, value) {
+    String(value ?? "").split("\n").forEach((line, index) => {
+      if (index) cell.append(document.createElement("br"));
+      cell.append(line);
+    });
+  }
+
+  function createTable(rows, options = {}) {
+    const firstRowIsHeader = Boolean(options?.firstRowIsHeader);
     const table = document.createElement("table");
     table.setAttribute("border", "1");
     table.setAttribute("cellpadding", "4");
+
+    if (firstRowIsHeader && rows.length > 0) {
+      const head = table.createTHead();
+      const headRow = head.insertRow();
+      for (const value of rows[0]) {
+        const th = document.createElement("th");
+        th.scope = "col";
+        fillCell(th, value);
+        headRow.append(th);
+      }
+      if (rows.length > 1) {
+        const body = table.createTBody();
+        for (let r = 1; r < rows.length; r += 1) {
+          const tr = body.insertRow();
+          for (const value of rows[r]) {
+            fillCell(tr.insertCell(), value);
+          }
+        }
+      }
+      return table;
+    }
+
     const body = table.createTBody();
     for (const row of rows) {
       const tr = body.insertRow();
       for (const value of row) {
-        const cell = tr.insertCell();
-        value.split("\n").forEach((line, index) => {
-          if (index) cell.append(document.createElement("br"));
-          cell.append(line);
-        });
+        fillCell(tr.insertCell(), value);
       }
     }
     return table;
@@ -102,6 +150,45 @@
     }
   }
 
+  function ensureOptionsBar(preview) {
+    let optionsRow = document.getElementById("compose-paste-table-options");
+    let headerToggle = document.getElementById("compose-paste-table-header");
+    let summaryBadge = document.getElementById("compose-paste-table-summary");
+    if (optionsRow && headerToggle && summaryBadge) {
+      return { optionsRow, headerToggle, summaryBadge };
+    }
+
+    optionsRow = document.createElement("div");
+    optionsRow.id = "compose-paste-table-options";
+    optionsRow.className = "compose-paste-table-options";
+    optionsRow.hidden = true;
+
+    const label = document.createElement("label");
+    label.className = "compose-paste-table-header-toggle";
+    label.htmlFor = "compose-paste-table-header";
+
+    headerToggle = document.createElement("input");
+    headerToggle.type = "checkbox";
+    headerToggle.id = "compose-paste-table-header";
+    headerToggle.checked = false;
+
+    const labelText = document.createElement("span");
+    labelText.textContent = "First row is header";
+    label.append(headerToggle, labelText);
+
+    summaryBadge = document.createElement("span");
+    summaryBadge.id = "compose-paste-table-summary";
+    summaryBadge.className = "compose-paste-table-badge";
+    summaryBadge.setAttribute("aria-live", "polite");
+    summaryBadge.hidden = true;
+
+    optionsRow.append(label, summaryBadge);
+    if (preview && preview.parentNode) {
+      preview.parentNode.insertBefore(optionsRow, preview);
+    }
+    return { optionsRow, headerToggle, summaryBadge };
+  }
+
   function mount({ compose, editor, toolbar, available, owner, authored, rememberRange, restoreRange, notify }) {
     const $ = id => document.getElementById(id);
     const trigger = $("compose-paste-table-open");
@@ -110,6 +197,7 @@
     const preview = $("compose-paste-table-preview");
     const message = $("compose-paste-table-status");
     const insert = $("compose-paste-table-insert");
+    const { optionsRow, headerToggle, summaryBadge } = ensureOptionsBar(preview);
     let remembered = null;
     let operation = null;
 
@@ -125,13 +213,43 @@
         && authored(editor, target.range);
     }
 
+    function resetControls() {
+      headerToggle.checked = false;
+      optionsRow.hidden = true;
+      summaryBadge.textContent = "";
+      summaryBadge.hidden = true;
+    }
+
+    function renderPreview() {
+      if (!operation?.rows) {
+        preview.replaceChildren();
+        return;
+      }
+      preview.replaceChildren(createTable(operation.rows, { firstRowIsHeader: headerToggle.checked }));
+    }
+
     function show(text) {
       const result = parse(text);
-      operation.rows = result.rows;
+      operation.rows = result.rows || null;
+      operation.paddedRows = result.paddedRows || 0;
       insert.disabled = !result.rows;
       preview.hidden = !result.rows;
-      preview.replaceChildren(...(result.rows ? [createTable(result.rows)] : []));
-      message.textContent = result.error || `${result.rows.length} rows × ${result.rows[0].length} columns`;
+      optionsRow.hidden = !result.rows;
+      if (result.rows) {
+        const rowWord = result.rows.length === 1 ? "row" : "rows";
+        const summary = `${result.rows.length} ${rowWord} × ${result.columns} columns`;
+        summaryBadge.textContent = summary;
+        summaryBadge.hidden = false;
+        message.textContent = result.paddedRows
+          ? `${summary} · Padded ${result.paddedRows} shorter ${result.paddedRows === 1 ? "row" : "rows"} with empty cells.`
+          : summary;
+        renderPreview();
+      } else {
+        summaryBadge.textContent = "";
+        summaryBadge.hidden = true;
+        preview.replaceChildren();
+        message.textContent = result.error;
+      }
     }
 
     function close(options = {}) {
@@ -143,6 +261,7 @@
         operation = null;
         input.value = "";
         preview.replaceChildren();
+        resetControls();
         if (restore) restoreRange(editor, range);
       };
       if (!dialog.open) {
@@ -162,16 +281,22 @@
       });
     }
 
+    headerToggle.addEventListener("change", () => {
+      if (!operation?.rows || dialog.dataset.closing === "1") return;
+      renderPreview();
+    });
+
     trigger.addEventListener("click", async () => {
       if (!available()) return;
       if (dialog.open && dialog.dataset.closing !== "1") return;
       const range = document.activeElement === editor ? rememberRange(editor)
         : remembered?.owner === owner() ? remembered.range : rememberRange(editor);
       if (!authored(editor, range)) return notify("Place the cursor in the message body to paste a table.");
-      const target = { range, owner: owner(), html: editor.innerHTML, edited: false, rows: null };
+      const target = { range, owner: owner(), html: editor.innerHTML, edited: false, rows: null, paddedRows: 0 };
       operation = target;
       preview.hidden = true;
       insert.disabled = true;
+      resetControls();
       message.textContent = noTable;
       const motion = typeof window !== "undefined" ? window.morrowMotion : null;
       if (motion?.openModal) motion.openModal(dialog);
@@ -208,7 +333,11 @@
         return;
       }
       const target = operation;
-      const markup = window.morrowMailSanitizer.serialize(createTable(target.rows).outerHTML, "editor-input");
+      const firstRowIsHeader = Boolean(headerToggle.checked);
+      const markup = window.morrowMailSanitizer.serialize(
+        createTable(target.rows, { firstRowIsHeader }).outerHTML,
+        "editor-input",
+      );
       const html = typeof window.morrowMailSanitizer.parkStyles === "function"
         ? window.morrowMailSanitizer.parkStyles(markup)
         : markup;
@@ -227,6 +356,11 @@
       else void afterClose.then(finishInsert);
     });
     $("compose-paste-table-cancel").addEventListener("click", () => { void close(); });
+    dialog.addEventListener("keydown", event => {
+      if (event.key === "Escape" && (event.isComposing || event.keyCode === 229)) {
+        event.preventDefault();
+      }
+    });
     dialog.addEventListener("cancel", event => {
       event.preventDefault();
       void close();
@@ -236,6 +370,7 @@
         operation = null;
         input.value = "";
         preview.replaceChildren();
+        resetControls();
       }
     });
     compose.addEventListener("close", () => {

@@ -1,17 +1,72 @@
 #compose-paste-table { width: min(640px, calc(100% - 32px)); }
-#compose-paste-table-text { min-height: 64px; }
+#compose-paste-table-text {
+  min-height: 64px;
+  unicode-bidi: plaintext;
+}
+#compose-paste-table-options {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  margin-block: 6px 4px;
+}
+#compose-paste-table-options[hidden] { display: none; }
+.compose-paste-table-header-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--ink);
+  cursor: pointer;
+  user-select: none;
+}
+.compose-paste-table-header-toggle input {
+  margin: 0;
+  accent-color: var(--accent-ink, #193c34);
+}
+.compose-paste-table-header-toggle input:focus-visible {
+  outline: 2px solid var(--accent-ink);
+  outline-offset: 2px;
+}
+.compose-paste-table-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: var(--badge-bg, #b9d5ad);
+  color: var(--badge-ink, #193c34);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+}
+.compose-paste-table-badge[hidden] { display: none; }
 #compose-paste-table-preview {
   overflow: auto;
   max-height: 220px;
   margin-block: 8px;
 }
 #compose-paste-table-preview table { border-collapse: collapse; }
-#compose-paste-table-preview td {
+#compose-paste-table-preview :is(th, td) {
   border: 1px solid var(--line);
   padding: 4px 8px;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   min-width: 2ch;
+  text-align: start;
+  vertical-align: top;
+  unicode-bidi: plaintext;
+}
+#compose-paste-table-preview th {
+  background: #e7f0ea;
+  color: var(--ink);
+  font-weight: 600;
+}
+:root[data-theme="dark"] #compose-paste-table-preview th {
+  background: #2c3330;
+  color: #ffffff;
 }
 
 @keyframes table-paste-backdrop-in {
@@ -39,4 +94,11 @@
     animation: none !important;
     transition: none !important;
   }
+}
+
+:root[data-reduced-motion="1"] #compose-paste-table,
+:root[data-reduced-motion="1"] #compose-paste-table::backdrop,
+:root[data-reduced-motion="1"] #compose-paste-table-preview {
+  animation: none !important;
+  transition: none !important;
 }
