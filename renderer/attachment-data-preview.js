@@ -1,10 +1,17 @@
 (function () {
   const panel = () => document.getElementById("attachment-preview-data");
 
+  function setAttr(el, name, value) {
+    if (el && typeof el.setAttribute === "function") {
+      el.setAttribute(name, value);
+    }
+  }
+
   function clear() {
     const container = panel();
     if (!container) return;
     container.replaceChildren();
+    container.className = "";
     container.hidden = true;
   }
 
@@ -320,6 +327,7 @@
       });
     }
 
+    container.className = "";
     container.replaceChildren(wrapper);
     container.hidden = false;
 
@@ -343,11 +351,14 @@
       renderIcs(container, data, status, options);
       return;
     }
+
     const zip = data.type === "zip";
-    const values = zip ? data.entries.map(entry => [entry.name, String(entry.bytes)]) : data.rows;
-    const headings = zip ? ["Entry path", "Uncompressed bytes"]
-      : Array.from({ length: data.columns }, (_, index) => String(index + 1));
+    const values = zip
+      ? (Array.isArray(data.entries) ? data.entries.map(entry => [entry.name, String(entry.bytes)]) : [])
+      : (Array.isArray(data.rows) ? data.rows : []);
+    const columnCount = zip ? 2 : Math.max(0, Number(data.columns) || 0);
     const useFragment = typeof document.createDocumentFragment === "function";
+
     const tabular = document.createElement("table");
     const caption = document.createElement("caption");
     caption.textContent = zip ? "ZIP directory"
@@ -355,45 +366,130 @@
     tabular.append(caption);
 
     const thead = document.createElement("thead");
-    const headerRow = document.createElement("tr");
-    const headerTarget = useFragment ? document.createDocumentFragment() : headerRow;
-    for (const label of headings) {
-      const column = document.createElement("th");
-      column.scope = "col";
-      column.textContent = label;
-      headerTarget.append(column);
-    }
-    if (useFragment) headerRow.append(headerTarget);
-    thead.append(headerRow);
-    tabular.append(thead);
-
     const tbody = document.createElement("tbody");
-    const bodyTarget = useFragment ? document.createDocumentFragment() : tbody;
-    for (const fields of values) {
-      const row = document.createElement("tr");
-      for (let column = 0; column < headings.length; column += 1) {
-        const cell = document.createElement("td");
-        cell.textContent = fields[column] ?? "";
-        row.append(cell);
-      }
-      bodyTarget.append(row);
-    }
-    if (useFragment) tbody.append(bodyTarget);
-    tabular.append(tbody);
+    tabular.append(thead, tbody);
 
+    function populateTable(useFirstRowHeader, isUpdate) {
+      const hasHeaderRow = !zip && useFirstRowHeader && values.length > 0;
+      const headerSource = hasHeaderRow && Array.isArray(values[0]) ? values[0] : [];
+      const headings = zip
+        ? ["Entry path", "Uncompressed bytes"]
+        : Array.from({ length: columnCount }, (_, index) => (
+          hasHeaderRow ? String(headerSource[index] ?? "") : String(index + 1)
+        ));
+      const bodyRows = hasHeaderRow ? values.slice(1) : values;
+
+      tabular.className = zip
+        ? "zip-preview-table"
+        : (hasHeaderRow ? "tabular-preview-table has-first-row-headers" : "tabular-preview-table");
+
+      const headerRow = document.createElement("tr");
+      const headerTarget = useFragment ? document.createDocumentFragment() : headerRow;
+      for (let index = 0; index < headings.length; index += 1) {
+        const label = headings[index];
+        const column = document.createElement("th");
+        column.scope = "col";
+        column.textContent = label;
+        if (hasHeaderRow && !label) {
+          setAttr(column, "aria-label", `Column ${index + 1}`);
+        }
+        headerTarget.append(column);
+      }
+      if (useFragment) headerRow.append(headerTarget);
+      if (isUpdate) thead.replaceChildren(headerRow);
+      else thead.append(headerRow);
+
+      if (isUpdate && !useFragment) tbody.replaceChildren();
+      const bodyTarget = useFragment ? document.createDocumentFragment() : tbody;
+      for (const fields of bodyRows) {
+        const row = document.createElement("tr");
+        for (let column = 0; column < headings.length; column += 1) {
+          const cell = document.createElement("td");
+          cell.textContent = fields[column] ?? "";
+          row.append(cell);
+        }
+        bodyTarget.append(row);
+      }
+      if (useFragment) {
+        if (isUpdate) tbody.replaceChildren(bodyTarget);
+        else tbody.append(bodyTarget);
+      }
+    }
+
+    function updateStatus(useFirstRowHeader) {
+      if (!status) return;
+      status.hidden = false;
+      if (zip) {
+        status.textContent = `${values.length} entries · 250-entry preview limit.`;
+        return;
+      }
+      const headerNote = useFirstRowHeader && values.length > 0
+        ? " First row shown as headers (read-only)."
+        : "";
+      status.textContent = `Showing ${values.length} of ${data.total} rows · 100-row preview limit.${headerNote}`;
+      if (data.shortened) {
+        status.textContent += " The preview shows up to 32 columns and 4,096 characters per cell.";
+      }
+    }
+
+    let toolbar = null;
+    if (!zip && values.length > 0) {
+      toolbar = document.createElement("div");
+      toolbar.className = "tabular-preview-toolbar";
+
+      const toggleLabel = document.createElement("label");
+      toggleLabel.className = "tabular-header-toggle";
+
+      const checkbox = document.createElement("input");
+      checkbox.type = "checkbox";
+      checkbox.className = "tabular-header-toggle-input";
+      checkbox.checked = false;
+      setAttr(checkbox, "data-tabular-header-toggle", "1");
+
+      const toggleText = document.createElement("span");
+      toggleText.textContent = "First row as headers";
+      toggleLabel.append(checkbox, toggleText);
+
+      const meta = document.createElement("span");
+      meta.className = "tabular-preview-meta";
+
+      function updateMeta(useFirstRowHeader) {
+        const shownRows = useFirstRowHeader ? Math.max(0, values.length - 1) : values.length;
+        const rowNoun = shownRows === 1 ? "row" : "rows";
+        const colNoun = columnCount === 1 ? "column" : "columns";
+        meta.textContent = useFirstRowHeader
+          ? `${shownRows} data ${rowNoun} × ${columnCount} ${colNoun} · Read-only`
+          : `${values.length} ${values.length === 1 ? "row" : "rows"} × ${columnCount} ${colNoun} · Read-only`;
+      }
+
+      updateMeta(false);
+      toolbar.append(toggleLabel, meta);
+
+      if (typeof checkbox.addEventListener === "function") {
+        checkbox.addEventListener("change", () => {
+          const useHeaders = Boolean(checkbox.checked);
+          populateTable(useHeaders, true);
+          updateMeta(useHeaders);
+          updateStatus(useHeaders);
+        });
+      }
+    }
+
+    populateTable(false, false);
+
+    container.className = zip ? "is-zip-preview" : "is-tabular-preview";
     if (useFragment) {
       const fragment = document.createDocumentFragment();
       fragment.append(tabular);
+      if (toolbar) fragment.append(toolbar);
       container.replaceChildren(fragment);
+    } else if (toolbar) {
+      container.replaceChildren(tabular, toolbar);
     } else {
       container.replaceChildren(tabular);
     }
     container.hidden = false;
-    if (!status) return;
-    status.hidden = false;
-    status.textContent = zip ? `${values.length} entries · 250-entry preview limit.`
-      : `Showing ${values.length} of ${data.total} rows · 100-row preview limit.`;
-    if (data.shortened) status.textContent += " The preview shows up to 32 columns and 4,096 characters per cell.";
+    updateStatus(false);
   }
 
   window.morrowAttachmentDataPreview = { clear, render };
