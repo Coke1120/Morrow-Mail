@@ -1,9 +1,25 @@
 "use strict";
 
 (() => {
-  const focusable = "button:not(:disabled), select:not(:disabled), input:not(:disabled), summary, [tabindex='0']";
-  const available = element => element && !element.closest("[hidden]") && element.getClientRects().length > 0;
-  let inbox, readerObserver, readerLayoutFrame = 0, outsidePointerBound = false, resizeFrame = 0;
+  const focusable = "a[href], button:not(:disabled), select:not(:disabled), input:not(:disabled), textarea:not(:disabled), summary, [tabindex='0']";
+  function inClosedDetails(element) {
+    if (!element) return false;
+    let parent = element.parentElement;
+    if (element.tagName === "SUMMARY" && parent?.tagName === "DETAILS") {
+      parent = parent.parentElement;
+    }
+    for (; parent; parent = parent.parentElement) {
+      if (parent.tagName === "DETAILS" && !parent.open) return true;
+    }
+    return false;
+  }
+  const available = element => element
+    && !element.hidden
+    && !(element.tagName === "INPUT" && element.type === "hidden")
+    && !element.closest?.("[hidden]")
+    && !inClosedDetails(element)
+    && element.getClientRects().length > 0;
+  let inbox, readerObserver, readerViewObserver = null, readerLayoutFrame = 0, outsidePointerBound = false, resizeFrame = 0;
   let readerPanels = [];
   const managedPanels = new Set();
 
@@ -119,6 +135,51 @@
 
   function panel(id, label, actionKeys = false, shapes = null, meta = null) {
     const trigger = button(label, id + "-open", shapes, meta);
+    if (!shapes) {
+      trigger.textContent = "";
+      const textSpan = document.createElement("span");
+      textSpan.className = "compact-btn-label";
+      textSpan.textContent = label;
+      trigger.append(textSpan);
+      trigger.setAttribute("aria-label", label);
+      trigger.title = label;
+    }
+    const badgeSep = document.createElement("span");
+    badgeSep.className = "compact-badge-sep";
+    badgeSep.setAttribute("aria-hidden", "true");
+    badgeSep.hidden = true;
+    const badge = document.createElement("span");
+    badge.className = "compact-badge";
+    badge.setAttribute("aria-hidden", "true");
+    badge.hidden = true;
+    trigger.append(badgeSep, badge);
+
+    function setBadge(count, detail = "") {
+      const n = Number(count) || 0;
+      if (n > 0) {
+        badgeSep.textContent = " · ";
+        badgeSep.hidden = false;
+        badge.textContent = String(n);
+        badge.hidden = false;
+        trigger.classList.add("is-active-filter");
+        trigger.setAttribute("data-active-count", String(n));
+        trigger.dataset.activeCount = String(n);
+        const ariaText = `${label} (${n} active)`;
+        trigger.setAttribute("aria-label", ariaText);
+        trigger.title = detail ? `${ariaText}: ${detail}` : ariaText;
+      } else {
+        badgeSep.textContent = "";
+        badgeSep.hidden = true;
+        badge.textContent = "";
+        badge.hidden = true;
+        trigger.classList.remove("is-active-filter");
+        trigger.removeAttribute("data-active-count");
+        delete trigger.dataset.activeCount;
+        trigger.setAttribute("aria-label", label);
+        trigger.title = label;
+      }
+    }
+
     const popup = document.createElement("div");
     popup.id = id;
     popup.className = "compact-menu";
@@ -134,6 +195,9 @@
     function ensureSummaryFocus() {
       for (const summary of popup.querySelectorAll("summary")) summary.tabIndex = 0;
     }
+    function focusableItems() {
+      return [...popup.querySelectorAll(focusable)].filter(available);
+    }
     function position() {
       const anchor = trigger.getBoundingClientRect();
       const width = popup.offsetWidth;
@@ -147,13 +211,20 @@
       popup.style.top = top + "px";
     }
     function focusFirst() {
-      (popup.querySelector("[autofocus]") || [...popup.querySelectorAll(focusable)].find(available))?.focus();
+      const auto = popup.querySelector("[autofocus]");
+      const target = (auto && available(auto)) ? auto : focusableItems()[0];
+      if (target) {
+        target.focus({ preventScroll: true });
+      } else {
+        if (!popup.hasAttribute?.("tabindex")) popup.tabIndex = -1;
+        popup.focus?.({ preventScroll: true });
+      }
     }
     function close(restore = false) {
       if (opened()) popup.hidePopover();
       if (restore && available(trigger)) trigger.focus({ preventScroll: true });
     }
-    const entry = { trigger, popup, opened, close, position };
+    const entry = { trigger, popup, opened, close, position, setBadge };
     for (const existing of managedPanels) {
       if (existing.popup.id === id) {
         existing.close(false);
@@ -183,6 +254,12 @@
     popup.addEventListener("focusout", onFocusOut);
     trigger.addEventListener("focusout", onFocusOut);
     trigger.addEventListener("keydown", event => {
+      if (event.key === "Escape" && opened() && !event.isComposing && event.keyCode !== 229 && !event.defaultPrevented) {
+        event.preventDefault();
+        event.stopPropagation();
+        close(true);
+        return;
+      }
       if (event.key !== "ArrowDown") return;
       event.preventDefault();
       if (!opened()) trigger.click();
@@ -195,15 +272,39 @@
         close(true);
         return;
       }
-      if (!actionKeys || event.target.matches("input, select, textarea")) return;
+      if (event.key === "Tab" && !event.altKey && !event.ctrlKey && !event.metaKey) {
+        const items = focusableItems();
+        if (!items.length) {
+          event.preventDefault();
+          event.stopPropagation();
+          close(true);
+          return;
+        }
+        const first = items[0];
+        const last = items[items.length - 1];
+        const active = document.activeElement;
+        if (event.shiftKey) {
+          if (active === first || active === popup || !popup.contains(active)) {
+            event.preventDefault();
+            event.stopPropagation();
+            last.focus({ preventScroll: true });
+          }
+        } else if (active === last || active === popup || !popup.contains(active)) {
+          event.preventDefault();
+          event.stopPropagation();
+          first.focus({ preventScroll: true });
+        }
+        return;
+      }
+      if (!actionKeys || event.target?.matches?.("input, select, textarea")) return;
       if (["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) {
-        const actions = [...popup.querySelectorAll(focusable)].filter(available);
+        const actions = focusableItems();
         if (!actions.length) return;
         event.preventDefault();
         const index = actions.indexOf(document.activeElement);
         const next = event.key === "Home" ? 0 : event.key === "End" ? actions.length - 1
           : (index + (event.key === "ArrowUp" ? -1 : 1) + actions.length) % actions.length;
-        actions[next].focus();
+        actions[next].focus({ preventScroll: true });
       }
       if (event.key !== "Tab") event.stopPropagation();
     });
@@ -284,7 +385,7 @@
     form.addEventListener("submit", recordSubmit, true);
     get("saved-search-run").addEventListener("click", recordSubmit, true);
     get("saved-search").addEventListener("keydown", event => { if (event.key === "Enter") recordSubmit(); }, true);
-    inbox = { search, searchInput, submitted: () => submitted, resetSubmit: () => { submitted = false; },
+    inbox = { filters, search, searchInput, submitted: () => submitted, resetSubmit: () => { submitted = false; },
       conditions, chip, active, quick };
   }
 
@@ -296,7 +397,9 @@
       chip.textContent = labels[index] ? labels[index] + " ×" : "";
       if (labels[index]) chip.setAttribute("aria-label", "Clear " + labels[index] + " filter");
     }
-    inbox.conditions.hidden = inbox.chip.hidden && !labels.some(Boolean);
+    const activeLabels = labels.filter(Boolean);
+    inbox.filters.setBadge(activeLabels.length, activeLabels.join(", "));
+    inbox.conditions.hidden = inbox.chip.hidden && !activeLabels.length;
     const placeholders = { "Filter downloaded view": "Filter this list…", "Filter returned results": "Filter results…",
       "Filter drafts by To or text": "Filter drafts…", "Filter loaded Outbox": "Filter Outbox…" };
     inbox.quick.placeholder = placeholders[inbox.quick.placeholder] || inbox.quick.placeholder;
@@ -320,23 +423,35 @@
     return popup && !popup.matches(":popover-open") ? popup.compactOpener : element;
   }
 
-  function mountReader(pane) {
-    if (!HTMLElement.prototype.showPopover) return;
-    const bar = pane?.querySelector(":scope > .reader-actions");
-    if (bar?.classList.contains("compact-reader")) return;
+  function actionLabel(node) {
+    const label = (node?.getAttribute?.("aria-label") || node?.textContent || node?.dataset?.action || "").trim();
+    if (!label) return "";
+    return label.charAt(0).toUpperCase() + label.slice(1);
+  }
+
+  function cleanupReaderState() {
     if (readerLayoutFrame && typeof cancelAnimationFrame === "function") {
       cancelAnimationFrame(readerLayoutFrame);
       readerLayoutFrame = 0;
     }
     readerObserver?.disconnect();
     readerObserver = null;
-    if (!bar) return;
+    readerViewObserver?.disconnect();
+    readerViewObserver = null;
     for (const previous of readerPanels) {
       previous.close(false);
       managedPanels.delete(previous);
     }
     readerPanels = [];
     pruneManagedPanels();
+  }
+
+  function mountReader(pane) {
+    if (!HTMLElement.prototype.showPopover) return;
+    const bar = pane?.querySelector(":scope > .reader-actions");
+    if (bar?.classList.contains("compact-reader")) return;
+    cleanupReaderState();
+    if (!bar) return;
     const find = action => bar.querySelector('[data-action="' + action + '"]');
     const historyNav = bar.querySelector(".reader-history-nav");
     const resumeDraft = find("resume-draft");
@@ -381,6 +496,79 @@
     bar.classList.add("compact-reader");
     bar.setAttribute("role", "group");
     bar.setAttribute("aria-label", "Message actions");
+
+    let viewObs = null;
+    let lastViewBadgeCount = -1;
+    let layoutInitialized = false;
+    function activeViewLabels() {
+      const names = [];
+      for (const node of view.popup.querySelectorAll("button, input")) {
+        if (!node || node.hidden || node.closest?.("[hidden]")) continue;
+        if (node.tagName === "INPUT") {
+          if (node.type === "checkbox" && node.checked) {
+            names.push((node.getAttribute("aria-label") || node.name || "Option").trim());
+          }
+          continue;
+        }
+        const pressed = node.getAttribute("aria-pressed") === "true";
+        const widthActive = node.classList?.contains("reader-width") && node.textContent.trim() === "Original width";
+        const filesExpanded = node.dataset?.action === "reader-conversation-files" && node.getAttribute("aria-expanded") === "true";
+        if (pressed || widthActive || filesExpanded) {
+          const text = widthActive
+            ? "Comfortable width"
+            : (node.getAttribute("aria-label") || node.textContent || "").trim();
+          if (text) names.push(text);
+        }
+      }
+      return names;
+    }
+    function syncViewBadge() {
+      if (!bar.isConnected) {
+        viewObs?.disconnect();
+        if (readerViewObserver === viewObs) readerViewObserver = null;
+        return;
+      }
+      const activeNames = activeViewLabels();
+      const nextCount = activeNames.length;
+      const countChanged = nextCount !== lastViewBadgeCount;
+      lastViewBadgeCount = nextCount;
+      view.setBadge(nextCount, activeNames.join(", "));
+      if (layoutInitialized && countChanged && bar.isConnected) layout(true);
+    }
+    view.popup.addEventListener("click", syncViewBadge);
+    view.popup.addEventListener("change", syncViewBadge);
+    if (typeof MutationObserver === "function") {
+      viewObs = new MutationObserver(syncViewBadge);
+      readerViewObserver = viewObs;
+      viewObs.observe(view.popup, {
+        subtree: true,
+        childList: true,
+        attributes: true,
+        attributeFilter: ["aria-pressed", "aria-expanded", "hidden"],
+        characterData: true,
+      });
+    }
+    syncViewBadge();
+
+    function syncMoreSummary() {
+      const moved = [forward, archive, move]
+        .filter(action => action && action.parentNode === overflow && !action.hidden)
+        .map(actionLabel)
+        .filter(Boolean);
+      if (moved.length > 0) {
+        const text = `More (${moved.length} moved: ${moved.join(", ")})`;
+        more.trigger.setAttribute("data-overflow-count", String(moved.length));
+        more.trigger.dataset.overflowCount = String(moved.length);
+        more.trigger.setAttribute("aria-label", text);
+        more.trigger.title = text;
+      } else {
+        more.trigger.removeAttribute("data-overflow-count");
+        delete more.trigger.dataset.overflowCount;
+        more.trigger.setAttribute("aria-label", "More");
+        more.trigger.title = "More";
+      }
+    }
+
     let lastLayoutWidth = -1;
     function layout(force = false) {
       if (!bar.isConnected) {
@@ -390,6 +578,13 @@
         }
         observer.disconnect();
         if (readerObserver === observer) readerObserver = null;
+        viewObs?.disconnect();
+        if (readerViewObserver === viewObs) readerViewObserver = null;
+        for (const panelEntry of [view, more]) {
+          panelEntry.close(false);
+          managedPanels.delete(panelEntry);
+        }
+        readerPanels = readerPanels.filter(entry => entry !== view && entry !== more);
         return;
       }
       const width = bar.clientWidth;
@@ -398,7 +593,7 @@
       bar.classList.remove("compact-reader-wrap");
       const place = (action, target) => {
         if (!action || action.parentNode === target) return;
-        if (document.activeElement === action && target === overflow && !more.opened()) more.trigger.focus();
+        if (document.activeElement === action && target === overflow && !more.opened()) more.trigger.focus({ preventScroll: true });
         target.append(action);
       };
       for (const [action, minimum] of [[forward, 375], [archive, 520], [move, 520]]) {
@@ -409,6 +604,7 @@
         if (action?.parentNode === secondary) place(action, overflow);
       }
       bar.classList.toggle("compact-reader-wrap", bar.scrollWidth > width);
+      syncMoreSummary();
     }
     function scheduleLayout() {
       if (!bar.isConnected) {
@@ -429,6 +625,7 @@
     const observer = new ResizeObserver(scheduleLayout);
     readerObserver = observer;
     layout(true);
+    layoutInitialized = true;
     observer.observe(bar);
   }
 
