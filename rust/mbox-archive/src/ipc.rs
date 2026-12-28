@@ -2201,20 +2201,7 @@ fn handle_export_local_mbox(host: &dyn SpokeHost, payload: &Value) -> HandlerRes
         )
     })?;
 
-    let mut verified_inputs = Vec::with_capacity(sources.len());
-    let lines = PhysicalLines::new(&temp_file);
-    for (idx, entry_res) in reader::entries(lines, 0, import::Variant::Mboxrd).enumerate() {
-        let entry = entry_res.map_err(|_| map_export_error(export::Error::Unsupported(idx)))?;
-        let Some(entry_raw) = entry.raw else {
-            return Err(map_export_error(export::Error::Unsupported(idx)));
-        };
-        let meta = envelope_metadata(&entry_raw)
-            .map_err(|_| map_export_error(export::Error::Unsupported(idx)))?;
-        let flags_clear = !meta.partial && !meta.expunged;
-        verified_inputs.push((entry_raw, flags_clear));
-    }
-    plan.verify(verified_inputs.into_iter().map(Ok))
-        .map_err(map_export_error)?;
+    verify_staged_mbox_export(&plan, &temp_file)?;
     drop(temp_file);
 
     verify_dir_ancestors_no_symlink(&staged_dir).map_err(|_| {
@@ -3469,6 +3456,21 @@ fn map_reader_error(err: reader::Error) -> HandlerError {
         reader::Error::Cancelled => "Import cancelled. Previously committed messages were retained.",
     };
     HandlerError::new(err.code(), message)
+}
+
+fn verify_staged_mbox_export(
+    plan: &export::SavePlan<'_, '_>,
+    temp_file: &File,
+) -> Result<(), HandlerError> {
+    let lines = PhysicalLines::new(temp_file);
+    let verified_inputs = reader::entries(lines, 0, import::Variant::Mboxrd).map(|entry_res| {
+        let entry = entry_res?;
+        let entry_raw = entry.raw.ok_or(reader::Error::Format)?;
+        let meta = envelope_metadata(&entry_raw).map_err(|_| reader::Error::Format)?;
+        let flags_clear = !meta.partial && !meta.expunged;
+        Ok((entry_raw, flags_clear))
+    });
+    plan.verify(verified_inputs).map_err(map_export_error)
 }
 
 fn map_export_error(err: export::Error) -> HandlerError {
@@ -6140,6 +6142,123 @@ mod tests {
         assert_eq!(
             shutdown_res["value"]["error"]["code"], "mail_shutdown",
             "transferToLocal must preserve mail_shutdown: {shutdown_res}"
+        );
+    }
+
+    #[test]
+    fn w8c_streaming_export_verify_preserves_happy_and_error_paths() {
+        let profile = TempProfile::new("w8c-streaming-export-verify");
+        let dir = &profile.dir;
+        let first_raw = b"From: alice@example.invalid\r\nSubject: First\r\n\r\nBody 1\r\n";
+        let second_raw = b"From: bob@example.invalid\r\nSubject: Second\r\n\r\nFrom body\r\n";
+        let sources = [
+            export::Source {
+                id: "local-message:1".to_owned(),
+                folder_id: "local:inbox".to_owned(),
+            },
+            export::Source {
+                id: "local-message:2".to_owned(),
+                folder_id: "local:inbox".to_owned(),
+            },
+        ];
+        let originals = [
+            Some(export::Original {
+                folder_id: "local:inbox".to_owned(),
+                size: first_raw.len() as u64,
+                raw_sha: crate::sha256(first_raw),
+                from: "alice@example.invalid".to_owned(),
+                subject: "First".to_owned(),
+                date: None,
+            }),
+            Some(export::Original {
+                folder_id: "local:inbox".to_owned(),
+                size: second_raw.len() as u64,
+                raw_sha: crate::sha256(second_raw),
+                from: "bob@example.invalid".to_owned(),
+                subject: "Second".to_owned(),
+                date: None,
+            }),
+        ];
+        let review = export::review(&sources, &originals).expect("review");
+        let plan = review.authorize(review.proof()).expect("authorize");
+
+        let write_staged = |name: &str, content: &[u8]| -> File {
+            let path = dir.join(name);
+            fs::write(&path, content).expect("write staged");
+            File::open(&path).expect("open staged")
+        };
+
+        let mut valid_bytes = frame_mboxrd_message(first_raw).expect("frame first");
+        valid_bytes.extend_from_slice(&frame_mboxrd_message(second_raw).expect("frame second"));
+        let valid_file = write_staged("valid.mbox", &valid_bytes);
+        verify_staged_mbox_export(&plan, &valid_file).expect("valid streaming verify");
+
+        let corrupt_first = write_staged("corrupt-first.mbox", b"Not-An-Envelope\nSubject: Bad\n\nBody\n");
+        let err_first = verify_staged_mbox_export(&plan, &corrupt_first)
+            .expect_err("corrupt first entry must fail");
+        assert_eq!(err_first.code, "local_mbox_export");
+        assert!(
+            err_first.message.contains("Message 1 cannot round-trip through mboxrd."),
+            "{}",
+            err_first.message
+        );
+
+        let bad_meta_second = b"From: bob@example.invalid\r\nX-Mozilla-Status: ZZZZ\r\nSubject: Second\r\n\r\nBody\r\n";
+        let mut invalid_flags_bytes = frame_mboxrd_message(first_raw).expect("frame first");
+        invalid_flags_bytes.extend_from_slice(&frame_mboxrd_message(bad_meta_second).expect("frame bad meta"));
+        let invalid_flags_file = write_staged("invalid-meta.mbox", &invalid_flags_bytes);
+        let err_second_meta = verify_staged_mbox_export(&plan, &invalid_flags_file)
+            .expect_err("invalid envelope metadata must fail at index 1");
+        assert_eq!(err_second_meta.code, "local_mbox_export");
+        assert!(
+            err_second_meta.message.contains("Message 2 cannot round-trip through mboxrd."),
+            "{}",
+            err_second_meta.message
+        );
+
+        let expunged_second = b"From: bob@example.invalid\r\nX-Mozilla-Status: 0008\r\nSubject: Second\r\n\r\nBody\r\n";
+        let expunged_originals = [
+            originals[0].as_ref().map(|o| export::Original {
+                folder_id: o.folder_id.clone(),
+                size: o.size,
+                raw_sha: o.raw_sha.clone(),
+                from: o.from.clone(),
+                subject: o.subject.clone(),
+                date: o.date.clone(),
+            }),
+            Some(export::Original {
+                folder_id: "local:inbox".to_owned(),
+                size: expunged_second.len() as u64,
+                raw_sha: crate::sha256(expunged_second),
+                from: "bob@example.invalid".to_owned(),
+                subject: "Second".to_owned(),
+                date: None,
+            }),
+        ];
+        let expunged_review = export::review(&sources, &expunged_originals).expect("expunged review");
+        let expunged_plan = expunged_review.authorize(expunged_review.proof()).expect("expunged auth");
+        let mut expunged_bytes = frame_mboxrd_message(first_raw).expect("frame first");
+        expunged_bytes.extend_from_slice(&frame_mboxrd_message(expunged_second).expect("frame expunged"));
+        let expunged_file = write_staged("expunged.mbox", &expunged_bytes);
+        let err_expunged = verify_staged_mbox_export(&expunged_plan, &expunged_file)
+            .expect_err("non-clear flags must fail at index 1");
+        assert_eq!(err_expunged.code, "local_mbox_export");
+        assert!(
+            err_expunged.message.contains("Message 2 cannot round-trip through mboxrd."),
+            "{}",
+            err_expunged.message
+        );
+
+        let mut trailing_bytes = valid_bytes.clone();
+        trailing_bytes.extend_from_slice(&frame_mboxrd_message(first_raw).expect("frame extra"));
+        let trailing_file = write_staged("trailing-extra.mbox", &trailing_bytes);
+        let err_trailing = verify_staged_mbox_export(&plan, &trailing_file)
+            .expect_err("extra trailing entry must fail at index 2");
+        assert_eq!(err_trailing.code, "local_mbox_export");
+        assert!(
+            err_trailing.message.contains("Message 3 cannot round-trip through mboxrd."),
+            "{}",
+            err_trailing.message
         );
     }
 }

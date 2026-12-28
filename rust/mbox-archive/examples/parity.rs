@@ -2,12 +2,15 @@
 
 use morrow_mail_storage::Storage;
 use morrow_mbox_archive::{content_key, export, import, reader, Checkpoint};
-use serde::Deserialize;
+use serde::{
+    ser::{SerializeMap, SerializeSeq},
+    Deserialize, Serialize, Serializer,
+};
 use serde_json::{json, Value};
 use std::{
+    cell::Cell,
     fmt::Debug,
-    io,
-    io::Write,
+    io::{self, Read, Write},
     path::Path,
     process::{Command, Stdio},
 };
@@ -21,12 +24,6 @@ enum Request<'a> {
         proof: Option<String>,
         frame: Option<Frame>,
         verify: Option<Vec<Verification>>,
-    },
-    Entries {
-        raw: Vec<u8>,
-        offsets: Vec<usize>,
-        start: usize,
-        variant: import::Variant,
     },
     Eml {
         raw: Vec<u8>,
@@ -138,32 +135,6 @@ fn run(request: Request<'_>, frame_bin: &str, eml_bin: &str) -> Value {
         } => outcome(check_export(
             &sources, &originals, proof, frame, verify, frame_bin,
         )),
-        Request::Entries {
-            raw,
-            offsets,
-            start,
-            variant,
-        } => {
-            let mut cursor = start;
-            let mut lines = Vec::new();
-            for end in offsets {
-                lines.push(Ok(&raw[cursor..=end]));
-                cursor = end + 1;
-            }
-            if cursor != raw.len() {
-                lines.push(Ok(&raw[cursor..]));
-            }
-            let mut entries = Vec::new();
-            let mut error = None;
-            for result in reader::entries(lines.into_iter(), start as u64, variant) {
-                match result {
-                    Ok(entry) => entries.push(json!({"start": entry.start, "end": entry.end,
-                        "raw": entry.raw, "failure": entry.failure.map_or("", reader::Failure::message)})),
-                    Err(failure) => error = Some(failure.code()),
-                }
-            }
-            json!({"entries": entries, "error": error})
-        }
         Request::Eml {
             raw,
             size,
@@ -270,14 +241,164 @@ fn replay(args: &[String]) -> morrow_mail_storage::Result<Value> {
     Ok(json!({"transactions": transactions, "sequence": store.sequence(), "originals": originals}))
 }
 
+#[derive(Serialize)]
+struct SerializedEntry {
+    end: u64,
+    failure: &'static str,
+    raw: Option<Vec<u8>>,
+    start: u64,
+}
+
+struct EntriesSeq<'a, I> {
+    iter: Cell<Option<I>>,
+    error: &'a Cell<Option<&'static str>>,
+}
+
+impl<I> Serialize for EntriesSeq<'_, I>
+where
+    I: Iterator<Item = Result<reader::Entry, reader::Error>>,
+{
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let iter = self.iter.take().expect("entries iterator consumed once");
+        let mut seq = serializer.serialize_seq(None)?;
+        for result in iter {
+            match result {
+                Ok(entry) => seq.serialize_element(&SerializedEntry {
+                    end: entry.end,
+                    failure: entry.failure.map_or("", reader::Failure::message),
+                    raw: entry.raw,
+                    start: entry.start,
+                })?,
+                Err(failure) => self.error.set(Some(failure.code())),
+            }
+        }
+        seq.end()
+    }
+}
+
+struct EntriesResponse<I> {
+    iter: Cell<Option<I>>,
+}
+
+impl<I> Serialize for EntriesResponse<I>
+where
+    I: Iterator<Item = Result<reader::Entry, reader::Error>>,
+{
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let error = Cell::new(None);
+        let mut map = serializer.serialize_map(Some(2))?;
+        map.serialize_entry(
+            "entries",
+            &EntriesSeq {
+                iter: Cell::new(self.iter.take()),
+                error: &error,
+            },
+        )?;
+        map.serialize_entry("error", &error.get())?;
+        map.end()
+    }
+}
+
+fn write_entries<W: Write>(
+    writer: &mut W,
+    raw: &[u8],
+    offsets: &[usize],
+    start: usize,
+    variant: import::Variant,
+) -> morrow_mail_storage::Result<()> {
+    let mut cursor = start;
+    let mut lines = Vec::with_capacity(offsets.len() + 1);
+    for &end in offsets {
+        lines.push(Ok(&raw[cursor..=end]));
+        cursor = end + 1;
+    }
+    if cursor != raw.len() {
+        lines.push(Ok(&raw[cursor..]));
+    }
+    let response = EntriesResponse {
+        iter: Cell::new(Some(reader::entries(
+            lines.into_iter(),
+            start as u64,
+            variant,
+        ))),
+    };
+    serde_json::to_writer(&mut *writer, &response)?;
+    writer.write_all(b"\n")?;
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct EntriesRequest {
+    raw: Vec<u8>,
+    offsets: Vec<usize>,
+    start: usize,
+    variant: import::Variant,
+}
+
+#[derive(Deserialize)]
+struct OpTag<'a> {
+    op: &'a str,
+}
+
+fn starts_with_entries_op(mut bytes: &[u8]) -> bool {
+    let skip_ws = |s: &mut &[u8]| {
+        while let Some((&b, rest)) = s.split_first() {
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                *s = rest;
+            } else {
+                break;
+            }
+        }
+    };
+    let eat = |s: &mut &[u8], prefix: &[u8]| -> bool {
+        skip_ws(s);
+        match s.strip_prefix(prefix) {
+            Some(rest) => {
+                *s = rest;
+                true
+            }
+            None => false,
+        }
+    };
+    if !(eat(&mut bytes, b"{")
+        && eat(&mut bytes, b"\"op\"")
+        && eat(&mut bytes, b":")
+        && eat(&mut bytes, b"\"entries\""))
+    {
+        return false;
+    }
+    skip_ws(&mut bytes);
+    matches!(bytes.first(), Some(b',' | b'}'))
+}
+
+fn stream_entries_stdout(req: EntriesRequest) -> morrow_mail_storage::Result<()> {
+    let stdout = io::stdout();
+    let mut out = io::BufWriter::with_capacity(64 * 1024, stdout.lock());
+    write_entries(&mut out, &req.raw, &req.offsets, req.start, req.variant)?;
+    out.flush()?;
+    Ok(())
+}
+
 fn main() -> morrow_mail_storage::Result<()> {
     let args: Vec<_> = std::env::args().collect();
-    let output = if args[1] == "replay" {
-        replay(&args)?
-    } else {
-        let input = io::read_to_string(io::stdin().lock())?;
-        run(serde_json::from_str(&input)?, &args[1], &args[2])
-    };
+    if args[1] == "replay" {
+        let output = replay(&args)?;
+        println!("{output}");
+        return Ok(());
+    }
+    let mut input = Vec::new();
+    io::stdin().lock().read_to_end(&mut input)?;
+    if starts_with_entries_op(&input)
+        || matches!(
+            serde_json::from_slice::<OpTag<'_>>(&input),
+            Ok(OpTag { op: "entries" })
+        )
+    {
+        let req: EntriesRequest = serde_json::from_slice(&input)?;
+        drop(input);
+        return stream_entries_stdout(req);
+    }
+    let output = run(serde_json::from_slice(&input)?, &args[1], &args[2]);
     println!("{output}");
     Ok(())
 }
