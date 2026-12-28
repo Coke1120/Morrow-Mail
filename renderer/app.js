@@ -11572,17 +11572,65 @@ function rowCheck(email, selected) {
   return box;
 }
 
-function syncRowActionIcons(row, active) {
-  const actions = row?.querySelector?.(".row-actions");
-  if (!actions) return;
+function buildRowActions(row, email) {
+  const actions = document.createElement("div");
+  actions.className = "row-actions";
+  actions.setAttribute("data-testid", "mail-row-actions");
+  if (!email) return actions;
+  if (email.outbox) {
+    const undo = rowAction("undo-outbox", "Undo send", null, undefined, true);
+    if (email.outboxStatus === "sending") undo.disabled = true;
+    actions.appendChild(undo);
+    return actions;
+  }
+  const hasStarOverlay = !!row?.querySelector?.(".row-star-overlay");
+  if (!hasStarOverlay) {
+    const starred = !!email.isStarred;
+    actions.appendChild(rowAction("star", starred ? "Unstar" : "Star", () => toggleStar(row.mailMessage, false), starIcon(starred, 16), true));
+  }
+  const unread = !!email.unread;
+  actions.append(
+    rowAction("read", unread ? "Mark read" : "Mark unread", null, undefined, true),
+    rowAction("reply", "Reply", null, undefined, true),
+    rowAction("reply-all", "Reply All", null, undefined, true),
+    rowAction("forward", "Forward", () => replyFromList(row.mailMessage, "forward"), undefined, true),
+    rowAction("delete", "Delete", null, undefined, true),
+  );
+  if (isLocalMail(email)) for (const action of actions.querySelectorAll('[data-action="reply"], [data-action="reply-all"], [data-action="forward"]')) action.remove();
+  if (state.query) {
+    const reveal = rowAction("show-in-folder", "Show in folder", null, false, true);
+    reveal.classList.add("show-in-folder");
+    reveal.textContent = "Show in folder";
+    actions.prepend(reveal);
+  }
+  return actions;
+}
+
+function rowActionsBusy(row) {
+  return !!row?.querySelector?.('.row-action:disabled, .row-action[aria-busy="true"]');
+}
+
+function syncRowActionIcons(row, active, opts = null) {
+  if (!row) return;
+  const actions = row.querySelector?.(".row-actions") || null;
+  if (!active) {
+    if (!actions) return;
+    const ignoreActiveElement = !!(opts && opts.ignoreActiveElement);
+    if (!ignoreActiveElement && typeof document !== "undefined" && row.contains?.(document.activeElement)) return;
+    if (row.mailMessage?.id && readerCurrentId() === row.mailMessage.id) return;
+    if (rowActionsBusy(row)) return;
+    actions.remove();
+    return;
+  }
+  if (!actions) {
+    if (!row.mailMessage) return;
+    row.appendChild(buildRowActions(row, row.mailMessage));
+    return;
+  }
   for (const button of actions.children) {
     if (!button.classList?.contains("row-action")) continue;
     const action = button.dataset.action;
     if (action === "show-in-folder") continue;
-    if (!active) {
-      if (button.firstChild) button.replaceChildren();
-      continue;
-    }
     if (button.firstElementChild) continue;
     const label = button.getAttribute("aria-label") || button.title || "";
     button.appendChild(action === "star" ? starIcon(!!row.mailMessage?.isStarred, 16) : rowIcon(label));
@@ -11598,21 +11646,30 @@ function ensureMailListDelegation(list) {
   if (delegation) return delegation;
   delegation = { hoveredRow: null, focusedRow: null };
   mailListDelegationState.set(list, delegation);
-  const keepIcons = (row) => !!row && (row === delegation.hoveredRow || row === delegation.focusedRow || row.contains(document.activeElement));
+  const keepActions = (row, focusOpts = null) => {
+    if (!row) return false;
+    if (row === delegation.hoveredRow || row === delegation.focusedRow) return true;
+    const focusNode = focusOpts && "focusTarget" in focusOpts
+      ? focusOpts.focusTarget
+      : (typeof document !== "undefined" ? document.activeElement : null);
+    if (focusNode && row.contains?.(focusNode)) return true;
+    if (row.mailMessage?.id && readerCurrentId() === row.mailMessage.id) return true;
+    return rowActionsBusy(row);
+  };
 
   list.addEventListener("mouseover", (event) => {
     const row = event.target?.closest?.(".message-row") || null;
     if (row === delegation.hoveredRow) return;
     const previous = delegation.hoveredRow;
     delegation.hoveredRow = row && list.contains(row) ? row : null;
-    if (previous && !keepIcons(previous)) syncRowActionIcons(previous, false);
+    if (previous && !keepActions(previous)) syncRowActionIcons(previous, false);
     if (delegation.hoveredRow) syncRowActionIcons(delegation.hoveredRow, true);
   });
 
   list.addEventListener("mouseleave", () => {
     const previous = delegation.hoveredRow;
     delegation.hoveredRow = null;
-    if (previous && !keepIcons(previous)) syncRowActionIcons(previous, false);
+    if (previous && !keepActions(previous)) syncRowActionIcons(previous, false);
   });
 
   list.addEventListener("focusin", (event) => {
@@ -11625,7 +11682,7 @@ function ensureMailListDelegation(list) {
     if (delegation.focusedRow && delegation.focusedRow !== next) {
       const previous = delegation.focusedRow;
       delegation.focusedRow = next;
-      if (!keepIcons(previous)) syncRowActionIcons(previous, false);
+      if (!keepActions(previous)) syncRowActionIcons(previous, false);
     } else {
       delegation.focusedRow = next;
     }
@@ -11638,7 +11695,9 @@ function ensureMailListDelegation(list) {
     if (delegation.focusedRow && delegation.focusedRow !== next) {
       const previous = delegation.focusedRow;
       delegation.focusedRow = next;
-      if (!keepIcons(previous)) syncRowActionIcons(previous, false);
+      if (!keepActions(previous, { focusTarget: event.relatedTarget || null })) {
+        syncRowActionIcons(previous, false, { ignoreActiveElement: true });
+      }
       if (delegation.focusedRow) syncRowActionIcons(delegation.focusedRow, true);
     }
   });
@@ -11668,14 +11727,20 @@ function ensureMailListDelegation(list) {
       if (actionButton.disabled) return;
       const action = actionButton.dataset.action;
       const rowKey = (email.accountId || "") + "\0" + (email.id || "");
+      const runGuarded = (fn, opts) => {
+        const task = guard(fn, opts);
+        if (task && typeof task.finally === "function") {
+          task.finally(() => { if (!keepActions(row)) syncRowActionIcons(row, false); });
+        }
+      };
       if (action === "forward") { if (!state.busy) attachmentAction(() => replyFromList(row.mailMessage, "forward")); }
-      else if (action === "star") guard(() => toggleStar(row.mailMessage, false), { key: "msg-action:star:" + rowKey, button: actionButton });
-      else if (action === "read") guard(() => setRead(row.mailMessage, !!row.mailMessage.unread), { key: "msg-action:read:" + rowKey, button: actionButton });
-      else if (action === "reply") guard(() => replyFromList(row.mailMessage, "reply"), { key: "msg-action:reply:" + rowKey, button: actionButton });
-      else if (action === "reply-all") guard(() => replyFromList(row.mailMessage, "all"), { key: "msg-action:reply-all:" + rowKey, button: actionButton });
-      else if (action === "delete") guard(() => deleteFromList(row.mailMessage), { button: actionButton });
-      else if (action === "undo-outbox") guard(() => undoOutboxItem(row.mailMessage), { button: actionButton });
-      else if (action === "show-in-folder") guard(() => showSearchResultInFolder(row.mailMessage), { key: "msg-action:show-in-folder:" + rowKey, button: actionButton });
+      else if (action === "star") runGuarded(() => toggleStar(row.mailMessage, false), { key: "msg-action:star:" + rowKey, button: actionButton });
+      else if (action === "read") runGuarded(() => setRead(row.mailMessage, !!row.mailMessage.unread), { key: "msg-action:read:" + rowKey, button: actionButton });
+      else if (action === "reply") runGuarded(() => replyFromList(row.mailMessage, "reply"), { key: "msg-action:reply:" + rowKey, button: actionButton });
+      else if (action === "reply-all") runGuarded(() => replyFromList(row.mailMessage, "all"), { key: "msg-action:reply-all:" + rowKey, button: actionButton });
+      else if (action === "delete") runGuarded(() => deleteFromList(row.mailMessage), { button: actionButton });
+      else if (action === "undo-outbox") runGuarded(() => undoOutboxItem(row.mailMessage), { button: actionButton });
+      else if (action === "show-in-folder") runGuarded(() => showSearchResultInFolder(row.mailMessage), { key: "msg-action:show-in-folder:" + rowKey, button: actionButton });
       return;
     }
 
@@ -11900,18 +11965,27 @@ function syncRowOpeningState(row, emailId) {
     if (opening) button.setAttribute("aria-busy", "true");
     else button.removeAttribute("aria-busy");
   }
-  const gutter = button?.querySelector?.(".gutter") || row.querySelector?.(".gutter");
-  if (!gutter) return opening;
-  let spin = gutter.querySelector?.(".row-opening-spin");
+  let gutter = button?.querySelector?.(".gutter") || row.querySelector?.(".gutter");
   if (opening) {
+    if (!gutter && button && typeof document.createElement === "function") {
+      gutter = document.createElement("span");
+      gutter.className = "gutter";
+      gutter.setAttribute("aria-hidden", "true");
+      if (typeof button.prepend === "function") button.prepend(gutter);
+      else button.appendChild(gutter);
+    }
+    if (!gutter) return opening;
+    let spin = gutter.querySelector?.(".row-opening-spin");
     if (!spin && typeof document.createElement === "function") {
       spin = document.createElement("span");
       spin.className = "row-opening-spin";
       spin.setAttribute("aria-hidden", "true");
       gutter.appendChild(spin);
     }
-  } else if (spin) {
-    spin.remove();
+  } else if (gutter) {
+    const spin = gutter.querySelector?.(".row-opening-spin");
+    if (spin) spin.remove();
+    if (!gutter.children?.length && typeof gutter.remove === "function") gutter.remove();
   }
   return opening;
 }
@@ -11939,46 +12013,55 @@ function messageRow(email, mailbox = null, columns = visibleMailColumns(), locat
     flag.textContent = "Unread";
     button.appendChild(flag);
   }
-  const name = senderName(email.from);
-  const gutter = document.createElement("span");
-  gutter.className = "gutter";
-  gutter.setAttribute("aria-hidden", "true");
+  const isCurrent = !!email.id && readerCurrentId() === email.id;
+  let gutter = null;
   if (email.unread) {
+    gutter = document.createElement("span");
+    gutter.className = "gutter";
+    gutter.setAttribute("aria-hidden", "true");
     const dot = document.createElement("span");
     dot.className = "unread-dot";
     gutter.appendChild(dot);
   }
-  const avatar = document.createElement("span");
-  avatar.className = "avatar";
-  avatar.setAttribute("aria-hidden", "true");
-  avatar.textContent = senderInitial(name);
-  avatar.style.backgroundColor = avatarColor(name);
+  const hasStarColumn = columns.includes("star");
+  const hasDateColumn = columns.includes("date");
+  const hasRecipientColumn = columns.includes("recipient");
+  const hasSenderColumn = columns.includes("sender");
   const main = document.createElement("span");
   main.className = "row-main";
-  const from = document.createElement("span");
-  from.className = "from";
-  from.append(email.from || "(no sender)");
-  from.title = email.from || "(no sender)";
+  let from = null;
+  if (hasSenderColumn) {
+    from = document.createElement("span");
+    from.className = "from";
+    from.append(email.from || "(no sender)");
+    from.title = email.from || "(no sender)";
+  }
   const subjectLine = document.createElement("span");
   subjectLine.className = "subject-line";
   const subject = document.createElement("span");
   subject.className = "subject";
   subject.textContent = email.subject || "(no subject)";
-  const when = document.createElement("time");
-  when.className = "when";
-  const stamp = email.date ? new Date(email.date) : null;
-  const validStamp = stamp && !Number.isNaN(stamp.getTime());
-  const stampTitle = validStamp ? shownWhen(stamp, true) + " · " + stamp.toISOString() : "No date or time";
-  if (validStamp) when.dateTime = stamp.toISOString();
-  when.textContent = validStamp ? mailListDateText(stamp, now) : "";
   subject.title = subject.textContent;
-  when.title = stampTitle;
-  when.setAttribute("aria-label", validStamp ? stampTitle : "Date and time unavailable");
-  const recipient = document.createElement("span");
-  recipient.className = "recipient";
-  recipient.textContent = mailRecipientText(email) || "(no recipient)";
-  recipient.title = recipient.textContent;
-  subjectLine.append(mailReplyForwardCell(email));
+  let when = null;
+  if (hasDateColumn) {
+    when = document.createElement("time");
+    when.className = "when";
+    const stamp = email.date ? new Date(email.date) : null;
+    const validStamp = stamp && !Number.isNaN(stamp.getTime());
+    const stampTitle = validStamp ? shownWhen(stamp, true) + " · " + stamp.toISOString() : "No date or time";
+    if (validStamp) when.dateTime = stamp.toISOString();
+    when.textContent = validStamp ? mailListDateText(stamp, now) : "";
+    when.title = stampTitle;
+    when.setAttribute("aria-label", validStamp ? stampTitle : "Date and time unavailable");
+  }
+  let recipient = null;
+  if (hasRecipientColumn) {
+    recipient = document.createElement("span");
+    recipient.className = "recipient";
+    recipient.textContent = mailRecipientText(email) || "(no recipient)";
+    recipient.title = recipient.textContent;
+  }
+  if (email.replied === true || email.forwarded === true || isCurrent) subjectLine.append(mailReplyForwardCell(email));
   if (email.hasAttachments === true) subjectLine.append(mailAttachmentPrefix());
   subjectLine.append(subject);
   const snippet = document.createElement("span");
@@ -12002,14 +12085,16 @@ function messageRow(email, mailbox = null, columns = visibleMailColumns(), locat
     attachmentMatchBadge.textContent = "Attachment: " + matchedAttachment;
     attachmentMatchBadge.title = attachmentMatchBadge.textContent;
   }
-  const starSlot = document.createElement("span");
-  starSlot.setAttribute("aria-hidden", "true");
+  let starSlot = null;
+  if (hasStarColumn) {
+    starSlot = document.createElement("span");
+    starSlot.setAttribute("aria-hidden", "true");
+  }
   const locationCell = location ? document.createElement("span") : null;
   if (locationCell) {
     locationCell.textContent = location;
     locationCell.title = location;
   }
-  const hasStarColumn = columns.includes("star");
   const cells = { star: starSlot, date: when, recipient, sender: from, subject: subjectLine, location: locationCell };
   for (const key of columns) {
     const cell = cells[key];
@@ -12018,44 +12103,27 @@ function messageRow(email, mailbox = null, columns = visibleMailColumns(), locat
   }
   main.append(snippet);
   if (attachmentMatchBadge) main.append(attachmentMatchBadge);
-  button.append(gutter, avatar, main);
-  const actions = document.createElement("div");
-  actions.className = "row-actions";
-  actions.setAttribute("data-testid", "mail-row-actions");
-  const unread = !!email.unread;
-  const starAction = rowAction("star", "Star", () => toggleStar(row.mailMessage, false), hasStarColumn && !email.outbox ? starIcon(false, 16) : false, true);
-  if (hasStarColumn && !email.outbox) {
-    const overlay = document.createElement("span");
-    overlay.className = "row-star-overlay";
-    overlay.appendChild(starAction);
-    row.append(rowCheck(email, selected), button, overlay, actions);
-  } else if (!email.outbox) {
-    actions.appendChild(starAction);
-    row.append(rowCheck(email, selected), button, actions);
-  }
-  actions.append(
-    rowAction("read", unread ? "Mark read" : "Mark unread", null, false, true),
-    rowAction("reply", "Reply", null, false, true),
-    rowAction("reply-all", "Reply All", null, false, true),
-    rowAction("forward", "Forward", () => replyFromList(row.mailMessage, "forward"), false, true),
-    rowAction("delete", "Delete", null, false, true),
-  );
-  if (isLocalMail(email)) for (const action of actions.querySelectorAll('[data-action="reply"], [data-action="reply-all"], [data-action="forward"]')) action.remove();
+  if (gutter) button.append(gutter, main);
+  else button.append(main);
   if (email.outbox) {
-    const undo = rowAction("undo-outbox", "Undo send", null, false, true);
-    if (email.outboxStatus === "sending") undo.disabled = true;
-    actions.replaceChildren(undo);
-    row.append(button, actions);
+    row.append(button);
+    if (isCurrent) row.appendChild(buildRowActions(row, email));
     syncRowOpeningState(row, email.id);
     return row;
   }
-  if (state.query) {
-    const reveal = rowAction("show-in-folder", "Show in folder", null, false, true);
-    reveal.classList.add("show-in-folder");
-    reveal.textContent = "Show in folder";
-    actions.prepend(reveal);
+  const starred = !!email.isStarred;
+  if (hasStarColumn) {
+    const starAction = rowAction("star", starred ? "Unstar" : "Star", () => toggleStar(row.mailMessage, false), starIcon(starred, 16), true);
+    const overlay = document.createElement("span");
+    overlay.className = "row-star-overlay";
+    overlay.appendChild(starAction);
+    row.append(rowCheck(email, selected), button, overlay);
+    if (starred) row.dataset.starred = "true";
+  } else {
+    row.append(rowCheck(email, selected), button);
+    if (starred) paintRowStar(row, true);
   }
-  paintRowStar(row, !!email.isStarred);
+  if (isCurrent) row.appendChild(buildRowActions(row, email));
   syncRowOpeningState(row, email.id);
   return row;
 }
@@ -12153,7 +12221,14 @@ function patchMessageRow(accountId, id, patch) {
       } else if (!unread && srFlag) {
         srFlag.remove();
       }
-      const gutter = button.querySelector(".gutter");
+      let gutter = button.querySelector(".gutter");
+      if (unread && !gutter) {
+        gutter = document.createElement("span");
+        gutter.className = "gutter";
+        gutter.setAttribute("aria-hidden", "true");
+        if (typeof button.prepend === "function") button.prepend(gutter);
+        else button.appendChild(gutter);
+      }
       if (gutter) {
         const dot = gutter.querySelector(".unread-dot");
         if (unread && !dot) {
@@ -12162,6 +12237,7 @@ function patchMessageRow(accountId, id, patch) {
           gutter.appendChild(nextDot);
         } else if (!unread && dot) {
           dot.remove();
+          if (!gutter.children?.length && typeof gutter.remove === "function") gutter.remove();
         }
       }
     }
@@ -12192,9 +12268,21 @@ function patchMessageRow(accountId, id, patch) {
       if ("forwarded" in patch) row.mailMessage.forwarded = nextForwarded;
     }
     if (cached.replied !== nextReplied || cached.forwarded !== nextForwarded) {
-      const previous = row.querySelector('[data-mail-column="subject"] .mail-reply-forward');
-      if (previous && typeof mailReplyForwardCell === "function") {
-        previous.replaceWith(mailReplyForwardCell({ replied: nextReplied, forwarded: nextForwarded }));
+      const subjectCol = row.querySelector('[data-mail-column="subject"]');
+      const previous = subjectCol
+        ? subjectCol.querySelector(".mail-reply-forward")
+        : row.querySelector('[data-mail-column="subject"] .mail-reply-forward');
+      if (nextReplied === true || nextForwarded === true) {
+        if (typeof mailReplyForwardCell === "function") {
+          const nextCell = mailReplyForwardCell({ replied: nextReplied, forwarded: nextForwarded });
+          if (previous) previous.replaceWith(nextCell);
+          else if (subjectCol) {
+            if (typeof subjectCol.prepend === "function") subjectCol.prepend(nextCell);
+            else subjectCol.appendChild(nextCell);
+          }
+        }
+      } else if (previous) {
+        previous.remove();
       }
       cached.replied = nextReplied;
       cached.forwarded = nextForwarded;
@@ -13126,8 +13214,20 @@ function renderList(patchHint = null) {
         const fallbackRow = cached.row;
         // Metadata refreshes must not replace a focused message or its actions.
         if (cached.replied !== email.replied || cached.forwarded !== email.forwarded) {
-          const previous = fallbackRow.querySelector('[data-mail-column="subject"] .mail-reply-forward');
-          if (previous) previous.replaceWith(mailReplyForwardCell(email));
+          const subjectCol = fallbackRow.querySelector('[data-mail-column="subject"]');
+          const previous = subjectCol
+            ? subjectCol.querySelector(".mail-reply-forward")
+            : fallbackRow.querySelector('[data-mail-column="subject"] .mail-reply-forward');
+          if (email.replied === true || email.forwarded === true) {
+            const nextCell = mailReplyForwardCell(email);
+            if (previous) previous.replaceWith(nextCell);
+            else if (subjectCol) {
+              if (typeof subjectCol.prepend === "function") subjectCol.prepend(nextCell);
+              else subjectCol.appendChild(nextCell);
+            }
+          } else if (previous) {
+            previous.remove();
+          }
           cached.replied = email.replied; cached.forwarded = email.forwarded;
         }
         const hasAttachments = email.hasAttachments === true;
@@ -13147,6 +13247,16 @@ function renderList(patchHint = null) {
           const button = fallbackRow.querySelector("button.message");
           if (isCurrent) button.setAttribute("aria-current", "true");
           else button.removeAttribute("aria-current");
+          if (isCurrent) {
+            syncRowActionIcons(fallbackRow, true);
+          } else {
+            if (!delegation || (fallbackRow !== delegation.hoveredRow && fallbackRow !== delegation.focusedRow && !fallbackRow.contains(document.activeElement))) {
+              syncRowActionIcons(fallbackRow, false);
+            }
+            if (email.replied !== true && email.forwarded !== true) {
+              fallbackRow.querySelector('[data-mail-column="subject"] .mail-reply-forward')?.remove();
+            }
+          }
         }
         if (cached.opening !== isOpening) {
           cached.opening = syncRowOpeningState(fallbackRow, email.id);

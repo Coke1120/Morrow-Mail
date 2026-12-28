@@ -141,7 +141,8 @@ test('subject prefix icons only describe explicit positive flags, with no status
     assert.equal(cell.hidden,count===0);
     if(count)assert.match(cell.textContent,/saved evidence/);
     const row=f.ui.run('messageRow(email)');
-    assert.equal(row.querySelector('[data-mail-column="subject"]').firstElementChild.className,'mail-reply-forward');
+    if(count)assert.equal(row.querySelector('[data-mail-column="subject"]').firstElementChild.className,'mail-reply-forward');
+    else assert.equal(row.querySelector('[data-mail-column="subject"] .mail-reply-forward'),null);
     assert.equal(row.querySelector('[data-mail-column="status"]'),null);
     for(const icon of cell.querySelectorAll('svg'))assert.equal(icon.getAttribute('aria-hidden'),'true');
   }
@@ -484,7 +485,7 @@ test('boot isolates non-critical loader failures with Promise.allSettled so the 
   assert.equal(events.at(-1), 'configured-list');
 });
 
-test('delegated row actions hydrate SVGs only on hover/focus and route actions cleanly', async t => {
+test('delegated row actions lazily mount only on hover/focus/current, protect busy/focused rows, and route actions cleanly', async t => {
   const f = uiFixture(t);
   f.ui.run(`
     renderList = productionRenderList;
@@ -505,28 +506,66 @@ test('delegated row actions hydrate SVGs only on hover/focus and route actions c
   assert.equal(rows.length, 3);
   for (const row of rows) {
     assert.equal(row.querySelector('.row-check').childElementCount, 0);
+    assert.equal(row.querySelectorAll('.row-actions').length, 0);
+    assert.equal(row.querySelectorAll('.row-actions button').length, 0);
     assert.equal(row.querySelectorAll('.row-actions svg').length, 0);
-    const labels = [...row.querySelectorAll('.row-actions button')].map(b => b.getAttribute('aria-label'));
-    assert.equal(labels.length, 5);
-    assert.ok(labels.every(Boolean));
+    assert.equal(row.querySelector('.mail-reply-forward'), null);
   }
+
+  // Hover mounts .row-actions with 5 buttons + 5 SVGs and accessible labels; mouseleave unmounts to 0.
   rows[0].dispatchEvent(new f.window.MouseEvent('mouseover', { bubbles: true }));
+  assert.equal(rows[0].querySelectorAll('[data-testid="mail-row-actions"]').length, 1);
+  assert.equal(rows[0].querySelectorAll('.row-actions button').length, 5);
   assert.equal(rows[0].querySelectorAll('.row-actions svg').length, 5);
-  assert.equal(rows[1].querySelectorAll('.row-actions svg').length, 0);
-  list.dispatchEvent(new f.window.MouseEvent('mouseleave', { bubbles: false }));
-  assert.equal(rows[0].querySelectorAll('.row-actions svg').length, 0);
-
-  rows[1].querySelector('button.message').dispatchEvent(new f.window.FocusEvent('focusin', { bubbles: true }));
-  assert.equal(rows[1].querySelectorAll('.row-actions svg').length, 5);
-  rows[1].querySelector('button.message').dispatchEvent(new f.window.FocusEvent('focusout', { bubbles: true, relatedTarget: null }));
-  assert.equal(rows[1].querySelectorAll('.row-actions svg').length, 0);
-
+  assert.ok([...rows[0].querySelectorAll('.row-actions button')].every(b => b.getAttribute('aria-label') && b.title));
+  assert.equal(rows[1].querySelectorAll('.row-actions').length, 0);
   rows[0].querySelector('[data-action="read"]').click();
   await settle();
   rows[0].querySelector('[data-action="forward"]').click();
   await settle();
-  rows[1].querySelector('[data-action="delete"]').click();
+  list.dispatchEvent(new f.window.MouseEvent('mouseleave', { bubbles: false }));
+  assert.equal(rows[0].querySelectorAll('.row-actions').length, 0);
+
+  // Keyboard focusin synchronously mounts .row-actions; activeElement inside row survives mouseleave; focusout unmounts.
+  const msgBtn1 = rows[1].querySelector('button.message');
+  msgBtn1.focus();
+  msgBtn1.dispatchEvent(new f.window.FocusEvent('focusin', { bubbles: true }));
+  assert.equal(rows[1].querySelectorAll('.row-actions button').length, 5);
+  assert.equal(rows[1].querySelectorAll('.row-actions svg').length, 5);
+  const delBtn1 = rows[1].querySelector('[data-action="delete"]');
+  delBtn1.focus();
+  list.dispatchEvent(new f.window.MouseEvent('mouseleave', { bubbles: false }));
+  assert.equal(rows[1].querySelectorAll('.row-actions').length, 1, 'focused row-action must not unmount on mouseleave');
+  assert.equal(f.document.activeElement, delBtn1, 'activeElement must not drop to document.body');
+  delBtn1.click();
   await settle();
+  delBtn1.dispatchEvent(new f.window.FocusEvent('focusout', { bubbles: true, relatedTarget: null }));
+  assert.equal(rows[1].querySelectorAll('.row-actions').length, 0);
+
+  // Busy/disabled action button keeps .row-actions mounted through mouseleave/focusout until resolved.
+  rows[2].dispatchEvent(new f.window.MouseEvent('mouseover', { bubbles: true }));
+  const busyBtn = rows[2].querySelector('[data-action="read"]');
+  busyBtn.disabled = true;
+  busyBtn.setAttribute('aria-busy', 'true');
+  list.dispatchEvent(new f.window.MouseEvent('mouseleave', { bubbles: false }));
+  assert.equal(rows[2].querySelectorAll('.row-actions').length, 1, 'disabled/aria-busy row-action must stay mounted');
+  busyBtn.disabled = false;
+  busyBtn.removeAttribute('aria-busy');
+  rows[2].dispatchEvent(new f.window.MouseEvent('mouseover', { bubbles: true }));
+  list.dispatchEvent(new f.window.MouseEvent('mouseleave', { bubbles: false }));
+  assert.equal(rows[2].querySelectorAll('.row-actions').length, 0);
+
+  // Current open reader row pre-mounts .row-actions (at most 1 row) and survives mouseleave.
+  f.window.HTMLElement.prototype.scrollIntoView = () => {};
+  f.ui.run("state.email = { id: 'm3' }; renderList();");
+  assert.equal(list.querySelectorAll('.row-actions').length, 1);
+  assert.equal(rows[2].querySelectorAll('.row-actions button').length, 5);
+  rows[2].dispatchEvent(new f.window.MouseEvent('mouseover', { bubbles: true }));
+  list.dispatchEvent(new f.window.MouseEvent('mouseleave', { bubbles: false }));
+  assert.equal(rows[2].querySelectorAll('.row-actions').length, 1, 'current reader row keeps .row-actions on mouseleave');
+  f.ui.run("state.email = null; renderList();");
+  assert.equal(list.querySelectorAll('.row-actions').length, 0, 'clearing current reader row unmounts .row-actions');
+
   assert.deepEqual(JSON.parse(f.ui.run('JSON.stringify(delegatedActions)')), [
     ['read', 'm1', true],
     ['reply', 'm1', 'forward'],
@@ -534,7 +573,7 @@ test('delegated row actions hydrate SVGs only on hover/focus and route actions c
   ]);
 });
 
-test('replacing a hovered or focused row during renderList keeps row action SVGs hydrated without a fresh mouseover', t => {
+test('replacing a hovered or focused row during renderList keeps row actions mounted and unmounts cleanly on leave', t => {
   const f = uiFixture(t);
   f.ui.run(`
     renderList = productionRenderList;
@@ -548,17 +587,26 @@ test('replacing a hovered or focused row during renderList keeps row action SVGs
   `);
   const list = f.get('message-list');
   const oldRow = list.querySelector('.message-row[data-email-id="m1"]');
+  assert.equal(oldRow.querySelectorAll('.row-actions').length, 0);
   oldRow.dispatchEvent(new f.window.MouseEvent('mouseover', { bubbles: true }));
   assert.equal(oldRow.querySelectorAll('.row-actions svg').length, 5);
 
   f.ui.run('state.emails[0].unread = false; renderList();');
   const newRow = list.querySelector('.message-row[data-email-id="m1"]');
   assert.notEqual(newRow, oldRow);
+  assert.equal(newRow.querySelectorAll('.row-actions button').length, 5);
   assert.equal(newRow.querySelectorAll('.row-actions svg').length, 5);
   assert.equal(newRow.querySelector('[data-action="read"]').getAttribute('aria-label'), 'Mark unread');
 
+  // Dynamic reply/forward badge mounts when true and removes when back to false.
+  assert.equal(newRow.querySelector('.mail-reply-forward'), null);
+  f.ui.run('state.emails[0].replied = true; renderList();');
+  assert.ok(newRow.querySelector('[data-mail-column="subject"] .mail-reply-forward'), 'replied=true mounts .mail-reply-forward');
+  f.ui.run('state.emails[0].replied = false; renderList();');
+  assert.equal(newRow.querySelector('[data-mail-column="subject"] .mail-reply-forward'), null, 'replied=false removes .mail-reply-forward');
+
   list.dispatchEvent(new f.window.MouseEvent('mouseleave', { bubbles: false }));
-  assert.equal(newRow.querySelectorAll('.row-actions svg').length, 0);
+  assert.equal(newRow.querySelectorAll('.row-actions').length, 0);
 });
 
 test('collapsed thread and compose quote blocks declare content-visibility: auto with intrinsic sizes', () => {
