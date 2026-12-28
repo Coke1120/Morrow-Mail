@@ -405,6 +405,7 @@ function makeNode(tag, attrs = {}) {
   vm.createContext(sandbox);
   vm.runInContext([
     "const CALENDAR_SEARCH_DEBOUNCE_MS = 150; let calendarSearchTimer = null;",
+    extractFunction(appJs, "isImeComposing"),
     extractFunction(appJs, "cancelCalendarSearchDebounce"),
     extractFunction(appJs, "flushCalendarSearchDebounce"),
     extractFunction(appJs, "clearCalendarSearch"),
