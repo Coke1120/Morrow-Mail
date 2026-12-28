@@ -47,8 +47,7 @@ pub fn update(mut crc: u32, bytes: &[u8]) -> u32 {
         let w0 = crc ^ u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         let p0 = (CRC_TABLES[15][(w0 & 0xff) as usize]
             ^ CRC_TABLES[14][((w0 >> 8) & 0xff) as usize])
-            ^ (CRC_TABLES[13][((w0 >> 16) & 0xff) as usize]
-                ^ CRC_TABLES[12][(w0 >> 24) as usize]);
+            ^ (CRC_TABLES[13][((w0 >> 16) & 0xff) as usize] ^ CRC_TABLES[12][(w0 >> 24) as usize]);
         crc = (p1 ^ (p2 ^ p3)) ^ p0;
     }
     for &byte in remainder {
