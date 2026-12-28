@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const MAIL_DB_PREPARED_STATEMENT_CACHE_CAPACITY: usize = 64;
@@ -516,16 +516,133 @@ pub fn table_exists(db: &Connection, name: &str) -> bool {
         != 0
 }
 
+const TABLE_COLUMNS_CACHE_MAX_ENTRIES: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StorageFileIdentity {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(windows)]
+    creation_time: u64,
+}
+
+fn storage_file_identity(path: &str) -> Option<StorageFileIdentity> {
+    if path.is_empty() {
+        return None;
+    }
+    let meta = fs::symlink_metadata(Path::new(path)).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    Some(StorageFileIdentity {
+        #[cfg(unix)]
+        dev: std::os::unix::fs::MetadataExt::dev(&meta),
+        #[cfg(unix)]
+        ino: std::os::unix::fs::MetadataExt::ino(&meta),
+        #[cfg(windows)]
+        creation_time: std::os::windows::fs::MetadataExt::creation_time(&meta),
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TableColumnsCacheKey {
+    conn_path: String,
+    file_identity: StorageFileIdentity,
+    schema_version: i64,
+    table: String,
+}
+
+struct TableColumnsCacheEntry {
+    key: TableColumnsCacheKey,
+    columns: HashSet<String>,
+}
+
+static TABLE_COLUMNS_CACHE: OnceLock<Mutex<Vec<TableColumnsCacheEntry>>> = OnceLock::new();
+
+#[cfg(test)]
+thread_local! {
+    static TABLE_COLUMNS_PRAGMA_EXECUTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn table_columns_cache() -> &'static Mutex<Vec<TableColumnsCacheEntry>> {
+    TABLE_COLUMNS_CACHE
+        .get_or_init(|| Mutex::new(Vec::with_capacity(TABLE_COLUMNS_CACHE_MAX_ENTRIES)))
+}
+
+fn lookup_table_columns(key: &TableColumnsCacheKey) -> Option<HashSet<String>> {
+    let mut entries = table_columns_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let pos = entries.iter().position(|entry| entry.key == *key)?;
+    let entry = entries.remove(pos);
+    let cols = entry.columns.clone();
+    entries.push(entry);
+    Some(cols)
+}
+
+fn store_table_columns(key: TableColumnsCacheKey, columns: HashSet<String>) {
+    let mut entries = table_columns_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(pos) = entries.iter().position(|entry| {
+        entry.key.conn_path == key.conn_path
+            && entry.key.file_identity == key.file_identity
+            && entry.key.table == key.table
+    }) {
+        entries.remove(pos);
+    } else if entries.len() >= TABLE_COLUMNS_CACHE_MAX_ENTRIES {
+        entries.remove(0);
+    }
+    entries.push(TableColumnsCacheEntry { key, columns });
+}
+
 pub fn table_columns(db: &Connection, table: &str) -> HashSet<String> {
-    let Ok(mut stmt) = db.prepare(&format!("PRAGMA table_info({table})")) else {
+    if table.is_empty() || !table.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return HashSet::new();
+    }
+
+    let cache_key = db.path().filter(|p| !p.is_empty()).and_then(|conn_path| {
+        let file_identity = storage_file_identity(conn_path)?;
+        let schema_version = db
+            .pragma_query_value(None, "schema_version", |row| row.get::<_, i64>(0))
+            .ok()
+            .filter(|&sv| sv > 0)?;
+        Some(TableColumnsCacheKey {
+            conn_path: conn_path.to_owned(),
+            file_identity,
+            schema_version,
+            table: table.to_owned(),
+        })
+    });
+
+    if let Some(ref key) = cache_key {
+        if let Some(cached) = lookup_table_columns(key) {
+            return cached;
+        }
+    }
+
+    #[cfg(test)]
+    TABLE_COLUMNS_PRAGMA_EXECUTIONS.with(|c| c.set(c.get() + 1));
+
+    let Ok(mut stmt) = db.prepare(&format!("PRAGMA main.table_info({table})")) else {
         return HashSet::new();
     };
-    stmt.query_map([], |row| row.get::<_, String>(1))
+    let cols: HashSet<String> = stmt
+        .query_map([], |row| row.get::<_, String>(1))
         .ok()
         .into_iter()
         .flatten()
         .filter_map(Result::ok)
-        .collect()
+        .collect();
+
+    if let Some(key) = cache_key {
+        if db.is_autocommit() && !cols.is_empty() {
+            store_table_columns(key, cols.clone());
+        }
+    }
+    cols
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -6836,6 +6953,118 @@ mod tests {
             })
             .unwrap();
         assert_eq!(remaining, 0);
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w7_table_columns_cache_hit_invalidation_tx_rollback_and_memory_bypass() {
+        let execs = || TABLE_COLUMNS_PRAGMA_EXECUTIONS.with(|c| c.get());
+        let dir = std::env::temp_dir().join(format!(
+            "morrow-w7-table-cols-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("mail.sqlite");
+
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch("CREATE TABLE messages (id TEXT PRIMARY KEY, subject TEXT);")
+            .unwrap();
+
+        // Invalid table name and missing table return empty without poisoning cache.
+        let before_invalid = execs();
+        assert!(table_columns(&conn, "messages; DROP TABLE messages").is_empty());
+        assert_eq!(execs(), before_invalid);
+        assert!(table_columns(&conn, "nonexistent_table").is_empty());
+        assert_eq!(execs(), before_invalid + 1);
+
+        // First call populates cache; repeated calls + fresh connection run 0 PRAGMA table_info queries.
+        let before_first = execs();
+        let mut first = table_columns(&conn, "messages");
+        assert_eq!(execs(), before_first + 1);
+        assert!(first.contains("id") && first.contains("subject") && first.len() == 2);
+        // Mutating caller's HashSet must not affect cached entries.
+        first.insert("caller_local_only".to_owned());
+
+        for _ in 0..10 {
+            let hit = table_columns(&conn, "messages");
+            assert_eq!(hit.len(), 2);
+            assert!(!hit.contains("caller_local_only"));
+        }
+        assert_eq!(
+            execs(),
+            before_first + 1,
+            "repeated table_columns calls on steady schema_version must execute 0 PRAGMA table_info"
+        );
+
+        let conn2 = Connection::open(&db_path).unwrap();
+        let hit2 = table_columns(&conn2, "messages");
+        assert_eq!(hit2.len(), 2);
+        assert_eq!(
+            execs(),
+            before_first + 1,
+            "fresh handle to same file + schema_version must hit cache with 0 PRAGMA executions"
+        );
+        drop(conn2);
+
+        // ALTER TABLE bumps schema_version and invalidates cache immediately.
+        conn.execute_batch("ALTER TABLE messages ADD COLUMN w7_added TEXT;")
+            .unwrap();
+        let before_alter = execs();
+        let after_alter = table_columns(&conn, "messages");
+        assert_eq!(execs(), before_alter + 1);
+        assert!(after_alter.contains("w7_added"));
+        let after_alter_hit = table_columns(&conn, "messages");
+        assert_eq!(execs(), before_alter + 1);
+        assert!(after_alter_hit.contains("w7_added"));
+
+        // Uncommitted DDL rollback (!is_autocommit()) must NEVER poison cache for subsequent committed DDL.
+        conn.execute_batch("BEGIN IMMEDIATE; ALTER TABLE messages ADD COLUMN rolled_back_col TEXT;")
+            .unwrap();
+        assert!(!conn.is_autocommit());
+        let in_tx_cols = table_columns(&conn, "messages");
+        assert!(in_tx_cols.contains("rolled_back_col"));
+        conn.execute_batch("ROLLBACK;").unwrap();
+        assert!(conn.is_autocommit());
+
+        // Commit a different ALTER TABLE that lands on the same schema_version the rolled-back tx used.
+        conn.execute_batch("ALTER TABLE messages ADD COLUMN committed_alt_col TEXT;")
+            .unwrap();
+        let after_committed = table_columns(&conn, "messages");
+        assert!(
+            after_committed.contains("committed_alt_col"),
+            "must observe newly committed column"
+        );
+        assert!(
+            !after_committed.contains("rolled_back_col"),
+            "rolled-back uncommitted DDL must never poison table_columns cache"
+        );
+
+        // :memory: databases always bypass cache (prevents stack/handle ABA).
+        let mem = Connection::open_in_memory().unwrap();
+        mem.execute_batch("CREATE TABLE messages (id TEXT PRIMARY KEY);")
+            .unwrap();
+        let before_mem = execs();
+        assert_eq!(table_columns(&mem, "messages").len(), 1);
+        assert_eq!(table_columns(&mem, "messages").len(), 1);
+        assert_eq!(
+            execs(),
+            before_mem + 2,
+            ":memory: DB must always bypass table_columns cache"
+        );
+
+        // Non-regular files (directories, empty path) and Unix symlinks are rejected by symlink_metadata.
+        assert!(storage_file_identity("").is_none());
+        assert!(storage_file_identity(dir.to_str().unwrap()).is_none());
+        assert!(storage_file_identity(db_path.to_str().unwrap()).is_some());
+        #[cfg(unix)]
+        {
+            let link_path = dir.join("mail-link.sqlite");
+            std::os::unix::fs::symlink(&db_path, &link_path).unwrap();
+            assert!(storage_file_identity(link_path.to_str().unwrap()).is_none());
+        }
 
         drop(conn);
         let _ = std::fs::remove_dir_all(&dir);
