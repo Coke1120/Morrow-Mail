@@ -19333,6 +19333,7 @@ function accountFolderKey(account) {
 
 async function loadAccounts(preferredId, supplied, options = null) {
   const gen = ++accountGen;
+  window.morrowInboxRulesApply?.handleAccountContextChange?.("account-gen", gen);
   const previous = selectedAccount();
   let data = supplied;
   if (!supplied) {
@@ -20830,6 +20831,7 @@ function openOrganizeMenu(email, x, y, origin, { reader = false, body = null } =
     appendMenuAction(menu, "More from this sender", context.run(() => applySenderFilter(senderAddr)), senderReason);
   }
   window.morrowSpamBlock?.appendOrganizeActions?.(menu, email, context, { appendMenuAction });
+  window.morrowInboxRulesApply?.appendOrganizeActions?.(menu, email, context, { appendMenuAction });
   if (model.outlook.length) appendMenuAction(menu, "Move in Outlook…", context.run((rows, current) => openContextMove(rows, current, "outlook")));
   if (reader) appendGoogleGroupLeaveAction(menu, email);
   if (model.note) {
@@ -33587,6 +33589,7 @@ function clearInboxRuleForm() {
   $("inbox-rule-label").value = "";
   paintInboxRuleForm();
   inboxRuleBaseline = JSON.stringify(inboxRuleFieldsFromForm());
+  window.morrowInboxRulesApply?.clearPrefill?.();
 }
 
 function paintInboxRuleForm() {
@@ -33662,6 +33665,7 @@ function paintInboxRules() {
       edit.addEventListener("click", () => startInboxRuleEdit(row));
       line.append(edit);
     }
+    window.morrowInboxRulesApply?.decorateRuleRow?.(line, row, { account: owner, backend: data.backend, isBlockedRule });
     const del = document.createElement("button");
     del.type = "button";
     del.className = "ghost";
@@ -33676,6 +33680,7 @@ function paintInboxRules() {
     root.append(line);
   }
   paintInboxRuleForm();
+  window.morrowInboxRulesApply?.syncPanelState?.({ account: owner, state: data });
   if (hadPending && rows.length) motionApi()?.swapContent?.(root, { y: 3, duration: 0.14 });
 }
 
@@ -33726,6 +33731,7 @@ async function changeInboxRulesAccount(id) {
     if (!answer || !answer.ok) { $("inbox-rules-account").value = inboxRulesAccountId; return; }
   }
   inboxRulesAccountId = id;
+  window.morrowInboxRulesApply?.handleAccountContextChange?.("rules-account", id);
   clearInboxRuleForm();
   await loadInboxRules();
 }
@@ -33780,12 +33786,13 @@ async function submitInboxRule(event) {
     }
     if (inboxRuleAccount()?.id !== account.id || inboxRulesState.backend !== backend) throw new Error("The rules mailbox changed. Review the rule again.");
     showInboxRuleStatus("Saving…", false);
-    await call("mail:saveInboxRule", { accountId: account.id, rule: draft });
+    const savedRule = await call("mail:saveInboxRule", { accountId: account.id, rule: draft });
     if (inboxRulesAccountId !== account.id) return;
     clearInboxRuleForm();
     await loadInboxRules();
     showInboxRuleStatus(backend === "imap" ? "Local rule saved for " + accountLabel(account) + ". It applies to newly downloaded Inbox mail while Morrow is open."
       : "Rule saved on " + (backend === "gmail" ? "Gmail" : "Microsoft") + " for " + accountLabel(account) + ".", false);
+    window.morrowInboxRulesApply?.notifyRuleSaved?.({ account, backend, rule: savedRule || draft });
   } catch (error) { showInboxRuleStatus(error.message || String(error), true); }
   finally { setInboxRulesBusy(false); }
 }
@@ -44152,6 +44159,14 @@ function wire() {
     loadList: (...args) => loadList(...args), beginRemovalRequest, finishRemoval, renderReader: (...args) => renderReader(...args),
     invalidateReaderOpen, stampLabelIds, providerPayloadFor, providerLabelTree,
     showGmailSpamUndo: (text, plan) => showReadUndo(text, [plan], "gmail_spam"),
+  });
+  window.morrowInboxRulesApply?.wire?.({
+    call: (...args) => call(...args), state, accountLabel, isLocalMail, isReaderWindow, bareSenderAddress,
+    getAccountGen: () => accountGen, getInboxRulesAccountId: () => inboxRulesAccountId,
+    getInboxRulesState: () => inboxRulesState, getInboxRuleSummary: (rule) => inboxRuleSummary(rule),
+    changeInboxRulesAccount, loadInboxRules, clearInboxRuleForm, showInboxRuleStatus,
+    openBrain, showBrainPane, openDialog, closeDialog,
+    loadList: (...args) => loadList(...args), renderReader: (...args) => renderReader(...args),
   });
   $("inbox-rule-form").addEventListener("submit", (event) => {
     submitInboxRule(event).catch((error) => {
