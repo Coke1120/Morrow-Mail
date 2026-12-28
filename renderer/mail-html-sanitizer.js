@@ -305,11 +305,12 @@
   }
 
   const MAIL_HEX_COLOR_RE = /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i;
-  const MAIL_NONNEG_LEN_RE = /^(?:0|\d+(?:\.\d+)?(?:px|em|rem|%|pt))$/i;
-  const MAIL_SIGNED_LEN_RE = /^(?:0|-?\d+(?:\.\d+)?(?:px|em|rem|%|pt))$/i;
-  const MAIL_NONNEG_BOX_RE = /^(?:0|\d+(?:\.\d+)?(?:px|em|rem|%|pt))(?:\s+(?:0|\d+(?:\.\d+)?(?:px|em|rem|%|pt))){0,3}$/i;
-  const MAIL_SIGNED_BOX_RE = /^(?:0|-?\d+(?:\.\d+)?(?:px|em|rem|%|pt))(?:\s+(?:0|-?\d+(?:\.\d+)?(?:px|em|rem|%|pt))){0,3}$/i;
-  const MAIL_LINE_HEIGHT_RE = /^(?:\d+(?:\.\d+)?(?:px|em|rem|%)?|normal)$/i;
+  const MAIL_NONNEG_LEN_RE = /^(?:0|\d{1,5}(?:\.\d{1,3})?(?:px|em|rem|%|pt))$/i;
+  const MAIL_SIGNED_LEN_RE = /^(?:0|-?\d{1,5}(?:\.\d{1,3})?(?:px|em|rem|%|pt))$/i;
+  const MAIL_NONNEG_BOX_RE = /^(?:0|\d{1,5}(?:\.\d{1,3})?(?:px|em|rem|%|pt))(?:\s+(?:0|\d{1,5}(?:\.\d{1,3})?(?:px|em|rem|%|pt))){0,3}$/i;
+  const MAIL_SIGNED_BOX_RE = /^(?:0|-?\d{1,5}(?:\.\d{1,3})?(?:px|em|rem|%|pt))(?:\s+(?:0|-?\d{1,5}(?:\.\d{1,3})?(?:px|em|rem|%|pt))){0,3}$/i;
+  const MAIL_LINE_HEIGHT_RE = /^(?:\d{1,4}(?:\.\d{1,3})?(?:px|em|rem|%)?|normal)$/i;
+  const MAIL_BORDER_RE = /^(?:none|0|\d{1,4}(?:\.\d{1,3})?(?:px|em|rem|pt)\s+(?:solid|dashed|dotted|double|none)\s+#(?:[0-9a-f]{3}|[0-9a-f]{6}))$/i;
   function mailCssKnownValid(prop, val) {
     if (prop === "color" || prop === "background-color" || prop.endsWith("-color")) return MAIL_HEX_COLOR_RE.test(val);
     if (prop === "padding") return MAIL_NONNEG_BOX_RE.test(val);
@@ -317,15 +318,12 @@
     if (prop === "font-size" || prop === "width" || prop === "height" || prop.startsWith("padding-")) return MAIL_NONNEG_LEN_RE.test(val);
     if (prop.startsWith("margin-")) return MAIL_SIGNED_LEN_RE.test(val);
     if (prop === "line-height") return MAIL_LINE_HEIGHT_RE.test(val);
+    if (prop === "border" || prop === "border-top" || prop === "border-right" || prop === "border-bottom" || prop === "border-left") return MAIL_BORDER_RE.test(val);
     if (prop === "border-collapse") return val === "collapse" || val === "separate";
     if (prop === "display" || prop === "position" || prop === "white-space" || prop === "direction" || prop === "overflow" || prop === "overflow-x" || prop === "overflow-y") return true;
     return false;
   }
 
-  const MAIL_SHORTHAND_PROPS = new Set((
-    "background font margin padding border border-width border-style border-color " +
-    "border-top border-right border-bottom border-left list-style overflow"
-  ).split(/\s+/));
   const MAIL_SHORTHAND_FAMILY = new Set((
     "background background-color background-image background-repeat background-position background-size " +
     "font font-family font-size font-weight font-style font-variant line-height " +
@@ -343,42 +341,19 @@
   function mailSetParsedCss(el, decls) {
     if (!el || !el.style || typeof el.style.setProperty !== "function") return;
     const style = el.style;
-    const hasGetProp = typeof style.getPropertyValue === "function";
-    const applyEntry = (prop, entry) => {
-      if (typeof entry === "string") {
-        try { style.setProperty(prop, entry, ""); } catch { /* ignore a rejected declaration */ }
-        return;
+    if (decls && decls.ops) {
+      const ops = decls.ops;
+      for (let i = 0; i < ops.length; i += 2) {
+        const prop = ops[i];
+        if (prop === null) continue;
+        try { style.setProperty(prop, ops[i + 1], ""); } catch { /* ignore a rejected declaration */ }
       }
-      const before = hasGetProp ? style.getPropertyValue(prop) : "";
-      const isShorthand = before !== "" && MAIL_SHORTHAND_PROPS.has(prop);
-      let removedBefore = false;
-      for (let k = entry.length - 1; k >= 0; k--) {
-        try { style.setProperty(prop, entry[k], ""); } catch { continue; }
-        if (!hasGetProp) return;
-        let after = style.getPropertyValue(prop);
-        if (after !== "" && (before === "" || after !== before)) return;
-        if (isShorthand) return;
-        if (before !== "" && after === before && typeof style.removeProperty === "function") {
-          style.removeProperty(prop);
-          removedBefore = true;
-          try { style.setProperty(prop, entry[k], ""); } catch { continue; }
-          after = style.getPropertyValue(prop);
-          if (after !== "") return;
-        }
-      }
-      if (removedBefore && before !== "") {
-        try { style.setProperty(prop, before, ""); } catch { /* ignore */ }
-      }
-    };
-    if (decls instanceof Map) {
-      if (!decls.size) return;
-      for (const [prop, entry] of decls) applyEntry(prop, entry);
       return;
     }
     if (!decls || !decls.length) return;
     for (let i = 0; i < decls.length; i++) {
       const pair = decls[i];
-      applyEntry(pair[0], pair[1]);
+      try { style.setProperty(pair[0], pair[1], ""); } catch { /* ignore a rejected declaration */ }
     }
   }
 
@@ -1063,40 +1038,32 @@
       : null;
     const styleBuffers = new Map();
     const queueStyleEntry = (buf, prop, val) => {
-      const prev = buf.get(prop);
-      if (prev === undefined) {
-        buf.set(prop, val);
+      const { ops, lastIndex } = buf;
+      const prevIdx = lastIndex.get(prop);
+      if (prevIdx === undefined) {
+        lastIndex.set(prop, ops.length);
+        ops.push(prop, val);
         return;
       }
-      const reorder = MAIL_SHORTHAND_FAMILY.has(prop);
       if (mailCssKnownValid(prop, val)) {
-        if (reorder) buf.delete(prop);
-        buf.set(prop, val);
-        return;
-      }
-      if (typeof prev === "string") {
-        if (prev === val) {
-          if (reorder) {
-            buf.delete(prop);
-            buf.set(prop, val);
-          }
+        if (!MAIL_SHORTHAND_FAMILY.has(prop) || prevIdx === ops.length - 2) {
+          ops[prevIdx + 1] = val;
           return;
         }
-        if (reorder) buf.delete(prop);
-        buf.set(prop, [prev, val]);
+        ops[prevIdx] = null;
+        lastIndex.set(prop, ops.length);
+        ops.push(prop, val);
         return;
       }
-      if (prev[prev.length - 1] !== val) prev.push(val);
-      if (reorder) {
-        buf.delete(prop);
-        buf.set(prop, prev);
-      }
+      if (ops[prevIdx + 1] === val && (!MAIL_SHORTHAND_FAMILY.has(prop) || prevIdx === ops.length - 2)) return;
+      lastIndex.set(prop, ops.length);
+      ops.push(prop, val);
     };
     const queueStyleProp = (el, prop, val) => {
       if (!el || !el.style || typeof el.style.setProperty !== "function") return;
       let buf = styleBuffers.get(el);
       if (!buf) {
-        buf = new Map();
+        buf = { ops: [], lastIndex: new Map() };
         styleBuffers.set(el, buf);
       }
       queueStyleEntry(buf, prop, val);
@@ -1105,7 +1072,7 @@
       if (!decls.length || !el || !el.style || typeof el.style.setProperty !== "function") return;
       let buf = styleBuffers.get(el);
       if (!buf) {
-        buf = new Map();
+        buf = { ops: [], lastIndex: new Map() };
         styleBuffers.set(el, buf);
       }
       for (let i = 0; i < decls.length; i++) {

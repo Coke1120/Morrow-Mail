@@ -288,6 +288,53 @@ function build250KbNewsletterWithQuotesHtml() {
     assert.equal(fbEl.style.getPropertyValue("color"), "rgb(18, 52, 86)", "invalid winning CSS value falls back to prior valid value");
     assert.equal(fbEl.style.getPropertyValue("padding-left"), "20px", "invalid longhand value over shorthand falls back to prior valid longhand");
 
+    // 5b. Regressions: border/border-top: none clearing, shorthand/longhand invalid cross-interleaving, 4-longhand + valid/invalid shorthand
+    const regWrap = document.createElement("div");
+    regWrap.className = "body is-html";
+    sanitizer.append(
+      regWrap,
+      '<style>' +
+        '.b1 { border: 1px solid #cccccc; }' +
+        '.b2 { border-top: 2px solid #cccccc; }' +
+        '.p1 { padding: 10px; }' +
+        '.p1 { padding: 5px !important; }' +
+        '.bg1 { background-color: #ff0000; }' +
+        '.m1 { margin-top: 20px; }' +
+        '.p2 { padding: 10px; }' +
+        '.p2 { padding: auto !important; }' +
+        '.lh4 { padding-top: 10px; padding-right: 10px; padding-bottom: 10px; padding-left: 10px; padding: 20px; }' +
+      '</style>' +
+      '<div class="b1" style="border: none">b1</div>' +
+      '<div class="b2" style="border-top: none">b2</div>' +
+      '<div class="p1" style="padding-left: 20px; padding-left: bogus !important">p1</div>' +
+      '<div class="bg1" style="background: #00ff00; background-color: notacolor">bg1</div>' +
+      '<div class="m1" style="margin: 5px; margin-top: bogus">m1</div>' +
+      '<div class="p2" style="padding-left: 20px">p2</div>' +
+      '<div class="lh4" style="padding: bogus">lh4</div>',
+      "received"
+    );
+    const b1 = regWrap.querySelector(".mmail-b1");
+    assert.notEqual(b1.style.getPropertyValue("border-top-style"), "solid", "border: none must clear prior solid border");
+    assert.notEqual(b1.style.getPropertyValue("border-top-width"), "1px", "border: none must not revert to prior 1px width");
+    assert.ok(b1.style.getPropertyValue("border") === "" || b1.style.getPropertyValue("border") === "none", "border: none must remain cleared");
+    const b2 = regWrap.querySelector(".mmail-b2");
+    assert.notEqual(b2.style.getPropertyValue("border-top-style"), "solid", "border-top: none must clear prior solid border-top");
+    assert.notEqual(b2.style.getPropertyValue("border-top-width"), "2px", "border-top: none must not revert to prior 2px width");
+    assert.ok(b2.style.getPropertyValue("border-top") === "" || b2.style.getPropertyValue("border-top") === "none", "border-top: none must remain cleared");
+    const p1 = regWrap.querySelector(".mmail-p1");
+    assert.equal(p1.style.getPropertyValue("padding-left"), "5px", "invalid !important longhand must not revive pre-shorthand longhand");
+    assert.equal(p1.style.getPropertyValue("padding-top"), "5px", "shorthand !important remains intact");
+    const bg1 = regWrap.querySelector(".mmail-bg1");
+    assert.equal(bg1.style.getPropertyValue("background-color") || bg1.style.getPropertyValue("background"), "rgb(0, 255, 0)", "invalid background-color must not revive pre-shorthand background-color");
+    const m1 = regWrap.querySelector(".mmail-m1");
+    assert.equal(m1.style.getPropertyValue("margin-top"), "5px", "invalid margin-top must not revive pre-shorthand margin-top");
+    const p2 = regWrap.querySelector(".mmail-p2");
+    assert.equal(p2.style.getPropertyValue("padding-left"), "20px", "invalid shorthand !important must not clobber earlier valid longhand");
+    assert.equal(p2.style.getPropertyValue("padding-top"), "10px", "earlier valid shorthand sides remain intact");
+    const lh4 = regWrap.querySelector(".mmail-lh4");
+    assert.equal(lh4.style.getPropertyValue("padding-top"), "20px", "invalid inline shorthand must preserve prior valid shorthand over 4 longhands");
+    assert.equal(lh4.style.getPropertyValue("padding-left"), "20px", "invalid inline shorthand must preserve prior valid shorthand on all sides");
+
     // DoS rule-cap (600 ok vs 601 formattingLimited) and mail-template 100k throw limit
     const rules600 = "<style>" + Array.from({ length: 600 }, (_, i) => `.r${i}{color:#111}`).join("") + "</style><p class='r0'>ok</p>";
     const rules601 = "<style>" + Array.from({ length: 601 }, (_, i) => `.r${i}{color:#111}`).join("") + "</style><p class='r0'>ok</p>";
