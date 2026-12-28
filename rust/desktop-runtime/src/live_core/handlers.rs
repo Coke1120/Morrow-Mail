@@ -19470,15 +19470,22 @@ mod bg_body_2_tests {
         );
         let epoch_before = core.db_cache_epoch.load(Ordering::SeqCst);
 
-        // First markRead initializes mailbox-state auxiliary tables (one-time schema_version bump).
+        // First markRead (with accountId, matching production IPC payloads so
+        // emit_post_commit_domain_mutation actually runs) initializes mailbox-state
+        // auxiliary tables (one-time schema_version bump).
         let r1 = core.reply(
             Window::Main,
             &json!({
                 "channel": "mail:markRead",
-                "payload": { "emailId": "m-warm-1", "isRead": true }
+                "payload": { "accountId": "acct-warm", "emailId": "m-warm-1", "isRead": true }
             }),
         );
         assert_eq!(r1["value"]["success"], true, "{r1}");
+        assert!(
+            core.delta_coalescer.lock().unwrap().has_pending(),
+            "markRead with accountId must emit post-commit DomainMutation::FlagsChanged"
+        );
+        let _ = core.flush_pending_deltas_now();
         assert!(
             core.has_cached_mail(),
             "live_sqlite markRead must keep fast_db_cache warm"
@@ -19486,7 +19493,7 @@ mod bg_body_2_tests {
         assert_eq!(
             core.db_cache_epoch.load(Ordering::SeqCst),
             epoch_before,
-            "live_sqlite in-place write must not bump db_cache_epoch"
+            "live_sqlite in-place write with accountId must not bump db_cache_epoch"
         );
 
         let after_read = core.reply(
@@ -19497,23 +19504,46 @@ mod bg_body_2_tests {
             }),
         );
         assert_eq!(after_read["value"]["data"]["emails"][0]["unread"], false);
+        let accts_after_read = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:listAccounts", "payload": {} }),
+        );
+        assert_eq!(accts_after_read["value"]["success"], true, "{accts_after_read}");
+        assert_eq!(
+            accts_after_read["value"]["data"][0]["unreadCount"], 0,
+            "listAccounts unreadCount must refresh via PRAGMA data_version without stale cache: {accts_after_read}"
+        );
         assert!(core.has_cached_mail());
         let dv_steady_0 = core
             .fast_cached_mail_data_version()
             .expect("cached mail data_version must be present");
 
-        // Steady-state in-place markRead writes must reuse the warm fast_db_cache connection
-        // with 0 MAIL_DB reopens and advancing PRAGMA data_version.
+        // Mark FTS clean before steady-state flag mutations so we also prove
+        // FlagsChanged does not dirty FTS state.
+        let _ = core.take_fts_dirty_ids();
+        core.fts_resync_needed.store(false, Ordering::SeqCst);
+        core.fts_catch_up_clean.store(true, Ordering::SeqCst);
+
+        // Steady-state in-place markRead writes (with accountId) must reuse the warm
+        // fast_db_cache connection with 0 MAIL_DB reopens and advancing PRAGMA data_version.
         let r2 = core.reply(
             Window::Main,
             &json!({
                 "channel": "mail:markRead",
-                "payload": { "emailId": "m-warm-1", "isRead": false }
+                "payload": { "accountId": "acct-warm", "emailId": "m-warm-1", "isRead": false }
             }),
         );
         assert_eq!(r2["value"]["success"], true, "{r2}");
+        assert!(
+            core.delta_coalescer.lock().unwrap().has_pending(),
+            "steady-state markRead with accountId must emit post-commit DomainMutation"
+        );
+        let _ = core.flush_pending_deltas_now();
         assert!(core.has_cached_mail());
         assert_eq!(core.db_cache_epoch.load(Ordering::SeqCst), epoch_before);
+        assert!(core.snapshot_fts_dirty_ids().is_empty());
+        assert!(!core.fts_resync_needed.load(Ordering::SeqCst));
+        assert!(core.fts_catch_up_clean.load(Ordering::SeqCst));
 
         let opens_before_after_unread = mail_db_opens.load(Ordering::SeqCst);
         let after_unread = core.reply(
@@ -19524,10 +19554,19 @@ mod bg_body_2_tests {
             }),
         );
         assert_eq!(after_unread["value"]["data"]["emails"][0]["unread"], true);
+        let accts_after_unread = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:listAccounts", "payload": {} }),
+        );
+        assert_eq!(accts_after_unread["value"]["success"], true, "{accts_after_unread}");
+        assert_eq!(
+            accts_after_unread["value"]["data"][0]["unreadCount"], 1,
+            "listAccounts unreadCount must reflect unread=true via PRAGMA data_version without stale cache: {accts_after_unread}"
+        );
         assert_eq!(
             mail_db_opens.load(Ordering::SeqCst),
             opens_before_after_unread,
-            "listFromCache after in-place markRead must reuse warm fast_db_cache without reopening MAIL_DB"
+            "listFromCache/listAccounts after in-place markRead must reuse warm fast_db_cache without reopening MAIL_DB"
         );
         let dv_steady_1 = core
             .fast_cached_mail_data_version()
@@ -19541,10 +19580,12 @@ mod bg_body_2_tests {
             Window::Main,
             &json!({
                 "channel": "mail:markRead",
-                "payload": { "emailId": "m-warm-1", "isRead": true }
+                "payload": { "accountId": "acct-warm", "emailId": "m-warm-1", "isRead": true }
             }),
         );
         assert_eq!(r3["value"]["success"], true, "{r3}");
+        assert!(core.delta_coalescer.lock().unwrap().has_pending());
+        let _ = core.flush_pending_deltas_now();
         assert!(core.has_cached_mail());
         assert_eq!(core.db_cache_epoch.load(Ordering::SeqCst), epoch_before);
 
@@ -19569,6 +19610,87 @@ mod bg_body_2_tests {
             dv_steady_2 > dv_steady_1,
             "warm cached connection must advance PRAGMA data_version on subsequent markRead ({dv_steady_1} -> {dv_steady_2})"
         );
+
+        // Steady-state toggleStar (with accountId) must also keep fast_db_cache warm,
+        // refresh unread/starred state via PRAGMA data_version, and leave FTS clean.
+        let r4 = core.reply(
+            Window::Main,
+            &json!({
+                "channel": "mail:toggleStar",
+                "payload": { "accountId": "acct-warm", "emailId": "m-warm-1", "isStarred": true }
+            }),
+        );
+        assert_eq!(r4["value"]["success"], true, "{r4}");
+        assert!(core.delta_coalescer.lock().unwrap().has_pending());
+        let _ = core.flush_pending_deltas_now();
+        assert!(core.has_cached_mail());
+        assert_eq!(core.db_cache_epoch.load(Ordering::SeqCst), epoch_before);
+        let opens_before_after_star = mail_db_opens.load(Ordering::SeqCst);
+        let after_star = core.reply(
+            Window::Main,
+            &json!({
+                "channel": "mail:listFromCache",
+                "payload": { "accountId": "acct-warm", "folderId": "INBOX", "limit": 10, "offset": 0 }
+            }),
+        );
+        assert_eq!(after_star["value"]["data"]["emails"][0]["unread"], false);
+        assert_eq!(after_star["value"]["data"]["emails"][0]["isStarred"], true);
+        let accts_after_star = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:listAccounts", "payload": {} }),
+        );
+        assert_eq!(accts_after_star["value"]["success"], true, "{accts_after_star}");
+        let starred_total = accts_after_star["value"]["data"][0]["folders"]["primary"]
+            .as_array()
+            .and_then(|folders| folders.iter().find(|f| f["id"] == "__morrow_starred__"))
+            .and_then(|f| f["totalCount"].as_i64());
+        assert_eq!(
+            starred_total,
+            Some(1),
+            "listAccounts __morrow_starred__ virtual total must refresh via PRAGMA data_version: {accts_after_star}"
+        );
+        assert_eq!(
+            mail_db_opens.load(Ordering::SeqCst),
+            opens_before_after_star,
+            "listFromCache/listAccounts after in-place toggleStar must reuse warm fast_db_cache without reopening MAIL_DB"
+        );
+        let dv_steady_3 = core
+            .fast_cached_mail_data_version()
+            .expect("cached mail data_version must remain present");
+        assert!(
+            dv_steady_3 > dv_steady_2,
+            "warm cached connection must advance PRAGMA data_version across toggleStar ({dv_steady_2} -> {dv_steady_3})"
+        );
+
+        // DomainMutationSink::FlagsChanged must NOT bump db_cache_epoch or dirty FTS,
+        // while still queuing UiDeltaCoalescer.
+        let sink = core.domain_mutation_sink();
+        sink(DomainMutation::FlagsChanged {
+            account_id: "acct-warm".to_owned(),
+            message_ids: vec!["m-warm-1".to_owned()],
+        });
+        assert_eq!(
+            core.db_cache_epoch.load(Ordering::SeqCst),
+            epoch_before,
+            "DomainMutation::FlagsChanged must not bump db_cache_epoch"
+        );
+        assert!(
+            core.snapshot_fts_dirty_ids().is_empty(),
+            "DomainMutation::FlagsChanged must not queue fts_dirty_ids"
+        );
+        assert!(
+            !core.fts_resync_needed.load(Ordering::SeqCst),
+            "DomainMutation::FlagsChanged must not set fts_resync_needed"
+        );
+        assert!(
+            core.fts_catch_up_clean.load(Ordering::SeqCst),
+            "DomainMutation::FlagsChanged must not clear fts_catch_up_clean"
+        );
+        assert!(
+            core.delta_coalescer.lock().unwrap().has_pending(),
+            "DomainMutation::FlagsChanged must still feed UiDeltaCoalescer"
+        );
+        let _ = core.flush_pending_deltas_now();
 
         // Replacing mail.db on disk with a new inode must invalidate the cached slot and reopen.
         #[cfg(unix)]
