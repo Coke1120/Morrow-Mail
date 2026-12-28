@@ -647,6 +647,10 @@ fn open_mail_db_rw_for_fts_core<E: PlatformEffects>(
     )
 }
 
+const FTS_PENDING_TRIGGER_INSERT: &str = "fts_pending_messages_insert";
+const FTS_PENDING_TRIGGER_UPDATE: &str = "fts_pending_messages_update";
+const FTS_PENDING_TRIGGER_DELETE: &str = "fts_pending_messages_delete";
+
 fn has_fts_tables(conn: &Connection) -> bool {
     let has_table = |name: &str| -> bool {
         conn.query_row(
@@ -659,9 +663,40 @@ fn has_fts_tables(conn: &Connection) -> bool {
     has_table("message_fts") && has_table("message_fts_doc")
 }
 
+fn has_fts_pending_queue_table(conn: &Connection) -> bool {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_list('fts_pending_queue') WHERE schema = 'main' AND type = 'table')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )
+    .unwrap_or(false)
+}
+
+#[allow(dead_code)]
+pub(crate) fn reset_fts_pending_state(conn: &Connection) -> rusqlite::Result<()> {
+    let has_state: bool = conn
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_list('fts_pending_state') WHERE schema = 'main' AND type = 'table')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(false);
+    if has_state {
+        conn.execute(
+            "INSERT OR REPLACE INTO main.fts_pending_state (id, seeded) VALUES (1, 0)",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
 struct MessageSourceColumns {
+    has_id: bool,
+    has_subject: bool,
+    has_from_addr: bool,
     has_from_address: bool,
     has_from_display_name: bool,
+    has_snippet: bool,
     has_text_body: bool,
     has_html_body: bool,
 }
@@ -669,8 +704,12 @@ struct MessageSourceColumns {
 impl MessageSourceColumns {
     fn detect(conn: &Connection) -> Self {
         let mut cols = Self {
+            has_id: false,
+            has_subject: false,
+            has_from_addr: false,
             has_from_address: false,
             has_from_display_name: false,
+            has_snippet: false,
             has_text_body: false,
             has_html_body: false,
         };
@@ -681,10 +720,14 @@ impl MessageSourceColumns {
             return cols;
         };
         while let Ok(Some(row)) = rows.next() {
-            if let Ok(name) = row.get::<_, String>(1) {
-                match name.as_str() {
+            if let Ok(name) = row.get_ref(1).and_then(|v| Ok(v.as_str()?)) {
+                match name {
+                    "id" => cols.has_id = true,
+                    "subject" => cols.has_subject = true,
+                    "from_addr" => cols.has_from_addr = true,
                     "from_address" => cols.has_from_address = true,
                     "from_display_name" => cols.has_from_display_name = true,
+                    "snippet" => cols.has_snippet = true,
                     "text_body" => cols.has_text_body = true,
                     "html_body" => cols.has_html_body = true,
                     _ => {}
@@ -694,7 +737,47 @@ impl MessageSourceColumns {
         cols
     }
 
+    fn update_of_clause(&self) -> Option<String> {
+        if !self.has_id {
+            return None;
+        }
+        let mut cols = Vec::with_capacity(8);
+        cols.push("id");
+        if self.has_subject {
+            cols.push("subject");
+        }
+        if self.has_from_addr {
+            cols.push("from_addr");
+        }
+        if self.has_from_address {
+            cols.push("from_address");
+        }
+        if self.has_from_display_name {
+            cols.push("from_display_name");
+        }
+        if self.has_snippet {
+            cols.push("snippet");
+        }
+        if self.has_text_body {
+            cols.push("text_body");
+        }
+        if self.has_html_body {
+            cols.push("html_body");
+        }
+        Some(format!("AFTER UPDATE OF {} ON messages", cols.join(", ")))
+    }
+
     fn select_sql(&self) -> String {
+        let subject = if self.has_subject {
+            "subject"
+        } else {
+            "NULL AS subject"
+        };
+        let from_addr = if self.has_from_addr {
+            "from_addr"
+        } else {
+            "NULL AS from_addr"
+        };
         let from_address = if self.has_from_address {
             "from_address"
         } else {
@@ -704,6 +787,11 @@ impl MessageSourceColumns {
             "from_display_name"
         } else {
             "NULL AS from_display_name"
+        };
+        let snippet = if self.has_snippet {
+            "snippet"
+        } else {
+            "NULL AS snippet"
         };
         let text_body = if self.has_text_body {
             "text_body"
@@ -716,7 +804,7 @@ impl MessageSourceColumns {
             "NULL AS html_body"
         };
         format!(
-            "SELECT subject, from_addr, {from_address}, {from_display_name}, snippet, {text_body}, {html_body}
+            "SELECT {subject}, {from_addr}, {from_address}, {from_display_name}, {snippet}, {text_body}, {html_body}
              FROM main.messages WHERE id COLLATE BINARY = ?1"
         )
     }
@@ -895,6 +983,7 @@ fn upsert_one_message_fts(
     tx: &rusqlite::Transaction<'_>,
     select_sql: &str,
     message_id: &str,
+    has_pending_queue: bool,
 ) -> rusqlite::Result<bool> {
     let row = {
         let mut stmt = tx.prepare_cached(select_sql)?;
@@ -945,6 +1034,10 @@ fn upsert_one_message_fts(
         for term in index_terms_with_cjk_substrings(content) {
             ins.execute(params![term, message_id, field])?;
         }
+    }
+    if has_pending_queue {
+        tx.prepare_cached("DELETE FROM main.fts_pending_queue WHERE message_id = ?1")?
+            .execute([message_id])?;
     }
     Ok(true)
 }
@@ -1022,15 +1115,28 @@ fn prune_all_orphan_fts_rows(
         rows
     };
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let has_pending_queue = has_fts_pending_queue_table(&tx);
     let mut pruned = 0usize;
     if !orphan_ids.is_empty() {
         let mut del_fts = tx.prepare_cached("DELETE FROM main.message_fts WHERE message_id = ?1")?;
         let mut del_doc =
             tx.prepare_cached("DELETE FROM main.message_fts_doc WHERE message_id = ?1")?;
+        let mut del_pending = if has_pending_queue {
+            Some(tx.prepare_cached(
+                "DELETE FROM main.fts_pending_queue
+                 WHERE message_id = ?1
+                   AND NOT EXISTS (SELECT 1 FROM main.messages m WHERE m.id = ?1)",
+            )?)
+        } else {
+            None
+        };
         for id in &orphan_ids {
             del_fts.execute([id])?;
             if del_doc.execute([id])? > 0 {
                 pruned += 1;
+            }
+            if let Some(stmt) = del_pending.as_mut() {
+                stmt.execute([id])?;
             }
         }
     }
@@ -1043,6 +1149,14 @@ fn prune_all_orphan_fts_rows(
                AND NOT EXISTS (SELECT 1 FROM main.messages m WHERE m.id = main.message_fts.message_id)",
         )?
         .execute(params![prefix, upper])?;
+        if has_pending_queue {
+            tx.prepare_cached(
+                "DELETE FROM main.fts_pending_queue
+                 WHERE message_id >= ?1 AND message_id < ?2
+                   AND NOT EXISTS (SELECT 1 FROM main.messages m WHERE m.id = main.fts_pending_queue.message_id)",
+            )?
+            .execute(params![prefix, upper])?;
+        }
     }
     tx.commit()?;
     Ok(pruned)
@@ -1066,9 +1180,10 @@ pub(crate) fn index_message_ids(conn: &mut Connection, ids: &[String]) -> rusqli
     }
     let select_sql = MessageSourceColumns::detect(conn).select_sql();
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let has_pending_queue = has_fts_pending_queue_table(&tx);
     let mut indexed = 0usize;
     for id in ids {
-        if upsert_one_message_fts(&tx, &select_sql, id)? {
+        if upsert_one_message_fts(&tx, &select_sql, id, has_pending_queue)? {
             indexed += 1;
         }
     }
@@ -1081,6 +1196,7 @@ pub(crate) fn prune_missing_ids(conn: &mut Connection, ids: &[String]) -> rusqli
         return Ok(0);
     }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let has_pending_queue = has_fts_pending_queue_table(&tx);
     let mut pruned = 0usize;
     for id in ids {
         let still_exists: bool = tx
@@ -1097,6 +1213,10 @@ pub(crate) fn prune_missing_ids(conn: &mut Connection, ids: &[String]) -> rusqli
             if deleted > 0 {
                 pruned += 1;
             }
+            if has_pending_queue {
+                tx.prepare_cached("DELETE FROM main.fts_pending_queue WHERE message_id = ?1")?
+                    .execute([id])?;
+            }
         }
     }
     tx.commit()?;
@@ -1111,13 +1231,236 @@ fn fts_doc_counts_equal(conn: &Connection) -> rusqlite::Result<bool> {
     )
 }
 
+fn fts_pending_fast_clean_hit(conn: &Connection) -> bool {
+    let Ok(mut stmt) = conn.prepare_cached(
+        "SELECT
+            COALESCE((SELECT seeded FROM main.fts_pending_state WHERE id = 1), 0) = 1
+            AND (
+                SELECT COUNT(*) FROM main.sqlite_master
+                WHERE (type = 'table' AND name = 'fts_pending_queue')
+                   OR (type = 'trigger' AND tbl_name = 'messages' AND name IN (?1, ?2, ?3))
+            ) = 4
+            AND NOT EXISTS (SELECT 1 FROM main.fts_pending_queue LIMIT 1)
+            AND (EXISTS (SELECT 1 FROM main.messages LIMIT 1))
+              = (EXISTS (SELECT 1 FROM main.message_fts_doc LIMIT 1))",
+    ) else {
+        return false;
+    };
+    stmt.query_row(
+        params![
+            FTS_PENDING_TRIGGER_INSERT,
+            FTS_PENDING_TRIGGER_UPDATE,
+            FTS_PENDING_TRIGGER_DELETE,
+        ],
+        |row| row.get::<_, bool>(0),
+    )
+    .unwrap_or(false)
+}
+
+fn fts_pending_is_seeded_and_ready(conn: &Connection, update_of_clause: &str) -> bool {
+    let Ok(mut stmt) = conn.prepare_cached(
+        "SELECT
+            COALESCE((SELECT seeded FROM main.fts_pending_state WHERE id = 1), 0) = 1
+            AND (
+                SELECT COUNT(*) FROM main.sqlite_master
+                WHERE (type = 'table' AND name = 'fts_pending_queue')
+                   OR (type = 'trigger' AND tbl_name = 'messages' AND name = ?1)
+                   OR (type = 'trigger' AND tbl_name = 'messages' AND name = ?2 AND instr(sql, ?3) > 0)
+                   OR (type = 'trigger' AND tbl_name = 'messages' AND name = ?4)
+            ) = 4",
+    ) else {
+        return false;
+    };
+    stmt.query_row(
+        params![
+            FTS_PENDING_TRIGGER_INSERT,
+            FTS_PENDING_TRIGGER_UPDATE,
+            update_of_clause,
+            FTS_PENDING_TRIGGER_DELETE,
+        ],
+        |row| row.get::<_, bool>(0),
+    )
+    .unwrap_or(false)
+}
+
+fn read_pending_queue_batch(conn: &Connection, limit: i64) -> rusqlite::Result<Vec<String>> {
+    let mut stmt =
+        conn.prepare_cached("SELECT message_id FROM main.fts_pending_queue LIMIT ?1")?;
+    let rows = stmt
+        .query_map([limit], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+fn try_seed_fts_pending_queue(conn: &mut Connection) -> rusqlite::Result<bool> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let locked_cols = MessageSourceColumns::detect(&tx);
+    let Some(update_of_clause) = locked_cols.update_of_clause() else {
+        return Ok(true);
+    };
+
+    tx.execute_batch(&format!(
+        "CREATE TABLE IF NOT EXISTS main.fts_pending_queue (
+            message_id TEXT PRIMARY KEY
+        );
+        CREATE TABLE IF NOT EXISTS main.fts_pending_state (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            seeded INTEGER NOT NULL
+        );
+        DROP TRIGGER IF EXISTS main.{FTS_PENDING_TRIGGER_INSERT};
+        DROP TRIGGER IF EXISTS main.{FTS_PENDING_TRIGGER_UPDATE};
+        DROP TRIGGER IF EXISTS main.{FTS_PENDING_TRIGGER_DELETE};
+        CREATE TRIGGER main.{FTS_PENDING_TRIGGER_INSERT}
+        AFTER INSERT ON messages
+        BEGIN
+            INSERT OR IGNORE INTO fts_pending_queue(message_id) VALUES (NEW.id);
+        END;
+        CREATE TRIGGER main.{FTS_PENDING_TRIGGER_UPDATE}
+        {update_of_clause}
+        BEGIN
+            INSERT OR IGNORE INTO fts_pending_queue(message_id) VALUES (OLD.id);
+            INSERT OR IGNORE INTO fts_pending_queue(message_id) VALUES (NEW.id);
+        END;
+        CREATE TRIGGER main.{FTS_PENDING_TRIGGER_DELETE}
+        AFTER DELETE ON messages
+        BEGIN
+            INSERT OR IGNORE INTO fts_pending_queue(message_id) VALUES (OLD.id);
+        END;
+        DELETE FROM main.fts_pending_queue;"
+    ))?;
+
+    let has_missing: bool = tx.query_row(
+        "SELECT EXISTS (
+            SELECT 1 FROM main.messages m
+            LEFT JOIN main.message_fts_doc d ON d.message_id = m.id
+            WHERE d.message_id IS NULL
+            LIMIT 1
+        )",
+        [],
+        |row| row.get(0),
+    )?;
+    let has_orphan = if has_missing {
+        true
+    } else if fts_doc_counts_equal(&tx).unwrap_or(false) {
+        false
+    } else {
+        tx.query_row(
+            "SELECT EXISTS (
+                SELECT 1 FROM main.message_fts_doc d
+                LEFT JOIN main.messages m ON m.id = d.message_id
+                WHERE m.id IS NULL
+                LIMIT 1
+            )",
+            [],
+            |row| row.get(0),
+        )?
+    };
+
+    let seeded = if has_missing || has_orphan { 0i64 } else { 1i64 };
+    tx.execute(
+        "INSERT OR REPLACE INTO main.fts_pending_state (id, seeded) VALUES (1, ?1)",
+        [seeded],
+    )?;
+    tx.commit()?;
+    Ok(seeded == 1)
+}
+
+fn try_catch_up_via_pending_queue(
+    conn: &mut Connection,
+    cols: &MessageSourceColumns,
+    limit: i64,
+    budget: Duration,
+    started: Instant,
+) -> rusqlite::Result<Option<CatchUpReport>> {
+    let Some(update_of_clause) = cols.update_of_clause() else {
+        return Ok(None);
+    };
+    if !fts_pending_is_seeded_and_ready(conn, &update_of_clause) {
+        return Ok(None);
+    }
+
+    let pending_ids = match read_pending_queue_batch(conn, limit) {
+        Ok(ids) => ids,
+        Err(_) => {
+            let _ = reset_fts_pending_state(conn);
+            return Ok(None);
+        }
+    };
+
+    if pending_ids.is_empty() {
+        // O(1) sanity check: catch external full wipe/recreate of message_fts_doc
+        // or messages without scanning either table.
+        let empty_parity_ok: bool = conn
+            .prepare_cached(
+                "SELECT (EXISTS (SELECT 1 FROM main.messages LIMIT 1))
+                      = (EXISTS (SELECT 1 FROM main.message_fts_doc LIMIT 1))",
+            )?
+            .query_row([], |row| row.get(0))?;
+        if !empty_parity_ok {
+            let _ = reset_fts_pending_state(conn);
+            return Ok(None);
+        }
+        return Ok(Some(CatchUpReport {
+            indexed: 0,
+            pruned: 0,
+            remaining: false,
+        }));
+    }
+
+    let select_sql = cols.select_sql();
+    let mut indexed = 0usize;
+    let mut pruned = 0usize;
+
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    for id in &pending_ids {
+        if upsert_one_message_fts(&tx, &select_sql, id, true)? {
+            indexed += 1;
+        } else {
+            tx.prepare_cached("DELETE FROM main.message_fts WHERE message_id = ?1")?
+                .execute([id])?;
+            let removed = tx
+                .prepare_cached("DELETE FROM main.message_fts_doc WHERE message_id = ?1")?
+                .execute([id])?;
+            if removed > 0 {
+                pruned += 1;
+            }
+            tx.prepare_cached("DELETE FROM main.fts_pending_queue WHERE message_id = ?1")?
+                .execute([id])?;
+        }
+        if started.elapsed() >= budget {
+            break;
+        }
+    }
+    tx.commit()?;
+
+    let remaining: bool = conn
+        .prepare_cached("SELECT EXISTS (SELECT 1 FROM main.fts_pending_queue LIMIT 1)")?
+        .query_row([], |row| row.get(0))?;
+
+    Ok(Some(CatchUpReport {
+        indexed,
+        pruned,
+        remaining,
+    }))
+}
+
 pub(crate) fn catch_up_slice_on_conn(
     conn: &mut Connection,
     max_messages: usize,
     budget: Duration,
 ) -> rusqlite::Result<CatchUpReport> {
+    if fts_pending_fast_clean_hit(conn) {
+        return Ok(CatchUpReport::default());
+    }
+
     let limit = max_messages.clamp(1, CATCH_UP_BATCH_LIMIT) as i64;
     let started = Instant::now();
+    let cols = MessageSourceColumns::detect(conn);
+
+    if let Some(report) = try_catch_up_via_pending_queue(conn, &cols, limit, budget, started)? {
+        return Ok(report);
+    }
+
     let missing_ids: Vec<String> = {
         let mut stmt = conn.prepare_cached(
             "SELECT m.id FROM main.messages m
@@ -1131,14 +1474,15 @@ pub(crate) fn catch_up_slice_on_conn(
         rows
     };
 
-    let select_sql = MessageSourceColumns::detect(conn).select_sql();
+    let select_sql = cols.select_sql();
     let mut indexed = 0usize;
     let mut budget_hit = false;
 
     if !missing_ids.is_empty() {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let has_pending_queue = has_fts_pending_queue_table(&tx);
         for id in &missing_ids {
-            if upsert_one_message_fts(&tx, &select_sql, id)? {
+            if upsert_one_message_fts(&tx, &select_sql, id, has_pending_queue)? {
                 indexed += 1;
             }
             if started.elapsed() >= budget {
@@ -1171,6 +1515,7 @@ pub(crate) fn catch_up_slice_on_conn(
         };
         if !orphan_ids.is_empty() {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let has_pending_queue = has_fts_pending_queue_table(&tx);
             for id in &orphan_ids {
                 tx.prepare_cached("DELETE FROM main.message_fts WHERE message_id = ?1")?
                     .execute([id])?;
@@ -1179,6 +1524,10 @@ pub(crate) fn catch_up_slice_on_conn(
                     .execute([id])?;
                 if removed > 0 {
                     pruned += 1;
+                }
+                if has_pending_queue {
+                    tx.prepare_cached("DELETE FROM main.fts_pending_queue WHERE message_id = ?1")?
+                        .execute([id])?;
                 }
                 if started.elapsed() >= budget {
                     budget_hit = true;
@@ -1189,7 +1538,7 @@ pub(crate) fn catch_up_slice_on_conn(
         }
     }
 
-    let remaining = if budget_hit || indexed >= max_messages || pruned >= max_messages {
+    let mut remaining = if budget_hit || indexed >= max_messages || pruned >= max_messages {
         match fts_doc_counts_equal(conn) {
             Ok(false) => true,
             Ok(true) => conn
@@ -1211,6 +1560,21 @@ pub(crate) fn catch_up_slice_on_conn(
     } else {
         false
     };
+
+    if !remaining {
+        match try_seed_fts_pending_queue(conn) {
+            Ok(true) => {}
+            Ok(false) => {
+                // Concurrent mutation introduced a missing/orphan delta before
+                // the Immediate seeding transaction acquired the write lock.
+                remaining = true;
+            }
+            Err(_) => {
+                // Best-effort seeding: leave unseeded so a later slice retries
+                // without breaking restricted/read-only callers.
+            }
+        }
+    }
 
     Ok(CatchUpReport {
         indexed,
@@ -1601,5 +1965,371 @@ mod tests {
         );
         assert!(core.has_pending_fts_resync());
         assert!(!core.fts_catch_up_clean.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn c4a_seeded_pending_queue_handles_swap_updates_and_fallbacks_under_untrusted_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let effects = CountingMailOpenEffects {
+            secrets: MemorySandboxSecrets::default(),
+            mail_db_opens: Arc::new(AtomicUsize::new(0)),
+        };
+        mail_schema::ensure_live_mail_db(&effects, dir.path()).unwrap();
+        let mut conn = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        conn.execute_batch("PRAGMA trusted_schema = OFF;").unwrap();
+        conn.execute(
+            "INSERT INTO accounts (id, email, label, profile) VALUES ('acct-1', 'a@ex.test', 'A', 'custom')",
+            [],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO messages (id, account_id, folder_path, subject, from_addr, date_iso, list_sort_ts, text_body)
+             VALUES
+                ('m-1', 'acct-1', 'INBOX', 'Alpha', 'a@ex.test', '2026-12-23T00:00:00Z', 1000, 'alpha body'),
+                ('m-2', 'acct-1', 'INBOX', 'Beta', 'b@ex.test', '2026-12-23T00:01:00Z', 2000, 'beta body');",
+        )
+        .unwrap();
+
+        // First slice reaches clean state and atomically seeds fts_pending_state = 1 + 3 triggers.
+        let r0 = catch_up_slice_on_conn(&mut conn, 10, Duration::from_secs(5)).unwrap();
+        assert_eq!(r0, CatchUpReport { indexed: 2, pruned: 0, remaining: false });
+        let seeded: i64 = conn
+            .query_row("SELECT seeded FROM main.fts_pending_state WHERE id = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(seeded, 1);
+
+        // Equal-count swap while seeded == 1: delete m-2 + insert m-3 (|M| == |D| == 2, M != D).
+        conn.execute("DELETE FROM messages WHERE id = 'm-2'", []).unwrap();
+        conn.execute(
+            "INSERT INTO messages (id, account_id, folder_path, subject, from_addr, date_iso, list_sort_ts, text_body)
+             VALUES ('m-3', 'acct-1', 'INBOX', 'Gamma', 'c@ex.test', '2026-12-23T00:02:00Z', 3000, 'gamma body')",
+            [],
+        )
+        .unwrap();
+        let queued: i64 = conn
+            .query_row("SELECT COUNT(*) FROM main.fts_pending_queue", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(queued, 2);
+
+        let r_swap = catch_up_slice_on_conn(&mut conn, 10, Duration::from_secs(5)).unwrap();
+        assert_eq!(r_swap, CatchUpReport { indexed: 1, pruned: 1, remaining: false });
+        let queued_after: i64 = conn
+            .query_row("SELECT COUNT(*) FROM main.fts_pending_queue", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(queued_after, 0);
+
+        let m2_exists: bool = conn
+            .query_row("SELECT EXISTS(SELECT 1 FROM message_fts_doc WHERE message_id = 'm-2')", [], |r| r.get(0))
+            .unwrap();
+        let m3_exists: bool = conn
+            .query_row("SELECT EXISTS(SELECT 1 FROM message_fts_doc WHERE message_id = 'm-3')", [], |r| r.get(0))
+            .unwrap();
+        assert!(!m2_exists);
+        assert!(m3_exists);
+
+        // In-place content update enqueues and re-indexes the updated subject.
+        conn.execute("UPDATE messages SET subject = 'Gamma Revised' WHERE id = 'm-3'", [])
+            .unwrap();
+        let r_upd = catch_up_slice_on_conn(&mut conn, 10, Duration::from_secs(5)).unwrap();
+        assert_eq!(r_upd, CatchUpReport { indexed: 1, pruned: 0, remaining: false });
+        let updated_subj: String = conn
+            .query_row("SELECT subject FROM message_fts_doc WHERE message_id = 'm-3'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(updated_subj, "Gamma Revised");
+
+        // Primary-key rename enqueues both OLD.id and NEW.id.
+        conn.execute("UPDATE messages SET id = 'm-3-renamed' WHERE id = 'm-3'", [])
+            .unwrap();
+        let r_ren = catch_up_slice_on_conn(&mut conn, 10, Duration::from_secs(5)).unwrap();
+        assert_eq!(r_ren, CatchUpReport { indexed: 1, pruned: 1, remaining: false });
+
+        // Fallback 1: external trigger drop falls back to LEFT JOIN and re-installs trigger.
+        conn.execute("DROP TRIGGER main.fts_pending_messages_delete", []).unwrap();
+        conn.execute("DELETE FROM messages WHERE id = 'm-3-renamed'", []).unwrap();
+        let r_drop = catch_up_slice_on_conn(&mut conn, 10, Duration::from_secs(5)).unwrap();
+        assert_eq!(r_drop, CatchUpReport { indexed: 0, pruned: 1, remaining: false });
+        let cols = MessageSourceColumns::detect(&conn);
+        assert!(fts_pending_is_seeded_and_ready(&conn, &cols.update_of_clause().unwrap()));
+
+        // Fallback 2: external FTS table wipe (DELETE FROM message_fts_doc) detected in O(1) and rebuilt.
+        conn.execute_batch("DELETE FROM message_fts; DELETE FROM message_fts_doc;")
+            .unwrap();
+        let r_wipe = catch_up_slice_on_conn(&mut conn, 10, Duration::from_secs(5)).unwrap();
+        assert_eq!(r_wipe, CatchUpReport { indexed: 1, pruned: 0, remaining: false });
+
+        // Fallback 3: explicit reset_fts_pending_state clears seeded flag and re-seeds cleanly.
+        reset_fts_pending_state(&conn).unwrap();
+        let seeded_reset: i64 = conn
+            .query_row("SELECT seeded FROM main.fts_pending_state WHERE id = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(seeded_reset, 0);
+        let r_reseed = catch_up_slice_on_conn(&mut conn, 10, Duration::from_secs(5)).unwrap();
+        assert_eq!(r_reseed, CatchUpReport { indexed: 0, pruned: 0, remaining: false });
+        let seeded_again: i64 = conn
+            .query_row("SELECT seeded FROM main.fts_pending_state WHERE id = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(seeded_again, 1);
+
+        // Minimal synthetic schema (no optional from_address / from_display_name / text_body / html_body)
+        // must build dynamic AFTER UPDATE OF columns cleanly and re-seed after ALTER TABLE ADD COLUMN.
+        let mut min_conn = Connection::open_in_memory().unwrap();
+        min_conn
+            .execute_batch(
+                "PRAGMA trusted_schema = OFF;
+                 CREATE TABLE messages (id TEXT PRIMARY KEY, subject TEXT, from_addr TEXT, unread INTEGER DEFAULT 1);
+                 CREATE TABLE message_fts_doc (message_id TEXT PRIMARY KEY, subject TEXT, sender TEXT, body TEXT);
+                 CREATE TABLE message_fts (term TEXT NOT NULL, message_id TEXT NOT NULL, field TEXT NOT NULL, PRIMARY KEY (term, message_id, field));
+                 INSERT INTO messages (id, subject, from_addr) VALUES ('s-1', 'Minimal', 'min@ex.test');",
+            )
+            .unwrap();
+        let r_min = catch_up_slice_on_conn(&mut min_conn, 10, Duration::from_secs(5)).unwrap();
+        assert_eq!(r_min, CatchUpReport { indexed: 1, pruned: 0, remaining: false });
+        // Minimal synthetic schema must not include non-existent columns in UPDATE trigger.
+        let min_trigger_sql: String = min_conn
+            .query_row(
+                "SELECT sql FROM main.sqlite_master WHERE type = 'trigger' AND name = ?1",
+                [FTS_PENDING_TRIGGER_UPDATE],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(min_trigger_sql.contains("AFTER UPDATE OF id, subject, from_addr ON messages"));
+        assert!(!min_trigger_sql.contains("text_body"));
+        // After schema migration + reset, re-seeding refreshes the UPDATE trigger columns.
+        min_conn
+            .execute("ALTER TABLE messages ADD COLUMN text_body TEXT", [])
+            .unwrap();
+        reset_fts_pending_state(&min_conn).unwrap();
+        let _ = catch_up_slice_on_conn(&mut min_conn, 10, Duration::from_secs(5)).unwrap();
+        let min_cols = MessageSourceColumns::detect(&min_conn);
+        assert!(fts_pending_is_seeded_and_ready(
+            &min_conn,
+            &min_cols.update_of_clause().unwrap()
+        ));
+    }
+
+    #[test]
+    fn c4a_flag_and_folder_updates_do_not_enqueue_fts_pending_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let effects = CountingMailOpenEffects {
+            secrets: MemorySandboxSecrets::default(),
+            mail_db_opens: Arc::new(AtomicUsize::new(0)),
+        };
+        mail_schema::ensure_live_mail_db(&effects, dir.path()).unwrap();
+        let mut conn = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        conn.execute_batch("PRAGMA trusted_schema = OFF;").unwrap();
+        conn.execute(
+            "INSERT INTO accounts (id, email, label, profile) VALUES ('acct-1', 'a@ex.test', 'A', 'custom')",
+            [],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO messages (id, account_id, folder_path, subject, from_addr, date_iso, list_sort_ts, text_body, unread, starred)
+             VALUES
+                ('m-1', 'acct-1', 'INBOX', 'Flag Test 1', 'a@ex.test', '2026-12-23T00:00:00Z', 1000, 'body one', 1, 0),
+                ('m-2', 'acct-1', 'INBOX', 'Flag Test 2', 'b@ex.test', '2026-12-23T00:01:00Z', 2000, 'body two', 1, 0),
+                ('m-3', 'acct-1', 'INBOX', 'Flag Test 3', 'c@ex.test', '2026-12-23T00:02:00Z', 3000, 'body three', 1, 0);",
+        )
+        .unwrap();
+
+        let seed = catch_up_slice_on_conn(&mut conn, 10, Duration::from_secs(5)).unwrap();
+        assert_eq!(seed, CatchUpReport { indexed: 3, pruned: 0, remaining: false });
+
+        // Flag-only and folder-only updates must NOT fire fts_pending_messages_update.
+        conn.execute("UPDATE messages SET unread = 0 WHERE id = 'm-1'", []).unwrap();
+        conn.execute("UPDATE messages SET starred = 1 WHERE id = 'm-1'", []).unwrap();
+        conn.execute("UPDATE messages SET folder_path = 'Archive' WHERE id = 'm-1'", [])
+            .unwrap();
+        conn.execute(
+            "UPDATE messages SET unread = 0, starred = 1, folder_path = 'Trash' WHERE id = 'm-2'",
+            [],
+        )
+        .unwrap();
+
+        let pending_after_flags: i64 = conn
+            .query_row("SELECT COUNT(*) FROM main.fts_pending_queue", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            pending_after_flags, 0,
+            "unread/starred/folder_path updates must not enqueue rows into fts_pending_queue"
+        );
+        let clean = catch_up_slice_on_conn(&mut conn, 10, Duration::from_secs(5)).unwrap();
+        assert_eq!(clean, CatchUpReport { indexed: 0, pruned: 0, remaining: false });
+
+        // Content update DOES enqueue, and direct index_message_ids clears it from fts_pending_queue.
+        conn.execute("UPDATE messages SET subject = 'Edited Subject' WHERE id = 'm-1'", [])
+            .unwrap();
+        let pending_after_edit: i64 = conn
+            .query_row("SELECT COUNT(*) FROM main.fts_pending_queue", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(pending_after_edit, 1);
+        assert_eq!(index_message_ids(&mut conn, &["m-1".to_owned()]).unwrap(), 1);
+        let pending_after_direct_index: i64 = conn
+            .query_row("SELECT COUNT(*) FROM main.fts_pending_queue", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(pending_after_direct_index, 0);
+
+        // Delete enqueues, and direct prune_missing_ids / prune_all_orphan_fts_rows clear it.
+        conn.execute("DELETE FROM messages WHERE id = 'm-2'", []).unwrap();
+        assert_eq!(prune_missing_ids(&mut conn, &["m-2".to_owned()]).unwrap(), 1);
+        let pending_after_prune: i64 = conn
+            .query_row("SELECT COUNT(*) FROM main.fts_pending_queue", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(pending_after_prune, 0);
+
+        conn.execute("DELETE FROM messages WHERE id = 'm-3'", []).unwrap();
+        assert_eq!(prune_all_orphan_fts_rows(&mut conn, Some("acct-1")).unwrap(), 1);
+        let pending_after_orphan_prune: i64 = conn
+            .query_row("SELECT COUNT(*) FROM main.fts_pending_queue", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(pending_after_orphan_prune, 0);
+    }
+
+    fn seed_clean_benchmark_db(row_count: usize) -> (tempfile::TempDir, Connection) {
+        let dir = tempfile::tempdir().unwrap();
+        let effects = CountingMailOpenEffects {
+            secrets: MemorySandboxSecrets::default(),
+            mail_db_opens: Arc::new(AtomicUsize::new(0)),
+        };
+        mail_schema::ensure_live_mail_db(&effects, dir.path()).unwrap();
+        let mut conn = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        conn.execute_batch("PRAGMA trusted_schema = OFF; PRAGMA synchronous = OFF;")
+            .unwrap();
+        conn.execute(
+            "INSERT INTO accounts (id, email, label, profile) VALUES ('acct-1', 'a@ex.test', 'A', 'custom')",
+            [],
+        )
+        .unwrap();
+        {
+            let tx = conn.transaction().unwrap();
+            {
+                let mut ins_msg = tx
+                    .prepare(
+                        "INSERT INTO messages (id, account_id, folder_path, subject, from_addr, date_iso, list_sort_ts, text_body)
+                         VALUES (?1, 'acct-1', 'INBOX', ?2, 'a@ex.test', '2026-12-23T00:00:00Z', ?3, 'benchmark body')",
+                    )
+                    .unwrap();
+                let mut ins_doc = tx
+                    .prepare(
+                        "INSERT INTO message_fts_doc (message_id, subject, sender, body)
+                         VALUES (?1, ?2, 'a@ex.test', 'benchmark body')",
+                    )
+                    .unwrap();
+                for i in 0..row_count {
+                    let id = format!("acct-1:INBOX:{i:06}");
+                    let subj = format!("Subject {i}");
+                    ins_msg.execute(params![id, subj, i as i64]).unwrap();
+                    ins_doc.execute(params![id, subj]).unwrap();
+                }
+            }
+            tx.commit().unwrap();
+        }
+        (dir, conn)
+    }
+
+    #[test]
+    fn c4a_clean_10k_fast_path_eliminates_left_join_scan() {
+        let (_dir, mut conn) = seed_clean_benchmark_db(10_000);
+
+        // Legacy LEFT JOIN scan baseline (pre-seed exact check).
+        let legacy_start = Instant::now();
+        let legacy_missing: Vec<String> = {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT m.id FROM main.messages m
+                     LEFT JOIN main.message_fts_doc d ON d.message_id = m.id
+                     WHERE d.message_id IS NULL
+                     LIMIT 64",
+                )
+                .unwrap();
+            stmt.query_map([], |r| r.get::<_, String>(0))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        let _counts_eq = fts_doc_counts_equal(&conn).unwrap();
+        let legacy_us = legacy_start.elapsed().as_micros();
+        assert!(legacy_missing.is_empty());
+
+        // One-time baseline seeding pass.
+        let seed_report =
+            catch_up_slice_on_conn(&mut conn, CATCH_UP_BATCH_LIMIT, Duration::from_secs(5))
+                .unwrap();
+        assert_eq!(seed_report, CatchUpReport::default());
+
+        // Warm steady-state fast path over 50 iterations.
+        let iters = 50usize;
+        let fast_start = Instant::now();
+        for _ in 0..iters {
+            let r = catch_up_slice_on_conn(&mut conn, CATCH_UP_BATCH_LIMIT, Duration::from_secs(5))
+                .unwrap();
+            assert_eq!(r, CatchUpReport::default());
+        }
+        let fast_avg_us = fast_start.elapsed().as_micros() as f64 / iters as f64;
+        eprintln!(
+            "[C-#4A 10k clean] legacy_left_join={:.3}ms fast_path_avg={:.4}ms speedup={:.1}x",
+            legacy_us as f64 / 1000.0,
+            fast_avg_us / 1000.0,
+            (legacy_us as f64) / fast_avg_us.max(0.1),
+        );
+        assert!(
+            fast_avg_us < legacy_us as f64,
+            "seeded fast path ({fast_avg_us:.2}us) must be faster than legacy LEFT JOIN ({legacy_us}us)"
+        );
+    }
+
+    #[test]
+    #[ignore = "100k clean-DB latency benchmark (run with --release -- --ignored --nocapture)"]
+    fn c4a_bench_clean_100k_fast_path_vs_left_join() {
+        for &rows in &[10_000usize, 100_000usize] {
+            let (_dir, mut conn) = seed_clean_benchmark_db(rows);
+            // Warm cache + measure legacy LEFT JOIN + count check (5 runs).
+            let legacy_iters = 5usize;
+            let legacy_start = Instant::now();
+            for _ in 0..legacy_iters {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT m.id FROM main.messages m
+                         LEFT JOIN main.message_fts_doc d ON d.message_id = m.id
+                         WHERE d.message_id IS NULL
+                         LIMIT 64",
+                    )
+                    .unwrap();
+                let missing: Vec<String> = stmt
+                    .query_map([], |r| r.get::<_, String>(0))
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap();
+                assert!(missing.is_empty());
+                assert!(fts_doc_counts_equal(&conn).unwrap());
+            }
+            let legacy_avg_ms =
+                legacy_start.elapsed().as_secs_f64() * 1000.0 / legacy_iters as f64;
+
+            let seed_report =
+                catch_up_slice_on_conn(&mut conn, CATCH_UP_BATCH_LIMIT, Duration::from_secs(5))
+                    .unwrap();
+            assert_eq!(seed_report, CatchUpReport::default());
+
+            let fast_iters = 500usize;
+            let fast_start = Instant::now();
+            for _ in 0..fast_iters {
+                let r = catch_up_slice_on_conn(
+                    &mut conn,
+                    CATCH_UP_BATCH_LIMIT,
+                    Duration::from_secs(5),
+                )
+                .unwrap();
+                assert_eq!(r, CatchUpReport::default());
+            }
+            let fast_avg_ms = fast_start.elapsed().as_secs_f64() * 1000.0 / fast_iters as f64;
+            eprintln!(
+                "[C-#4A {rows} clean] legacy_left_join_avg={legacy_avg_ms:.3}ms fast_path_avg={fast_avg_ms:.5}ms speedup={:.1}x",
+                legacy_avg_ms / fast_avg_ms.max(0.00001),
+            );
+            assert!(
+                fast_avg_ms < 0.1,
+                "{rows}-row clean fast path should stay sub-0.1ms (got {fast_avg_ms:.5}ms)"
+            );
+        }
     }
 }
