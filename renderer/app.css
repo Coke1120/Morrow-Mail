@@ -7657,6 +7657,7 @@ textarea { min-height: 140px; resize: vertical; }
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+  min-width: 0;
   margin-top: 8px;
 }
 
@@ -7665,6 +7666,8 @@ textarea { min-height: 140px; resize: vertical; }
   flex-wrap: wrap;
   gap: 6px;
   flex: 1 1 100%;
+  min-width: 0;
+  max-width: 100%;
   margin: 0;
   padding: 0;
   list-style: none;
@@ -7674,24 +7677,51 @@ textarea { min-height: 140px; resize: vertical; }
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
   max-width: 100%;
+  box-sizing: border-box;
   padding: 2px 4px 2px 10px;
   border: 1px solid var(--line);
   border-radius: 999px;
   background: var(--hover);
   font-size: 12px;
+  overflow-wrap: anywhere;
 }
 
 .compose-attachments .name {
+  min-width: 0;
+  flex: 1 1 auto;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   max-width: 240px;
 }
 
-.compose-attachments .size { color: var(--muted); }
+.compose-attachments .size {
+  flex: 0 0 auto;
+  white-space: nowrap;
+  color: var(--muted);
+}
 
-.compose-attachments button { height: 24px; padding: 0 8px; }
+.compose-attachments button {
+  flex: 0 0 auto;
+  white-space: nowrap;
+  height: 24px;
+  padding: 0 8px;
+}
+
+@media (max-width: 480px) {
+  .compose-attachments li {
+    flex-wrap: wrap;
+    row-gap: 4px;
+    padding: 6px 8px 6px 10px;
+    border-radius: 14px;
+  }
+
+  .compose-attachments .name {
+    max-width: 100%;
+  }
+}
 
 #compose-attach-error { flex-basis: 100%; margin: 0; }
 
@@ -8531,12 +8561,12 @@ html[data-window="translate"] #reader .translate-column h2 {
 .setup-guide-sheet { display: flex; flex-direction: column; gap: 14px; }
 #setup-guide-steps { display: flex; flex-wrap: wrap; gap: 6px; }
 #setup-guide-steps button { flex: 1 1 120px; text-align: left; font-size: 12px; }
-#setup-guide-steps [aria-current="step"] { outline: 2px solid var(--accent, #193c34); outline-offset: -2px; }
-.setup-guide-card { border: 1px solid var(--border, #d6ddd9); border-radius: 14px; padding: 24px; }
+#setup-guide-steps [aria-current="step"] { outline: 2px solid var(--accent-ink); outline-offset: -2px; }
+.setup-guide-card { border: 1px solid var(--line); border-radius: 14px; padding: 24px; }
 .setup-guide-card h3 { font-size: 24px; margin: 4px 0 12px; }
 .setup-guide-card p { line-height: 1.6; }
 .setup-guide-footer { justify-content: space-between; }
-.setup-guide-settings { padding-bottom: 20px; margin-bottom: 20px; border-bottom: 1px solid var(--border, #d6ddd9); }
+.setup-guide-settings { padding-bottom: 20px; margin-bottom: 20px; border-bottom: 1px solid var(--line); }
 @media (max-width: 540px) { .setup-guide-card { padding: 16px; } #setup-guide-steps button { flex-basis: 45%; } }
 .setup-guide-sheet > * { flex-shrink: 0; }
 #setup-guide-steps button { height: auto; min-height: 42px; padding: 8px 10px; line-height: 1.35; }

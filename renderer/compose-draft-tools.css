@@ -10,6 +10,12 @@
   gap: 1rem;
 }
 
+@media (max-width: 420px) {
+  .compose-draft-versions {
+    grid-template-columns: 1fr;
+  }
+}
+
 .compose-draft-versions label,
 .compose-draft-versions textarea {
   display: block;
