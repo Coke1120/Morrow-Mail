@@ -4,9 +4,14 @@
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    sync::Arc,
+    fs,
+    path::Path,
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
+
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use morrow_ipc_dispatcher::runtime_seam::DomainMutation;
 use morrow_storage_core::ReadLane;
@@ -102,6 +107,7 @@ impl PendingAccountDelta {
 pub struct FlushedAccountDelta {
     pub account_id: String,
     pub seq: u64,
+    pub(crate) structural_gen: u64,
     pub invalidate: bool,
     pub upserted_ids: Vec<String>,
     pub flag_ids: Vec<String>,
@@ -116,6 +122,7 @@ pub struct FlushedAccountDelta {
 pub struct UiDeltaCoalescer {
     window: Duration,
     seq_by_account: HashMap<String, u64>,
+    structural_gen_by_account: HashMap<String, u64>,
     pending: HashMap<String, PendingAccountDelta>,
 }
 
@@ -130,12 +137,28 @@ impl UiDeltaCoalescer {
         Self {
             window,
             seq_by_account: HashMap::new(),
+            structural_gen_by_account: HashMap::new(),
             pending: HashMap::new(),
         }
     }
 
     pub fn window(&self) -> Duration {
         self.window
+    }
+
+    pub(crate) fn structural_gen(&self, account_id: &str) -> u64 {
+        self.structural_gen_by_account
+            .get(account_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn bump_structural_gen(&mut self, account_id: &str) {
+        let slot = self
+            .structural_gen_by_account
+            .entry(account_id.to_owned())
+            .or_insert(0);
+        *slot = slot.saturating_add(1).max(1);
     }
 
     /// Records a post-commit [`DomainMutation`] into the coalescer at `now`.
@@ -151,53 +174,67 @@ impl UiDeltaCoalescer {
         if account_id.is_empty() {
             return false;
         }
-        let entry = self
-            .pending
-            .entry(account_id.to_owned())
-            .or_insert_with(|| PendingAccountDelta::new(now));
-        match mutation {
-            DomainMutation::MessagesUpserted { message_ids, .. } => {
-                if message_ids.is_empty() || message_ids.len() > DELTA_MAX_UPSERTED {
-                    entry.mark_invalidate();
-                } else {
-                    for id in message_ids {
-                        entry.push_upsert(id.trim());
+        let mut structural_bump = false;
+        {
+            let entry = self
+                .pending
+                .entry(account_id.to_owned())
+                .or_insert_with(|| PendingAccountDelta::new(now));
+            let was_invalid = entry.invalidate;
+            match mutation {
+                DomainMutation::MessagesUpserted { message_ids, .. } => {
+                    structural_bump = true;
+                    if message_ids.is_empty() || message_ids.len() > DELTA_MAX_UPSERTED {
+                        entry.mark_invalidate();
+                    } else {
+                        for id in message_ids {
+                            entry.push_upsert(id.trim());
+                        }
                     }
                 }
-            }
-            DomainMutation::FlagsChanged { message_ids, .. } => {
-                if message_ids.is_empty() || message_ids.len() > DELTA_MAX_FLAGS {
-                    entry.mark_invalidate();
-                } else {
-                    for id in message_ids {
-                        entry.push_flag(id.trim());
+                DomainMutation::FlagsChanged { message_ids, .. } => {
+                    if message_ids.is_empty() || message_ids.len() > DELTA_MAX_FLAGS {
+                        entry.mark_invalidate();
+                    } else {
+                        for id in message_ids {
+                            entry.push_flag(id.trim());
+                        }
+                    }
+                    if !was_invalid && entry.invalidate {
+                        structural_bump = true;
                     }
                 }
-            }
-            DomainMutation::MessagesDeleted { message_ids, .. } => {
-                if message_ids.is_empty() || message_ids.len() > DELTA_MAX_REMOVED {
-                    entry.mark_invalidate();
-                } else {
-                    for id in message_ids {
-                        entry.push_removed(id.trim());
+                DomainMutation::MessagesDeleted { message_ids, .. } => {
+                    structural_bump = true;
+                    if message_ids.is_empty() || message_ids.len() > DELTA_MAX_REMOVED {
+                        entry.mark_invalidate();
+                    } else {
+                        for id in message_ids {
+                            entry.push_removed(id.trim());
+                        }
                     }
                 }
-            }
-            DomainMutation::DraftChanged {
-                draft_id, deleted, ..
-            } => {
-                let id = draft_id.trim();
-                if id.is_empty() {
+                DomainMutation::DraftChanged {
+                    draft_id, deleted, ..
+                } => {
+                    structural_bump = true;
+                    let id = draft_id.trim();
+                    if id.is_empty() {
+                        entry.mark_invalidate();
+                    } else if *deleted {
+                        entry.push_removed(id);
+                    } else {
+                        entry.push_upsert(id);
+                    }
+                }
+                DomainMutation::FoldersChanged { .. } => {
+                    structural_bump = true;
                     entry.mark_invalidate();
-                } else if *deleted {
-                    entry.push_removed(id);
-                } else {
-                    entry.push_upsert(id);
                 }
             }
-            DomainMutation::FoldersChanged { .. } => {
-                entry.mark_invalidate();
-            }
+        }
+        if structural_bump {
+            self.bump_structural_gen(account_id);
         }
         true
     }
@@ -239,9 +276,11 @@ impl UiDeltaCoalescer {
                     *slot = slot.saturating_add(1).max(1);
                     *slot
                 };
+                let structural_gen = self.structural_gen(&acct);
                 out.push(FlushedAccountDelta {
                     account_id: acct,
                     seq,
+                    structural_gen,
                     invalidate: batch.invalidate,
                     upserted_ids: batch.upserted_ids,
                     flag_ids: batch.flag_ids,
@@ -258,7 +297,78 @@ impl UiDeltaCoalescer {
     }
 }
 
+const DELTA_MESSAGE_COLS_CACHE_MAX_ENTRIES: usize = 16;
+const DELTA_FOLDER_COUNTS_CACHE_MAX_ENTRIES: usize = 32;
+const DELTA_MAX_SCOPED_UNREAD_FOLDERS: usize = 4;
+
+#[cfg(test)]
+static TEST_MESSAGE_COLS_INSPECT_CALLS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+static TEST_SCOPED_UNREAD_FAST_PATH_HITS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+static TEST_FULL_FOLDER_COUNTS_SCANS: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DeltaFileIdentity {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(windows)]
+    creation_time: u64,
+}
+
+fn delta_file_identity(path: &str) -> Option<DeltaFileIdentity> {
+    if path.is_empty() {
+        return None;
+    }
+    let meta = fs::symlink_metadata(Path::new(path)).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    Some(DeltaFileIdentity {
+        #[cfg(unix)]
+        dev: std::os::unix::fs::MetadataExt::dev(&meta),
+        #[cfg(unix)]
+        ino: std::os::unix::fs::MetadataExt::ino(&meta),
+        #[cfg(windows)]
+        creation_time: std::os::windows::fs::MetadataExt::creation_time(&meta),
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DeltaDbIdentityKey {
+    engine_ptr: usize,
+    conn_path: String,
+    file_identity: DeltaFileIdentity,
+    schema_version: i64,
+}
+
+fn query_main_schema_version(conn: &Connection) -> Option<i64> {
+    let mut stmt = conn.prepare_cached("PRAGMA main.schema_version").ok()?;
+    let sv = stmt.query_row([], |row| row.get::<_, i64>(0)).ok()?;
+    (sv > 0).then_some(sv)
+}
+
+fn build_delta_db_identity_key(
+    engine_ptr: Option<usize>,
+    conn: &Connection,
+) -> Option<DeltaDbIdentityKey> {
+    let engine_ptr = engine_ptr?;
+    let conn_path = conn.path()?;
+    let file_identity = delta_file_identity(conn_path)?;
+    let schema_version = query_main_schema_version(conn)?;
+    Some(DeltaDbIdentityKey {
+        engine_ptr,
+        conn_path: conn_path.to_owned(),
+        file_identity,
+        schema_version,
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct MessageCols {
+    has_messages: bool,
     has_thread_id: bool,
     has_snippet: bool,
     has_from_address: bool,
@@ -277,7 +387,99 @@ struct MessageCols {
     has_accounts: bool,
 }
 
+struct MessageColsCacheEntry {
+    key: DeltaDbIdentityKey,
+    cols: MessageCols,
+}
+
+static DELTA_MESSAGE_COLS_CACHE: OnceLock<Mutex<Vec<MessageColsCacheEntry>>> = OnceLock::new();
+
+fn delta_message_cols_cache() -> &'static Mutex<Vec<MessageColsCacheEntry>> {
+    DELTA_MESSAGE_COLS_CACHE
+        .get_or_init(|| Mutex::new(Vec::with_capacity(DELTA_MESSAGE_COLS_CACHE_MAX_ENTRIES)))
+}
+
+fn lookup_message_cols(key: &DeltaDbIdentityKey) -> Option<MessageCols> {
+    let mut entries = delta_message_cols_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let pos = entries.iter().position(|entry| entry.key == *key)?;
+    let entry = entries.remove(pos);
+    let cols = entry.cols;
+    entries.push(entry);
+    Some(cols)
+}
+
+fn store_message_cols(key: DeltaDbIdentityKey, cols: MessageCols) {
+    let mut entries = delta_message_cols_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(pos) = entries.iter().position(|entry| {
+        entry.key.engine_ptr == key.engine_ptr && entry.key.conn_path == key.conn_path
+    }) {
+        entries.remove(pos);
+    } else if entries.len() >= DELTA_MESSAGE_COLS_CACHE_MAX_ENTRIES {
+        entries.remove(0);
+    }
+    entries.push(MessageColsCacheEntry { key, cols });
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DeltaFolderCountsKey {
+    db_key: DeltaDbIdentityKey,
+    account_id: String,
+}
+
+#[derive(Clone, Debug)]
+struct CachedAccountFolderCounts {
+    key: DeltaFolderCountsKey,
+    structural_gen: u64,
+    max_rowid: i64,
+    totals: BTreeMap<String, i64>,
+    unreads: BTreeMap<String, i64>,
+}
+
+static DELTA_FOLDER_COUNTS_CACHE: OnceLock<Mutex<Vec<CachedAccountFolderCounts>>> = OnceLock::new();
+
+fn delta_folder_counts_cache() -> &'static Mutex<Vec<CachedAccountFolderCounts>> {
+    DELTA_FOLDER_COUNTS_CACHE
+        .get_or_init(|| Mutex::new(Vec::with_capacity(DELTA_FOLDER_COUNTS_CACHE_MAX_ENTRIES)))
+}
+
+fn lookup_cached_folder_counts(key: &DeltaFolderCountsKey) -> Option<CachedAccountFolderCounts> {
+    let mut entries = delta_folder_counts_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let pos = entries.iter().position(|entry| entry.key == *key)?;
+    let entry = entries.remove(pos);
+    let cloned = entry.clone();
+    entries.push(entry);
+    Some(cloned)
+}
+
+fn store_cached_folder_counts(entry: CachedAccountFolderCounts) {
+    let mut entries = delta_folder_counts_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(pos) = entries.iter().position(|existing| {
+        existing.key.db_key.engine_ptr == entry.key.db_key.engine_ptr
+            && existing.key.db_key.conn_path == entry.key.db_key.conn_path
+            && existing.key.account_id == entry.key.account_id
+    }) {
+        if entries[pos].key == entry.key && entries[pos].structural_gen > entry.structural_gen {
+            return;
+        }
+        entries.remove(pos);
+    } else if entries.len() >= DELTA_FOLDER_COUNTS_CACHE_MAX_ENTRIES {
+        entries.remove(0);
+    }
+    entries.push(entry);
+}
+
 fn inspect_message_cols(conn: &Connection) -> rusqlite::Result<MessageCols> {
+    #[cfg(test)]
+    TEST_MESSAGE_COLS_INSPECT_CALLS.fetch_add(1, Ordering::Relaxed);
+
     let mut cols: HashSet<String> = HashSet::new();
     let mut stmt = conn.prepare("PRAGMA main.table_info(messages)")?;
     let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
@@ -285,16 +487,13 @@ fn inspect_message_cols(conn: &Connection) -> rusqlite::Result<MessageCols> {
         cols.insert(row?);
     }
     let table_exists = |name: &str| -> rusqlite::Result<bool> {
-        Ok(conn
-            .query_row(
-                "SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
-                [name],
-                |_| Ok(()),
-            )
-            .optional()?
-            .is_some())
+        let mut stmt = conn.prepare_cached(
+            "SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
+        )?;
+        Ok(stmt.query_row([name], |_| Ok(())).optional()?.is_some())
     };
     Ok(MessageCols {
+        has_messages: !cols.is_empty(),
         has_thread_id: cols.contains("thread_id"),
         has_snippet: cols.contains("snippet"),
         has_from_address: cols.contains("from_address"),
@@ -314,6 +513,24 @@ fn inspect_message_cols(conn: &Connection) -> rusqlite::Result<MessageCols> {
     })
 }
 
+fn inspect_message_cols_cached(
+    conn: &Connection,
+    db_key: Option<&DeltaDbIdentityKey>,
+) -> rusqlite::Result<MessageCols> {
+    if let Some(key) = db_key {
+        if let Some(cached) = lookup_message_cols(key) {
+            return Ok(cached);
+        }
+    }
+    let detected = inspect_message_cols(conn)?;
+    if let Some(key) = db_key {
+        if key.schema_version > 0 && detected.has_messages {
+            store_message_cols(key.clone(), detected);
+        }
+    }
+    Ok(detected)
+}
+
 fn parse_json_array(raw: Option<String>) -> Value {
     raw.as_deref()
         .and_then(|s| serde_json::from_str::<Value>(s).ok())
@@ -328,6 +545,22 @@ fn load_action_gens(
 ) -> rusqlite::Result<HashMap<String, i64>> {
     let mut gens = HashMap::new();
     if !has_mail_actions || ids.is_empty() {
+        return Ok(gens);
+    }
+    if ids.len() == 1 {
+        let id = &ids[0];
+        if id.is_empty() {
+            return Ok(gens);
+        }
+        let mut stmt = conn.prepare_cached(
+            "SELECT COALESCE(MAX(generation), 0)
+             FROM main.mail_actions
+             WHERE message_id COLLATE BINARY = ?1",
+        )?;
+        let gen: i64 = stmt.query_row([id.as_str()], |row| row.get(0))?;
+        if gen > 0 {
+            gens.insert(id.clone(), gen);
+        }
         return Ok(gens);
     }
     let placeholders = (1..=ids.len())
@@ -353,12 +586,22 @@ fn load_action_gens(
     Ok(gens)
 }
 
-fn load_folder_counts(conn: &Connection, account_id: &str) -> rusqlite::Result<Value> {
-    let tx = conn.unchecked_transaction()?;
-    let mut totals: HashMap<String, i64> = HashMap::new();
+fn query_max_message_rowid(conn: &Connection) -> rusqlite::Result<i64> {
+    let mut stmt = conn.prepare_cached("SELECT COALESCE(MAX(rowid), 0) FROM main.messages")?;
+    stmt.query_row([], |row| row.get(0))
+}
+
+fn load_folder_counts_raw(
+    conn: &Connection,
+    account_id: &str,
+) -> rusqlite::Result<(BTreeMap<String, i64>, BTreeMap<String, i64>)> {
+    #[cfg(test)]
+    TEST_FULL_FOLDER_COUNTS_SCANS.fetch_add(1, Ordering::Relaxed);
+
+    let mut totals: BTreeMap<String, i64> = BTreeMap::new();
     {
         // Covering index scan on idx_messages_account_folder_sort(account_id, folder_path, ...).
-        let mut stmt = tx.prepare_cached(
+        let mut stmt = conn.prepare_cached(
             "SELECT folder_path, COUNT(*)
              FROM main.messages
              WHERE account_id = ?1
@@ -372,10 +615,10 @@ fn load_folder_counts(conn: &Connection, account_id: &str) -> rusqlite::Result<V
             totals.insert(folder_id, total);
         }
     }
-    let mut unreads: HashMap<String, i64> = HashMap::new();
+    let mut unreads: BTreeMap<String, i64> = BTreeMap::new();
     {
         // Covering index scan on partial index messages_unread_counts(account_id, folder_path, ...) WHERE unread = 1.
-        let mut stmt = tx.prepare_cached(
+        let mut stmt = conn.prepare_cached(
             "SELECT folder_path, COUNT(*)
              FROM main.messages
              WHERE account_id = ?1 AND unread = 1
@@ -389,23 +632,242 @@ fn load_folder_counts(conn: &Connection, account_id: &str) -> rusqlite::Result<V
             unreads.insert(folder_id, unread);
         }
     }
-    drop(tx);
+    Ok((totals, unreads))
+}
+
+fn build_folder_counts_json(
+    totals: &BTreeMap<String, i64>,
+    unreads: &BTreeMap<String, i64>,
+) -> Value {
     let mut counts = Map::new();
-    for (folder_id, total) in totals {
-        let unread = unreads.remove(&folder_id).unwrap_or(0);
+    for (folder_id, &total) in totals {
+        let unread = unreads.get(folder_id).copied().unwrap_or(0);
         counts.insert(
-            folder_id,
+            folder_id.clone(),
             json!({ "total": total.max(unread), "unread": unread }),
         );
     }
-    for (folder_id, unread) in unreads {
-        counts.insert(folder_id, json!({ "total": unread, "unread": unread }));
+    for (folder_id, &unread) in unreads {
+        if !totals.contains_key(folder_id) {
+            counts.insert(
+                folder_id.clone(),
+                json!({ "total": unread, "unread": unread }),
+            );
+        }
     }
-    Ok(Value::Object(counts))
+    Value::Object(counts)
+}
+
+struct DeltaHydrateContext<'a> {
+    engine_ptr: usize,
+    live_structural_gen: &'a dyn Fn(&str) -> u64,
+}
+
+fn try_scoped_unread_folder_counts(
+    conn: &Connection,
+    batch: &FlushedAccountDelta,
+    db_key: &DeltaDbIdentityKey,
+    ctx: &DeltaHydrateContext<'_>,
+    flag_row_count: usize,
+    dirty_flag_folders: &[String],
+) -> rusqlite::Result<Option<Value>> {
+    // Guard 2: strict pure FlagsChanged batch.
+    if batch.invalidate
+        || !batch.upserted_ids.is_empty()
+        || !batch.removed_ids.is_empty()
+        || batch.flag_ids.is_empty()
+        || batch.flag_ids.len() > DELTA_MAX_FLAGS
+    {
+        return Ok(None);
+    }
+    // Guard 5 (pre-query): all requested flag rows resolved and dirty folder fanout is bounded.
+    if flag_row_count != batch.flag_ids.len()
+        || dirty_flag_folders.is_empty()
+        || dirty_flag_folders.len() > DELTA_MAX_SCOPED_UNREAD_FOLDERS
+    {
+        return Ok(None);
+    }
+    // Guard 1: warm cached entry for (db_key, account_id).
+    let cache_key = DeltaFolderCountsKey {
+        db_key: db_key.clone(),
+        account_id: batch.account_id.clone(),
+    };
+    let Some(mut cached) = lookup_cached_folder_counts(&cache_key) else {
+        return Ok(None);
+    };
+    // Guard 3: coalescer structural_gen matches both cached and live state.
+    if batch.structural_gen != cached.structural_gen
+        || (ctx.live_structural_gen)(&batch.account_id) != batch.structural_gen
+    {
+        return Ok(None);
+    }
+    // Guard 5 (folder membership): every dirty folder must exist in cached totals.
+    if !dirty_flag_folders
+        .iter()
+        .all(|folder_id| cached.totals.contains_key(folder_id))
+    {
+        return Ok(None);
+    }
+    // Guard 4: MAX(rowid) unchanged (catches out-of-band direct SQLite INSERTs).
+    let current_max_rowid = query_max_message_rowid(conn)?;
+    if current_max_rowid != cached.max_rowid {
+        return Ok(None);
+    }
+
+    let mut updated_unreads: Vec<(&String, i64)> = Vec::with_capacity(dirty_flag_folders.len());
+    {
+        // Covering index lookup on partial index messages_unread_counts(account_id, folder_path, ...) WHERE unread = 1.
+        let mut stmt = conn.prepare_cached(
+            "SELECT COUNT(*)
+             FROM main.messages
+             WHERE account_id = ?1 AND folder_path = ?2 AND unread = 1",
+        )?;
+        for folder_id in dirty_flag_folders {
+            let folder_total = cached.totals[folder_id];
+            let new_unread: i64 =
+                stmt.query_row([batch.account_id.as_str(), folder_id.as_str()], |row| {
+                    row.get(0)
+                })?;
+            if new_unread < 0 || new_unread > folder_total {
+                return Ok(None);
+            }
+            updated_unreads.push((folder_id, new_unread));
+        }
+    }
+
+    // Re-verify live structural_gen before committing updated unread counts back to cache.
+    if (ctx.live_structural_gen)(&batch.account_id) != batch.structural_gen {
+        return Ok(None);
+    }
+    for (folder_id, new_unread) in updated_unreads {
+        if new_unread == 0 {
+            cached.unreads.remove(folder_id);
+        } else {
+            cached.unreads.insert(folder_id.clone(), new_unread);
+        }
+    }
+    let folder_counts = build_folder_counts_json(&cached.totals, &cached.unreads);
+    store_cached_folder_counts(cached);
+    #[cfg(test)]
+    TEST_SCOPED_UNREAD_FAST_PATH_HITS.fetch_add(1, Ordering::Relaxed);
+    Ok(Some(folder_counts))
+}
+
+fn load_and_cache_full_folder_counts(
+    conn: &Connection,
+    batch: &FlushedAccountDelta,
+    db_key: Option<&DeltaDbIdentityKey>,
+    ctx: Option<&DeltaHydrateContext<'_>>,
+) -> rusqlite::Result<Value> {
+    let (totals, unreads) = load_folder_counts_raw(conn, &batch.account_id)?;
+    let folder_counts = build_folder_counts_json(&totals, &unreads);
+    if let (Some(db_key), Some(ctx)) = (db_key, ctx) {
+        if (ctx.live_structural_gen)(&batch.account_id) == batch.structural_gen {
+            let max_rowid = query_max_message_rowid(conn)?;
+            if (ctx.live_structural_gen)(&batch.account_id) == batch.structural_gen {
+                store_cached_folder_counts(CachedAccountFolderCounts {
+                    key: DeltaFolderCountsKey {
+                        db_key: db_key.clone(),
+                        account_id: batch.account_id.clone(),
+                    },
+                    structural_gen: batch.structural_gen,
+                    max_rowid,
+                    totals,
+                    unreads,
+                });
+            }
+        }
+    }
+    Ok(folder_counts)
+}
+
+fn map_upsert_row(
+    row: &rusqlite::Row<'_>,
+    action_gens: &HashMap<String, i64>,
+) -> rusqlite::Result<(String, Value)> {
+    let id: String = row.get(0)?;
+    let acct: String = row.get(1)?;
+    let folder_id: String = row.get(2)?;
+    let subject: String = row.get::<_, Option<String>>(3)?.unwrap_or_default();
+    let from = db::sender_preview(
+        row.get::<_, Option<String>>(4)?.unwrap_or_default(),
+        row.get(5)?,
+        row.get(6)?,
+    );
+    let date: String = row.get::<_, Option<String>>(7)?.unwrap_or_default();
+    let unread = row.get::<_, Option<i64>>(8)?.unwrap_or(0) != 0;
+    let has_body = row.get::<_, Option<i64>>(9)?.unwrap_or(0) != 0;
+    let thread_id = row.get::<_, Option<String>>(10)?;
+    let snippet = row.get::<_, Option<String>>(11)?.unwrap_or_default();
+    let list_sort_ts = row.get::<_, Option<i64>>(12)?.unwrap_or(0);
+    let to = parse_json_array(row.get(13)?);
+    let cc = parse_json_array(row.get(14)?);
+    let bcc = parse_json_array(row.get(15)?);
+    let is_starred = row.get::<_, Option<i64>>(16)?.unwrap_or(0) != 0;
+    let is_draft = row.get::<_, Option<i64>>(17)?.unwrap_or(0) != 0;
+    let has_attachments = row.get::<_, Option<i64>>(18)?.unwrap_or(0) != 0;
+    let replied = row.get::<_, Option<i64>>(19)?.unwrap_or(0) != 0;
+    let forwarded = row.get::<_, Option<i64>>(20)?.unwrap_or(0) != 0;
+    let action_gen = action_gens.get(&id).copied().unwrap_or(0);
+    Ok((
+        id.clone(),
+        json!({
+            "id": id,
+            "accountId": acct,
+            "folderId": folder_id,
+            "subject": subject,
+            "from": from,
+            "date": date,
+            "unread": unread,
+            "isRead": !unread,
+            "hasBody": has_body,
+            "threadId": thread_id,
+            "snippet": snippet,
+            "listSortTs": list_sort_ts,
+            "to": to,
+            "cc": cc,
+            "bcc": bcc,
+            "isStarred": is_starred,
+            "isDraft": is_draft,
+            "hasAttachments": has_attachments,
+            "replied": replied,
+            "forwarded": forwarded,
+            "actionGen": action_gen,
+            "actionGeneration": action_gen,
+        }),
+    ))
+}
+
+fn map_flag_row(
+    row: &rusqlite::Row<'_>,
+    action_gens: &HashMap<String, i64>,
+) -> rusqlite::Result<(String, Value)> {
+    let id: String = row.get(0)?;
+    let acct: String = row.get(1)?;
+    let folder_id: String = row.get(2)?;
+    let unread = row.get::<_, Option<i64>>(3)?.unwrap_or(0) != 0;
+    let is_starred = row.get::<_, Option<i64>>(4)?.unwrap_or(0) != 0;
+    let replied = row.get::<_, Option<i64>>(5)?.unwrap_or(0) != 0;
+    let forwarded = row.get::<_, Option<i64>>(6)?.unwrap_or(0) != 0;
+    let action_gen = action_gens.get(&id).copied().unwrap_or(0);
+    Ok((
+        folder_id.clone(),
+        json!({
+            "id": id,
+            "accountId": acct,
+            "folderId": folder_id,
+            "unread": unread,
+            "isRead": !unread,
+            "isStarred": is_starred,
+            "replied": replied,
+            "forwarded": forwarded,
+            "actionGen": action_gen,
+        }),
+    ))
 }
 
 /// Hydrates a flushed delta strictly from record-head columns (`col < 20` + flags;
-/// never reading `text_body`, `html_body`, `raw_headers`, or `attachments_json`).
+/// never reading overflow body or header columns, or `attachments_json`).
 /// Returns `Ok(None)` if the account has been deleted (preventing stale broadcasts
 /// for removed accounts). Propagates SQLite errors as `Err` so callers fall back
 /// to a safe `kind: "invalidate"` delta instead of fabricating `removedIds`.
@@ -413,27 +875,35 @@ pub(crate) fn hydrate_delta_payload_on_conn(
     conn: &Connection,
     batch: &FlushedAccountDelta,
 ) -> rusqlite::Result<Option<Value>> {
-    let cols = inspect_message_cols(conn)?;
+    hydrate_delta_payload_with_context(conn, batch, None)
+}
+
+fn hydrate_delta_payload_with_context(
+    conn: &Connection,
+    batch: &FlushedAccountDelta,
+    ctx: Option<&DeltaHydrateContext<'_>>,
+) -> rusqlite::Result<Option<Value>> {
+    let tx = conn.unchecked_transaction()?;
+    let db_key = build_delta_db_identity_key(ctx.map(|c| c.engine_ptr), &tx);
+    let cols = inspect_message_cols_cached(&tx, db_key.as_ref())?;
     if cols.has_accounts {
-        let exists = conn
-            .query_row(
-                "SELECT 1 FROM main.accounts WHERE id = ?1 LIMIT 1",
-                [batch.account_id.as_str()],
-                |_| Ok(()),
-            )
-            .optional()?
-            .is_some();
+        let exists = {
+            let mut stmt = tx.prepare_cached("SELECT 1 FROM main.accounts WHERE id = ?1 LIMIT 1")?;
+            stmt.query_row([batch.account_id.as_str()], |_| Ok(()))
+                .optional()?
+                .is_some()
+        };
         if !exists {
             return Ok(None);
         }
     }
 
-    let folder_counts = load_folder_counts(conn, &batch.account_id)?;
     if batch.invalidate
         || batch.upserted_ids.len() > DELTA_MAX_UPSERTED
         || batch.flag_ids.len() > DELTA_MAX_FLAGS
         || batch.removed_ids.len() > DELTA_MAX_REMOVED
     {
+        let folder_counts = load_and_cache_full_folder_counts(&tx, batch, db_key.as_ref(), ctx)?;
         return Ok(Some(json!({
             "accountId": batch.account_id,
             "delta": {
@@ -453,16 +923,12 @@ pub(crate) fn hydrate_delta_payload_on_conn(
         .chain(batch.removed_ids.iter())
         .cloned()
         .collect();
-    let action_gens = load_action_gens(conn, cols.has_mail_actions, &all_ids)?;
+    let action_gens = load_action_gens(&tx, cols.has_mail_actions, &all_ids)?;
     let max_action_gen = action_gens.values().copied().max().unwrap_or(0);
 
     let mut upserted_rows: Vec<Value> = Vec::new();
     let mut removed_ids: Vec<String> = batch.removed_ids.clone();
     if !batch.upserted_ids.is_empty() {
-        let placeholders = (2..=(batch.upserted_ids.len() + 1))
-            .map(|idx| format!("?{idx}"))
-            .collect::<Vec<_>>()
-            .join(", ");
         let from_addr_expr = if cols.has_from_address {
             "from_address"
         } else {
@@ -497,79 +963,54 @@ pub(crate) fn hydrate_delta_payload_on_conn(
         };
         let replied_expr = if cols.has_replied { "replied" } else { "0" };
         let forwarded_expr = if cols.has_forwarded { "forwarded" } else { "0" };
-        let sql = format!(
-            "SELECT id, account_id, folder_path, subject, from_addr, {from_addr_expr}, {from_name_expr},
-                    date_iso, unread, {has_body_expr}, {thread_expr}, {snippet_expr}, {sort_expr},
-                    {to_expr}, {cc_expr}, {bcc_expr}, {starred_expr}, {draft_expr}, {attach_expr},
-                    {replied_expr}, {forwarded_expr}
-             FROM main.messages
-             WHERE account_id = ?1 AND id COLLATE BINARY IN ({placeholders})"
-        );
-        let mut params: Vec<rusqlite::types::Value> =
-            Vec::with_capacity(batch.upserted_ids.len() + 1);
-        params.push(batch.account_id.clone().into());
-        for id in &batch.upserted_ids {
-            params.push(id.clone().into());
-        }
         let mut found_upserts: HashSet<String> = HashSet::new();
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params_from_iter(params), |row| {
-            let id: String = row.get(0)?;
-            let acct: String = row.get(1)?;
-            let folder_id: String = row.get(2)?;
-            let subject: String = row.get::<_, Option<String>>(3)?.unwrap_or_default();
-            let from = db::sender_preview(
-                row.get::<_, Option<String>>(4)?.unwrap_or_default(),
-                row.get(5)?,
-                row.get(6)?,
+        if batch.upserted_ids.len() == 1 {
+            let sql = format!(
+                "SELECT id, account_id, folder_path, subject, from_addr, {from_addr_expr}, {from_name_expr},
+                        date_iso, unread, {has_body_expr}, {thread_expr}, {snippet_expr}, {sort_expr},
+                        {to_expr}, {cc_expr}, {bcc_expr}, {starred_expr}, {draft_expr}, {attach_expr},
+                        {replied_expr}, {forwarded_expr}
+                 FROM main.messages
+                 WHERE account_id = ?1 AND id COLLATE BINARY = ?2"
             );
-            let date: String = row.get::<_, Option<String>>(7)?.unwrap_or_default();
-            let unread = row.get::<_, Option<i64>>(8)?.unwrap_or(0) != 0;
-            let has_body = row.get::<_, Option<i64>>(9)?.unwrap_or(0) != 0;
-            let thread_id = row.get::<_, Option<String>>(10)?;
-            let snippet = row.get::<_, Option<String>>(11)?.unwrap_or_default();
-            let list_sort_ts = row.get::<_, Option<i64>>(12)?.unwrap_or(0);
-            let to = parse_json_array(row.get(13)?);
-            let cc = parse_json_array(row.get(14)?);
-            let bcc = parse_json_array(row.get(15)?);
-            let is_starred = row.get::<_, Option<i64>>(16)?.unwrap_or(0) != 0;
-            let is_draft = row.get::<_, Option<i64>>(17)?.unwrap_or(0) != 0;
-            let has_attachments = row.get::<_, Option<i64>>(18)?.unwrap_or(0) != 0;
-            let replied = row.get::<_, Option<i64>>(19)?.unwrap_or(0) != 0;
-            let forwarded = row.get::<_, Option<i64>>(20)?.unwrap_or(0) != 0;
-            let action_gen = action_gens.get(&id).copied().unwrap_or(0);
-            Ok((
-                id.clone(),
-                json!({
-                    "id": id,
-                    "accountId": acct,
-                    "folderId": folder_id,
-                    "subject": subject,
-                    "from": from,
-                    "date": date,
-                    "unread": unread,
-                    "isRead": !unread,
-                    "hasBody": has_body,
-                    "threadId": thread_id,
-                    "snippet": snippet,
-                    "listSortTs": list_sort_ts,
-                    "to": to,
-                    "cc": cc,
-                    "bcc": bcc,
-                    "isStarred": is_starred,
-                    "isDraft": is_draft,
-                    "hasAttachments": has_attachments,
-                    "replied": replied,
-                    "forwarded": forwarded,
-                    "actionGen": action_gen,
-                    "actionGeneration": action_gen,
-                }),
-            ))
-        })?;
-        for row in rows {
-            let (id, item) = row?;
-            found_upserts.insert(id);
-            upserted_rows.push(item);
+            let mut stmt = tx.prepare_cached(&sql)?;
+            let rows = stmt.query_map(
+                [batch.account_id.as_str(), batch.upserted_ids[0].as_str()],
+                |row| map_upsert_row(row, &action_gens),
+            )?;
+            for row in rows {
+                let (id, item) = row?;
+                found_upserts.insert(id);
+                upserted_rows.push(item);
+            }
+        } else {
+            let placeholders = (2..=(batch.upserted_ids.len() + 1))
+                .map(|idx| format!("?{idx}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT id, account_id, folder_path, subject, from_addr, {from_addr_expr}, {from_name_expr},
+                        date_iso, unread, {has_body_expr}, {thread_expr}, {snippet_expr}, {sort_expr},
+                        {to_expr}, {cc_expr}, {bcc_expr}, {starred_expr}, {draft_expr}, {attach_expr},
+                        {replied_expr}, {forwarded_expr}
+                 FROM main.messages
+                 WHERE account_id = ?1 AND id COLLATE BINARY IN ({placeholders})"
+            );
+            let mut params: Vec<rusqlite::types::Value> =
+                Vec::with_capacity(batch.upserted_ids.len() + 1);
+            params.push(batch.account_id.clone().into());
+            for id in &batch.upserted_ids {
+                params.push(id.clone().into());
+            }
+            let mut stmt = tx.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(params), |row| {
+                map_upsert_row(row, &action_gens)
+            })?;
+            for row in rows {
+                let (id, item) = row?;
+                found_upserts.insert(id);
+                upserted_rows.push(item);
+            }
         }
         // If an upserted ID was deleted before hydration, surface it in removedIds.
         for id in &batch.upserted_ids {
@@ -580,51 +1021,80 @@ pub(crate) fn hydrate_delta_payload_on_conn(
     }
 
     let mut flag_rows: Vec<Value> = Vec::new();
+    let mut dirty_flag_folders: Vec<String> = Vec::new();
     if !batch.flag_ids.is_empty() {
-        let placeholders = (2..=(batch.flag_ids.len() + 1))
-            .map(|idx| format!("?{idx}"))
-            .collect::<Vec<_>>()
-            .join(", ");
         let starred_expr = if cols.has_starred { "starred" } else { "0" };
         let replied_expr = if cols.has_replied { "replied" } else { "0" };
         let forwarded_expr = if cols.has_forwarded { "forwarded" } else { "0" };
-        let sql = format!(
-            "SELECT id, account_id, folder_path, unread, {starred_expr}, {replied_expr}, {forwarded_expr}
-             FROM main.messages
-             WHERE account_id = ?1 AND id COLLATE BINARY IN ({placeholders})"
-        );
-        let mut params: Vec<rusqlite::types::Value> =
-            Vec::with_capacity(batch.flag_ids.len() + 1);
-        params.push(batch.account_id.clone().into());
-        for id in &batch.flag_ids {
-            params.push(id.clone().into());
-        }
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params_from_iter(params), |row| {
-            let id: String = row.get(0)?;
-            let acct: String = row.get(1)?;
-            let folder_id: String = row.get(2)?;
-            let unread = row.get::<_, Option<i64>>(3)?.unwrap_or(0) != 0;
-            let is_starred = row.get::<_, Option<i64>>(4)?.unwrap_or(0) != 0;
-            let replied = row.get::<_, Option<i64>>(5)?.unwrap_or(0) != 0;
-            let forwarded = row.get::<_, Option<i64>>(6)?.unwrap_or(0) != 0;
-            let action_gen = action_gens.get(&id).copied().unwrap_or(0);
-            Ok(json!({
-                "id": id,
-                "accountId": acct,
-                "folderId": folder_id,
-                "unread": unread,
-                "isRead": !unread,
-                "isStarred": is_starred,
-                "replied": replied,
-                "forwarded": forwarded,
-                "actionGen": action_gen,
-            }))
-        })?;
-        for row in rows {
-            flag_rows.push(row?);
+        if batch.flag_ids.len() == 1 {
+            let sql = format!(
+                "SELECT id, account_id, folder_path, unread, {starred_expr}, {replied_expr}, {forwarded_expr}
+                 FROM main.messages
+                 WHERE account_id = ?1 AND id COLLATE BINARY = ?2"
+            );
+            let mut stmt = tx.prepare_cached(&sql)?;
+            let rows = stmt.query_map(
+                [batch.account_id.as_str(), batch.flag_ids[0].as_str()],
+                |row| map_flag_row(row, &action_gens),
+            )?;
+            for row in rows {
+                let (folder_id, item) = row?;
+                if dirty_flag_folders.len() <= DELTA_MAX_SCOPED_UNREAD_FOLDERS
+                    && !dirty_flag_folders.iter().any(|existing| existing == &folder_id)
+                {
+                    dirty_flag_folders.push(folder_id);
+                }
+                flag_rows.push(item);
+            }
+        } else {
+            let placeholders = (2..=(batch.flag_ids.len() + 1))
+                .map(|idx| format!("?{idx}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT id, account_id, folder_path, unread, {starred_expr}, {replied_expr}, {forwarded_expr}
+                 FROM main.messages
+                 WHERE account_id = ?1 AND id COLLATE BINARY IN ({placeholders})"
+            );
+            let mut params: Vec<rusqlite::types::Value> =
+                Vec::with_capacity(batch.flag_ids.len() + 1);
+            params.push(batch.account_id.clone().into());
+            for id in &batch.flag_ids {
+                params.push(id.clone().into());
+            }
+            let mut stmt = tx.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(params), |row| {
+                map_flag_row(row, &action_gens)
+            })?;
+            for row in rows {
+                let (folder_id, item) = row?;
+                if dirty_flag_folders.len() <= DELTA_MAX_SCOPED_UNREAD_FOLDERS
+                    && !dirty_flag_folders.iter().any(|existing| existing == &folder_id)
+                {
+                    dirty_flag_folders.push(folder_id);
+                }
+                flag_rows.push(item);
+            }
         }
     }
+
+    let scoped_folder_counts = match (db_key.as_ref(), ctx) {
+        (Some(key), Some(hydrate_ctx)) if removed_ids.len() <= DELTA_MAX_REMOVED => {
+            try_scoped_unread_folder_counts(
+                &tx,
+                batch,
+                key,
+                hydrate_ctx,
+                flag_rows.len(),
+                &dirty_flag_folders,
+            )?
+        }
+        _ => None,
+    };
+    let folder_counts = match scoped_folder_counts {
+        Some(counts) => counts,
+        None => load_and_cache_full_folder_counts(&tx, batch, db_key.as_ref(), ctx)?,
+    };
 
     if removed_ids.len() > DELTA_MAX_REMOVED {
         return Ok(Some(json!({
@@ -665,9 +1135,26 @@ pub(crate) fn broadcast_flushed_delta<E: PlatformEffects>(
         return false;
     }
     let payload = if let Some(engine) = core.mail_db_engine() {
+        let engine_ptr = std::ptr::from_ref(engine.as_ref()) as usize;
+        let coalescer = Arc::clone(&core.delta_coalescer);
         let batch_clone = batch.clone();
         match engine.read(ReadLane::Pooled, None, move |conn| {
-            Ok(hydrate_delta_payload_on_conn(conn, &batch_clone)?)
+            let live_gen = |account_id: &str| {
+                let guard = match coalescer.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                guard.structural_gen(account_id)
+            };
+            let ctx = DeltaHydrateContext {
+                engine_ptr,
+                live_structural_gen: &live_gen,
+            };
+            Ok(hydrate_delta_payload_with_context(
+                conn,
+                &batch_clone,
+                Some(&ctx),
+            )?)
         }) {
             Ok(Some(val)) => val,
             Ok(None) => return false,
@@ -1139,5 +1626,550 @@ pub(crate) fn emit_spoke_domain_mutations<E: PlatformEffects>(
 ) {
     for mutation in collect_spoke_domain_mutations(channel, payload, reply) {
         core.emit_post_commit_domain_mutation(mutation);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use morrow_storage_core::{JournalPolicy, MailDbConfig, MailDbEngine, WritePriority};
+    use rusqlite::params;
+
+    static TEST_SERIAL_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+    fn lock_delta_tests() -> std::sync::MutexGuard<'static, ()> {
+        TEST_SERIAL_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn init_delta_test_schema(conn: &Connection) -> rusqlite::Result<()> {
+        conn.execute_batch(
+            "CREATE TABLE accounts (
+                id TEXT PRIMARY KEY
+            );
+            CREATE TABLE mail_actions (
+                message_id TEXT NOT NULL,
+                generation INTEGER NOT NULL
+            );
+            CREATE TABLE messages (
+                id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL,
+                folder_path TEXT NOT NULL,
+                subject TEXT NOT NULL DEFAULT '',
+                from_addr TEXT NOT NULL DEFAULT '',
+                from_address TEXT,
+                from_display_name TEXT,
+                date_iso TEXT NOT NULL DEFAULT '2026-12-28T00:00:00Z',
+                unread INTEGER NOT NULL DEFAULT 0,
+                has_body INTEGER NOT NULL DEFAULT 1,
+                thread_id TEXT NOT NULL DEFAULT '',
+                snippet TEXT NOT NULL DEFAULT '',
+                list_sort_ts INTEGER NOT NULL DEFAULT 0,
+                to_json TEXT NOT NULL DEFAULT '[]',
+                cc_json TEXT NOT NULL DEFAULT '[]',
+                bcc_json TEXT NOT NULL DEFAULT '[]',
+                starred INTEGER NOT NULL DEFAULT 0,
+                replied INTEGER NOT NULL DEFAULT 0,
+                forwarded INTEGER NOT NULL DEFAULT 0,
+                is_draft INTEGER NOT NULL DEFAULT 0,
+                has_attachments INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX idx_messages_account_folder_sort
+                ON messages(account_id, folder_path, list_sort_ts DESC, id DESC);
+            CREATE INDEX messages_unread_counts
+                ON messages(account_id, folder_path, list_sort_ts DESC, id DESC)
+                WHERE unread = 1;",
+        )
+    }
+
+    fn open_test_engine() -> (tempfile::TempDir, MailDbEngine) {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let cfg =
+            MailDbConfig::new(dir.path(), "mail.db").with_policy(JournalPolicy::LiveDeleteFallback);
+        let engine = MailDbEngine::open(cfg).expect("open MailDbEngine");
+        engine
+            .write_raw(WritePriority::Foreground, |conn| {
+                init_delta_test_schema(conn)?;
+                Ok(())
+            })
+            .expect("seed schema");
+        (dir, engine)
+    }
+
+    fn hydrate_via_engine(
+        engine: &MailDbEngine,
+        coalescer: &UiDeltaCoalescer,
+        batch: &FlushedAccountDelta,
+    ) -> Result<Option<Value>, morrow_storage_core::StorageError> {
+        let engine_ptr = std::ptr::from_ref(engine) as usize;
+        let live_gen_snapshot = coalescer.structural_gen(&batch.account_id);
+        let batch_clone = batch.clone();
+        engine.read(ReadLane::Pooled, None, move |conn| {
+            let live_gen = |_account_id: &str| live_gen_snapshot;
+            let ctx = DeltaHydrateContext {
+                engine_ptr,
+                live_structural_gen: &live_gen,
+            };
+            Ok(hydrate_delta_payload_with_context(
+                conn,
+                &batch_clone,
+                Some(&ctx),
+            )?)
+        })
+    }
+
+    fn full_scan_via_engine(
+        engine: &MailDbEngine,
+        batch: &FlushedAccountDelta,
+    ) -> Result<Option<Value>, morrow_storage_core::StorageError> {
+        let batch_clone = batch.clone();
+        engine.read(ReadLane::Pooled, None, move |conn| {
+            Ok(hydrate_delta_payload_on_conn(conn, &batch_clone)?)
+        })
+    }
+
+    #[test]
+    fn w7_delta_message_cols_cache_hit_and_drop_table_schema_version_invalidation() {
+        let _guard = lock_delta_tests();
+        let (dir, engine) = open_test_engine();
+        engine
+            .write_raw(WritePriority::Foreground, |conn| {
+                conn.execute("INSERT INTO accounts (id) VALUES ('acct-cache')", [])?;
+                conn.execute(
+                    "INSERT INTO messages (id, account_id, folder_path, unread, list_sort_ts)
+                     VALUES ('m-1', 'acct-cache', 'INBOX', 1, 100)",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        #[cfg(unix)]
+        {
+            let link_path = dir.path().join("mail-link.db");
+            std::os::unix::fs::symlink(dir.path().join("mail.db"), &link_path).unwrap();
+            assert!(
+                delta_file_identity(link_path.to_str().unwrap()).is_none(),
+                "symlink paths must bypass delta file-identity cache"
+            );
+        }
+
+        // :memory: direct hydrate_delta_payload_on_conn must cleanly bypass cache.
+        let mem = Connection::open_in_memory().unwrap();
+        init_delta_test_schema(&mem).unwrap();
+        mem.execute("INSERT INTO accounts (id) VALUES ('acct-mem')", [])
+            .unwrap();
+        mem.execute(
+            "INSERT INTO messages (id, account_id, folder_path, unread, list_sort_ts)
+             VALUES ('m-mem', 'acct-mem', 'INBOX', 1, 1)",
+            [],
+        )
+        .unwrap();
+        let mut mem_coalescer = UiDeltaCoalescer::default();
+        mem_coalescer.push(&DomainMutation::FlagsChanged {
+            account_id: "acct-mem".to_owned(),
+            message_ids: vec!["m-mem".to_owned()],
+        });
+        let mem_batch = mem_coalescer.drain_due(Instant::now(), true).pop().unwrap();
+        let mem_before = TEST_MESSAGE_COLS_INSPECT_CALLS.load(Ordering::Relaxed);
+        let mem_out = hydrate_delta_payload_on_conn(&mem, &mem_batch)
+            .unwrap()
+            .unwrap();
+        assert_eq!(mem_out["delta"]["folderCounts"]["INBOX"]["unread"], 1);
+        assert_eq!(
+            TEST_MESSAGE_COLS_INSPECT_CALLS.load(Ordering::Relaxed),
+            mem_before + 1
+        );
+
+        let mut coalescer = UiDeltaCoalescer::default();
+        coalescer.push(&DomainMutation::FlagsChanged {
+            account_id: "acct-cache".to_owned(),
+            message_ids: vec!["m-1".to_owned()],
+        });
+        let b1 = coalescer.drain_due(Instant::now(), true).pop().unwrap();
+        let before_first = TEST_MESSAGE_COLS_INSPECT_CALLS.load(Ordering::Relaxed);
+        let p1 = hydrate_via_engine(&engine, &coalescer, &b1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(p1["delta"]["kind"], "patch");
+        assert_eq!(
+            TEST_MESSAGE_COLS_INSPECT_CALLS.load(Ordering::Relaxed),
+            before_first + 1,
+            "first hydration must inspect schema once"
+        );
+
+        coalescer.push(&DomainMutation::FlagsChanged {
+            account_id: "acct-cache".to_owned(),
+            message_ids: vec!["m-1".to_owned()],
+        });
+        let b2 = coalescer.drain_due(Instant::now(), true).pop().unwrap();
+        let before_second = TEST_MESSAGE_COLS_INSPECT_CALLS.load(Ordering::Relaxed);
+        let p2 = hydrate_via_engine(&engine, &coalescer, &b2)
+            .unwrap()
+            .unwrap();
+        assert_eq!(p2["delta"]["folderCounts"], p1["delta"]["folderCounts"]);
+        assert_eq!(
+            TEST_MESSAGE_COLS_INSPECT_CALLS.load(Ordering::Relaxed),
+            before_second,
+            "steady schema_version must hit MessageCols cache with zero PRAGMA table_info re-runs"
+        );
+
+        // DROP TABLE messages advances PRAGMA main.schema_version, invalidating cache and propagating Err.
+        engine
+            .write_raw(WritePriority::Foreground, |conn| {
+                conn.execute_batch("DROP TABLE messages;")?;
+                Ok(())
+            })
+            .unwrap();
+        coalescer.push(&DomainMutation::MessagesUpserted {
+            account_id: "acct-cache".to_owned(),
+            folder: Some("INBOX".to_owned()),
+            message_ids: vec!["m-1".to_owned()],
+        });
+        let b3 = coalescer.drain_due(Instant::now(), true).pop().unwrap();
+        let before_drop = TEST_MESSAGE_COLS_INSPECT_CALLS.load(Ordering::Relaxed);
+        let err = hydrate_via_engine(&engine, &coalescer, &b3);
+        assert!(
+            err.is_err(),
+            "DROP TABLE messages must invalidate cache and propagate SQLite error: {err:?}"
+        );
+        assert_eq!(
+            TEST_MESSAGE_COLS_INSPECT_CALLS.load(Ordering::Relaxed),
+            before_drop + 1,
+            "schema_version bump must miss MessageCols cache"
+        );
+        // Empty schema (has_messages == false) must never be inserted into cache.
+        let before_retry = TEST_MESSAGE_COLS_INSPECT_CALLS.load(Ordering::Relaxed);
+        assert!(hydrate_via_engine(&engine, &coalescer, &b3).is_err());
+        assert_eq!(
+            TEST_MESSAGE_COLS_INSPECT_CALLS.load(Ordering::Relaxed),
+            before_retry + 1
+        );
+        let _ = dir;
+    }
+
+    #[test]
+    fn w7_delta_pure_flags_changed_scoped_unread_refresh_matches_full_scan() {
+        let _guard = lock_delta_tests();
+        let (_dir, engine) = open_test_engine();
+        let folders = ["INBOX", "Archive", "Work", "Sent", "Projects", "Alerts"];
+        engine
+            .write_raw(WritePriority::Foreground, move |conn| {
+                conn.execute("INSERT INTO accounts (id) VALUES ('acct-flags')", [])?;
+                for (fi, folder) in folders.iter().enumerate() {
+                    for i in 0..4_i64 {
+                        let id = format!("f{fi}-m{i}");
+                        let unread = if i < 2 { 1 } else { 0 };
+                        conn.execute(
+                            "INSERT INTO messages (id, account_id, folder_path, unread, starred, list_sort_ts)
+                             VALUES (?1, 'acct-flags', ?2, ?3, 0, ?4)",
+                            params![id, folder, unread, (fi as i64) * 100 + i],
+                        )?;
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        let mut coalescer = UiDeltaCoalescer::default();
+
+        // Warm folder-counts cache with an initial flush.
+        coalescer.push(&DomainMutation::FlagsChanged {
+            account_id: "acct-flags".to_owned(),
+            message_ids: vec!["f0-m0".to_owned()],
+        });
+        let warm = coalescer.drain_due(Instant::now(), true).pop().unwrap();
+        let warm_payload = hydrate_via_engine(&engine, &coalescer, &warm)
+            .unwrap()
+            .unwrap();
+        let warm_ref = full_scan_via_engine(&engine, &warm).unwrap().unwrap();
+        assert_eq!(
+            warm_payload["delta"]["folderCounts"],
+            warm_ref["delta"]["folderCounts"]
+        );
+
+        // 1. Mark one INBOX message read -> scoped fast path must hit with 0 full scans.
+        engine
+            .write_raw(WritePriority::Foreground, |conn| {
+                conn.execute(
+                    "UPDATE messages SET unread = 0 WHERE account_id = 'acct-flags' AND id = 'f0-m0'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        coalescer.push(&DomainMutation::FlagsChanged {
+            account_id: "acct-flags".to_owned(),
+            message_ids: vec!["f0-m0".to_owned()],
+        });
+        let b1 = coalescer.drain_due(Instant::now(), true).pop().unwrap();
+        let hits_before = TEST_SCOPED_UNREAD_FAST_PATH_HITS.load(Ordering::Relaxed);
+        let scans_before = TEST_FULL_FOLDER_COUNTS_SCANS.load(Ordering::Relaxed);
+        let p1 = hydrate_via_engine(&engine, &coalescer, &b1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            TEST_SCOPED_UNREAD_FAST_PATH_HITS.load(Ordering::Relaxed),
+            hits_before + 1
+        );
+        assert_eq!(
+            TEST_FULL_FOLDER_COUNTS_SCANS.load(Ordering::Relaxed),
+            scans_before
+        );
+        let ref1 = full_scan_via_engine(&engine, &b1).unwrap().unwrap();
+        assert_eq!(p1["delta"]["folderCounts"], ref1["delta"]["folderCounts"]);
+        assert_eq!(p1["delta"]["folderCounts"]["INBOX"]["unread"], 1);
+
+        // 2. Clear all unread messages in Work (2 -> 0) and mark one Archive message read in a 2-folder batch.
+        engine
+            .write_raw(WritePriority::Foreground, |conn| {
+                conn.execute(
+                    "UPDATE messages SET unread = 0 WHERE account_id = 'acct-flags' AND id IN ('f2-m0', 'f2-m1', 'f1-m0')",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        coalescer.push(&DomainMutation::FlagsChanged {
+            account_id: "acct-flags".to_owned(),
+            message_ids: vec![
+                "f2-m0".to_owned(),
+                "f2-m1".to_owned(),
+                "f1-m0".to_owned(),
+            ],
+        });
+        let b2 = coalescer.drain_due(Instant::now(), true).pop().unwrap();
+        let hits_before = TEST_SCOPED_UNREAD_FAST_PATH_HITS.load(Ordering::Relaxed);
+        let scans_before = TEST_FULL_FOLDER_COUNTS_SCANS.load(Ordering::Relaxed);
+        let p2 = hydrate_via_engine(&engine, &coalescer, &b2)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            TEST_SCOPED_UNREAD_FAST_PATH_HITS.load(Ordering::Relaxed),
+            hits_before + 1
+        );
+        assert_eq!(
+            TEST_FULL_FOLDER_COUNTS_SCANS.load(Ordering::Relaxed),
+            scans_before
+        );
+        let ref2 = full_scan_via_engine(&engine, &b2).unwrap().unwrap();
+        assert_eq!(p2["delta"]["folderCounts"], ref2["delta"]["folderCounts"]);
+        assert_eq!(p2["delta"]["folderCounts"]["Work"]["unread"], 0);
+        assert_eq!(p2["delta"]["folderCounts"]["Archive"]["unread"], 1);
+
+        // 3. Toggle Work back from 0 -> 1 unread.
+        engine
+            .write_raw(WritePriority::Foreground, |conn| {
+                conn.execute(
+                    "UPDATE messages SET unread = 1 WHERE account_id = 'acct-flags' AND id = 'f2-m0'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        coalescer.push(&DomainMutation::FlagsChanged {
+            account_id: "acct-flags".to_owned(),
+            message_ids: vec!["f2-m0".to_owned()],
+        });
+        let b3 = coalescer.drain_due(Instant::now(), true).pop().unwrap();
+        let p3 = hydrate_via_engine(&engine, &coalescer, &b3)
+            .unwrap()
+            .unwrap();
+        let ref3 = full_scan_via_engine(&engine, &b3).unwrap().unwrap();
+        assert_eq!(p3["delta"]["folderCounts"], ref3["delta"]["folderCounts"]);
+        assert_eq!(p3["delta"]["folderCounts"]["Work"]["unread"], 1);
+
+        // 4. Touch 5 distinct folders (> DELTA_MAX_SCOPED_UNREAD_FOLDERS) -> falls back to full scan with exact parity.
+        coalescer.push(&DomainMutation::FlagsChanged {
+            account_id: "acct-flags".to_owned(),
+            message_ids: vec![
+                "f0-m1".to_owned(),
+                "f1-m1".to_owned(),
+                "f2-m1".to_owned(),
+                "f3-m0".to_owned(),
+                "f4-m0".to_owned(),
+            ],
+        });
+        let b4 = coalescer.drain_due(Instant::now(), true).pop().unwrap();
+        let hits_before = TEST_SCOPED_UNREAD_FAST_PATH_HITS.load(Ordering::Relaxed);
+        let scans_before = TEST_FULL_FOLDER_COUNTS_SCANS.load(Ordering::Relaxed);
+        let p4 = hydrate_via_engine(&engine, &coalescer, &b4)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            TEST_SCOPED_UNREAD_FAST_PATH_HITS.load(Ordering::Relaxed),
+            hits_before
+        );
+        assert_eq!(
+            TEST_FULL_FOLDER_COUNTS_SCANS.load(Ordering::Relaxed),
+            scans_before + 1
+        );
+        let ref4 = full_scan_via_engine(&engine, &b4).unwrap().unwrap();
+        assert_eq!(p4["delta"]["folderCounts"], ref4["delta"]["folderCounts"]);
+    }
+
+    #[test]
+    fn w7_delta_structural_move_and_oob_insert_invalidate_cache_without_ghost_counts() {
+        let _guard = lock_delta_tests();
+        let (_dir, engine) = open_test_engine();
+        engine
+            .write_raw(WritePriority::Foreground, |conn| {
+                conn.execute("INSERT INTO accounts (id) VALUES ('acct-struct')", [])?;
+                for (id, folder, unread, ts) in [
+                    ("m-1", "INBOX", 1_i64, 10_i64),
+                    ("m-2", "INBOX", 1, 20),
+                    ("m-3", "INBOX", 0, 30),
+                    ("m-4", "Archive", 0, 40),
+                    ("m-5", "Archive", 0, 50),
+                ] {
+                    conn.execute(
+                        "INSERT INTO messages (id, account_id, folder_path, unread, list_sort_ts)
+                         VALUES (?1, 'acct-struct', ?2, ?3, ?4)",
+                        params![id, folder, unread, ts],
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        let mut coalescer = UiDeltaCoalescer::default();
+        assert_eq!(coalescer.structural_gen("acct-struct"), 0);
+
+        // Warm cache + confirm pure FlagsChanged hits fast path.
+        coalescer.push(&DomainMutation::FlagsChanged {
+            account_id: "acct-struct".to_owned(),
+            message_ids: vec!["m-1".to_owned()],
+        });
+        let warm = coalescer.drain_due(Instant::now(), true).pop().unwrap();
+        let _ = hydrate_via_engine(&engine, &coalescer, &warm)
+            .unwrap()
+            .unwrap();
+        assert_eq!(coalescer.structural_gen("acct-struct"), 0);
+
+        // Case A: Cross-folder move (MessagesUpserted { folder: None }) moves unread m-1 INBOX -> Archive.
+        engine
+            .write_raw(WritePriority::Foreground, |conn| {
+                conn.execute(
+                    "UPDATE messages SET folder_path = 'Archive' WHERE account_id = 'acct-struct' AND id = 'm-1'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        coalescer.push(&DomainMutation::MessagesUpserted {
+            account_id: "acct-struct".to_owned(),
+            folder: None,
+            message_ids: vec!["m-1".to_owned()],
+        });
+        assert_eq!(coalescer.structural_gen("acct-struct"), 1);
+        let move_batch = coalescer.drain_due(Instant::now(), true).pop().unwrap();
+        assert_eq!(move_batch.structural_gen, 1);
+
+        let scans_before = TEST_FULL_FOLDER_COUNTS_SCANS.load(Ordering::Relaxed);
+        let move_payload = hydrate_via_engine(&engine, &coalescer, &move_batch)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            TEST_FULL_FOLDER_COUNTS_SCANS.load(Ordering::Relaxed),
+            scans_before + 1,
+            "MessagesUpserted must run full load_folder_counts"
+        );
+        let move_ref = full_scan_via_engine(&engine, &move_batch).unwrap().unwrap();
+        assert_eq!(
+            move_payload["delta"]["folderCounts"],
+            move_ref["delta"]["folderCounts"]
+        );
+        // Zero +1 ghost count in source folder INBOX.
+        assert_eq!(move_payload["delta"]["folderCounts"]["INBOX"]["total"], 2);
+        assert_eq!(move_payload["delta"]["folderCounts"]["INBOX"]["unread"], 1);
+        assert_eq!(move_payload["delta"]["folderCounts"]["Archive"]["total"], 3);
+        assert_eq!(move_payload["delta"]["folderCounts"]["Archive"]["unread"], 1);
+
+        // Case B: Out-of-band direct SQLite INSERT (without notifying coalescer) advances MAX(rowid).
+        engine
+            .write_raw(WritePriority::Foreground, |conn| {
+                conn.execute(
+                    "INSERT INTO messages (id, account_id, folder_path, unread, list_sort_ts)
+                     VALUES ('m-oob', 'acct-struct', 'INBOX', 1, 60)",
+                    [],
+                )?;
+                conn.execute(
+                    "UPDATE messages SET starred = 1 WHERE account_id = 'acct-struct' AND id = 'm-2'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        coalescer.push(&DomainMutation::FlagsChanged {
+            account_id: "acct-struct".to_owned(),
+            message_ids: vec!["m-2".to_owned()],
+        });
+        let oob_batch = coalescer.drain_due(Instant::now(), true).pop().unwrap();
+        assert_eq!(oob_batch.structural_gen, 1);
+        let hits_before = TEST_SCOPED_UNREAD_FAST_PATH_HITS.load(Ordering::Relaxed);
+        let scans_before = TEST_FULL_FOLDER_COUNTS_SCANS.load(Ordering::Relaxed);
+        let oob_payload = hydrate_via_engine(&engine, &coalescer, &oob_batch)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            TEST_SCOPED_UNREAD_FAST_PATH_HITS.load(Ordering::Relaxed),
+            hits_before,
+            "MAX(rowid) advance must bypass scoped unread fast path"
+        );
+        assert_eq!(
+            TEST_FULL_FOLDER_COUNTS_SCANS.load(Ordering::Relaxed),
+            scans_before + 1
+        );
+        let oob_ref = full_scan_via_engine(&engine, &oob_batch).unwrap().unwrap();
+        assert_eq!(
+            oob_payload["delta"]["folderCounts"],
+            oob_ref["delta"]["folderCounts"]
+        );
+        assert_eq!(oob_payload["delta"]["folderCounts"]["INBOX"]["total"], 3);
+        assert_eq!(oob_payload["delta"]["folderCounts"]["INBOX"]["unread"], 2);
+
+        // Case C: Live structural_gen race guard (structural mutation queued after drain_due).
+        coalescer.push(&DomainMutation::FlagsChanged {
+            account_id: "acct-struct".to_owned(),
+            message_ids: vec!["m-2".to_owned()],
+        });
+        let raced_batch = coalescer.drain_due(Instant::now(), true).pop().unwrap();
+        assert_eq!(raced_batch.structural_gen, 1);
+        coalescer.push(&DomainMutation::MessagesDeleted {
+            account_id: "acct-struct".to_owned(),
+            message_ids: vec!["m-3".to_owned()],
+        });
+        assert_eq!(coalescer.structural_gen("acct-struct"), 2);
+        let hits_before = TEST_SCOPED_UNREAD_FAST_PATH_HITS.load(Ordering::Relaxed);
+        let scans_before = TEST_FULL_FOLDER_COUNTS_SCANS.load(Ordering::Relaxed);
+        let _ = hydrate_via_engine(&engine, &coalescer, &raced_batch)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            TEST_SCOPED_UNREAD_FAST_PATH_HITS.load(Ordering::Relaxed),
+            hits_before,
+            "live structural_gen drift must reject scoped fast path"
+        );
+        assert_eq!(
+            TEST_FULL_FOLDER_COUNTS_SCANS.load(Ordering::Relaxed),
+            scans_before + 1
+        );
+
+        // Case D: FlagsChanged overflow (> DELTA_MAX_FLAGS) triggers mark_invalidate and bumps structural_gen.
+        let _ = coalescer.drain_due(Instant::now(), true);
+        let gen_before_overflow = coalescer.structural_gen("acct-struct");
+        let overflow_ids: Vec<String> = (0..=DELTA_MAX_FLAGS).map(|i| format!("ov-{i}")).collect();
+        coalescer.push(&DomainMutation::FlagsChanged {
+            account_id: "acct-struct".to_owned(),
+            message_ids: overflow_ids,
+        });
+        assert_eq!(
+            coalescer.structural_gen("acct-struct"),
+            gen_before_overflow + 1
+        );
+        let ov_batch = coalescer.drain_due(Instant::now(), true).pop().unwrap();
+        assert!(ov_batch.invalidate);
     }
 }
