@@ -16,6 +16,34 @@
   color: var(--accent-ink);
   transition-duration: var(--motion-fast);
 }
+.compact-trigger.is-active-filter:not(:disabled):not([aria-disabled="true"]) {
+  background-color: var(--selected);
+  border-color: color-mix(in srgb, var(--accent-ink) 42%, var(--line));
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+.compact-badge-sep[hidden],
+.compact-badge[hidden] {
+  display: none;
+}
+.compact-badge-sep {
+  opacity: 0.72;
+}
+.compact-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--accent-ink);
+  color: var(--paper);
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
 .compact-menu {
   position: fixed;
   inset: auto;
@@ -71,12 +99,19 @@
     clip-path: inset(50%);
     white-space: nowrap;
   }
+  .list-tools .compact-badge-sep { display: none; }
   .list-tools :is(#compact-filters-open, #compact-search-open, #mail-view-open) {
     width: 28px;
     height: 28px;
     padding: 0;
     justify-content: center;
     gap: 0;
+  }
+  .list-tools :is(#compact-filters-open, #compact-search-open, #mail-view-open)[data-active-count] {
+    width: auto;
+    min-width: 28px;
+    padding: 0 6px;
+    gap: 3px;
   }
 }
 
@@ -108,3 +143,70 @@
 #reader .compact-menu select { width: 100%; }
 .compact-delete { padding-top: 6px; border-top: 1px solid var(--line); }
 #reader .compact-delete button { color: var(--danger, var(--ink)); }
+
+:root[data-theme="dark"] .compact-trigger.is-active-filter:not(:disabled):not([aria-disabled="true"]) {
+  background-color: rgba(185, 213, 173, 0.2);
+  border-color: rgba(185, 213, 173, 0.48);
+  color: #e6f4df;
+}
+:root[data-theme="dark"] .compact-badge {
+  background: var(--badge-bg);
+  color: var(--badge-ink);
+}
+:root[data-theme="dark"] .compact-menu {
+  background: #252827;
+  color: #ffffff;
+  border-color: rgba(255, 255, 255, 0.28);
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.08), 0 14px 34px rgba(0, 0, 0, 0.68), 0 4px 12px rgba(0, 0, 0, 0.48);
+}
+:root[data-theme="dark"] .compact-menu :is(input, select),
+:root[data-theme="dark"] #compact-search #search-query {
+  background: #1a1d1c;
+  color: #ffffff;
+  border-color: rgba(255, 255, 255, 0.26);
+}
+:root[data-theme="dark"] .compact-menu .list-filter-note {
+  color: #c7cecb;
+}
+:root[data-theme="dark"] #reader .compact-menu button:hover:not(:disabled):not([aria-disabled="true"]),
+:root[data-theme="dark"] #reader .compact-menu button:focus-visible:not(:disabled):not([aria-disabled="true"]) {
+  background-color: rgba(255, 255, 255, 0.11);
+}
+:root[data-theme="dark"] .compact-delete {
+  border-top-color: rgba(255, 255, 255, 0.2);
+}
+:root[data-theme="dark"] #reader .compact-delete button {
+  color: #fca5a5;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .compact-trigger,
+  .compact-trigger:hover:not(:disabled):not([aria-disabled="true"]),
+  .compact-trigger:focus-visible:not(:disabled):not([aria-disabled="true"]),
+  .compact-trigger[aria-expanded="true"]:not(:disabled):not([aria-disabled="true"]),
+  .compact-menu,
+  .compact-menu :is(button, summary, input, select),
+  #reader .compact-menu button,
+  #reader .compact-menu button:hover:not(:disabled):not([aria-disabled="true"]),
+  #reader .compact-menu button:focus-visible:not(:disabled):not([aria-disabled="true"]) {
+    animation: none !important;
+    animation-duration: 0s !important;
+    transition: none !important;
+    transition-duration: 0s !important;
+  }
+}
+
+:root[data-reduced-motion="1"] .compact-trigger,
+:root[data-reduced-motion="1"] .compact-trigger:hover:not(:disabled):not([aria-disabled="true"]),
+:root[data-reduced-motion="1"] .compact-trigger:focus-visible:not(:disabled):not([aria-disabled="true"]),
+:root[data-reduced-motion="1"] .compact-trigger[aria-expanded="true"]:not(:disabled):not([aria-disabled="true"]),
+:root[data-reduced-motion="1"] .compact-menu,
+:root[data-reduced-motion="1"] .compact-menu :is(button, summary, input, select),
+:root[data-reduced-motion="1"] #reader .compact-menu button,
+:root[data-reduced-motion="1"] #reader .compact-menu button:hover:not(:disabled):not([aria-disabled="true"]),
+:root[data-reduced-motion="1"] #reader .compact-menu button:focus-visible:not(:disabled):not([aria-disabled="true"]) {
+  animation: none !important;
+  animation-duration: 0s !important;
+  transition: none !important;
+  transition-duration: 0s !important;
+}
