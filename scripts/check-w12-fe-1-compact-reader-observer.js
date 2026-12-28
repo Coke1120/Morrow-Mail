@@ -106,7 +106,7 @@ function createHarness() {
   };
 }
 
-function createReaderPane(document, initialWidth = 640, { withViewToggles = false } = {}) {
+function createReaderPane(document, initialWidth = 640, { withViewToggles = false, getScrollWidth = null } = {}) {
   const pane = document.createElement("section");
   const bar = document.createElement("div");
   bar.className = "reader-actions";
@@ -117,7 +117,7 @@ function createReaderPane(document, initialWidth = 640, { withViewToggles = fals
     configurable: true,
   });
   Object.defineProperty(bar, "scrollWidth", {
-    get: () => width,
+    get: () => (typeof getScrollWidth === "function" ? getScrollWidth(bar, width) : width),
     configurable: true,
   });
 
@@ -379,6 +379,21 @@ function runChecks() {
     assert.equal(tabBackward.defaultPrevented, true, "Shift+Tab from first prevents escaping popover");
     assert.equal(f.document.activeElement, lastItem, "Shift+Tab from first wraps cleanly to last popover item");
 
+    // P2-1: popup itself focused (tabindex="-1") must trap Shift+Tab and Tab without escaping
+    morePopup1.tabIndex = -1;
+    morePopup1.focus();
+    assert.equal(f.document.activeElement, morePopup1, "popup container can receive programmatic focus");
+    const popupShiftTab = new f.window.KeyboardEvent("keydown", { key: "Tab", shiftKey: true, bubbles: true, cancelable: true });
+    morePopup1.dispatchEvent(popupShiftTab);
+    assert.equal(popupShiftTab.defaultPrevented, true, "Shift+Tab on focused popup container prevents escape");
+    assert.equal(f.document.activeElement, lastItem, "Shift+Tab on focused popup wraps to last focusable item");
+
+    morePopup1.focus();
+    const popupTab = new f.window.KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true });
+    morePopup1.dispatchEvent(popupTab);
+    assert.equal(popupTab.defaultPrevented, true, "Tab on focused popup container prevents escape");
+    assert.equal(f.document.activeElement, firstItem, "Tab on focused popup wraps to first focusable item");
+
     // IME composing Escape must NOT dismiss popover
     const imeEsc1 = new f.window.KeyboardEvent("keydown", { key: "Escape", isComposing: true, bubbles: true, cancelable: true });
     lastItem.dispatchEvent(imeEsc1);
@@ -454,6 +469,68 @@ function runChecks() {
     assert.equal(f.observers.length, 2, "empty pane does not allocate a new observer");
     assert.equal(f.window.morrowCompactMail.panelStats().detached, 0, "empty pane cleanup leaves 0 detached panels");
 
+    // 6b. P2-2: inClosedDetails must exclude nested <details><summary> inside a closed outer <details>
+    const searchScope = f.document.getElementById("search-scope");
+    const searchPopup = f.document.getElementById("compact-search");
+    const searchTrigger = f.document.getElementById("compact-search-open");
+    const nestedDetails = f.document.createElement("details");
+    const nestedSummary = f.document.createElement("summary");
+    nestedSummary.textContent = "Nested scope options";
+    nestedSummary.tabIndex = 0;
+    const nestedBtn = f.document.createElement("button");
+    nestedBtn.type = "button";
+    nestedBtn.textContent = "Nested action";
+    nestedDetails.append(nestedSummary, nestedBtn);
+    searchScope.appendChild(nestedDetails);
+    searchScope.open = false;
+    searchPopup.showPopover();
+    const datesSummary = f.document.querySelector("#search-dates > summary");
+    const searchQueryInput = f.document.getElementById("search-query");
+    datesSummary.focus();
+    const searchTabWrap = new f.window.KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true });
+    datesSummary.dispatchEvent(searchTabWrap);
+    assert.equal(searchTabWrap.defaultPrevented, true, "Tab from last visible search popover control wraps");
+    assert.equal(f.document.activeElement, searchQueryInput, "nested <summary> inside closed #search-scope is excluded from focus cycle");
+    searchPopup.hidePopover();
+    searchTrigger.blur();
+
+    // 6c. P1-2: syncViewBadge() 0 -> 1 -> 0 must call layout(true) at narrow width (395px) without ResizeObserver
+    const narrow = createReaderPane(f.document, 395, {
+      withViewToggles: true,
+      getScrollWidth: (bar, w) => {
+        const sec = bar.querySelector(":scope > .compact-reader-secondary");
+        const fwd = bar.querySelector('[data-action="forward"]');
+        const viewBtn = bar.querySelector("#compact-reader-view-open");
+        if (fwd && sec && fwd.parentNode === sec && viewBtn?.classList.contains("is-active-filter")) {
+          return w + 19;
+        }
+        return w;
+      },
+    });
+    f.window.morrowCompactMail.mountReader(narrow.pane);
+    const narrowSec = narrow.bar.querySelector(":scope > .compact-reader-secondary");
+    const narrowOverflow = narrow.bar.querySelector("#compact-reader-more .compact-reader-secondary");
+    const narrowFwd = narrow.bar.querySelector('[data-action="forward"]');
+    const narrowMore = narrow.bar.querySelector("#compact-reader-more-open");
+    const narrowContrast = narrow.bar.querySelector("#compact-reader-view button.reader-contrast");
+
+    assert.equal(narrowFwd.parentNode, narrowSec, "at 395px with 0 active view controls, Forward stays in secondary bar");
+    assert.equal(narrowMore.getAttribute("data-overflow-count"), "2", "at 395px baseline overflow count is 2");
+    assert.equal(narrow.bar.scrollWidth <= narrow.bar.clientWidth, true, "baseline 395px bar has zero overflow");
+
+    narrowContrast.click();
+    assert.equal(narrowFwd.parentNode, narrowOverflow, "View 0 -> 1 badge widening forces layout(true) and folds Forward into More");
+    assert.equal(narrow.bar.scrollWidth <= narrow.bar.clientWidth, true, "after folding Forward, 395px bar has zero overflow");
+    assert.equal(narrowMore.getAttribute("data-overflow-count"), "3", "More overflow count updates 2 -> 3");
+    assert.equal(narrowMore.getAttribute("aria-label"), "More (3 moved: Forward, Archive, Move)", "More summary includes Forward");
+
+    narrowContrast.click();
+    assert.equal(narrowFwd.parentNode, narrowSec, "View 1 -> 0 badge removal restores Forward back to secondary bar");
+    assert.equal(narrow.bar.scrollWidth <= narrow.bar.clientWidth, true, "restored 395px bar has zero overflow");
+    assert.equal(narrowMore.getAttribute("data-overflow-count"), "2", "More overflow count restores 3 -> 2");
+    assert.equal(narrowMore.getAttribute("aria-label"), "More (2 moved: Archive, Move)", "More summary restores Archive, Move");
+    narrow.pane.remove();
+
     // 7. Static CSS & JS & feature catalog parity checks
     const compactJs = fs.readFileSync(compactMailPath, "utf8");
     const compactCss = fs.readFileSync(compactCssPath, "utf8");
@@ -462,6 +539,10 @@ function runChecks() {
     assert.match(compactCss, /:root\[data-theme="dark"\]\s+\.compact-menu\b/, "compact-mail.css must define dark-mode elevation for .compact-menu");
     assert.match(compactCss, /@media\s*\(prefers-reduced-motion:\s*reduce\)/, "compact-mail.css must guard prefers-reduced-motion");
     assert.match(compactCss, /:root\[data-reduced-motion="1"\]/, "compact-mail.css must align :root[data-reduced-motion=\"1\"] parity");
+    assert.match(compactCss, /\.compact-trigger\s*\{[^}]*display:\s*inline-flex;[^}]*align-items:\s*center;/s, "compact-trigger must declare display: inline-flex and align-items: center");
+    assert.match(compactCss, /#reader\s+\.compact-trigger\.is-active-filter:not\(:disabled\):not\(\[aria-disabled="true"\]\)\s*\{[^}]*background-color:[^}]*border:\s*1px\s+solid\b[^}]*color:/s, "#reader active-filter trigger must override #reader button.ghost with explicit 1px border, background, and color");
+    assert.match(compactCss, /:root\[data-theme="dark"\]\s+#reader\s+\.compact-trigger\.is-active-filter:not\(:disabled\):not\(\[aria-disabled="true"\]\)\s*\{[^}]*background-color:[^}]*border:\s*1px\s+solid\b[^}]*color:/s, "dark mode #reader active-filter trigger must override #reader button.ghost");
+    assert.match(compactCss, /#reader\s+\.compact-trigger\[aria-expanded="true"\]:not\(:disabled\):not\(\[aria-disabled="true"\]\)\s*\{[^}]*border:\s*1px\s+solid\b/s, "#reader expanded trigger must declare explicit 1px border over #reader button.ghost");
 
     const rendererFeature = JSON.parse(fs.readFileSync(rendererFeaturePath, "utf8"));
     const bootFeature = JSON.parse(fs.readFileSync(bootFeaturePath, "utf8"));

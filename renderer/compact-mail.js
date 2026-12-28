@@ -3,8 +3,12 @@
 (() => {
   const focusable = "a[href], button:not(:disabled), select:not(:disabled), input:not(:disabled), textarea:not(:disabled), summary, [tabindex='0']";
   function inClosedDetails(element) {
-    if (!element || element.tagName === "SUMMARY") return false;
-    for (let parent = element.parentElement; parent; parent = parent.parentElement) {
+    if (!element) return false;
+    let parent = element.parentElement;
+    if (element.tagName === "SUMMARY" && parent?.tagName === "DETAILS") {
+      parent = parent.parentElement;
+    }
+    for (; parent; parent = parent.parentElement) {
       if (parent.tagName === "DETAILS" && !parent.open) return true;
     }
     return false;
@@ -280,12 +284,12 @@
         const last = items[items.length - 1];
         const active = document.activeElement;
         if (event.shiftKey) {
-          if (active === first || !popup.contains(active)) {
+          if (active === first || active === popup || !popup.contains(active)) {
             event.preventDefault();
             event.stopPropagation();
             last.focus({ preventScroll: true });
           }
-        } else if (active === last || !popup.contains(active)) {
+        } else if (active === last || active === popup || !popup.contains(active)) {
           event.preventDefault();
           event.stopPropagation();
           first.focus({ preventScroll: true });
@@ -494,6 +498,8 @@
     bar.setAttribute("aria-label", "Message actions");
 
     let viewObs = null;
+    let lastViewBadgeCount = -1;
+    let layoutInitialized = false;
     function activeViewLabels() {
       const names = [];
       for (const node of view.popup.querySelectorAll("button, input")) {
@@ -523,7 +529,11 @@
         return;
       }
       const activeNames = activeViewLabels();
-      view.setBadge(activeNames.length, activeNames.join(", "));
+      const nextCount = activeNames.length;
+      const countChanged = nextCount !== lastViewBadgeCount;
+      lastViewBadgeCount = nextCount;
+      view.setBadge(nextCount, activeNames.join(", "));
+      if (layoutInitialized && countChanged && bar.isConnected) layout(true);
     }
     view.popup.addEventListener("click", syncViewBadge);
     view.popup.addEventListener("change", syncViewBadge);
@@ -615,6 +625,7 @@
     const observer = new ResizeObserver(scheduleLayout);
     readerObserver = observer;
     layout(true);
+    layoutInitialized = true;
     observer.observe(bar);
   }
 

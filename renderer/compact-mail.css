@@ -1,4 +1,6 @@
 .compact-trigger {
+  display: inline-flex;
+  align-items: center;
   white-space: nowrap;
   height: 28px;
   padding: 0 7px;
@@ -6,19 +8,23 @@
   gap: 4px;
 }
 .compact-trigger:hover:not(:disabled):not([aria-disabled="true"]),
-.compact-trigger:focus-visible:not(:disabled):not([aria-disabled="true"]) {
+.compact-trigger:focus-visible:not(:disabled):not([aria-disabled="true"]),
+#reader .compact-trigger:hover:not(:disabled):not([aria-disabled="true"]),
+#reader .compact-trigger:focus-visible:not(:disabled):not([aria-disabled="true"]) {
   background-color: var(--control-pill-hover);
   transition-duration: var(--motion-fast);
 }
-.compact-trigger[aria-expanded="true"]:not(:disabled):not([aria-disabled="true"]) {
+.compact-trigger[aria-expanded="true"]:not(:disabled):not([aria-disabled="true"]),
+#reader .compact-trigger[aria-expanded="true"]:not(:disabled):not([aria-disabled="true"]) {
   background-color: var(--control-pill-holdover);
-  border-color: color-mix(in srgb, var(--accent-ink) 34%, var(--line));
+  border: 1px solid color-mix(in srgb, var(--accent-ink) 34%, var(--line));
   color: var(--accent-ink);
   transition-duration: var(--motion-fast);
 }
-.compact-trigger.is-active-filter:not(:disabled):not([aria-disabled="true"]) {
+.compact-trigger.is-active-filter:not(:disabled):not([aria-disabled="true"]),
+#reader .compact-trigger.is-active-filter:not(:disabled):not([aria-disabled="true"]) {
   background-color: var(--selected);
-  border-color: color-mix(in srgb, var(--accent-ink) 42%, var(--line));
+  border: 1px solid color-mix(in srgb, var(--accent-ink) 42%, var(--line));
   color: var(--accent-ink);
   font-weight: 600;
 }
@@ -144,9 +150,10 @@
 .compact-delete { padding-top: 6px; border-top: 1px solid var(--line); }
 #reader .compact-delete button { color: var(--danger, var(--ink)); }
 
-:root[data-theme="dark"] .compact-trigger.is-active-filter:not(:disabled):not([aria-disabled="true"]) {
+:root[data-theme="dark"] .compact-trigger.is-active-filter:not(:disabled):not([aria-disabled="true"]),
+:root[data-theme="dark"] #reader .compact-trigger.is-active-filter:not(:disabled):not([aria-disabled="true"]) {
   background-color: rgba(185, 213, 173, 0.2);
-  border-color: rgba(185, 213, 173, 0.48);
+  border: 1px solid rgba(185, 213, 173, 0.48);
   color: #e6f4df;
 }
 :root[data-theme="dark"] .compact-badge {
