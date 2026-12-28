@@ -812,15 +812,19 @@ assert.ok(css.includes(".all-account-mail") && functionSource(appJs, "allAccount
 assert.ok(css.includes(".folder-filter") && css.includes(".folder-indent"), "folder filter or indent layout missing");
 assert.match(css, /#folders \{\s*flex: 1 1 auto;\s*min-width: 0;\s*overflow-x: hidden;\s*overflow-y: auto;/, "folder list still scrolls horizontally");
 const messageRowSrc = functionSource(appJs, "messageRow");
+const buildRowActionsSrc = functionSource(appJs, "buildRowActions");
+assert.ok(messageRowSrc.includes("buildRowActions("), "messageRow does not wire buildRowActions for current row");
+assert.ok(functionSource(appJs, "syncRowActionIcons").includes("buildRowActions("), "syncRowActionIcons does not lazily mount buildRowActions");
 const rowOrder = ['"star"', '"read"', '"reply"', '"reply-all"', '"forward"', '"delete"'];
 let rowAt = -1;
 for (const token of rowOrder) {
-  const next = messageRowSrc.indexOf("rowAction(" + token);
+  const next = buildRowActionsSrc.indexOf("rowAction(" + token);
   assert.ok(next > rowAt, "row action order missing " + token);
   rowAt = next;
 }
-assert.ok(messageRowSrc.includes("toggleStar(row.mailMessage, false)"), "row star does not use toggleStar");
-assert.ok(messageRowSrc.includes('replyFromList(row.mailMessage, "forward")'), "row forward does not open forward compose");
+assert.ok(buildRowActionsSrc.includes("toggleStar(row.mailMessage, false)"), "row star does not use toggleStar");
+assert.ok(messageRowSrc.includes("toggleStar(row.mailMessage, false)"), "star column overlay does not use toggleStar");
+assert.ok(buildRowActionsSrc.includes('replyFromList(row.mailMessage, "forward")'), "row forward does not open forward compose");
 assert.ok(functionSource(appJs, "paintRowStar").includes("starIcon(starred, 16)"), "row star does not use the shared star icon");
 const filteredEmails = extractFunction(appJs, "filteredEmails");
 assert.deepStrictEqual(filteredEmails([
