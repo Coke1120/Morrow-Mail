@@ -122,7 +122,14 @@
         } else if (!unread && srFlag) {
           srFlag.remove();
         }
-        const gutter = button.querySelector(".gutter");
+        let gutter = button.querySelector(".gutter");
+        if (unread && !gutter && domDoc) {
+          gutter = domDoc.createElement("span");
+          gutter.className = "gutter";
+          gutter.setAttribute("aria-hidden", "true");
+          if (typeof button.prepend === "function") button.prepend(gutter);
+          else button.appendChild(gutter);
+        }
         if (gutter) {
           const dot = gutter.querySelector(".unread-dot");
           if (unread && !dot && domDoc) {
@@ -131,6 +138,7 @@
             gutter.appendChild(nextDot);
           } else if (!unread && dot) {
             dot.remove();
+            if (!gutter.children?.length && typeof gutter.remove === "function") gutter.remove();
           }
         }
       }
@@ -161,9 +169,21 @@
         if ("forwarded" in patch) row.mailMessage.forwarded = nextForwarded;
       }
       if (cached.replied !== nextReplied || cached.forwarded !== nextForwarded) {
-        const previous = row.querySelector('[data-mail-column="subject"] .mail-reply-forward');
-        if (previous && typeof mailReplyForwardCell === "function") {
-          previous.replaceWith(mailReplyForwardCell({ replied: nextReplied, forwarded: nextForwarded }));
+        const subjectCol = row.querySelector('[data-mail-column="subject"]');
+        const previous = subjectCol
+          ? subjectCol.querySelector(".mail-reply-forward")
+          : row.querySelector('[data-mail-column="subject"] .mail-reply-forward');
+        if (nextReplied === true || nextForwarded === true) {
+          if (typeof mailReplyForwardCell === "function") {
+            const nextCell = mailReplyForwardCell({ replied: nextReplied, forwarded: nextForwarded });
+            if (previous) previous.replaceWith(nextCell);
+            else if (subjectCol) {
+              if (typeof subjectCol.prepend === "function") subjectCol.prepend(nextCell);
+              else subjectCol.appendChild(nextCell);
+            }
+          }
+        } else if (previous) {
+          previous.remove();
         }
         cached.replied = nextReplied;
         cached.forwarded = nextForwarded;
@@ -227,9 +247,21 @@
     }
     const row = cached.row;
     if (cached.replied !== email.replied || cached.forwarded !== email.forwarded) {
-      const previous = row.querySelector('[data-mail-column="subject"] .mail-reply-forward');
-      if (previous && typeof mailReplyForwardCell === "function") {
-        previous.replaceWith(mailReplyForwardCell(email));
+      const subjectCol = row.querySelector('[data-mail-column="subject"]');
+      const previous = subjectCol
+        ? subjectCol.querySelector(".mail-reply-forward")
+        : row.querySelector('[data-mail-column="subject"] .mail-reply-forward');
+      if (email.replied === true || email.forwarded === true) {
+        if (typeof mailReplyForwardCell === "function") {
+          const nextCell = mailReplyForwardCell(email);
+          if (previous) previous.replaceWith(nextCell);
+          else if (subjectCol) {
+            if (typeof subjectCol.prepend === "function") subjectCol.prepend(nextCell);
+            else subjectCol.appendChild(nextCell);
+          }
+        }
+      } else if (previous) {
+        previous.remove();
       }
       cached.replied = email.replied;
       cached.forwarded = email.forwarded;
@@ -255,6 +287,16 @@
       if (button) {
         if (current) button.setAttribute("aria-current", "true");
         else button.removeAttribute("aria-current");
+      }
+      if (typeof syncRowActionIcons === "function") {
+        if (current) {
+          syncRowActionIcons(row, true);
+        } else if (!delegation || (row !== delegation.hoveredRow && row !== delegation.focusedRow && !row.contains(activeElement))) {
+          syncRowActionIcons(row, false);
+        }
+      }
+      if (!current && email.replied !== true && email.forwarded !== true) {
+        row.querySelector('[data-mail-column="subject"] .mail-reply-forward')?.remove();
       }
     }
     if (cached.opening !== opening && typeof syncRowOpeningState === "function") {
