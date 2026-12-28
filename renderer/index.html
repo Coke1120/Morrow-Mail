@@ -239,7 +239,7 @@
           </div>
           <form id="search-form" role="search">
             <label class="sr" for="search-query">Search downloaded mail</label>
-            <input id="search-query" type="search" placeholder="Search downloaded mail" title="Press Enter to search. Clear the search field to return to the message list. Matches all typed word prefixes in downloaded subject, sender, and available message text. Gmail query operators are not supported." autocomplete="off" spellcheck="false" />
+            <input id="search-query" type="search" role="combobox" aria-controls="search-instant-suggest" aria-autocomplete="list" aria-expanded="false" placeholder="Search downloaded mail" title="Press Enter to search. Clear the search field to return to the message list. Matches all typed word prefixes in downloaded subject, sender, and available message text. Gmail query operators are not supported." autocomplete="off" spellcheck="false" />
           </form>
           <p class="sr" id="to-me-help">To Me shows downloaded messages whose To field includes the primary email address of that message's mailbox. Cc, Bcc, aliases and delivery headers do not match. It keeps the current folder, other filters and sort. It also applies to search before its 100-result limit. Sent mail to yourself can match. Outbox is excluded.</p>
           <p id="list-coverage" class="list-filter-note" role="status"></p>

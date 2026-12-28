@@ -677,3 +677,51 @@ test('opening Connect or Reconnect before deferred loadPresets resolves preserve
   assert.equal(f.get('profile').value, 'yahoo', 'late fillPresets must restore target reconnect preset');
   assert.equal(f.get('custom-fields').hidden, true, 'custom fields remain hidden for yahoo preset');
 });
+
+test('applyMailColumnWidths memoizes unchanged column tuples for zero sync reflow and loadMailColumnWidths defers measurements', async t => {
+  const f = uiFixture(t);
+  const queuedFrames = [];
+  let frameSeq = 0;
+  f.window.requestAnimationFrame = cb => {
+    const id = ++frameSeq;
+    queuedFrames.push({ id, cb });
+    return id;
+  };
+  f.window.cancelAnimationFrame = id => {
+    const idx = queuedFrames.findIndex(item => item.id === id);
+    if (idx >= 0) queuedFrames.splice(idx, 1);
+  };
+  const list = f.get('message-list');
+  let rectReads = 0;
+  for (const cell of list.querySelectorAll('[data-sort-key]')) {
+    cell.getBoundingClientRect = () => { rectReads += 1; return { width: 220 }; };
+  }
+
+  // Initial change measures once in rAF, then repeated unchanged calls perform zero layout reads or style writes.
+  f.ui.run("state.mailColumnWidths = { sender: 240 }; applyMailColumnWidths($('message-list'), true);");
+  assert.equal(rectReads, 0);
+  assert.equal(queuedFrames.length, 1);
+  queuedFrames.splice(0, 1)[0].cb(16);
+  const readsAfterFirstMeasure = rectReads;
+  assert.ok(readsAfterFirstMeasure > 0);
+
+  let styleWrites = 0;
+  const origSetProp = list.style.setProperty.bind(list.style);
+  list.style.setProperty = (...args) => { styleWrites += 1; return origSetProp(...args); };
+  f.ui.run("applyMailColumnWidths($('message-list'));");
+  assert.equal(rectReads, readsAfterFirstMeasure, 'unchanged applyMailColumnWidths must perform zero getBoundingClientRect calls');
+  assert.equal(styleWrites, 0, 'unchanged applyMailColumnWidths must skip redundant CSS property writes');
+
+  // loadMailColumnWidths defers automatic column measurement to rAF when widths change.
+  f.window.morrow.invoke = async channel => channel === 'morrow:configGetMailColumnWidths' ? { sender: 260 } : null;
+  await f.ui.run('loadMailColumnWidths()');
+  assert.equal(rectReads, readsAfterFirstMeasure, 'loadMailColumnWidths must not force sync layout reads');
+  assert.equal(queuedFrames.length, 1, 'loadMailColumnWidths queues automatic column measurement in rAF');
+  assert.equal(list.querySelector('[data-resize-column="sender"]').getAttribute('aria-valuenow'), '260');
+});
+
+test('renderer/app.js registers #message-list and document capture scroll listeners as passive', () => {
+  const src = fs.readFileSync(require.resolve('../renderer/app.js'), 'utf8');
+  assert.match(src, /\$\("message-list"\)\.addEventListener\("scroll",[\s\S]*?,\s*\{\s*passive:\s*true\s*\}\);/);
+  assert.match(src, /document\.addEventListener\("scroll",[\s\S]*?closeOrganizeMenu\(\);[\s\S]*?\},\s*\{\s*capture:\s*true,\s*passive:\s*true\s*\}\);/);
+});
