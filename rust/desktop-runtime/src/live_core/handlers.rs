@@ -43,7 +43,7 @@ use morrow_mail_engine::transport::{
 };
 use morrow_mail_protocol_parse::unsubscribe::{SourceRecord, StoredMetadata, UnsubscribeError};
 use morrow_receipt_pdf::local_link;
-use morrow_storage_core::WritePriority;
+use morrow_storage_core::{ReadLane, WritePriority};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Value};
 
@@ -3708,6 +3708,17 @@ fn handle_read_cached_body_live<E: PlatformEffects>(
         core.with_effects(|effects| {
             local_archive_read::handle_local_read_cached_body(effects, &core.directory, payload)
         })
+    } else if let Some(engine) = core.mail_db_engine() {
+        if window_key.window() == Window::Compose {
+            db::handle_read_cached_body_with_engine_lane(
+                &engine,
+                ReadLane::Pooled,
+                None,
+                payload,
+            )
+        } else {
+            db::handle_read_cached_body_with_engine(&engine, None, payload)
+        }
     } else if window_key.window() == Window::Compose {
         core.with_slow_mail_db(|cached| db::handle_read_cached_body_with_db(&cached.conn, payload))
     } else {
@@ -21095,5 +21106,204 @@ mod bg_body_2_tests {
             })
             .expect("cached connection must remain clean after drained interrupt");
         assert_eq!(follow_up, 42);
+    }
+
+    #[test]
+    fn c3_read_cached_body_live_routes_batch_and_compose_to_pooled_and_preserves_synthetic_fallback() {
+        let dir = fresh_temp_dir("morrow-c3-read-cached-body-lanes");
+        let effects = BgTestEffects::new();
+        super::super::mail_schema::ensure_live_mail_db(&effects, &dir).unwrap();
+        {
+            let conn = rusqlite::Connection::open(dir.join(super::super::MAIL_DB)).unwrap();
+            conn.execute(
+                "INSERT INTO accounts (id, email, label, profile) VALUES ('acct-c3', 'c3@example.invalid', 'C3', 'custom')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO folders (account_id, path, name, well_known) VALUES ('acct-c3', 'INBOX', 'Inbox', 'inbox')",
+                [],
+            )
+            .unwrap();
+            for i in 1..=3_i64 {
+                conn.execute(
+                    "INSERT INTO messages (
+                       id, account_id, folder_path, subject, from_addr, from_address, from_display_name,
+                       date_iso, list_sort_ts, unread, starred, has_body, body_complete, snippet, text_body,
+                       to_json, cc_json, bcc_json, attachments_json
+                     ) VALUES (
+                       ?1, 'acct-c3', 'INBOX', ?2, 'sender@example.invalid',
+                       'sender@example.invalid', 'Sender', '2026-12-28T01:00:00Z', ?3,
+                       1, 0, 1, 1, 'Snippet', ?4, '[\"c3@example.invalid\"]', '[]', '[]', '[]'
+                     )",
+                    rusqlite::params![
+                        format!("m-c3-{i}"),
+                        format!("Subject {i}"),
+                        1798000000000_i64 + i,
+                        format!("Body content {i}")
+                    ],
+                )
+                .unwrap();
+            }
+        }
+
+        // 1. Live SQLite mode: engine is mounted.
+        let raw_core = LiveCore::new_with_options(dir.clone(), effects, false, true).unwrap();
+        let _cancel_guard = Arc::clone(&raw_core.cancel_on_drop);
+        let core = raw_core.clone_without_scheduler();
+        drop(raw_core);
+        core.close_cached_db();
+
+        let engine = core
+            .mail_db_engine()
+            .expect("live_sqlite core must expose MailDbEngine");
+        assert!(!engine.stats().readers.fast_open);
+        assert_eq!(engine.stats().readers.pooled_idle, 0);
+
+        // 1a. Window::Main batch emailIds -> ReadLane::Pooled (never opens ReadLane::Fast or fast_db_cache).
+        let batch_reply = core.reply(
+            Window::Main,
+            &json!({
+                "channel": "mail:readCachedBody",
+                "payload": {
+                    "accountId": "acct-c3",
+                    "emailIds": ["m-c3-2", "m-c3-1", "m-c3-2"]
+                }
+            }),
+        );
+        assert_eq!(batch_reply["value"]["success"], true, "{batch_reply}");
+        let batch_bodies = batch_reply["value"]["data"]["bodies"].as_array().unwrap();
+        assert_eq!(batch_bodies.len(), 2);
+        assert_eq!(batch_bodies[0]["id"], "m-c3-2");
+        assert_eq!(batch_bodies[1]["id"], "m-c3-1");
+        let after_batch = engine.stats().readers;
+        assert!(
+            !after_batch.fast_open && !after_batch.fast_in_use,
+            "Main batch readCachedBody must stay on ReadLane::Pooled: {after_batch:?}"
+        );
+        assert!(
+            after_batch.pooled_idle >= 1 && after_batch.pooled_in_use == 0,
+            "Main batch readCachedBody must use and release ReadLane::Pooled: {after_batch:?}"
+        );
+        assert!(
+            !core.has_cached_mail(),
+            "Main batch readCachedBody must not contend with legacy fast_db_cache"
+        );
+
+        // 1b. Window::Compose single emailId -> ReadLane::Pooled (slow-lane isolation from ReadLane::Fast).
+        let compose_reply = core.reply(
+            Window::Compose,
+            &json!({
+                "channel": "mail:readCachedBody",
+                "payload": {
+                    "accountId": "acct-c3",
+                    "emailId": "m-c3-1",
+                    "bodyEpoch": 0
+                }
+            }),
+        );
+        assert_eq!(compose_reply["value"]["success"], true, "{compose_reply}");
+        assert_eq!(compose_reply["value"]["data"]["email"]["id"], "m-c3-1");
+        assert_eq!(
+            compose_reply["value"]["data"]["email"]["textBody"],
+            "Body content 1"
+        );
+        let after_compose = engine.stats().readers;
+        assert!(
+            !after_compose.fast_open && !after_compose.fast_in_use,
+            "Window::Compose single readCachedBody must stay isolated on ReadLane::Pooled: {after_compose:?}"
+        );
+        assert!(after_compose.pooled_idle >= 1 && after_compose.pooled_in_use == 0);
+
+        // 1c. Window::Main single emailId -> ReadLane::Fast.
+        let main_single = core.reply(
+            Window::Main,
+            &json!({
+                "channel": "mail:readCachedBody",
+                "payload": {
+                    "accountId": "acct-c3",
+                    "emailId": "m-c3-3",
+                    "bodyEpoch": 0
+                }
+            }),
+        );
+        assert_eq!(main_single["value"]["success"], true, "{main_single}");
+        assert_eq!(main_single["value"]["data"]["email"]["id"], "m-c3-3");
+        let after_main_single = engine.stats().readers;
+        assert!(
+            after_main_single.fast_open && !after_main_single.fast_in_use,
+            "Window::Main single readCachedBody must use ReadLane::Fast: {after_main_single:?}"
+        );
+
+        // 1d. Window::Reader single emailId -> ReadLane::Fast (seeded reader window).
+        core.with_state(|s| {
+            s.reader_seed = Some(json!({ "accountId": "acct-c3", "messageId": "m-c3-2" }));
+        });
+        let reader_single = core.reply(
+            Window::Reader,
+            &json!({
+                "channel": "mail:readCachedBody",
+                "payload": {
+                    "accountId": "acct-c3",
+                    "emailId": "m-c3-2",
+                    "bodyEpoch": 0
+                }
+            }),
+        );
+        assert_eq!(reader_single["value"]["success"], true, "{reader_single}");
+        assert_eq!(reader_single["value"]["data"]["email"]["id"], "m-c3-2");
+        assert!(!engine.stats().readers.fast_in_use);
+
+        // 2. Non-live_sqlite synthetic fallback: mail_db_engine() is None, still succeeds via with_mail_db / with_slow_mail_db.
+        let synth_effects = BgTestEffects::new();
+        let synth_raw = LiveCore::new_with_options(dir.clone(), synth_effects, false, false).unwrap();
+        let _synth_cancel = Arc::clone(&synth_raw.cancel_on_drop);
+        let synth_core = synth_raw.clone_without_scheduler();
+        drop(synth_raw);
+        assert!(synth_core.mail_db_engine().is_none());
+
+        let synth_main = synth_core.reply(
+            Window::Main,
+            &json!({
+                "channel": "mail:readCachedBody",
+                "payload": {
+                    "accountId": "acct-c3",
+                    "emailId": "m-c3-1",
+                    "bodyEpoch": 0
+                }
+            }),
+        );
+        assert_eq!(synth_main["value"]["success"], true, "{synth_main}");
+        assert_eq!(synth_main["value"]["data"]["email"]["textBody"], "Body content 1");
+
+        let synth_compose = synth_core.reply(
+            Window::Compose,
+            &json!({
+                "channel": "mail:readCachedBody",
+                "payload": {
+                    "accountId": "acct-c3",
+                    "emailId": "m-c3-2",
+                    "bodyEpoch": 0
+                }
+            }),
+        );
+        assert_eq!(synth_compose["value"]["success"], true, "{synth_compose}");
+        assert_eq!(synth_compose["value"]["data"]["email"]["textBody"], "Body content 2");
+
+        let synth_batch = synth_core.reply(
+            Window::Main,
+            &json!({
+                "channel": "mail:readCachedBody",
+                "payload": {
+                    "accountId": "acct-c3",
+                    "emailIds": ["m-c3-1", "m-c3-3"]
+                }
+            }),
+        );
+        assert_eq!(synth_batch["value"]["success"], true, "{synth_batch}");
+        assert_eq!(
+            synth_batch["value"]["data"]["bodies"].as_array().unwrap().len(),
+            2
+        );
     }
 }
