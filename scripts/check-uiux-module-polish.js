@@ -918,3 +918,94 @@ test("timeline: Escape closes #timeline-source first and restores focus to trigg
   dialog.dispatchEvent(cancel2);
   assert.equal(dialog.open, false, "second Escape must close #timeline-dialog");
 });
+
+test("compose-attachments, setup-guide dark tokens, and compose-draft-versions narrow CSS guards", () => {
+  const appCss = fs.readFileSync(path.join(ROOT, "renderer/app.css"), "utf8").replace(/\r\n/g, "\n");
+  const draftToolsCss = fs.readFileSync(path.join(ROOT, "renderer/compose-draft-tools.css"), "utf8").replace(/\r\n/g, "\n");
+
+  const extractRule = (css, re, label) => {
+    const m = css.match(re);
+    assert.ok(m, `Missing CSS rule for ${label}`);
+    return m[1];
+  };
+
+  // P1: .compose-attachments must shrink/wrap without clipping Preview/Remove
+  const filesRule = extractRule(appCss, /\.compose-files\s*\{([^}]*)\}/, ".compose-files");
+  const listRule = extractRule(appCss, /\.compose-attachments\s*\{([^}]*)\}/, ".compose-attachments");
+  const itemRule = extractRule(appCss, /\.compose-attachments\s+li\s*\{([^}]*)\}/, ".compose-attachments li");
+  const nameRule = extractRule(appCss, /\.compose-attachments\s+\.name\s*\{([^}]*)\}/, ".compose-attachments .name");
+  const sizeRule = extractRule(appCss, /\.compose-attachments\s+\.size\s*\{([^}]*)\}/, ".compose-attachments .size");
+  const btnRule = extractRule(appCss, /\.compose-attachments\s+button\s*\{([^}]*)\}/, ".compose-attachments button");
+
+  assert.match(filesRule, /min-width\s*:\s*0\b/, ".compose-files must set min-width: 0");
+  assert.match(listRule, /min-width\s*:\s*0\b/, ".compose-attachments must set min-width: 0");
+  assert.match(listRule, /max-width\s*:\s*100%/, ".compose-attachments must set max-width: 100%");
+  assert.match(itemRule, /min-width\s*:\s*0\b/, ".compose-attachments li must set min-width: 0");
+  assert.match(itemRule, /max-width\s*:\s*100%/, ".compose-attachments li must set max-width: 100%");
+  assert.match(itemRule, /box-sizing\s*:\s*border-box/, ".compose-attachments li must set box-sizing: border-box");
+  assert.match(nameRule, /min-width\s*:\s*0\b/, ".compose-attachments .name must set min-width: 0");
+  assert.match(nameRule, /flex\s*:\s*1\s+1\s+auto/, ".compose-attachments .name must set flex: 1 1 auto");
+  assert.match(nameRule, /max-width\s*:\s*240px/, ".compose-attachments .name must cap max-width: 240px");
+  assert.match(nameRule, /text-overflow\s*:\s*ellipsis/, ".compose-attachments .name must preserve ellipsis");
+  assert.match(sizeRule, /flex\s*:\s*0\s+0\s+auto/, ".compose-attachments .size must set flex: 0 0 auto");
+  assert.match(sizeRule, /white-space\s*:\s*nowrap/, ".compose-attachments .size must set white-space: nowrap");
+  assert.match(btnRule, /flex\s*:\s*0\s+0\s+auto/, ".compose-attachments button must set flex: 0 0 auto");
+  assert.match(btnRule, /white-space\s*:\s*nowrap/, ".compose-attachments button must set white-space: nowrap");
+  assert.match(
+    appCss,
+    /@media\s*\(max-width:\s*480px\)\s*\{[\s\S]*?\.compose-attachments\s+li\s*\{[^}]*flex-wrap\s*:\s*wrap/,
+    "Narrow viewports (<=480px) must allow .compose-attachments li to wrap cleanly"
+  );
+
+  // P2: #setup-guide dark accent-ink outline contrast & --line border tokens
+  const currentStepRule = extractRule(
+    appCss,
+    /#setup-guide-steps\s+\[aria-current="step"\]\s*\{([^}]*)\}/,
+    "#setup-guide-steps [aria-current=step]"
+  );
+  const guideCardRule = extractRule(appCss, /\.setup-guide-card\s*\{([^}]*)\}/, ".setup-guide-card");
+  const guideSettingsRule = extractRule(appCss, /\.setup-guide-settings\s*\{([^}]*)\}/, ".setup-guide-settings");
+
+  assert.match(currentStepRule, /outline\s*:\s*2px\s+solid\s+var\(--accent-ink\)/, "#setup-guide-steps [aria-current=step] must use var(--accent-ink)");
+  assert.match(guideCardRule, /border\s*:\s*1px\s+solid\s+var\(--line\)/, ".setup-guide-card must use var(--line)");
+  assert.match(guideSettingsRule, /border-bottom\s*:\s*1px\s+solid\s+var\(--line\)/, ".setup-guide-settings must use var(--line)");
+  assert.doesNotMatch(appCss, /var\(--border\b/, "renderer/app.css must not reference undefined var(--border)");
+
+  // Verify light and dark --accent-ink contrast against --paper >= 4.5:1
+  const hexToRgb = hex => {
+    const clean = hex.trim().replace(/^#/, "");
+    const n = parseInt(clean, 16);
+    return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+  };
+  const lum = rgb => {
+    const [r, g, b] = rgb.map(v => {
+      const s = v / 255;
+      return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+    });
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const contrast = (a, b) => {
+    const l1 = lum(a), l2 = lum(b);
+    return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+  };
+  const lightBlock = extractRule(appCss, /:root\s*\{([^}]*)\}/, ":root");
+  const darkBlock = extractRule(appCss, /:root\[data-theme="dark"\]\s*\{([^}]*)\}/, ':root[data-theme="dark"]');
+  const readHex = (block, name) => {
+    const m = block.match(new RegExp(`${name}\\s*:\\s*(#[0-9a-fA-F]{6})`));
+    assert.ok(m, `Missing hex token ${name}`);
+    return hexToRgb(m[1]);
+  };
+  const lightAccentContrast = contrast(readHex(lightBlock, "--accent"), readHex(lightBlock, "--paper"));
+  const darkAccentContrast = contrast(readHex(darkBlock, "--accent-ink"), readHex(darkBlock, "--paper"));
+  assert.ok(lightAccentContrast >= 4.5, `Light --accent-ink contrast ${lightAccentContrast.toFixed(2)} < 4.5`);
+  assert.ok(darkAccentContrast >= 4.5, `Dark --accent-ink contrast ${darkAccentContrast.toFixed(2)} < 4.5`);
+
+  // P3: .compose-draft-versions keeps 2 columns on desktop and collapses to 1fr at <=420px
+  const versionsRule = extractRule(draftToolsCss, /\.compose-draft-versions\s*\{([^}]*)\}/, ".compose-draft-versions");
+  assert.match(versionsRule, /grid-template-columns\s*:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)/, "Desktop .compose-draft-versions must remain 2 columns");
+  assert.match(
+    draftToolsCss,
+    /@media\s*\(max-width:\s*420px\)\s*\{[\s\S]*?\.compose-draft-versions\s*\{[^}]*grid-template-columns\s*:\s*1fr\b/,
+    "Narrow viewport (<=420px) must collapse .compose-draft-versions to single column (1fr)"
+  );
+});
