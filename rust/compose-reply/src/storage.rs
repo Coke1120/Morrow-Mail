@@ -599,12 +599,15 @@ pub fn append_morrowj1_record(
         .map_err(|_| fail("journal_write", "Could not flush MORROWJ1 intent frame."))
 }
 
-pub fn table_exists(conn: &Connection, table: &str) -> bool {
+pub(crate) fn try_table_exists(conn: &Connection, table: &str) -> rusqlite::Result<bool> {
     conn.prepare_cached(
         "SELECT EXISTS (SELECT 1 FROM pragma_table_list(?1) WHERE schema = 'main' AND type = 'table')",
     )
     .and_then(|mut stmt| stmt.query_row([table], |row| row.get::<_, bool>(0)))
-    .unwrap_or(false)
+}
+
+pub fn table_exists(conn: &Connection, table: &str) -> bool {
+    try_table_exists(conn, table).unwrap_or(false)
 }
 
 fn table_column_cache_key(conn: &Connection, table: &str) -> Option<(DbFileIdentity, i64, String)> {
@@ -646,7 +649,7 @@ pub fn table_columns(conn: &Connection, table: &str) -> Arc<HashSet<String>> {
                 Some("injected transient SQLITE_BUSY".to_owned()),
             ));
         }
-        let mut stmt = conn.prepare_cached(&format!("PRAGMA table_info({table})"))?;
+        let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
         rows.collect()
     })();

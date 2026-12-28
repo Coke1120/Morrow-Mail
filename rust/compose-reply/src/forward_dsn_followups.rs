@@ -7,7 +7,8 @@ use crate::storage::{
     insert_message_row, json_string_array, list_accounts, load_settings, map_message_row,
     message_select_sql, now_iso, now_ms, ok, open_local_ro, parse_timestamp_ms,
     profile_dir, random_hex, rfc_message_id, sha256_hex, strip_html_plain, table_exists,
-    with_mail_read, with_mail_write, AccountRow, MessageRow, ATTACHMENT_CAP, LOCAL_ACCOUNT_ID,
+    try_table_exists, with_mail_read, with_mail_write, AccountRow, MessageRow, ATTACHMENT_CAP,
+    LOCAL_ACCOUNT_ID,
 };
 use crate::storage::{
     col_or_null, followup_message_select_sql, get_followup_message, get_message_date_and_subject,
@@ -1697,7 +1698,7 @@ fn scan_confirmed_replies_for_sent_followups(
 }
 
 fn reconcile_replied_sent_followups(conn: &Connection, now: i64) -> rusqlite::Result<()> {
-    if !table_exists(conn, "sent_followups") {
+    if !try_table_exists(conn, "sent_followups")? {
         return Ok(());
     }
     let entries = load_sent_followup_entries(conn)?;
@@ -1914,8 +1915,8 @@ fn try_list_due_manual_followups_in_tx(
     now_ms: i64,
 ) -> rusqlite::Result<(Vec<DueManualFollowup>, Option<i64>)> {
     reconcile_replied_sent_followups(conn, now_ms)?;
-    let has_sent = table_exists(conn, "sent_followups");
-    let has_personal = table_exists(conn, "personal_followups");
+    let has_sent = try_table_exists(conn, "sent_followups")?;
+    let has_personal = try_table_exists(conn, "personal_followups")?;
     collect_due_manual_followups_read_only(conn, now_ms, has_sent, has_personal)
 }
 
@@ -1935,8 +1936,8 @@ pub fn try_list_due_manual_followups(
         // Read-only DEFERRED snapshot pre-scan: acquires 0 write locks when idle
         // or when no sent_followups have received a confirmed reply.
         let read_tx = Transaction::new_unchecked(conn, TransactionBehavior::Deferred)?;
-        let has_sent_table = table_exists(&read_tx, "sent_followups");
-        let has_personal_table = table_exists(&read_tx, "personal_followups");
+        let has_sent_table = try_table_exists(&read_tx, "sent_followups")?;
+        let has_personal_table = try_table_exists(&read_tx, "personal_followups")?;
         let sent_entries = if has_sent_table {
             load_sent_followup_entries(&read_tx)?
         } else {
@@ -2689,6 +2690,60 @@ mod tests {
     }
 
     #[test]
+    fn try_list_due_manual_followups_propagates_sqlite_busy_under_delete_exclusive_lock() {
+        let profile = TempProfile::new("perf3-delete-exclusive-busy");
+        let db_path = profile.0.join("mail.sqlite");
+        let conn = seed_followup_db(&profile.0, true);
+        conn.execute_batch("PRAGMA journal_mode = DELETE;").unwrap();
+        let now = 1_767_300_000_000i64;
+        conn.execute(
+            "INSERT INTO sent_followups VALUES
+             ('acct-1', '<orig-1@example.test>', ?1, '{\"id\":\"sent-1\",\"recipient\":\"bob@example.test\"}')",
+            [now],
+        )
+        .unwrap();
+        conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+
+        let blocker = Connection::open(&db_path).unwrap();
+        blocker.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+
+        // Cold statement cache: pragma_table_list / prepare must propagate SQLITE_BUSY
+        // instead of swallowing it as table_exists == false -> Ok(([], None)).
+        let err = try_list_due_manual_followups(&conn, now)
+            .expect_err("DELETE-mode EXCLUSIVE lock must return Err, not Ok(([], None))");
+        assert!(
+            matches!(
+                err,
+                rusqlite::Error::SqliteFailure(e, _)
+                    if e.code == rusqlite::ErrorCode::DatabaseBusy
+            ),
+            "expected SQLITE_BUSY, got {err:?}"
+        );
+
+        blocker.execute_batch("ROLLBACK;").unwrap();
+
+        // Once the exclusive lock clears, the due follow-up is returned and pragma_table_list is cached.
+        let (due, next) = try_list_due_manual_followups(&conn, now).unwrap();
+        assert_eq!(due.len(), 1, "{due:?}");
+        assert_eq!(due[0].email_id, "sent-1");
+        assert_eq!(next, None);
+
+        // Warm statement cache: cached pragma_table_list step must also propagate SQLITE_BUSY.
+        blocker.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+        let warm_err = try_list_due_manual_followups(&conn, now)
+            .expect_err("warm-cache DELETE-mode EXCLUSIVE lock must still return Err");
+        assert!(
+            matches!(
+                warm_err,
+                rusqlite::Error::SqliteFailure(e, _)
+                    if e.code == rusqlite::ErrorCode::DatabaseBusy
+            ),
+            "expected SQLITE_BUSY on warm cache, got {warm_err:?}"
+        );
+        blocker.execute_batch("ROLLBACK;").unwrap();
+    }
+
+    #[test]
     fn proactive_notification_settings_migrate_legacy_values_and_validate_writes() {
         let profile = TempProfile::new("proactive-notification-settings");
         let path = profile.0.join("followup-settings.json");
@@ -3321,7 +3376,7 @@ fn try_active_snoozes(
     account_id: &str,
     now: i64,
 ) -> rusqlite::Result<HashSet<String>> {
-    if !table_exists(conn, "snooze") {
+    if !try_table_exists(conn, "snooze")? {
         return Ok(HashSet::new());
     }
     let mut stmt = conn.prepare_cached(
@@ -3350,7 +3405,7 @@ fn try_read_closures(
     conn: &Connection,
     account_id: &str,
 ) -> rusqlite::Result<HashMap<String, (i64, String)>> {
-    if !table_exists(conn, "followup_thread_closures") {
+    if !try_table_exists(conn, "followup_thread_closures")? {
         return Ok(HashMap::new());
     }
     let mut stmt = conn.prepare_cached(
