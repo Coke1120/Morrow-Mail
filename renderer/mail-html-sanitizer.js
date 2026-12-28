@@ -304,11 +304,56 @@
     return { normal, important };
   }
 
+  const MAIL_HEX_COLOR_RE = /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i;
+  const MAIL_NONNEG_LEN_RE = /^(?:0|\d{1,5}(?:\.\d{1,3})?(?:px|em|rem|%|pt))$/i;
+  const MAIL_SIGNED_LEN_RE = /^(?:0|-?\d{1,5}(?:\.\d{1,3})?(?:px|em|rem|%|pt))$/i;
+  const MAIL_NONNEG_BOX_RE = /^(?:0|\d{1,5}(?:\.\d{1,3})?(?:px|em|rem|%|pt))(?:\s+(?:0|\d{1,5}(?:\.\d{1,3})?(?:px|em|rem|%|pt))){0,3}$/i;
+  const MAIL_SIGNED_BOX_RE = /^(?:0|-?\d{1,5}(?:\.\d{1,3})?(?:px|em|rem|%|pt))(?:\s+(?:0|-?\d{1,5}(?:\.\d{1,3})?(?:px|em|rem|%|pt))){0,3}$/i;
+  const MAIL_LINE_HEIGHT_RE = /^(?:\d{1,4}(?:\.\d{1,3})?(?:px|em|rem|%)?|normal)$/i;
+  const MAIL_BORDER_RE = /^(?:none|0|\d{1,4}(?:\.\d{1,3})?(?:px|em|rem|pt)\s+(?:solid|dashed|dotted|double|none)\s+#(?:[0-9a-f]{3}|[0-9a-f]{6}))$/i;
+  function mailCssKnownValid(prop, val) {
+    if (prop === "color" || prop === "background-color" || prop.endsWith("-color")) return MAIL_HEX_COLOR_RE.test(val);
+    if (prop === "padding") return MAIL_NONNEG_BOX_RE.test(val);
+    if (prop === "margin") return MAIL_SIGNED_BOX_RE.test(val);
+    if (prop === "font-size" || prop === "width" || prop === "height" || prop.startsWith("padding-")) return MAIL_NONNEG_LEN_RE.test(val);
+    if (prop.startsWith("margin-")) return MAIL_SIGNED_LEN_RE.test(val);
+    if (prop === "line-height") return MAIL_LINE_HEIGHT_RE.test(val);
+    if (prop === "border" || prop === "border-top" || prop === "border-right" || prop === "border-bottom" || prop === "border-left") return MAIL_BORDER_RE.test(val);
+    if (prop === "border-collapse") return val === "collapse" || val === "separate";
+    if (prop === "display" || prop === "position" || prop === "white-space" || prop === "direction" || prop === "overflow" || prop === "overflow-x" || prop === "overflow-y") return true;
+    return false;
+  }
+
+  const MAIL_SHORTHAND_FAMILY = new Set((
+    "background background-color background-image background-repeat background-position background-size " +
+    "font font-family font-size font-weight font-style font-variant line-height " +
+    "margin margin-top margin-right margin-bottom margin-left " +
+    "padding padding-top padding-right padding-bottom padding-left " +
+    "border border-width border-style border-color " +
+    "border-top border-right border-bottom border-left " +
+    "border-top-width border-right-width border-bottom-width border-left-width " +
+    "border-top-style border-right-style border-bottom-style border-left-style " +
+    "border-top-color border-right-color border-bottom-color border-left-color " +
+    "list-style list-style-type list-style-position " +
+    "overflow overflow-x overflow-y"
+  ).split(/\s+/));
+
   function mailSetParsedCss(el, decls) {
-    if (!decls.length || !el || !el.style || typeof el.style.setProperty !== "function") return;
+    if (!el || !el.style || typeof el.style.setProperty !== "function") return;
+    const style = el.style;
+    if (decls && decls.ops) {
+      const ops = decls.ops;
+      for (let i = 0; i < ops.length; i += 2) {
+        const prop = ops[i];
+        if (prop === null) continue;
+        try { style.setProperty(prop, ops[i + 1], ""); } catch { /* ignore a rejected declaration */ }
+      }
+      return;
+    }
+    if (!decls || !decls.length) return;
     for (let i = 0; i < decls.length; i++) {
       const pair = decls[i];
-      try { el.style.setProperty(pair[0], pair[1], ""); } catch { /* ignore a rejected declaration */ }
+      try { style.setProperty(pair[0], pair[1], ""); } catch { /* ignore a rejected declaration */ }
     }
   }
 
@@ -606,7 +651,17 @@
     return raw.split(/\s+/).includes(name);
   }
 
-  function mailParseSimpleToken(token) {
+  function mailParseSimpleToken(token, cache) {
+    if (cache) {
+      const cached = cache.get(token);
+      if (cached !== undefined) return cached;
+    }
+    const parsed = mailParseSimpleTokenUncached(token);
+    if (cache) cache.set(token, parsed);
+    return parsed;
+  }
+
+  function mailParseSimpleTokenUncached(token) {
     if (!token || /[>+~\s\[]/.test(token) || token === "*") return null;
     let rest = token;
     let tag = "";
@@ -681,7 +736,7 @@
     return out;
   }
 
-  function mailSimpleGroupMatch(group, tagNodes, classNodes, idNodes) {
+  function mailSimpleGroupMatch(group, tagNodes, classNodes, idNodes, tokenCache) {
     if (group[0] === "." && !/[>+~\s#[]/.test(group) && group.indexOf(".", 1) < 0) {
       return classNodes.get(group.slice(1)) || [];
     }
@@ -691,18 +746,18 @@
     if (/^[a-z][\w-]*$/i.test(group)) {
       return tagNodes.get(group.toLowerCase()) || [];
     }
-    const spec = mailParseSimpleToken(group);
+    const spec = mailParseSimpleToken(group, tokenCache);
     if (!spec) return null;
     return mailSimpleSpecMatch(spec, tagNodes, classNodes, idNodes);
   }
 
-  function mailTwoPartGroupMatch(group, parent, index, maxNodes, work) {
+  function mailTwoPartGroupMatch(group, queryRoot, index, maxNodes, work, tokenCache) {
     if (/[>+~\[*]/.test(group)) return null;
     const { tagNodes, classNodes, idNodes, nodeEnter, nodeExit } = index;
     const parts = group.split(/\s+/);
     if (parts.length !== 2) return null;
-    const ancestorSpec = mailParseSimpleToken(parts[0]);
-    const targetSpec = mailParseSimpleToken(parts[1]);
+    const ancestorSpec = mailParseSimpleToken(parts[0], tokenCache);
+    const targetSpec = mailParseSimpleToken(parts[1], tokenCache);
     if (!ancestorSpec || !targetSpec) return null;
     const ancestors = mailSimpleSpecMatch(ancestorSpec, tagNodes, classNodes, idNodes);
     if (!ancestors.length) return [];
@@ -715,7 +770,7 @@
       for (let i = 0; i < targets.length; i++) {
         const b = targets[i];
         let cur = b.parentNode;
-        while (cur && cur !== parent && cur.nodeType === 1) {
+        while (cur && cur !== queryRoot && cur.nodeType === 1) {
           if (work) {
             work.used += 1;
             if (work.used > work.limit) return MAIL_WORK_EXCEEDED;
@@ -816,7 +871,8 @@
     return true;
   }
 
-  function mailMatchRuleNodes(parent, selector, isHtmlRoot, index, maxNodes = Infinity, work = null) {
+  function mailMatchRuleNodes(parent, selector, isHtmlRoot, index, maxNodes = Infinity, work = null, tokenCache = null, getQueryRoot = null) {
+    const resolveRoot = (needsParentMatch) => (getQueryRoot ? getQueryRoot(needsParentMatch) : parent);
     const chargeFallback = () => {
       if (!work) return true;
       work.used += Math.max(1, index ? index.totalElements : 1);
@@ -836,7 +892,7 @@
           : group;
         if (!chargeFallback()) return MAIL_WORK_EXCEEDED;
         let nodes = [];
-        try { nodes = parent.querySelectorAll(scopedGroup); } catch { continue; }
+        try { nodes = resolveRoot(true).querySelectorAll(scopedGroup); } catch { continue; }
         for (const node of nodes) {
           matched.add(node);
           if (maxNodes !== Infinity && matched.size > maxNodes) return MAIL_MATCH_OVER_BUDGET;
@@ -849,24 +905,25 @@
       try { return parent.querySelectorAll(selector); } catch { return []; }
     }
     const { tagNodes, classNodes, idNodes } = index;
+    const baseRoot = resolveRoot(false);
     if (!selector.includes(",")) {
       const trimmed = selector.trim();
-      const direct = mailSimpleGroupMatch(trimmed, tagNodes, classNodes, idNodes);
+      const direct = mailSimpleGroupMatch(trimmed, tagNodes, classNodes, idNodes, tokenCache);
       if (direct !== null) {
         if (maxNodes !== Infinity && direct.length > maxNodes) return MAIL_MATCH_OVER_BUDGET;
         return direct;
       }
-      const twoPart = mailTwoPartGroupMatch(trimmed, parent, index, maxNodes, work);
+      const twoPart = mailTwoPartGroupMatch(trimmed, baseRoot, index, maxNodes, work, tokenCache);
       if (twoPart !== null) return twoPart;
       if (!mailGroupCanMatch(trimmed, tagNodes, classNodes, idNodes)) return [];
       if (!chargeFallback()) return MAIL_WORK_EXCEEDED;
-      try { return parent.querySelectorAll(trimmed); } catch { return []; }
+      try { return resolveRoot(true).querySelectorAll(trimmed); } catch { return []; }
     }
     const groups = selector.split(",").map((s) => s.trim()).filter(Boolean);
     const matched = new Set();
     const queryGroups = [];
     for (const group of groups) {
-      const direct = mailSimpleGroupMatch(group, tagNodes, classNodes, idNodes);
+      const direct = mailSimpleGroupMatch(group, tagNodes, classNodes, idNodes, tokenCache);
       if (direct !== null) {
         for (let i = 0; i < direct.length; i++) {
           matched.add(direct[i]);
@@ -874,7 +931,7 @@
         }
         continue;
       }
-      const twoPart = mailTwoPartGroupMatch(group, parent, index, maxNodes, work);
+      const twoPart = mailTwoPartGroupMatch(group, baseRoot, index, maxNodes, work, tokenCache);
       if (twoPart === MAIL_MATCH_OVER_BUDGET || twoPart === MAIL_WORK_EXCEEDED) return twoPart;
       if (twoPart !== null) {
         for (let i = 0; i < twoPart.length; i++) {
@@ -887,11 +944,12 @@
     }
     if (!queryGroups.length) return matched;
     if (!chargeFallback()) return MAIL_WORK_EXCEEDED;
+    const queryRoot = resolveRoot(true);
     if (!matched.size) {
-      try { return parent.querySelectorAll(queryGroups.join(", ")); } catch { return []; }
+      try { return queryRoot.querySelectorAll(queryGroups.join(", ")); } catch { return []; }
     }
     try {
-      for (const node of parent.querySelectorAll(queryGroups.join(", "))) {
+      for (const node of queryRoot.querySelectorAll(queryGroups.join(", "))) {
         matched.add(node);
         if (maxNodes !== Infinity && matched.size > maxNodes) return MAIL_MATCH_OVER_BUDGET;
       }
@@ -962,6 +1020,66 @@
       for (let k = 0; k < activeTables.length; k++) activeTables[k].dirty = true;
     };
     const useIndex = !parent.childNodes || parent.childNodes.length === 0;
+    const mountRoot = useIndex && typeof document.createDocumentFragment === "function" && typeof parent.appendChild === "function"
+      ? document.createDocumentFragment()
+      : null;
+    const useFragment = Boolean(mountRoot && typeof mountRoot.querySelectorAll === "function");
+    const copyRoot = useFragment ? mountRoot : parent;
+    let detachedQueryHost = null;
+    const getQueryRoot = useFragment
+      ? (needsParentMatch) => {
+        if (needsParentMatch && !detachedQueryHost && typeof document.createElement === "function") {
+          detachedQueryHost = document.createElement(parent.localName || "div");
+          if (parent.className) detachedQueryHost.className = parent.className;
+          detachedQueryHost.appendChild(mountRoot);
+        }
+        return detachedQueryHost || mountRoot;
+      }
+      : null;
+    const styleBuffers = new Map();
+    const queueStyleEntry = (buf, prop, val) => {
+      const { ops, lastIndex } = buf;
+      const prevIdx = lastIndex.get(prop);
+      if (prevIdx === undefined) {
+        lastIndex.set(prop, ops.length);
+        ops.push(prop, val);
+        return;
+      }
+      if (mailCssKnownValid(prop, val)) {
+        if (!MAIL_SHORTHAND_FAMILY.has(prop) || prevIdx === ops.length - 2) {
+          ops[prevIdx + 1] = val;
+          return;
+        }
+        ops[prevIdx] = null;
+        lastIndex.set(prop, ops.length);
+        ops.push(prop, val);
+        return;
+      }
+      if (ops[prevIdx + 1] === val && (!MAIL_SHORTHAND_FAMILY.has(prop) || prevIdx === ops.length - 2)) return;
+      lastIndex.set(prop, ops.length);
+      ops.push(prop, val);
+    };
+    const queueStyleProp = (el, prop, val) => {
+      if (!el || !el.style || typeof el.style.setProperty !== "function") return;
+      let buf = styleBuffers.get(el);
+      if (!buf) {
+        buf = { ops: [], lastIndex: new Map() };
+        styleBuffers.set(el, buf);
+      }
+      queueStyleEntry(buf, prop, val);
+    };
+    const queueParsedCss = (el, decls) => {
+      if (!decls.length || !el || !el.style || typeof el.style.setProperty !== "function") return;
+      let buf = styleBuffers.get(el);
+      if (!buf) {
+        buf = { ops: [], lastIndex: new Map() };
+        styleBuffers.set(el, buf);
+      }
+      for (let i = 0; i < decls.length; i++) {
+        const pair = decls[i];
+        queueStyleEntry(buf, pair[0], pair[1]);
+      }
+    };
     const tagNodes = useIndex ? new Map() : null;
     const classNodes = useIndex ? new Map() : null;
     const idNodes = useIndex ? new Map() : null;
@@ -1060,12 +1178,12 @@
         }
         const px = (measure) => /^\d+$/.test(measure) ? measure + "px" : measure;
         if (hold.style && hold.style.setProperty) {
-          hold.style.setProperty("display", "inline-block");
-          hold.style.setProperty("max-width", "100%");
-          hold.style.setProperty("vertical-align", "middle");
-          hold.style.setProperty("background", "#eef1f4");
-          if (width) hold.style.setProperty("width", px(width));
-          if (height) hold.style.setProperty("height", px(height));
+          queueStyleProp(hold, "display", "inline-block");
+          queueStyleProp(hold, "max-width", "100%");
+          queueStyleProp(hold, "vertical-align", "middle");
+          queueStyleProp(hold, "background", "#eef1f4");
+          if (width) queueStyleProp(hold, "width", px(width));
+          if (height) queueStyleProp(hold, "height", px(height));
         }
         target.appendChild(hold);
         indexNode(hold);
@@ -1076,12 +1194,12 @@
     function applyBodyAttributes(dest, source) {
       if (!dest || !dest.style || typeof dest.style.setProperty !== "function") return;
       const bg = mailColor(source.getAttribute("bgcolor"));
-      if (bg) dest.style.setProperty("background-color", bg);
+      if (bg) queueStyleProp(dest, "background-color", bg);
       const text = mailColor(source.getAttribute("text"));
-      if (text) dest.style.setProperty("color", text);
+      if (text) queueStyleProp(dest, "color", text);
       const bgUrl = mailRemoteUrl(source.getAttribute("background"));
       if (bgUrl) {
-        if (imagesOn) dest.style.setProperty("background-image", 'url("' + bgUrl.replace(/"/g, "") + '")');
+        if (imagesOn) queueStyleProp(dest, "background-image", 'url("' + bgUrl.replace(/"/g, "") + '")');
         else if (recordBlockedRemote) recordBlockedRemote(bgUrl, "");
       }
     }
@@ -1102,7 +1220,7 @@
         return;
       }
       if (tag === "html" || tag === "body" || tag === "form") {
-        if (tag === "body") applyBodyAttributes(target, source);
+        if (tag === "body") applyBodyAttributes(target === copyRoot ? parent : target, source);
         if (hasHidden) hiddenAncestorDepth += 1;
         for (const child of source.childNodes) copy(child, target);
         if (hasHidden) hiddenAncestorDepth -= 1;
@@ -1159,7 +1277,7 @@
       finishNode(dest);
       target.appendChild(dest);
     }
-    for (const child of fragment.childNodes) copy(child, parent);
+    for (const child of fragment.childNodes) copy(child, copyRoot);
     const rules = [];
     const ruleCap = skipExcessStyles && Number.isFinite(maxStyleRules) ? maxStyleRules : Infinity;
     const styleParseState = skipExcessStyles ? { truncated: false } : null;
@@ -1188,6 +1306,7 @@
     );
     const domIndex = useIndex ? { tagNodes, classNodes, idNodes, nodeEnter, nodeExit, totalElements: dfsOrder } : null;
     const selectorCache = new Map();
+    const tokenCache = new Map();
     const selectorWork = skipExcessStyles && Number.isFinite(maxStyleSelectorWork)
       ? { used: 0, limit: maxStyleSelectorWork }
       : null;
@@ -1235,7 +1354,7 @@
             formattingLimited = true;
             break;
           }
-          const matched = mailMatchRuleNodes(parent, rule.selector, isHtmlRoot, domIndex, maxNodes, selectorWork);
+          const matched = mailMatchRuleNodes(parent, rule.selector, isHtmlRoot, domIndex, maxNodes, selectorWork, tokenCache, getQueryRoot);
           if (matched === MAIL_WORK_EXCEEDED) {
             formattingLimited = true;
             break;
@@ -1251,7 +1370,7 @@
         }
         const count = typeof nodes.length === "number" ? nodes.length : nodes.size;
         if (!count || !chargeBudget(rawLen * count, false)) continue;
-        for (const node of nodes) mailSetParsedCss(node, decls);
+        for (const node of nodes) queueParsedCss(node, decls);
       }
     };
     const importantInlines = [];
@@ -1265,13 +1384,20 @@
         parsed = mailParseCssDecls(item.css, imagesOn, recordBlockedRemote);
         if (inlineParseCache.size < 512) inlineParseCache.set(item.css, parsed);
       }
-      if (parsed.normal.length) mailSetParsedCss(item.el, parsed.normal);
+      if (parsed.normal.length) queueParsedCss(item.el, parsed.normal);
       if (parsed.important.length) importantInlines.push({ el: item.el, decls: parsed.important, len });
     }
     applySheet(true);
     for (const item of importantInlines) {
       if (!chargeBudget(item.len, true)) break;
-      mailSetParsedCss(item.el, item.decls);
+      queueParsedCss(item.el, item.decls);
+    }
+    for (const [el, buf] of styleBuffers) mailSetParsedCss(el, buf);
+    if (useFragment) {
+      if (detachedQueryHost) {
+        while (detachedQueryHost.firstChild) mountRoot.appendChild(detachedQueryHost.firstChild);
+      }
+      parent.appendChild(mountRoot);
     }
     return {
       formattingLimited,
