@@ -10,8 +10,8 @@ use crate::storage::{
     with_mail_read, with_mail_write, AccountRow, MessageRow, ATTACHMENT_CAP, LOCAL_ACCOUNT_ID,
 };
 use crate::storage::{
-    col_or_null, followup_message_select_sql, get_followup_message, load_followup_settings,
-    save_followup_settings, FollowupSettings,
+    col_or_null, followup_message_select_sql, get_followup_message, get_message_date_and_subject,
+    load_followup_settings, save_followup_settings, FollowupSettings,
 };
 use morrow_ipc_dispatcher::spoke::SpokeHost;
 use morrow_mail_rules::confirmed_writes::MutationState;
@@ -26,6 +26,12 @@ use std::sync::Mutex;
 const MAX_REMINDERS: usize = 200;
 const RECEIPT_AGE_MS: i64 = 14 * 86_400_000;
 
+#[cfg(test)]
+thread_local! {
+    static MANUAL_FOLLOWUP_IMMEDIATE_TX_COUNT: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
 fn load_local_metadata(
     local_conn: &Connection,
     sources: &Value,
@@ -35,7 +41,7 @@ fn load_local_metadata(
     };
     let mut map = HashMap::with_capacity(items.len());
     let mut stmt = local_conn
-        .prepare("SELECT id, folder_id, info, raw_sha, raw_size FROM messages WHERE id = ?1")
+        .prepare_cached("SELECT id, folder_id, info, raw_sha, raw_size FROM messages WHERE id = ?1")
         .map_err(|_| fail("local_archive", "Local archive metadata query failed."))?;
     for item in items {
         let Some(id) = item.get("id").and_then(Value::as_str) else {
@@ -829,7 +835,7 @@ fn find_sent_by_rfc(
         "{} WHERE account_id = ?1 AND folder_path = ?2 AND LOWER(TRIM(COALESCE(rfc_message_id, ''))) = LOWER(TRIM(?3))",
         message_select_sql(conn)
     );
-    let Ok(mut stmt) = conn.prepare(&sql) else {
+    let Ok(mut stmt) = conn.prepare_cached(&sql) else {
         return Vec::new();
     };
     let Ok(rows) = stmt.query_map(params![account_id, sent_path, rfc_id], map_message_row) else {
@@ -851,8 +857,8 @@ fn mailbox_label(account: Option<&AccountRow>) -> String {
     )
 }
 
-pub(crate) fn normalize_message_id(raw: Option<&Value>) -> Option<String> {
-    let s = raw.and_then(Value::as_str)?.trim();
+fn normalize_message_id_str(raw: &str) -> Option<String> {
+    let s = raw.trim();
     if s.is_empty() || s.len() > 512 || s.contains(['\r', '\n', '\0']) {
         return None;
     }
@@ -861,6 +867,10 @@ pub(crate) fn normalize_message_id(raw: Option<&Value>) -> Option<String> {
         return None;
     }
     Some(format!("<{bare}>"))
+}
+
+pub(crate) fn normalize_message_id(raw: Option<&Value>) -> Option<String> {
+    normalize_message_id_str(raw.and_then(Value::as_str)?)
 }
 
 fn save_followup_settings_from_ipc(profile: &Path, patch: &Value) -> Result<FollowupSettings, Value> {
@@ -1397,8 +1407,8 @@ fn handle_personal_followup(
 fn followup_source_subject(conn: &Connection, src: &Value, reply: Option<&MessageRow>) -> String {
     src.get("id")
         .and_then(Value::as_str)
-        .and_then(|id| get_message(conn, id))
-        .map(|m| m.subject)
+        .and_then(|id| get_message_date_and_subject(conn, id))
+        .map(|(_, subject)| subject)
         .filter(|s| !s.trim().is_empty())
         .or_else(|| {
             src.get("subject")
@@ -1431,15 +1441,15 @@ fn record_followup_history(
         subject
     };
     let reply_raw = serde_json::to_string(reply_json).unwrap_or_else(|_| "{}".to_owned());
-    conn.execute(
+    let mut stmt = conn.prepare_cached(
         "INSERT OR REPLACE INTO sent_followup_history (account_id, rfc_id, cleared_at, subject, reply_json) VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![account_id, rfc_id, cleared_at, subject_text, reply_raw],
     )?;
+    stmt.execute(params![account_id, rfc_id, cleared_at, subject_text, reply_raw])?;
     Ok(())
 }
 
 fn non_reply_folders(conn: &Connection, account_id: &str) -> rusqlite::Result<HashSet<String>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT path FROM folders
          WHERE account_id = ?1
            AND LOWER(COALESCE(well_known, '')) IN ('sentitems', 'sent', 'drafts', 'deleteditems', 'trash', 'junkemail', 'junk', 'spam')",
@@ -1448,114 +1458,11 @@ fn non_reply_folders(conn: &Connection, account_id: &str) -> rusqlite::Result<Ha
     rows.collect()
 }
 
-fn find_confirmed_reply_for_followup(
+fn load_sent_followup_entries(
     conn: &Connection,
-    account_id: &str,
-    rfc_id: &str,
-    source_raw: &str,
-) -> rusqlite::Result<Option<(String, MessageRow, String)>> {
-    let Some(account) = get_account(conn, account_id) else {
-        return Ok(None);
-    };
-    let own_email = crate::address(&account.email);
-    let src: Value = serde_json::from_str(source_raw).unwrap_or_default();
-    let orig_id = src.get("id").and_then(Value::as_str).unwrap_or("");
-    let orig_msg = if orig_id.is_empty() {
-        None
-    } else {
-        get_message(conn, orig_id)
-    };
-    let thread_reminder = src["recipients"].is_array();
-    let recipients: HashSet<_> = if thread_reminder {
-        crate::addresses(&src["recipients"]).into_iter().collect()
-    } else {
-        src["recipient"]
-            .as_str()
-            .map(crate::address)
-            .filter(|email| !email.is_empty())
-            .into_iter()
-            .collect()
-    };
-    if recipients.is_empty() || recipients.iter().all(|recipient| *recipient == own_email) {
-        return Ok(None);
-    }
-    let Some(sent_ms) = src.get("sentAt").and_then(parse_timestamp_ms).or_else(|| {
-        orig_msg
-            .as_ref()
-            .and_then(|m| parse_timestamp_ms(&json!(m.date_iso)))
-    }) else {
-        return Ok(None);
-    };
-    let sent_floor = (sent_ms / 1000) * 1000;
-    let excluded = non_reply_folders(conn, account_id)?;
-
-    let norm_rfc =
-        normalize_message_id(Some(&json!(rfc_id))).unwrap_or_else(|| rfc_id.trim().to_owned());
-    let bare_rfc = norm_rfc
-        .strip_prefix('<')
-        .and_then(|s| s.strip_suffix('>'))
-        .unwrap_or(norm_rfc.as_str());
-    let sql = format!(
-        "{} WHERE account_id = ?1 AND is_draft = 0 AND LOWER(TRIM(COALESCE(in_reply_to, ''))) IN (LOWER(TRIM(?2)), LOWER(TRIM(?3)))
-         ORDER BY body_complete DESC, date_iso ASC, id ASC",
-        followup_message_select_sql(conn, false)
-    );
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(params![account_id, &norm_rfc, bare_rfc], map_message_row)?;
-    for row in rows {
-        let row = row?;
-        if row.id == orig_id || excluded.contains(&row.folder_path) {
-            continue;
-        }
-        if row
-            .dsn_redraft_json
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty())
-        {
-            continue;
-        }
-        let Some(reply_norm_irt) =
-            normalize_message_id(row.in_reply_to.as_deref().map(|s| json!(s)).as_ref())
-        else {
-            continue;
-        };
-        if !reply_norm_irt.eq_ignore_ascii_case(&norm_rfc) {
-            continue;
-        }
-        let reply_from = crate::address(if !row.from_address.is_empty() {
-            &row.from_address
-        } else {
-            &row.from_addr
-        });
-        if reply_from == own_email
-            || !recipients.contains(&reply_from)
-            || (thread_reminder
-                && noise(
-                    row.dsn_redraft_json.as_deref(),
-                    row.list_unsubscribe_json.as_deref(),
-                    &reply_from,
-                    &row_headers(row.recipient_headers_json.as_deref()),
-                ))
-        {
-            continue;
-        }
-        let Some(reply_ms) = parse_timestamp_ms(&json!(row.date_iso)) else {
-            continue;
-        };
-        if reply_ms < sent_floor {
-            continue;
-        }
-        let subject = followup_source_subject(conn, &src, Some(&row));
-        return Ok(Some((subject, row, reply_from)));
-    }
-    Ok(None)
-}
-
-fn reconcile_replied_sent_followups(conn: &Connection, now: i64) -> rusqlite::Result<()> {
-    if !table_exists(conn, "sent_followups") {
-        return Ok(());
-    }
-    let mut stmt = conn.prepare("SELECT account_id, rfc_id, source_json FROM sent_followups")?;
+) -> rusqlite::Result<Vec<(String, String, String)>> {
+    let mut stmt =
+        conn.prepare_cached("SELECT account_id, rfc_id, source_json FROM main.sent_followups")?;
     let rows = stmt.query_map([], |r| {
         Ok((
             r.get::<_, String>(0)?,
@@ -1563,32 +1470,259 @@ fn reconcile_replied_sent_followups(conn: &Connection, now: i64) -> rusqlite::Re
             r.get::<_, String>(2)?,
         ))
     })?;
-    let entries = rows.collect::<rusqlite::Result<Vec<_>>>()?;
-    drop(stmt);
-    for (account_id, rfc_id, source_raw) in entries {
-        if let Some((subject, reply_row, reply_from)) =
-            find_confirmed_reply_for_followup(conn, &account_id, &rfc_id, &source_raw)?
-        {
-            let deleted = conn
-                .execute(
-                    "DELETE FROM sent_followups WHERE account_id = ?1 AND rfc_id = ?2",
-                    params![account_id, rfc_id],
-                )?;
-            if deleted > 0 {
-                record_followup_history(
-                    conn,
-                    &account_id,
-                    &rfc_id,
-                    now,
-                    &subject,
-                    &json!({
-                        "identity": [reply_row.id, reply_row.folder_path, reply_row.uid, reply_row.uid_validity],
-                        "from": reply_from,
-                        "date": reply_row.date_iso,
-                        "clearedBy": "reply",
-                    }),
-                )?;
+    rows.collect()
+}
+
+fn table_has_any_row(conn: &Connection, exists_sql: &str) -> rusqlite::Result<bool> {
+    let mut stmt = conn.prepare_cached(exists_sql)?;
+    stmt.query_row([], |r| r.get::<_, bool>(0))
+}
+
+struct PreparedSentFollowup<'a> {
+    rfc_id: &'a str,
+    src: Value,
+    orig_id: String,
+    thread_reminder: bool,
+    recipients: HashSet<String>,
+    sent_floor: i64,
+    norm_rfc: String,
+}
+
+type MatchedSentReply = (String, String, String, MessageRow, String);
+
+fn scan_confirmed_replies_for_sent_followups(
+    conn: &Connection,
+    entries: &[(String, String, String)],
+    stop_on_first: bool,
+) -> rusqlite::Result<Vec<MatchedSentReply>> {
+    if entries.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut grouped_order: Vec<&str> = Vec::new();
+    let mut grouped: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (idx, (account_id, _, _)) in entries.iter().enumerate() {
+        grouped
+            .entry(account_id.as_str())
+            .or_insert_with(|| {
+                grouped_order.push(account_id.as_str());
+                Vec::new()
+            })
+            .push(idx);
+    }
+
+    let mut matched = Vec::new();
+    for account_id in grouped_order {
+        let Some(account) = get_account(conn, account_id) else {
+            continue;
+        };
+        let own_email = crate::address(&account.email);
+        let mut targets: Vec<PreparedSentFollowup<'_>> = Vec::new();
+        let mut by_bare_lower: HashMap<String, Vec<usize>> = HashMap::new();
+
+        for &entry_idx in &grouped[account_id] {
+            let (_, ref rfc_id, ref source_raw) = entries[entry_idx];
+            let src: Value = serde_json::from_str(source_raw).unwrap_or_default();
+            let orig_id = src
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let thread_reminder = src["recipients"].is_array();
+            let recipients: HashSet<_> = if thread_reminder {
+                crate::addresses(&src["recipients"]).into_iter().collect()
+            } else {
+                src["recipient"]
+                    .as_str()
+                    .map(crate::address)
+                    .filter(|email| !email.is_empty())
+                    .into_iter()
+                    .collect()
+            };
+            if recipients.is_empty() || recipients.iter().all(|recipient| *recipient == own_email) {
+                continue;
             }
+            let Some(sent_ms) = src.get("sentAt").and_then(parse_timestamp_ms).or_else(|| {
+                if orig_id.is_empty() {
+                    None
+                } else {
+                    get_message_date_and_subject(conn, &orig_id)
+                        .and_then(|(date_iso, _)| parse_timestamp_ms(&json!(date_iso)))
+                }
+            }) else {
+                continue;
+            };
+            let Some(norm_rfc) = normalize_message_id_str(rfc_id) else {
+                continue;
+            };
+            let bare_lower = norm_rfc
+                .strip_prefix('<')
+                .and_then(|s| s.strip_suffix('>'))
+                .unwrap_or(norm_rfc.as_str())
+                .to_ascii_lowercase();
+            let target_idx = targets.len();
+            targets.push(PreparedSentFollowup {
+                rfc_id: rfc_id.as_str(),
+                src,
+                orig_id,
+                thread_reminder,
+                recipients,
+                sent_floor: (sent_ms / 1000) * 1000,
+                norm_rfc,
+            });
+            by_bare_lower
+                .entry(bare_lower)
+                .or_default()
+                .push(target_idx);
+        }
+
+        if targets.is_empty() {
+            continue;
+        }
+        let excluded = non_reply_folders(conn, account_id)?;
+        let mut candidate_ids: Vec<Vec<String>> = vec![Vec::new(); targets.len()];
+        {
+            let mut stmt = conn.prepare_cached(
+                "SELECT id, folder_path, in_reply_to
+                 FROM messages
+                 WHERE account_id = ?1
+                   AND is_draft = 0
+                   AND in_reply_to IS NOT NULL
+                   AND TRIM(in_reply_to) != ''",
+            )?;
+            let mut rows = stmt.query([account_id])?;
+            while let Some(row) = rows.next()? {
+                let folder_path: String = row.get(1)?;
+                if excluded.contains(&folder_path) {
+                    continue;
+                }
+                let irt_raw: String = row.get(2)?;
+                let trimmed = irt_raw.trim();
+                if trimmed.is_empty() || trimmed.len() > 512 || trimmed.contains(['\r', '\n', '\0']) {
+                    continue;
+                }
+                let bare = trimmed
+                    .strip_prefix('<')
+                    .and_then(|s| s.strip_suffix('>'))
+                    .unwrap_or(trimmed);
+                if !bare.contains('@') {
+                    continue;
+                }
+                if let Some(target_indices) = by_bare_lower.get(&bare.to_ascii_lowercase()) {
+                    let msg_id: String = row.get(0)?;
+                    for &ti in target_indices {
+                        candidate_ids[ti].push(msg_id.clone());
+                    }
+                }
+            }
+        }
+
+        let mut loaded_candidates: HashMap<String, Option<MessageRow>> = HashMap::new();
+        for (ti, target) in targets.iter().enumerate() {
+            if candidate_ids[ti].is_empty() {
+                continue;
+            }
+            let mut rows: Vec<MessageRow> = Vec::with_capacity(candidate_ids[ti].len());
+            for msg_id in &candidate_ids[ti] {
+                let loaded = loaded_candidates
+                    .entry(msg_id.clone())
+                    .or_insert_with(|| get_followup_message(conn, account_id, msg_id));
+                if let Some(row) = loaded.as_ref() {
+                    rows.push(row.clone());
+                }
+            }
+            rows.sort_by(|a, b| {
+                b.body_complete
+                    .cmp(&a.body_complete)
+                    .then_with(|| a.date_iso.cmp(&b.date_iso))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            for row in rows {
+                if row.id == target.orig_id || excluded.contains(&row.folder_path) {
+                    continue;
+                }
+                if row
+                    .dsn_redraft_json
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                {
+                    continue;
+                }
+                let Some(reply_norm_irt) =
+                    row.in_reply_to.as_deref().and_then(normalize_message_id_str)
+                else {
+                    continue;
+                };
+                if !reply_norm_irt.eq_ignore_ascii_case(&target.norm_rfc) {
+                    continue;
+                }
+                let reply_from = crate::address(if !row.from_address.is_empty() {
+                    &row.from_address
+                } else {
+                    &row.from_addr
+                });
+                if reply_from == own_email
+                    || !target.recipients.contains(&reply_from)
+                    || (target.thread_reminder
+                        && noise(
+                            row.dsn_redraft_json.as_deref(),
+                            row.list_unsubscribe_json.as_deref(),
+                            &reply_from,
+                            &row_headers(row.recipient_headers_json.as_deref()),
+                        ))
+                {
+                    continue;
+                }
+                let Some(reply_ms) = parse_timestamp_ms(&json!(row.date_iso)) else {
+                    continue;
+                };
+                if reply_ms < target.sent_floor {
+                    continue;
+                }
+                let subject = followup_source_subject(conn, &target.src, Some(&row));
+                matched.push((
+                    account_id.to_owned(),
+                    target.rfc_id.to_owned(),
+                    subject,
+                    row,
+                    reply_from,
+                ));
+                if stop_on_first {
+                    return Ok(matched);
+                }
+                break;
+            }
+        }
+    }
+    Ok(matched)
+}
+
+fn reconcile_replied_sent_followups(conn: &Connection, now: i64) -> rusqlite::Result<()> {
+    if !table_exists(conn, "sent_followups") {
+        return Ok(());
+    }
+    let entries = load_sent_followup_entries(conn)?;
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let matched = scan_confirmed_replies_for_sent_followups(conn, &entries, false)?;
+    for (account_id, rfc_id, subject, reply_row, reply_from) in matched {
+        let deleted = conn
+            .prepare_cached("DELETE FROM sent_followups WHERE account_id = ?1 AND rfc_id = ?2")?
+            .execute(params![account_id, rfc_id])?;
+        if deleted > 0 {
+            record_followup_history(
+                conn,
+                &account_id,
+                &rfc_id,
+                now,
+                &subject,
+                &json!({
+                    "identity": [reply_row.id, reply_row.folder_path, reply_row.uid, reply_row.uid_validity],
+                    "from": reply_from,
+                    "date": reply_row.date_iso,
+                    "clearedBy": "reply",
+                }),
+            )?;
         }
     }
     Ok(())
@@ -1606,6 +1740,185 @@ pub struct DueManualFollowup {
     pub sent: bool,
 }
 
+type MailboxFollowupState = Option<(
+    FollowupAccount,
+    HashSet<String>,
+    HashMap<String, (i64, String)>,
+)>;
+
+struct RawManualFollowupRow {
+    account_id: String,
+    item_key: String,
+    due_ms: i64,
+    source_raw: String,
+}
+
+fn build_due_manual_followup_row(
+    conn: &Connection,
+    now_ms: i64,
+    sent: bool,
+    raw: RawManualFollowupRow,
+    mailboxes: &mut HashMap<String, MailboxFollowupState>,
+) -> rusqlite::Result<Option<DueManualFollowup>> {
+    let RawManualFollowupRow {
+        account_id,
+        item_key,
+        due_ms,
+        source_raw,
+    } = raw;
+    let entry = match mailboxes.entry(account_id.clone()) {
+        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+        std::collections::hash_map::Entry::Vacant(slot) => {
+            let loaded = match get_account(conn, &account_id) {
+                None => None,
+                Some(row) => match FollowupAccount::try_load(conn, row, &Value::Null)? {
+                    None => None,
+                    Some(account) => Some((
+                        account,
+                        try_active_snoozes(conn, &account_id, now_ms)?,
+                        try_read_closures(conn, &account_id)?,
+                    )),
+                },
+            };
+            slot.insert(loaded)
+        }
+    };
+    let Some((account, snoozes, closures)) = entry.as_ref() else {
+        return Ok(None);
+    };
+    let source: Value = serde_json::from_str(&source_raw).unwrap_or_default();
+    let Some(email_id) = (if sent {
+        source["id"].as_str()
+    } else {
+        Some(item_key.as_str())
+    }) else {
+        return Ok(None);
+    };
+    let Some(message) = get_followup_message(conn, &account_id, email_id) else {
+        return Ok(None);
+    };
+    let folder = account.role(&message);
+    if message.is_draft != 0
+        || message.draft_pending != 0
+        || folder == FolderRole::Excluded
+        || snoozes.contains(thread_key(&message))
+        || closures.contains_key(thread_key(&message))
+        || (sent
+            && (folder != FolderRole::Sent
+                || !message.rfc_message_id.as_deref().is_some_and(|id| {
+                    id.trim()
+                        .trim_matches(['<', '>'])
+                        .eq_ignore_ascii_case(item_key.trim_matches(['<', '>']))
+                })))
+    {
+        return Ok(None);
+    }
+    let participant = if sent {
+        let Some(recipient) = source["recipient"].as_str().filter(|s| !s.trim().is_empty()) else {
+            return Ok(None);
+        };
+        if source.get("sentAt").and_then(parse_timestamp_ms).is_none()
+            && parse_timestamp_ms(&json!(message.date_iso)).is_none()
+        {
+            return Ok(None);
+        }
+        recipient.to_owned()
+    } else {
+        message.from_addr
+    };
+    Ok(Some(DueManualFollowup {
+        account_id,
+        item_key,
+        due_ms,
+        email_id: message.id,
+        folder_id: message.folder_path,
+        participant,
+        subject: message.subject,
+        sent,
+    }))
+}
+
+fn collect_due_manual_followups_read_only(
+    conn: &Connection,
+    now_ms: i64,
+    include_sent: bool,
+    include_personal: bool,
+) -> rusqlite::Result<(Vec<DueManualFollowup>, Option<i64>)> {
+    let mut due = Vec::new();
+    let mut next: Option<i64> = None;
+    let mut mailboxes = HashMap::new();
+    let tables = [
+        (
+            include_sent,
+            true,
+            "SELECT account_id, rfc_id, due_at, source_json FROM main.sent_followups WHERE due_at <= ?1",
+            "SELECT account_id, rfc_id, due_at, source_json FROM main.sent_followups WHERE due_at > ?1 ORDER BY due_at ASC",
+        ),
+        (
+            include_personal,
+            false,
+            "SELECT account_id, message_id, due_at, source_json FROM main.personal_followups WHERE due_at <= ?1",
+            "SELECT account_id, message_id, due_at, source_json FROM main.personal_followups WHERE due_at > ?1 ORDER BY due_at ASC",
+        ),
+    ];
+
+    for (enabled, sent, due_sql, future_sql) in tables {
+        if !enabled {
+            continue;
+        }
+        {
+            let mut stmt = conn.prepare_cached(due_sql)?;
+            let mut rows = stmt.query([now_ms])?;
+            while let Some(row) = rows.next()? {
+                let raw = RawManualFollowupRow {
+                    account_id: row.get(0)?,
+                    item_key: row.get(1)?,
+                    due_ms: row.get(2)?,
+                    source_raw: row.get(3)?,
+                };
+                if let Some(item) =
+                    build_due_manual_followup_row(conn, now_ms, sent, raw, &mut mailboxes)?
+                {
+                    due.push(item);
+                }
+            }
+        }
+        {
+            let mut stmt = conn.prepare_cached(future_sql)?;
+            let mut rows = stmt.query([now_ms])?;
+            while let Some(row) = rows.next()? {
+                let due_ms = row.get::<_, i64>(2)?;
+                if next.is_some_and(|earliest| due_ms >= earliest) {
+                    break;
+                }
+                let raw = RawManualFollowupRow {
+                    account_id: row.get(0)?,
+                    item_key: row.get(1)?,
+                    due_ms,
+                    source_raw: row.get(3)?,
+                };
+                if build_due_manual_followup_row(conn, now_ms, sent, raw, &mut mailboxes)?
+                    .is_some()
+                {
+                    next = Some(due_ms);
+                    break;
+                }
+            }
+        }
+    }
+    Ok((due, next))
+}
+
+fn try_list_due_manual_followups_in_tx(
+    conn: &Connection,
+    now_ms: i64,
+) -> rusqlite::Result<(Vec<DueManualFollowup>, Option<i64>)> {
+    reconcile_replied_sent_followups(conn, now_ms)?;
+    let has_sent = table_exists(conn, "sent_followups");
+    let has_personal = table_exists(conn, "personal_followups");
+    collect_due_manual_followups_read_only(conn, now_ms, has_sent, has_personal)
+}
+
 pub fn list_due_manual_followups(
     conn: &Connection,
     now_ms: i64,
@@ -1619,102 +1932,56 @@ pub fn try_list_due_manual_followups(
     now_ms: i64,
 ) -> rusqlite::Result<(Vec<DueManualFollowup>, Option<i64>)> {
     if conn.is_autocommit() {
+        // Read-only DEFERRED snapshot pre-scan: acquires 0 write locks when idle
+        // or when no sent_followups have received a confirmed reply.
+        let read_tx = Transaction::new_unchecked(conn, TransactionBehavior::Deferred)?;
+        let has_sent_table = table_exists(&read_tx, "sent_followups");
+        let has_personal_table = table_exists(&read_tx, "personal_followups");
+        let sent_entries = if has_sent_table {
+            load_sent_followup_entries(&read_tx)?
+        } else {
+            Vec::new()
+        };
+        let has_personal_rows = if has_personal_table {
+            table_has_any_row(
+                &read_tx,
+                "SELECT EXISTS (SELECT 1 FROM main.personal_followups)",
+            )?
+        } else {
+            false
+        };
+        if sent_entries.is_empty() && !has_personal_rows {
+            drop(read_tx);
+            return Ok((Vec::new(), None));
+        }
+        let needs_write_reconcile = !sent_entries.is_empty()
+            && !scan_confirmed_replies_for_sent_followups(&read_tx, &sent_entries, true)?
+                .is_empty();
+        if !needs_write_reconcile {
+            let result = collect_due_manual_followups_read_only(
+                &read_tx,
+                now_ms,
+                !sent_entries.is_empty(),
+                has_personal_rows,
+            )?;
+            drop(read_tx);
+            return Ok(result);
+        }
+        // Release the read snapshot before acquiring IMMEDIATE to avoid WAL lock-upgrade errors.
+        drop(read_tx);
+
+        #[cfg(test)]
+        MANUAL_FOLLOWUP_IMMEDIATE_TX_COUNT.with(|count| count.set(count.get() + 1));
         let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-        let result = try_list_due_manual_followups(&tx, now_ms)?;
+        let result = try_list_due_manual_followups_in_tx(&tx, now_ms)?;
         tx.commit()?;
         return Ok(result);
     }
-    reconcile_replied_sent_followups(conn, now_ms)?;
-    let mut due = Vec::new();
-    let mut next = None;
-    let mut mailboxes = HashMap::new();
-    for (table, key, sent) in [
-        ("sent_followups", "rfc_id", true),
-        ("personal_followups", "message_id", false),
-    ] {
-        if !table_exists(conn, table) {
-            continue;
-        }
-        let mut stmt = conn.prepare(&format!(
-            "SELECT account_id, {key}, due_at, source_json FROM main.{table}"
-        ))?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            let account_id: String = row.get(0)?;
-            let item_key: String = row.get(1)?;
-            let due_ms = row.get::<_, i64>(2)?;
-            let entry = match mailboxes.entry(account_id.clone()) {
-                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::hash_map::Entry::Vacant(slot) => {
-                    let loaded = match get_account(conn, &account_id) {
-                        None => None,
-                        Some(row) => match FollowupAccount::try_load(conn, row, &Value::Null)? {
-                            None => None,
-                            Some(account) => Some((
-                                account,
-                                try_active_snoozes(conn, &account_id, now_ms)?,
-                                try_read_closures(conn, &account_id)?,
-                            )),
-                        },
-                    };
-                    slot.insert(loaded)
-                }
-            };
-            let Some((account, snoozes, closures)) = entry.as_ref() else {
-                continue;
-            };
-            let source: Value = serde_json::from_str(&row.get::<_, String>(3)?).unwrap_or_default();
-            let Some(email_id) = (if sent { source["id"].as_str() } else { Some(item_key.as_str()) }) else {
-                continue;
-            };
-            let Some(message) = get_followup_message(conn, &account_id, email_id) else {
-                continue;
-            };
-            let folder = account.role(&message);
-            if message.is_draft != 0 || message.draft_pending != 0
-                || folder == FolderRole::Excluded
-                || snoozes.contains(thread_key(&message))
-                || closures.contains_key(thread_key(&message))
-                || (sent && (folder != FolderRole::Sent || !message.rfc_message_id.as_deref().is_some_and(|id| {
-                    id.trim().trim_matches(['<', '>']).eq_ignore_ascii_case(item_key.trim_matches(['<', '>']))
-                })))
-            {
-                continue;
-            }
-            let participant = if sent {
-                let Some(recipient) = source["recipient"].as_str().filter(|s| !s.trim().is_empty()) else {
-                    continue;
-                };
-                if source.get("sentAt").and_then(parse_timestamp_ms).is_none()
-                    && parse_timestamp_ms(&json!(message.date_iso)).is_none()
-                {
-                    continue;
-                }
-                recipient.to_owned()
-            } else {
-                message.from_addr
-            };
-            if due_ms <= now_ms {
-                due.push(DueManualFollowup {
-                    account_id,
-                    item_key,
-                    due_ms,
-                    email_id: message.id,
-                    folder_id: message.folder_path,
-                    participant,
-                    subject: message.subject,
-                    sent,
-                });
-            } else {
-                next = Some(next.map_or(due_ms, |old: i64| old.min(due_ms)));
-            }
-        }
-    }
-    Ok((due, next))
+    try_list_due_manual_followups_in_tx(conn, now_ms)
 }
 
 fn query_sent_followups(conn: &Connection, now: i64) -> Vec<Value> {
-    let Ok(mut stmt) = conn.prepare(
+    let Ok(mut stmt) = conn.prepare_cached(
         "SELECT account_id, rfc_id, due_at, source_json FROM sent_followups ORDER BY due_at ASC",
     ) else {
         return Vec::new();
@@ -1729,9 +1996,12 @@ fn query_sent_followups(conn: &Connection, now: i64) -> Vec<Value> {
     }) else {
         return Vec::new();
     };
+    let mut accounts: HashMap<String, Option<AccountRow>> = HashMap::new();
     rows.flatten()
         .map(|(account_id, rfc_id, due_at, source_raw)| {
-            let acct = get_account(conn, &account_id);
+            let acct = accounts
+                .entry(account_id.clone())
+                .or_insert_with(|| get_account(conn, &account_id));
             let src: Value = serde_json::from_str(&source_raw).unwrap_or_default();
             let msg = src
                 .get("id")
@@ -1758,7 +2028,7 @@ fn query_sent_followups(conn: &Connection, now: i64) -> Vec<Value> {
 }
 
 fn query_personal_followups(conn: &Connection, now: i64) -> Vec<Value> {
-    let Ok(mut stmt) = conn.prepare(
+    let Ok(mut stmt) = conn.prepare_cached(
         "SELECT account_id, message_id, due_at, label, source_json FROM personal_followups ORDER BY due_at ASC",
     ) else {
         return Vec::new();
@@ -1774,9 +2044,12 @@ fn query_personal_followups(conn: &Connection, now: i64) -> Vec<Value> {
     }) else {
         return Vec::new();
     };
+    let mut accounts: HashMap<String, Option<AccountRow>> = HashMap::new();
     rows.flatten()
         .map(|(account_id, message_id, due_at, label, _)| {
-            let acct = get_account(conn, &account_id);
+            let acct = accounts
+                .entry(account_id.clone())
+                .or_insert_with(|| get_account(conn, &account_id));
             let msg = get_message(conn, &message_id).filter(|m| m.account_id == account_id);
             let subject = msg
                 .as_ref()
@@ -1802,7 +2075,7 @@ fn query_personal_followups(conn: &Connection, now: i64) -> Vec<Value> {
 }
 
 fn query_followup_history(conn: &Connection, min_cleared: i64) -> Vec<Value> {
-    let Ok(mut stmt) = conn.prepare(
+    let Ok(mut stmt) = conn.prepare_cached(
         "SELECT account_id, rfc_id, cleared_at, subject, reply_json
          FROM sent_followup_history WHERE cleared_at >= ?1 ORDER BY cleared_at DESC LIMIT 20",
     ) else {
@@ -1819,9 +2092,12 @@ fn query_followup_history(conn: &Connection, min_cleared: i64) -> Vec<Value> {
     }) else {
         return Vec::new();
     };
+    let mut accounts: HashMap<String, Option<AccountRow>> = HashMap::new();
     rows.flatten()
         .map(|(account_id, rfc_id, cleared_at, subject, reply_raw)| {
-            let acct = get_account(conn, &account_id);
+            let acct = accounts
+                .entry(account_id.clone())
+                .or_insert_with(|| get_account(conn, &account_id));
             let proof: Value = serde_json::from_str(&reply_raw).unwrap_or_default();
             let target_id = proof
                 .pointer("/identity/0")
@@ -2493,6 +2769,234 @@ mod tests {
             assert!(!load_followup_settings(&profile.0).semantic_check_enabled);
         }
     }
+    #[test]
+    fn sl_perf3_idle_and_no_reply_polls_acquire_zero_write_transactions_and_preserve_outer_tx() {
+        let profile = TempProfile::new("perf3-zero-write-tx");
+        let db_path = profile.0.join("mail.sqlite");
+        let conn = seed_followup_db(&profile.0, true);
+        conn.execute_batch("PRAGMA journal_mode = WAL;").unwrap();
+        conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let now = 1_767_300_000_000i64;
+
+        let blocker = Connection::open(&db_path).unwrap();
+        blocker.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+        // 1. Idle DB (empty sent_followups & personal_followups): 0 write transactions even while
+        // another connection holds BEGIN IMMEDIATE and also on a READ_ONLY SQLite connection.
+        MANUAL_FOLLOWUP_IMMEDIATE_TX_COUNT.with(|c| c.set(0));
+        let (due, next) = try_list_due_manual_followups(&conn, now).unwrap();
+        assert!(due.is_empty());
+        assert_eq!(next, None);
+        assert_eq!(MANUAL_FOLLOWUP_IMMEDIATE_TX_COUNT.with(|c| c.get()), 0);
+
+        let ro_conn =
+            Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap();
+        let (ro_due, ro_next) = try_list_due_manual_followups(&ro_conn, now).unwrap();
+        assert!(ro_due.is_empty());
+        assert_eq!(ro_next, None);
+
+        blocker.execute_batch("ROLLBACK;").unwrap();
+
+        // 2. Populated sent_followups + personal_followups with no confirmed replies (including
+        // non-matching replies: wrong sender, draft, excluded folder): still 0 write transactions.
+        conn.execute(
+            "INSERT INTO sent_followups VALUES
+             ('acct-1', '<orig-1@example.test>', ?1, '{\"id\":\"sent-1\",\"recipient\":\"bob@example.test\"}'),
+             ('acct-1', '<orig-2@example.test>', ?1 + 60000, '{\"id\":\"sent-2\",\"recipient\":\"carol@example.test\"}')",
+            [now],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO folders (account_id, path, name, well_known) VALUES ('acct-1', 'Bin', 'Bin', 'deleteditems');
+             INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id,
+                 subject, from_addr, from_address, date_iso, list_sort_ts, in_reply_to, is_draft) VALUES
+               ('wrong-sender', 'acct-1', 'INBOX', 20, 1, 'thr-1', 'Re: Contract', 'dave@example.test', 'dave@example.test', '2026-01-01T14:00:00Z', 1200, '<orig-1@example.test>', 0),
+               ('draft-reply', 'acct-1', 'INBOX', 21, 1, 'thr-1', 'Re: Contract', 'bob@example.test', 'bob@example.test', '2026-01-01T14:00:00Z', 1201, '<orig-1@example.test>', 1),
+               ('bin-reply', 'acct-1', 'Bin', 22, 1, 'thr-1', 'Re: Contract', 'bob@example.test', 'bob@example.test', '2026-01-01T14:00:00Z', 1202, '<orig-1@example.test>', 0),
+               ('bill-1', 'acct-1', 'INBOX', 23, 1, 'bill-1', 'Bill', 'billing@example.test', 'billing@example.test', '2026-01-01T14:00:00Z', 1203, NULL, 0);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO personal_followups VALUES ('acct-1', 'bill-1', ?1, 'Pay', '{}')",
+            [now],
+        )
+        .unwrap();
+
+        blocker.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        MANUAL_FOLLOWUP_IMMEDIATE_TX_COUNT.with(|c| c.set(0));
+        let (due_nr, next_nr) = try_list_due_manual_followups(&conn, now).unwrap();
+        assert_eq!(due_nr.len(), 2, "{due_nr:?}");
+        assert_eq!(next_nr, Some(now + 60_000));
+        assert_eq!(MANUAL_FOLLOWUP_IMMEDIATE_TX_COUNT.with(|c| c.get()), 0);
+        let (ro_due_nr, ro_next_nr) = try_list_due_manual_followups(&ro_conn, now).unwrap();
+        assert_eq!(ro_due_nr.len(), 2);
+        assert_eq!(ro_next_nr, Some(now + 60_000));
+        blocker.execute_batch("ROLLBACK;").unwrap();
+        drop(ro_conn);
+
+        // 3. Add a confirmed reply: autocommit path acquires exactly 1 Immediate write tx.
+        conn.execute(
+            "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id,
+                 subject, from_addr, from_address, date_iso, list_sort_ts, in_reply_to, is_draft, body_complete)
+             VALUES ('real-reply', 'acct-1', 'INBOX', 24, 1, 'thr-1', 'Re: Contract', 'bob@example.test', 'bob@example.test', '2026-01-01T14:00:00Z', 1204, '<orig-1@example.test>', 0, 1)",
+            [],
+        )
+        .unwrap();
+
+        // 3a. Outer caller-owned transaction (conn.is_autocommit() == false) preserves rollback semantics
+        // without opening a nested Immediate tx.
+        MANUAL_FOLLOWUP_IMMEDIATE_TX_COUNT.with(|c| c.set(0));
+        {
+            let outer_tx =
+                Transaction::new_unchecked(&conn, TransactionBehavior::Immediate).unwrap();
+            let (outer_due, outer_next) = try_list_due_manual_followups(&outer_tx, now).unwrap();
+            assert_eq!(outer_due.len(), 1);
+            assert_eq!(outer_due[0].email_id, "bill-1");
+            assert_eq!(outer_next, Some(now + 60_000));
+            assert_eq!(MANUAL_FOLLOWUP_IMMEDIATE_TX_COUNT.with(|c| c.get()), 0);
+            outer_tx.rollback().unwrap();
+        }
+        // Rollback preserved the sent_followup row.
+        let remaining_after_rollback: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sent_followups", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(remaining_after_rollback, 2);
+
+        // 3b. Autocommit call with confirmed reply acquires exactly 1 Immediate write tx and commits.
+        MANUAL_FOLLOWUP_IMMEDIATE_TX_COUNT.with(|c| c.set(0));
+        let (after_due, after_next) = try_list_due_manual_followups(&conn, now).unwrap();
+        assert_eq!(MANUAL_FOLLOWUP_IMMEDIATE_TX_COUNT.with(|c| c.get()), 1);
+        assert_eq!(after_due.len(), 1);
+        assert_eq!(after_due[0].email_id, "bill-1");
+        assert_eq!(after_next, Some(now + 60_000));
+        let remaining_after_commit: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sent_followups", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(remaining_after_commit, 1);
+        drop(blocker);
+    }
+
+    #[test]
+    fn sl_perf3_reconcile_100_followups_10000_messages_benchmark() {
+        let profile = TempProfile::new("perf3-100x10000");
+        let db_path = profile.0.join("mail.sqlite");
+        let conn = seed_followup_db(&profile.0, true);
+        conn.execute_batch("PRAGMA journal_mode = WAL;").unwrap();
+        conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let now = 1_767_300_000_000i64;
+
+        conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        {
+            let mut ins_msg = conn
+                .prepare(
+                    "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, rfc_message_id, in_reply_to, subject, from_addr, from_address, to_json, date_iso, list_sort_ts, text_body, is_draft, body_complete)
+                     VALUES (?1, 'acct-1', ?2, ?3, 1, ?4, ?5, ?6, ?7, ?8, ?8, '[\"bob@example.test\"]', '2026-01-01T10:00:00Z', ?9, 'Body text', 0, 1)",
+                )
+                .unwrap();
+            let mut ins_fu = conn
+                .prepare(
+                    "INSERT INTO sent_followups (account_id, rfc_id, due_at, source_json) VALUES ('acct-1', ?1, ?2, ?3)",
+                )
+                .unwrap();
+            for i in 0..100i64 {
+                let msg_id = format!("fu-sent-{i}");
+                let rfc_id = format!("<fu-{i}@example.test>");
+                let thr_id = format!("fu-thr-{i}");
+                let subj = format!("Follow-up {i}");
+                ins_msg
+                    .execute(params![
+                        msg_id,
+                        "Sent",
+                        1000 + i,
+                        thr_id,
+                        rfc_id,
+                        Option::<String>::None,
+                        subj,
+                        "owner@example.test",
+                        1000 + i
+                    ])
+                    .unwrap();
+                let due_at = if i < 20 {
+                    now - 60_000
+                } else {
+                    now + 60_000 * (i + 1)
+                };
+                let src_json = format!(
+                    r#"{{"id":"{msg_id}","recipient":"bob@example.test","sentAt":1767261600000}}"#
+                );
+                ins_fu.execute(params![rfc_id, due_at, src_json]).unwrap();
+            }
+            for i in 0..9_900i64 {
+                let msg_id = format!("bulk-{i}");
+                let rfc_id = format!("<bulk-{i}@example.test>");
+                let thr_id = format!("bulk-thr-{}", i / 5);
+                let irt = if i % 4 == 0 {
+                    Some(format!("<other-{i}@example.test>"))
+                } else {
+                    None
+                };
+                ins_msg
+                    .execute(params![
+                        msg_id,
+                        "INBOX",
+                        2000 + i,
+                        thr_id,
+                        rfc_id,
+                        irt,
+                        "Noise",
+                        "other@example.test",
+                        2000 + i
+                    ])
+                    .unwrap();
+            }
+        }
+        conn.execute_batch("COMMIT;").unwrap();
+
+        // Warm statement cache + prove 0 write transactions even under concurrent WAL writer.
+        let blocker = Connection::open(&db_path).unwrap();
+        blocker.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        MANUAL_FOLLOWUP_IMMEDIATE_TX_COUNT.with(|c| c.set(0));
+        let t0 = std::time::Instant::now();
+        let (due, next) = try_list_due_manual_followups(&conn, now).unwrap();
+        let elapsed_no_reply = t0.elapsed();
+        assert_eq!(MANUAL_FOLLOWUP_IMMEDIATE_TX_COUNT.with(|c| c.get()), 0);
+        assert_eq!(due.len(), 20);
+        assert_eq!(next, Some(now + 60_000 * 21));
+        eprintln!(
+            "AFTER_NO_REPLY_100x10000_MS={:.2}",
+            elapsed_no_reply.as_secs_f64() * 1000.0
+        );
+        blocker.execute_batch("ROLLBACK;").unwrap();
+        drop(blocker);
+
+        // Insert 1 confirmed reply and verify batched reconciliation + 1 Immediate write tx.
+        conn.execute(
+            "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, rfc_message_id, in_reply_to, subject, from_addr, from_address, to_json, date_iso, list_sort_ts, text_body, is_draft, body_complete)
+             VALUES ('reply-0', 'acct-1', 'INBOX', 99999, 1, 'fu-thr-0', '<rep-0@example.test>', '<fu-0@example.test>', 'Re: Follow-up 0', 'bob@example.test', 'bob@example.test', '[\"owner@example.test\"]', '2026-01-01T12:00:00Z', 99999, 'Replied!', 0, 1)",
+            [],
+        )
+        .unwrap();
+        MANUAL_FOLLOWUP_IMMEDIATE_TX_COUNT.with(|c| c.set(0));
+        let t1 = std::time::Instant::now();
+        let (due2, next2) = try_list_due_manual_followups(&conn, now).unwrap();
+        let elapsed_with_reply = t1.elapsed();
+        assert_eq!(MANUAL_FOLLOWUP_IMMEDIATE_TX_COUNT.with(|c| c.get()), 1);
+        assert_eq!(due2.len(), 19);
+        assert_eq!(next2, Some(now + 60_000 * 21));
+        assert!(conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM sent_followup_history WHERE rfc_id = '<fu-0@example.test>')",
+                [],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap());
+        eprintln!(
+            "AFTER_WITH_REPLY_100x10000_MS={:.2}",
+            elapsed_with_reply.as_secs_f64() * 1000.0
+        );
+    }
+
 }
 
 const HOUR_MS: i64 = 60 * 60 * 1000;
@@ -2610,7 +3114,7 @@ impl FollowupAccount {
             .iter()
             .filter_map(|item| item["email"].as_str().map(str::to_owned))
             .collect();
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT path, COALESCE(well_known, '') FROM folders WHERE account_id = ?1 LIMIT 1001",
         )?;
         let folders = stmt
@@ -2803,7 +3307,7 @@ fn thread_rows(
         "{} WHERE account_id = ?1 AND {THREAD_MATCH} LIMIT ?3",
         followup_message_select_sql(conn, include_text)
     );
-    let mut stmt = conn.prepare(&sql).ok()?;
+    let mut stmt = conn.prepare_cached(&sql).ok()?;
     let rows = stmt
         .query_map(params![account_id, key, cap as i64 + 1], map_message_row)
         .ok()?
@@ -2820,7 +3324,7 @@ fn try_active_snoozes(
     if !table_exists(conn, "snooze") {
         return Ok(HashSet::new());
     }
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT thread_id, until_iso FROM snooze WHERE account_id = ?1 AND until_iso > ?2 LIMIT 2001",
     )?;
     let rows = stmt
@@ -2849,7 +3353,7 @@ fn try_read_closures(
     if !table_exists(conn, "followup_thread_closures") {
         return Ok(HashMap::new());
     }
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT thread_key, closed_last_ts, closed_message_id FROM followup_thread_closures
         WHERE account_id = ?1 LIMIT 2001",
     )?;
@@ -2877,11 +3381,16 @@ fn manual_followups(
     if !table_exists(conn, table) {
         return Some(HashSet::new());
     }
-    let mut stmt = conn
-        .prepare(&format!(
-            "SELECT {key} FROM {table} WHERE account_id = ?1 LIMIT 201"
-        ))
-        .ok()?;
+    let sql = match (table, key) {
+        ("sent_followups", "rfc_id") => {
+            "SELECT rfc_id FROM sent_followups WHERE account_id = ?1 LIMIT 201"
+        }
+        ("personal_followups", "message_id") => {
+            "SELECT message_id FROM personal_followups WHERE account_id = ?1 LIMIT 201"
+        }
+        _ => return None,
+    };
+    let mut stmt = conn.prepare_cached(sql).ok()?;
     let ids = stmt
         .query_map([account_id], |row| row.get(0))
         .ok()?
@@ -3071,7 +3580,7 @@ fn account_ownership(
         "{} WHERE account_id = ?1 ORDER BY {sort} DESC, id DESC LIMIT 2001",
         followup_message_select_sql(conn, false)
     );
-    let mut stmt = conn.prepare(&sql).ok()?;
+    let mut stmt = conn.prepare_cached(&sql).ok()?;
     let mut rows = stmt
         .query_map([&account.row.id], map_message_row)
         .ok()?
@@ -3093,7 +3602,7 @@ fn account_ownership(
         "SELECT 1 FROM messages WHERE account_id = ?1 AND {THREAD_MATCH}
         AND ({sort}, id) <= (?3, ?4) LIMIT 1"
     );
-    let mut partial = conn.prepare(&partial_sql).ok()?;
+    let mut partial = conn.prepare_cached(&partial_sql).ok()?;
     for (key, rows) in groups {
         let entries = chronology(account, &rows);
         if let Some((closed_ts, closed_id)) = closures.get(&key) {
@@ -3524,7 +4033,7 @@ fn apply_followup_verdicts(
             return None;
         }
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT account_id, thread_key FROM followup_semantic_cache
             WHERE evaluated_at BETWEEN ?1 AND ?2 LIMIT 401",
             )
@@ -3785,11 +4294,11 @@ mod w7_rust3_colleague_tests {
         assert_eq!(followups["value"]["success"], false, "{followups}");
         assert_eq!(followups["value"]["error"]["code"], "mail_db", "{followups}");
 
-        // Autocommit try_list_due_manual_followups must also fail immediately on SQLITE_BUSY.
-        assert!(
-            try_list_due_manual_followups(&conn, 1000).is_err(),
-            "try_list_due_manual_followups must use IMMEDIATE transaction in autocommit mode"
-        );
+        // Idle autocommit try_list_due_manual_followups takes the read-only fast path (0 write locks)
+        // and succeeds cleanly even while another writer holds BEGIN IMMEDIATE in WAL mode.
+        let (idle_due, idle_next) = try_list_due_manual_followups(&conn, 1000).unwrap();
+        assert!(idle_due.is_empty());
+        assert_eq!(idle_next, None);
 
         blocker.execute_batch("ROLLBACK;").unwrap();
         drop(blocker);
@@ -3807,6 +4316,31 @@ mod w7_rust3_colleague_tests {
         assert_eq!(followups_ok["value"]["success"], true, "{followups_ok}");
 
         assert!(try_list_due_manual_followups(&conn, 1000).is_ok());
+
+        // When a confirmed reply exists in sent_followups, autocommit try_list_due_manual_followups
+        // must acquire IMMEDIATE upfront (failing fast on SQLITE_BUSY rather than upgrading DEFERRED).
+        conn.execute_batch(
+            "CREATE TABLE folders (account_id TEXT NOT NULL, path TEXT NOT NULL, well_known TEXT, PRIMARY KEY (account_id, path));
+             INSERT INTO folders VALUES ('acct-1', 'INBOX', 'inbox'), ('acct-1', 'Sent', 'sentitems');
+             CREATE TABLE sent_followups (account_id TEXT NOT NULL, rfc_id TEXT NOT NULL, due_at INTEGER NOT NULL, source_json TEXT NOT NULL, PRIMARY KEY (account_id, rfc_id));
+             INSERT INTO messages (id, account_id, folder_path, rfc_message_id, subject, from_addr, date_iso, body_complete)
+             VALUES ('sent-wal', 'acct-1', 'Sent', '<wal-orig@example.test>', 'Ping', 'me@example.test', '2026-01-01T10:00:00Z', 1),
+                    ('reply-wal', 'acct-1', 'INBOX', '<wal-rep@example.test>', 'Re: Ping', 'bob@example.test', '2026-01-01T12:00:00Z', 1);
+             UPDATE messages SET in_reply_to = '<wal-orig@example.test>' WHERE id = 'reply-wal';
+             INSERT INTO sent_followups VALUES ('acct-1', '<wal-orig@example.test>', 1000, '{\"id\":\"sent-wal\",\"recipient\":\"bob@example.test\"}');",
+        )
+        .unwrap();
+        let blocker2 = Connection::open(&db_path).unwrap();
+        blocker2.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        assert!(
+            try_list_due_manual_followups(&conn, 1000).is_err(),
+            "replied sent_followups reconcile must acquire IMMEDIATE upfront on SQLITE_BUSY"
+        );
+        blocker2.execute_batch("ROLLBACK;").unwrap();
+        drop(blocker2);
+        let (reconciled_due, reconciled_next) = try_list_due_manual_followups(&conn, 1000).unwrap();
+        assert!(reconciled_due.is_empty());
+        assert_eq!(reconciled_next, None);
 
         drop(conn);
         let _ = std::fs::remove_dir_all(&dir);

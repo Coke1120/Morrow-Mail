@@ -33,7 +33,7 @@ const LOCAL_FOLDERS_DB: &str = "local-folders.sqlite";
 const SETTINGS_FILE: &str = "settings.json";
 const JOURNAL_FILE: &str = "mail-writes.morrowj1";
 const SQLITE_BUSY_TIMEOUT_MS: u64 = 5_000;
-const PREPARED_STATEMENT_CACHE_CAPACITY: usize = 32;
+const PREPARED_STATEMENT_CACHE_CAPACITY: usize = 64;
 const MAX_CACHED_TABLE_SCHEMAS: usize = 128;
 
 static NONCE: AtomicU64 = AtomicU64::new(1);
@@ -600,11 +600,10 @@ pub fn append_morrowj1_record(
 }
 
 pub fn table_exists(conn: &Connection, table: &str) -> bool {
-    conn.query_row(
+    conn.prepare_cached(
         "SELECT EXISTS (SELECT 1 FROM pragma_table_list(?1) WHERE schema = 'main' AND type = 'table')",
-        [table],
-        |row| row.get::<_, bool>(0),
     )
+    .and_then(|mut stmt| stmt.query_row([table], |row| row.get::<_, bool>(0)))
     .unwrap_or(false)
 }
 
@@ -647,7 +646,7 @@ pub fn table_columns(conn: &Connection, table: &str) -> Arc<HashSet<String>> {
                 Some("injected transient SQLITE_BUSY".to_owned()),
             ));
         }
-        let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let mut stmt = conn.prepare_cached(&format!("PRAGMA table_info({table})"))?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
         rows.collect()
     })();
@@ -768,8 +767,8 @@ pub fn get_account(conn: &Connection, account_id: &str) -> Option<AccountRow> {
         return None;
     }
     let sql = format!("{} WHERE id COLLATE BINARY = ?1", account_select_sql(conn));
-    conn.query_row(&sql, [account_id], map_account_row)
-        .optional()
+    conn.prepare_cached(&sql)
+        .and_then(|mut stmt| stmt.query_row([account_id], map_account_row).optional())
         .ok()
         .flatten()
 }
@@ -779,7 +778,7 @@ pub fn list_accounts(conn: &Connection) -> Vec<AccountRow> {
         "{} ORDER BY created_at ASC, id ASC",
         account_select_sql(conn)
     );
-    let Ok(mut stmt) = conn.prepare(&sql) else {
+    let Ok(mut stmt) = conn.prepare_cached(&sql) else {
         return Vec::new();
     };
     let Ok(rows) = stmt.query_map([], map_account_row) else {
@@ -789,12 +788,10 @@ pub fn list_accounts(conn: &Connection) -> Vec<AccountRow> {
 }
 
 pub fn folder_by_well_known(conn: &Connection, account_id: &str, role: &str) -> Option<String> {
-    conn.query_row(
+    conn.prepare_cached(
         "SELECT path FROM folders WHERE account_id = ?1 AND UPPER(COALESCE(well_known, '')) = UPPER(?2) LIMIT 1",
-        params![account_id, role],
-        |row| row.get(0),
     )
-    .optional()
+    .and_then(|mut stmt| stmt.query_row(params![account_id, role], |row| row.get(0)).optional())
     .ok()
     .flatten()
 }
@@ -939,8 +936,25 @@ pub(crate) fn get_followup_message(
         "{} WHERE account_id = ?1 AND id = ?2",
         followup_message_select_sql(conn, false)
     );
-    conn.query_row(&sql, params![account_id, id], map_message_row)
+    conn.prepare_cached(&sql)
+        .and_then(|mut stmt| stmt.query_row(params![account_id, id], map_message_row))
         .ok()
+}
+
+pub(crate) fn get_message_date_and_subject(
+    conn: &Connection,
+    id: &str,
+) -> Option<(String, String)> {
+    if id.is_empty() {
+        return None;
+    }
+    conn.prepare_cached("SELECT date_iso, subject FROM messages WHERE id = ?1")
+        .and_then(|mut stmt| {
+            stmt.query_row([id], |row| Ok((row.get(0)?, row.get(1)?)))
+                .optional()
+        })
+        .ok()
+        .flatten()
 }
 
 pub fn get_message(conn: &Connection, id: &str) -> Option<MessageRow> {
@@ -948,8 +962,8 @@ pub fn get_message(conn: &Connection, id: &str) -> Option<MessageRow> {
         return None;
     }
     let sql = format!("{} WHERE id = ?1", message_select_sql(conn));
-    conn.query_row(&sql, [id], map_message_row)
-        .optional()
+    conn.prepare_cached(&sql)
+        .and_then(|mut stmt| stmt.query_row([id], map_message_row).optional())
         .ok()
         .flatten()
 }
