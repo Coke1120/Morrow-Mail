@@ -270,19 +270,26 @@
     let indexedSource = null;
     let indexedLength = -1;
     let dirty = true;
+    let hasDuplicateIds = false;
+    let hasDuplicateScopedKeys = false;
 
     function syncEmails(emails) {
       emailsById.clear();
       emailsByScopedKey.clear();
       emailsByThread.clear();
+      hasDuplicateIds = false;
+      hasDuplicateScopedKeys = false;
       const list = Array.isArray(emails) ? emails : [];
       for (let i = 0; i < list.length; i += 1) {
         const email = list[i];
         if (!email || email.id === undefined || email.id === null || email.id === "") continue;
-        const idKey = String(email.id);
+        const idKey = typeof email.id === "string" ? email.id : String(email.id);
         if (!emailsById.has(idKey)) emailsById.set(idKey, email);
+        else hasDuplicateIds = true;
         if (email.accountId) {
-          emailsByScopedKey.set(`${email.accountId}\0${idKey}`, email);
+          const scopedKey = `${email.accountId}\0${idKey}`;
+          if (emailsByScopedKey.has(scopedKey)) hasDuplicateScopedKeys = true;
+          emailsByScopedKey.set(scopedKey, email);
           if (email.threadId) {
             const threadKey = `${email.accountId}\0${String(email.threadId)}`;
             let bucket = emailsByThread.get(threadKey);
@@ -312,6 +319,81 @@
 
     function invalidate() {
       dirty = true;
+    }
+
+    function evictEmails(removedRefs, emails) {
+      if (!Array.isArray(emails)) return 0;
+      if (!removedRefs || removedRefs.size === 0) return 0;
+      const canIncremental = !dirty && indexedSource === emails && !hasDuplicateScopedKeys;
+      let writeIdx = 0;
+      let removedTotal = 0;
+      let evictedIdKeys = null;
+      let dirtyThreads = null;
+
+      for (let i = 0; i < emails.length; i += 1) {
+        const item = emails[i];
+        if (removedRefs.has(item)) {
+          removedTotal += 1;
+          if (canIncremental && item && item.id !== undefined && item.id !== null && item.id !== "") {
+            const idKey = typeof item.id === "string" ? item.id : String(item.id);
+            if (emailsById.get(idKey) === item) {
+              emailsById.delete(idKey);
+              if (hasDuplicateIds) {
+                if (!evictedIdKeys) evictedIdKeys = new Set();
+                evictedIdKeys.add(idKey);
+              }
+            }
+            if (item.accountId) {
+              const scopedKey = `${item.accountId}\0${idKey}`;
+              if (emailsByScopedKey.get(scopedKey) === item) {
+                emailsByScopedKey.delete(scopedKey);
+              }
+              if (item.threadId) {
+                if (!dirtyThreads) dirtyThreads = new Set();
+                dirtyThreads.add(`${item.accountId}\0${String(item.threadId)}`);
+              }
+            }
+          }
+          continue;
+        }
+        if (writeIdx !== i) emails[writeIdx] = item;
+        writeIdx += 1;
+        if (canIncremental && evictedIdKeys && evictedIdKeys.size > 0 && item && item.id !== undefined && item.id !== null && item.id !== "") {
+          const idKey = typeof item.id === "string" ? item.id : String(item.id);
+          if (evictedIdKeys.has(idKey)) {
+            emailsById.set(idKey, item);
+            evictedIdKeys.delete(idKey);
+          }
+        }
+      }
+      emails.length = writeIdx;
+
+      if (removedTotal === 0) return 0;
+
+      if (canIncremental) {
+        if (dirtyThreads) {
+          for (const threadKey of dirtyThreads) {
+            const bucket = emailsByThread.get(threadKey);
+            if (!bucket) continue;
+            let bw = 0;
+            for (let j = 0; j < bucket.length; j += 1) {
+              const member = bucket[j];
+              if (!removedRefs.has(member)) {
+                if (bw !== j) bucket[bw] = member;
+                bw += 1;
+              }
+            }
+            if (bw === 0) emailsByThread.delete(threadKey);
+            else bucket.length = bw;
+          }
+        }
+        indexedLength = emails.length;
+        dirty = false;
+      } else {
+        engineApi.syncEmails(emails);
+      }
+
+      return removedTotal;
     }
 
     function upsertEmail(email) {
@@ -372,6 +454,7 @@
       syncEmails,
       ensureSynced,
       invalidate,
+      evictEmails,
       upsertEmail,
       byId,
       byThread,
@@ -427,6 +510,24 @@
     return 0;
   }
 
+  function removeCachedRowFromView(messageRows, visibleMessageRows, effectiveAccount, idKey, removedEmail, onRemoveRow) {
+    const key = rowKey(effectiveAccount, idKey);
+    const visibleCached = visibleMessageRows?.get?.(idKey) || null;
+    const visibleMatches = Boolean(
+      visibleCached && (!effectiveAccount || visibleCached?.row?.mailMessage?.accountId === effectiveAccount),
+    );
+    const cached = (key && messageRows?.get?.(key)) || (visibleMatches ? visibleCached : null);
+    if (key && messageRows?.delete) messageRows.delete(key);
+    if (visibleMatches && visibleMessageRows?.delete) {
+      visibleMessageRows.delete(idKey);
+    }
+    if (cached && cached.row) {
+      if (typeof onRemoveRow === "function") onRemoveRow(cached.row, removedEmail || cached.row.mailMessage || null, key);
+      else if (typeof cached.row.remove === "function") cached.row.remove();
+    }
+    return Boolean(cached);
+  }
+
   function removeEmailFromView(emails, state, engine, messageRows, visibleMessageRows, accountId, id, onRemoveRow) {
     const idKey = String(id);
     let idx = -1;
@@ -445,22 +546,16 @@
       }
     }
     const effectiveAccount = accountId || removedEmail?.accountId || "";
-    const key = rowKey(effectiveAccount, idKey);
-    const visibleCached = visibleMessageRows?.get?.(idKey) || null;
-    const visibleMatches = Boolean(
-      visibleCached && (!effectiveAccount || visibleCached?.row?.mailMessage?.accountId === effectiveAccount),
+    const removedCached = removeCachedRowFromView(
+      messageRows,
+      visibleMessageRows,
+      effectiveAccount,
+      idKey,
+      removedEmail,
+      onRemoveRow,
     );
-    const cached = (key && messageRows?.get?.(key)) || (visibleMatches ? visibleCached : null);
-    if (key && messageRows?.delete) messageRows.delete(key);
-    if (visibleMatches && visibleMessageRows?.delete) {
-      visibleMessageRows.delete(idKey);
-    }
-    if (cached && cached.row) {
-      if (typeof onRemoveRow === "function") onRemoveRow(cached.row, removedEmail || cached.row.mailMessage || null, key);
-      else if (typeof cached.row.remove === "function") cached.row.remove();
-    }
     if (engine && typeof engine.invalidate === "function") engine.invalidate();
-    return Boolean(removedEmail || cached);
+    return Boolean(removedEmail || removedCached);
   }
 
   function applyPushDelta(rawDelta, ctx) {
@@ -796,7 +891,78 @@
     let upsertedCount = 0;
     let skippedOptimistic = 0;
 
-    // 1. Apply removedIds in place
+    // Build a one-pass local index only when no engine index is supplied.
+    let fallbackById = null;
+    let fallbackByScoped = null;
+    if (!engine && emails.length > 0 && (removedIds.length > 0 || flags.length > 0)) {
+      fallbackById = new Map();
+      fallbackByScoped = new Map();
+      for (let i = 0; i < emails.length; i += 1) {
+        const e = emails[i];
+        if (!e || e.id === undefined || e.id === null || e.id === "") continue;
+        const k = typeof e.id === "string" ? e.id : String(e.id);
+        if (!fallbackById.has(k)) fallbackById.set(k, e);
+        if (e.accountId) fallbackByScoped.set(`${e.accountId}\0${k}`, e);
+      }
+    }
+
+    const removedEmailRefs = new Set();
+    const lookupActiveEmail = (itemAcct, idKey) => {
+      let candidate = null;
+      if (engine) {
+        if (itemAcct) {
+          candidate = engine.byId(idKey, itemAcct);
+          if (!candidate) {
+            const unscoped = engine.byId(idKey);
+            if (unscoped && !unscoped.accountId) candidate = unscoped;
+          }
+        } else {
+          candidate = engine.byId(idKey);
+        }
+      } else if (fallbackById) {
+        if (itemAcct) {
+          candidate = fallbackByScoped.get(`${itemAcct}\0${idKey}`) || null;
+          if (!candidate) {
+            const unscoped = fallbackById.get(idKey) || null;
+            if (unscoped && !unscoped.accountId) candidate = unscoped;
+          }
+        } else {
+          candidate = fallbackById.get(idKey) || null;
+        }
+      }
+      if (candidate && !removedEmailRefs.has(candidate)) return candidate;
+      if (candidate && !itemAcct) {
+        for (let j = 0; j < emails.length; j += 1) {
+          const e = emails[j];
+          if (!e || removedEmailRefs.has(e)) continue;
+          if (String(e.id) === idKey) return e;
+        }
+      }
+      return null;
+    };
+
+    const scheduleRemoval = (itemAcct, id) => {
+      const idKey = String(id);
+      const candidate = lookupActiveEmail(itemAcct, idKey);
+      if (candidate) {
+        removedEmailRefs.add(candidate);
+        if (state && typeof state.listTotal === "number") {
+          state.listTotal = Math.max(0, state.listTotal - 1);
+        }
+      }
+      const effectiveAccount = itemAcct || candidate?.accountId || "";
+      const removedCached = removeCachedRowFromView(
+        messageRows,
+        visibleMessageRows,
+        effectiveAccount,
+        idKey,
+        candidate,
+        options.onRemoveRow,
+      );
+      return Boolean(candidate || removedCached);
+    };
+
+    // 1. Collect removedIds removals in O(1) per key (deferred to single O(N) compaction)
     for (let i = 0; i < removedIds.length; i += 1) {
       const entry = removedIds[i];
       const id = entry && typeof entry === "object" ? entry.id : entry;
@@ -812,13 +978,9 @@
         skippedOptimistic += 1;
         continue;
       }
-      if (removeEmailFromView(emails, state, engine, messageRows, visibleMessageRows, itemAcct, id, options.onRemoveRow)) {
+      if (scheduleRemoval(itemAcct, id)) {
         removedCount += 1;
       }
-    }
-
-    if (removedCount > 0 && engine && typeof engine.syncEmails === "function") {
-      engine.syncEmails(emails);
     }
 
     // 2. Apply O(1) flags updates (with optimistic guard and Unread/Starred smooth removal)
@@ -833,11 +995,10 @@
         continue;
       }
 
-      const existing = engine
-        ? (engine.byId(item.id, itemAcct) || (!itemAcct ? engine.byId(item.id) : null))
-        : emails.find((e) => e && String(e.id) === String(item.id) && (!itemAcct || !e.accountId || e.accountId === itemAcct));
-      const key = rowKey(itemAcct, item.id);
-      const visibleCached = visibleMessageRows?.get?.(String(item.id)) || null;
+      const idKey = String(item.id);
+      const existing = lookupActiveEmail(itemAcct, idKey);
+      const key = rowKey(itemAcct, idKey);
+      const visibleCached = visibleMessageRows?.get?.(idKey) || null;
       const hasVisibleRow = Boolean(
         visibleCached && (!itemAcct || visibleCached?.row?.mailMessage?.accountId === itemAcct),
       );
@@ -852,7 +1013,7 @@
       const nextStarred = hasStarred ? !!item.isStarred : Boolean(existing?.isStarred);
 
       if ((unreadOnly && hasUnread && !nextUnread) || (starredOnly && hasStarred && !nextStarred)) {
-        if (removeEmailFromView(emails, state, engine, messageRows, visibleMessageRows, itemAcct, item.id, options.onRemoveRow)) {
+        if (scheduleRemoval(itemAcct, item.id)) {
           filterRemovedCount += 1;
         }
         continue;
@@ -886,11 +1047,28 @@
       patchedCount += 1;
     }
 
-    if (filterRemovedCount > 0 && engine && typeof engine.syncEmails === "function") {
-      engine.syncEmails(emails);
+    // Compact emails in at most ONE in-place O(N) pass (preserving array identity)
+    // and incrementally evict removed keys from engine Maps without full rebuilds.
+    let needsEngineSync = false;
+    if (removedEmailRefs.size > 0) {
+      if (engine && typeof engine.evictEmails === "function") {
+        engine.evictEmails(removedEmailRefs, emails);
+      } else {
+        let writeIdx = 0;
+        for (let i = 0; i < emails.length; i += 1) {
+          const item = emails[i];
+          if (removedEmailRefs.has(item)) continue;
+          if (writeIdx !== i) emails[writeIdx] = item;
+          writeIdx += 1;
+        }
+        emails.length = writeIdx;
+        if (engine && typeof engine.invalidate === "function") engine.invalidate();
+        needsEngineSync = true;
+      }
     }
 
     // 3. Apply upserted items on exact-match home date-desc view
+    let upsertRemovedCount = 0;
     for (let i = 0; i < relevantUpserts.length; i += 1) {
       const rawItem = relevantUpserts[i];
       const itemAcct = String(rawItem.accountId || accountId || "");
@@ -911,6 +1089,7 @@
         if (existingIdx >= 0) {
           if (removeEmailFromView(emails, state, engine, messageRows, visibleMessageRows, itemAcct, item.id, options.onRemoveRow)) {
             removedCount += 1;
+            upsertRemovedCount += 1;
           }
         }
         continue;
@@ -960,7 +1139,7 @@
       upsertedCount += 1;
     }
 
-    if (upsertedCount > 0 && engine && typeof engine.syncEmails === "function") {
+    if ((needsEngineSync || upsertedCount > 0 || upsertRemovedCount > 0) && engine && typeof engine.syncEmails === "function") {
       engine.syncEmails(emails);
     }
 

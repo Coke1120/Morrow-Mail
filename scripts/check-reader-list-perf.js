@@ -3,8 +3,10 @@
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
+const { performance } = require("node:perf_hooks");
 const { JSDOM } = require("jsdom");
 const { renderer } = require("./check-ux-workflows");
+const mailListEngineModule = require("../renderer/mail-list-engine");
 
 const root = path.resolve(__dirname, "..");
 const indexHtml = fs.readFileSync(path.join(root, "renderer/index.html"), "utf8");
@@ -229,7 +231,7 @@ function createFixture(invokeImpl) {
             if (!emitted && channel === emitOnChannel) {
               emitted = true;
               if (deferEmitMs > 0) {
-                await new Promise((r) => { const id = setTimeout(r, deferEmitMs); id.unref(); timers.add(id); });
+                await new Promise((r) => { const id = setTimeout(r, deferEmitMs); timers.add(id); });
               }
               emit("mail:accountsUpdated", eventPayload(freshAccount));
             }
@@ -321,9 +323,299 @@ function createFixture(invokeImpl) {
     await settle();
     assert.ok(ui.run("globalThis.__vacCalls") >= 1, "refreshMailVacation runs after paint");
 
+    // 5. Mail List Engine push-delta O(N) single-pass batch removal & incremental Map eviction (5,000 rows, 200 removals + 100 flags)
+    function buildDeltaRows(count) {
+      const baseMs = Date.UTC(2026, 11, 25, 10, 0, 0);
+      const rows = new Array(count);
+      for (let i = 0; i < count; i += 1) {
+        rows[i] = {
+          id: `d-${i}`,
+          accountId: "acct-1",
+          folderId: "INBOX",
+          threadId: `th-${Math.floor(i / 4)}`,
+          subject: `Delta Subject ${i}`,
+          from: `Sender ${i % 40} <s${i % 40}@fixture.invalid>`,
+          to: ["me@fixture.invalid"],
+          date: new Date(baseMs - i * 1000).toISOString(),
+          unread: true,
+          isRead: false,
+          isStarred: true,
+          replied: false,
+          forwarded: false,
+        };
+      }
+      return rows;
+    }
+
+    // Legacy O(K*N) per-item splice + double syncEmails reference model for same-CPU speedup verification
+    function runLegacyPushDeltaModel(emails, state, engine, removedIds, flags, unreadOnly) {
+      const legacyRemove = (id) => {
+        const idKey = String(id);
+        let idx = -1;
+        for (let i = 0; i < emails.length; i += 1) {
+          const item = emails[i];
+          if (item && String(item.id) === idKey && (!item.accountId || item.accountId === "acct-1")) {
+            idx = i;
+            break;
+          }
+        }
+        if (idx >= 0) {
+          emails.splice(idx, 1);
+          state.listTotal = Math.max(0, state.listTotal - 1);
+          engine.invalidate();
+          return true;
+        }
+        return false;
+      };
+      let removedCount = 0;
+      for (let i = 0; i < removedIds.length; i += 1) {
+        if (legacyRemove(removedIds[i])) removedCount += 1;
+      }
+      if (removedCount > 0) engine.syncEmails(emails);
+      let filterRemovedCount = 0;
+      let patchedCount = 0;
+      for (let i = 0; i < flags.length; i += 1) {
+        const item = flags[i];
+        const existing = engine.byId(item.id, "acct-1");
+        if (!existing) continue;
+        if (unreadOnly && item.unread === false) {
+          if (legacyRemove(item.id)) filterRemovedCount += 1;
+          continue;
+        }
+        existing.unread = !!item.unread;
+        existing.isRead = !item.unread;
+        existing.isStarred = !!item.isStarred;
+        patchedCount += 1;
+      }
+      if (filterRemovedCount > 0) engine.syncEmails(emails);
+      return { removedCount, filterRemovedCount, patchedCount };
+    }
+
+    const benchRemovedIds = Array.from({ length: 200 }, (_, i) => `d-${i * 17 + 3}`);
+    const benchFlags = Array.from({ length: 100 }, (_, i) => ({
+      id: `d-${i * 19 + 5}`,
+      unread: false,
+      isStarred: false,
+    }));
+
+    function measurePushDeltaBench(unreadOnly) {
+      const warmup = 3;
+      const measured = 12;
+      let legacyMs = 0;
+      let optimizedMs = 0;
+      let syncCallsPerDelta = 0;
+      let spliceCallsPerDelta = 0;
+      for (let iter = 0; iter < warmup + measured; iter += 1) {
+        const legacyRows = buildDeltaRows(5000);
+        const legacyEngine = mailListEngineModule.createMailListEngine();
+        const legacyState = { emails: legacyRows, listTotal: 5000 };
+        legacyEngine.syncEmails(legacyRows);
+        const tLegacy0 = performance.now();
+        const legacyRes = runLegacyPushDeltaModel(legacyRows, legacyState, legacyEngine, benchRemovedIds, benchFlags, unreadOnly);
+        const tLegacy1 = performance.now();
+
+        const optRows = buildDeltaRows(5000);
+        const optRowsRef = optRows;
+        const optEngine = mailListEngineModule.createMailListEngine();
+        const optState = {
+          emails: optRows,
+          listTotal: 5000,
+          listOffset: 0,
+          sort: "date",
+          sortDir: "desc",
+          folderId: "INBOX",
+          accountId: "acct-1",
+          unreadOnly,
+          starredOnly: false,
+          hasMoreInCache: false,
+        };
+        optEngine.syncEmails(optRows);
+        let syncCalls = 0;
+        const origSync = optEngine.syncEmails;
+        optEngine.syncEmails = (list) => { syncCalls += 1; return origSync(list); };
+        let spliceCalls = 0;
+        const origSplice = optRows.splice;
+        optRows.splice = function (...args) { spliceCalls += 1; return origSplice.apply(this, args); };
+
+        const tOpt0 = performance.now();
+        const optRes = optEngine.applyPushDelta(
+          { v: 1, accountId: "acct-1", seq: 1, kind: "patch", removedIds: benchRemovedIds, flags: benchFlags },
+          { state: optState, engine: optEngine },
+        );
+        const tOpt1 = performance.now();
+        delete optRows.splice;
+
+        assert.equal(optRes.applied, true);
+        assert.equal(optState.emails, optRowsRef, "batch removal must preserve state.emails array identity in place");
+        assert.equal(optRes.removedCount, legacyRes.removedCount);
+        assert.equal(optRes.filterRemovedCount, legacyRes.filterRemovedCount);
+        assert.equal(optRes.patchedCount, legacyRes.patchedCount);
+        assert.equal(optState.listTotal, legacyState.listTotal);
+        assert.equal(optRows.length, legacyRows.length);
+        assert.equal(spliceCalls, 0, "batch removal must not call per-item Array.prototype.splice");
+        assert.ok(syncCalls <= 1, `single delta must execute <= 1 full syncEmails scan, got ${syncCalls}`);
+
+        if (iter === 0) {
+          assert.deepEqual(
+            optRows.map((r) => `${r.id}:${r.unread ? 1 : 0}:${r.isStarred ? 1 : 0}`),
+            legacyRows.map((r) => `${r.id}:${r.unread ? 1 : 0}:${r.isStarred ? 1 : 0}`),
+            "optimized push-delta output must match legacy model row-for-row",
+          );
+          const refEngine = mailListEngineModule.createMailListEngine();
+          refEngine.syncEmails(optRows);
+          assert.equal(optEngine.emailsById.size, refEngine.emailsById.size);
+          assert.equal(optEngine.emailsByScopedKey.size, refEngine.emailsByScopedKey.size);
+          for (const remId of benchRemovedIds) {
+            assert.equal(optEngine.byId(remId, "acct-1"), null, `removed ${remId} must be evicted from emailsByScopedKey`);
+            assert.equal(optEngine.byId(remId), null, `removed ${remId} must be evicted from emailsById`);
+          }
+          for (let k = 0; k < 50; k += 1) {
+            const th = `th-${k}`;
+            assert.deepEqual(
+              optEngine.byThread("acct-1", th).map((e) => e.id),
+              refEngine.byThread("acct-1", th).map((e) => e.id),
+              `thread bucket ${th} must match fresh syncEmails`,
+            );
+          }
+        }
+        if (iter >= warmup) {
+          legacyMs += (tLegacy1 - tLegacy0);
+          optimizedMs += (tOpt1 - tOpt0);
+          syncCallsPerDelta = syncCalls;
+          spliceCallsPerDelta = spliceCalls;
+        }
+      }
+      const beforeAvg = legacyMs / measured;
+      const afterAvg = optimizedMs / measured;
+      const reductionPct = beforeAvg > 0 ? ((beforeAvg - afterAvg) / beforeAvg) * 100 : 0;
+      return { beforeAvg, afterAvg, reductionPct, syncCallsPerDelta, spliceCallsPerDelta };
+    }
+
+    const stdDeltaPerf = measurePushDeltaBench(false);
+    const unreadDeltaPerf = measurePushDeltaBench(true);
+    assert.ok(
+      stdDeltaPerf.reductionPct >= 50,
+      `standard 5k push-delta must reduce latency >= 50% (before=${stdDeltaPerf.beforeAvg.toFixed(3)}ms, after=${stdDeltaPerf.afterAvg.toFixed(3)}ms, reduction=${stdDeltaPerf.reductionPct.toFixed(1)}%)`,
+    );
+    assert.ok(
+      unreadDeltaPerf.reductionPct >= 50,
+      `unreadOnly 5k push-delta must reduce latency >= 50% (before=${unreadDeltaPerf.beforeAvg.toFixed(3)}ms, after=${unreadDeltaPerf.afterAvg.toFixed(3)}ms, reduction=${unreadDeltaPerf.reductionPct.toFixed(1)}%)`,
+    );
+    assert.equal(stdDeltaPerf.syncCallsPerDelta, 0, "standard removal+flag delta must use incremental eviction (0 syncEmails)");
+    assert.equal(unreadDeltaPerf.syncCallsPerDelta, 0, "unreadOnly removal+filter delta must use incremental eviction (0 syncEmails)");
+
+    // 5b. Parity regressions: actionGen guard, Unread/Starred filter removal, dedup, cross-account shared-id fallback, mixed upsert <= 1 sync
+    {
+      const engine = mailListEngineModule.createMailListEngine();
+      const baseMs = Date.UTC(2026, 11, 25, 10, 0, 0);
+      const rows = [
+        { id: "shared-1", accountId: "acct-1", folderId: "INBOX", threadId: "th-shared", date: new Date(baseMs).toISOString(), unread: true, isRead: false, isStarred: true },
+        { id: "shared-1", accountId: "acct-2", folderId: "INBOX", threadId: "th-shared", date: new Date(baseMs - 1000).toISOString(), unread: true, isRead: false, isStarred: true },
+        { id: "m-guard", accountId: "acct-1", folderId: "INBOX", threadId: "th-g", date: new Date(baseMs - 2000).toISOString(), unread: true, isRead: false, isStarred: true },
+        { id: "m-star", accountId: "acct-1", folderId: "INBOX", threadId: "th-s", date: new Date(baseMs - 3000).toISOString(), unread: true, isRead: false, isStarred: true },
+        { id: "m-dup", accountId: "acct-1", folderId: "INBOX", threadId: "th-d", date: new Date(baseMs - 4000).toISOString(), unread: true, isRead: false, isStarred: true },
+      ];
+      const rowsRef = rows;
+      const state = {
+        emails: rows,
+        listTotal: 5,
+        listOffset: 0,
+        sort: "date",
+        sortDir: "desc",
+        folderId: "INBOX",
+        accountId: "acct-1",
+        allInbox: true,
+        unreadOnly: false,
+        starredOnly: true,
+        hasMoreInCache: true,
+      };
+      engine.syncEmails(rows);
+      let syncCount = 0;
+      const origSync = engine.syncEmails;
+      engine.syncEmails = (list) => { syncCount += 1; return origSync(list); };
+      const removedDomKeys = [];
+      const messageRows = new Map();
+      const visibleMessageRows = new Map();
+      for (const r of rows) {
+        const el = document.createElement("div");
+        el.mailMessage = r;
+        const cached = { row: el, stamp: mailListEngineModule.rowRenderStamp(r, {}), starred: true };
+        messageRows.set(mailListEngineModule.rowKey(r.accountId, r.id), cached);
+        if (!visibleMessageRows.has(r.id)) visibleMessageRows.set(r.id, cached);
+      }
+      const pendingOptimistic = new Map([
+        [mailListEngineModule.rowKey("acct-1", "m-guard"), { localActionGen: 10 }],
+      ]);
+
+      const r1 = engine.applyPushDelta(
+        {
+          v: 1,
+          accountId: "acct-1",
+          seq: 1,
+          kind: "patch",
+          actionGen: 5,
+          removedIds: ["shared-1", "m-guard", "m-dup", "m-dup"],
+          flags: [
+            { id: "m-guard", isStarred: false, actionGen: 5 },
+            { id: "m-star", isStarred: false, actionGen: 5 },
+            { id: "m-dup", isStarred: false, actionGen: 5 },
+          ],
+        },
+        {
+          state,
+          engine,
+          messageRows,
+          visibleMessageRows,
+          pendingOptimisticByMessage: pendingOptimistic,
+          onRemoveRow: (_row, _msg, key) => { removedDomKeys.push(key); },
+        },
+      );
+      assert.equal(r1.applied, true);
+      assert.equal(state.emails, rowsRef, "array identity must be preserved");
+      assert.equal(r1.removedCount, 2, "shared-1 (acct-1) and m-dup removed once each");
+      assert.equal(r1.filterRemovedCount, 1, "m-star filter-removed; m-dup already removed and not double-counted");
+      assert.equal(r1.skippedOptimistic, 2, "m-guard skipped in both removedIds and flags by actionGen guard");
+      assert.equal(r1.needsBackfill, true);
+      assert.equal(state.listTotal, 2);
+      assert.equal(syncCount, 0, "incremental eviction must not invoke full syncEmails");
+      assert.deepEqual(removedDomKeys, ["acct-1\0shared-1", "acct-1\0m-dup", "acct-1\0m-star"]);
+      assert.equal(engine.byId("shared-1", "acct-1"), null, "acct-1 shared-1 evicted");
+      assert.equal(engine.byId("shared-1", "acct-2")?.accountId, "acct-2", "acct-2 shared-1 retained");
+      assert.equal(engine.byId("shared-1")?.accountId, "acct-2", "emailsById must restore surviving acct-2 shared-1");
+      assert.equal(engine.byThread("acct-1", "th-shared").length, 0, "empty acct-1 thread bucket deleted");
+      assert.equal(engine.byThread("acct-2", "th-shared").length, 1, "acct-2 thread bucket preserved");
+      assert.equal(engine.byId("m-guard", "acct-1")?.isStarred, true, "optimistic-guarded m-guard unchanged");
+
+      // Mixed removal + upsert in exact-match home view uses at most 1 syncEmails call
+      state.starredOnly = false;
+      state.allInbox = false;
+      syncCount = 0;
+      const r2 = engine.applyPushDelta(
+        {
+          v: 1,
+          accountId: "acct-1",
+          seq: 2,
+          kind: "patch",
+          actionGen: 10,
+          removedIds: ["m-guard"],
+          upserted: [{ id: "m-new", accountId: "acct-1", folderId: "INBOX", threadId: "th-new", date: new Date(baseMs + 5000).toISOString(), unread: true, isRead: false, isStarred: false }],
+        },
+        { state, engine, messageRows, visibleMessageRows, pendingOptimisticByMessage: pendingOptimistic },
+      );
+      assert.equal(r2.applied, true);
+      assert.equal(r2.removedCount, 1);
+      assert.equal(r2.upsertedCount, 1);
+      assert.ok(syncCount <= 1, `mixed removal+upsert delta must run <= 1 syncEmails, got ${syncCount}`);
+      assert.equal(engine.byId("m-guard", "acct-1"), null);
+      assert.equal(engine.byId("m-new", "acct-1")?.id, "m-new");
+      assert.equal(engine.byThread("acct-1", "th-new").length, 1);
+    }
+
     window.Element.prototype.getBoundingClientRect = origRect;
     document.createElement = origCreate;
-    console.log("check-reader-list-perf: OK (1-parse HTML, 0 sync sticky rect, 1x renderList click, 0 JSON.stringify applyCachedBody, 1x replaceChildren 200-row switch, <=24 motion, scrollIntoView guard, parallel boot)");
+    console.log(
+      `check-reader-list-perf: OK (1-parse HTML, 0 sync sticky rect, 1x renderList click, 0 JSON.stringify applyCachedBody, 1x replaceChildren 200-row switch, <=24 motion, scrollIntoView guard, parallel boot, pushDelta5k std=${stdDeltaPerf.beforeAvg.toFixed(2)}ms->${stdDeltaPerf.afterAvg.toFixed(2)}ms [-${stdDeltaPerf.reductionPct.toFixed(1)}%], unread=${unreadDeltaPerf.beforeAvg.toFixed(2)}ms->${unreadDeltaPerf.afterAvg.toFixed(2)}ms [-${unreadDeltaPerf.reductionPct.toFixed(1)}%], syncCalls=${stdDeltaPerf.syncCallsPerDelta}/${unreadDeltaPerf.syncCallsPerDelta})`,
+    );
   } finally {
     f.dom.window.close();
   }
