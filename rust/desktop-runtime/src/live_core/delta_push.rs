@@ -10,9 +10,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[cfg(test)]
-use std::sync::atomic::{AtomicUsize, Ordering};
-
 use morrow_ipc_dispatcher::runtime_seam::DomainMutation;
 use morrow_storage_core::ReadLane;
 use rusqlite::{params_from_iter, Connection, OptionalExtension};
@@ -302,11 +299,32 @@ const DELTA_FOLDER_COUNTS_CACHE_MAX_ENTRIES: usize = 32;
 const DELTA_MAX_SCOPED_UNREAD_FOLDERS: usize = 4;
 
 #[cfg(test)]
-static TEST_MESSAGE_COLS_INSPECT_CALLS: AtomicUsize = AtomicUsize::new(0);
+type TestCounterMap = OnceLock<Mutex<HashMap<String, usize>>>;
+
 #[cfg(test)]
-static TEST_SCOPED_UNREAD_FAST_PATH_HITS: AtomicUsize = AtomicUsize::new(0);
+static TEST_MESSAGE_COLS_INSPECT_CALLS: TestCounterMap = OnceLock::new();
 #[cfg(test)]
-static TEST_FULL_FOLDER_COUNTS_SCANS: AtomicUsize = AtomicUsize::new(0);
+static TEST_SCOPED_UNREAD_FAST_PATH_HITS: TestCounterMap = OnceLock::new();
+#[cfg(test)]
+static TEST_FULL_FOLDER_COUNTS_SCANS: TestCounterMap = OnceLock::new();
+
+#[cfg(test)]
+fn bump_test_counter(counter: &TestCounterMap, account_id: &str) {
+    let mut guard = counter
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *guard.entry(account_id.to_owned()).or_insert(0) += 1;
+}
+
+#[cfg(test)]
+fn read_test_counter(counter: &TestCounterMap, account_id: &str) -> usize {
+    let guard = counter
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.get(account_id).copied().unwrap_or(0)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct DeltaFileIdentity {
@@ -476,9 +494,12 @@ fn store_cached_folder_counts(entry: CachedAccountFolderCounts) {
     entries.push(entry);
 }
 
-fn inspect_message_cols(conn: &Connection) -> rusqlite::Result<MessageCols> {
+fn inspect_message_cols(
+    conn: &Connection,
+    #[cfg(test)] account_id: &str,
+) -> rusqlite::Result<MessageCols> {
     #[cfg(test)]
-    TEST_MESSAGE_COLS_INSPECT_CALLS.fetch_add(1, Ordering::Relaxed);
+    bump_test_counter(&TEST_MESSAGE_COLS_INSPECT_CALLS, account_id);
 
     let mut cols: HashSet<String> = HashSet::new();
     let mut stmt = conn.prepare("PRAGMA main.table_info(messages)")?;
@@ -516,13 +537,18 @@ fn inspect_message_cols(conn: &Connection) -> rusqlite::Result<MessageCols> {
 fn inspect_message_cols_cached(
     conn: &Connection,
     db_key: Option<&DeltaDbIdentityKey>,
+    #[cfg(test)] account_id: &str,
 ) -> rusqlite::Result<MessageCols> {
     if let Some(key) = db_key {
         if let Some(cached) = lookup_message_cols(key) {
             return Ok(cached);
         }
     }
-    let detected = inspect_message_cols(conn)?;
+    let detected = inspect_message_cols(
+        conn,
+        #[cfg(test)]
+        account_id,
+    )?;
     if let Some(key) = db_key {
         if key.schema_version > 0 && detected.has_messages {
             store_message_cols(key.clone(), detected);
@@ -596,7 +622,7 @@ fn load_folder_counts_raw(
     account_id: &str,
 ) -> rusqlite::Result<(BTreeMap<String, i64>, BTreeMap<String, i64>)> {
     #[cfg(test)]
-    TEST_FULL_FOLDER_COUNTS_SCANS.fetch_add(1, Ordering::Relaxed);
+    bump_test_counter(&TEST_FULL_FOLDER_COUNTS_SCANS, account_id);
 
     let mut totals: BTreeMap<String, i64> = BTreeMap::new();
     {
@@ -749,7 +775,7 @@ fn try_scoped_unread_folder_counts(
     let folder_counts = build_folder_counts_json(&cached.totals, &cached.unreads);
     store_cached_folder_counts(cached);
     #[cfg(test)]
-    TEST_SCOPED_UNREAD_FAST_PATH_HITS.fetch_add(1, Ordering::Relaxed);
+    bump_test_counter(&TEST_SCOPED_UNREAD_FAST_PATH_HITS, &batch.account_id);
     Ok(Some(folder_counts))
 }
 
@@ -871,6 +897,7 @@ fn map_flag_row(
 /// Returns `Ok(None)` if the account has been deleted (preventing stale broadcasts
 /// for removed accounts). Propagates SQLite errors as `Err` so callers fall back
 /// to a safe `kind: "invalidate"` delta instead of fabricating `removedIds`.
+#[cfg(test)]
 pub(crate) fn hydrate_delta_payload_on_conn(
     conn: &Connection,
     batch: &FlushedAccountDelta,
@@ -885,7 +912,12 @@ fn hydrate_delta_payload_with_context(
 ) -> rusqlite::Result<Option<Value>> {
     let tx = conn.unchecked_transaction()?;
     let db_key = build_delta_db_identity_key(ctx.map(|c| c.engine_ptr), &tx);
-    let cols = inspect_message_cols_cached(&tx, db_key.as_ref())?;
+    let cols = inspect_message_cols_cached(
+        &tx,
+        db_key.as_ref(),
+        #[cfg(test)]
+        batch.account_id.as_str(),
+    )?;
     if cols.has_accounts {
         let exists = {
             let mut stmt = tx.prepare_cached("SELECT 1 FROM main.accounts WHERE id = ?1 LIMIT 1")?;
@@ -1736,10 +1768,10 @@ mod tests {
         let (dir, engine) = open_test_engine();
         engine
             .write_raw(WritePriority::Foreground, |conn| {
-                conn.execute("INSERT INTO accounts (id) VALUES ('acct-cache')", [])?;
+                conn.execute("INSERT INTO accounts (id) VALUES ('w7-delta-acct-cache')", [])?;
                 conn.execute(
                     "INSERT INTO messages (id, account_id, folder_path, unread, list_sort_ts)
-                     VALUES ('m-1', 'acct-cache', 'INBOX', 1, 100)",
+                     VALUES ('m-1', 'w7-delta-acct-cache', 'INBOX', 1, 100)",
                     [],
                 )?;
                 Ok(())
@@ -1759,59 +1791,59 @@ mod tests {
         // :memory: direct hydrate_delta_payload_on_conn must cleanly bypass cache.
         let mem = Connection::open_in_memory().unwrap();
         init_delta_test_schema(&mem).unwrap();
-        mem.execute("INSERT INTO accounts (id) VALUES ('acct-mem')", [])
+        mem.execute("INSERT INTO accounts (id) VALUES ('w7-delta-acct-mem')", [])
             .unwrap();
         mem.execute(
             "INSERT INTO messages (id, account_id, folder_path, unread, list_sort_ts)
-             VALUES ('m-mem', 'acct-mem', 'INBOX', 1, 1)",
+             VALUES ('m-mem', 'w7-delta-acct-mem', 'INBOX', 1, 1)",
             [],
         )
         .unwrap();
         let mut mem_coalescer = UiDeltaCoalescer::default();
         mem_coalescer.push(&DomainMutation::FlagsChanged {
-            account_id: "acct-mem".to_owned(),
+            account_id: "w7-delta-acct-mem".to_owned(),
             message_ids: vec!["m-mem".to_owned()],
         });
         let mem_batch = mem_coalescer.drain_due(Instant::now(), true).pop().unwrap();
-        let mem_before = TEST_MESSAGE_COLS_INSPECT_CALLS.load(Ordering::Relaxed);
+        let mem_before = read_test_counter(&TEST_MESSAGE_COLS_INSPECT_CALLS, "w7-delta-acct-mem");
         let mem_out = hydrate_delta_payload_on_conn(&mem, &mem_batch)
             .unwrap()
             .unwrap();
         assert_eq!(mem_out["delta"]["folderCounts"]["INBOX"]["unread"], 1);
         assert_eq!(
-            TEST_MESSAGE_COLS_INSPECT_CALLS.load(Ordering::Relaxed),
+            read_test_counter(&TEST_MESSAGE_COLS_INSPECT_CALLS, "w7-delta-acct-mem"),
             mem_before + 1
         );
 
         let mut coalescer = UiDeltaCoalescer::default();
         coalescer.push(&DomainMutation::FlagsChanged {
-            account_id: "acct-cache".to_owned(),
+            account_id: "w7-delta-acct-cache".to_owned(),
             message_ids: vec!["m-1".to_owned()],
         });
         let b1 = coalescer.drain_due(Instant::now(), true).pop().unwrap();
-        let before_first = TEST_MESSAGE_COLS_INSPECT_CALLS.load(Ordering::Relaxed);
+        let before_first = read_test_counter(&TEST_MESSAGE_COLS_INSPECT_CALLS, "w7-delta-acct-cache");
         let p1 = hydrate_via_engine(&engine, &coalescer, &b1)
             .unwrap()
             .unwrap();
         assert_eq!(p1["delta"]["kind"], "patch");
         assert_eq!(
-            TEST_MESSAGE_COLS_INSPECT_CALLS.load(Ordering::Relaxed),
+            read_test_counter(&TEST_MESSAGE_COLS_INSPECT_CALLS, "w7-delta-acct-cache"),
             before_first + 1,
             "first hydration must inspect schema once"
         );
 
         coalescer.push(&DomainMutation::FlagsChanged {
-            account_id: "acct-cache".to_owned(),
+            account_id: "w7-delta-acct-cache".to_owned(),
             message_ids: vec!["m-1".to_owned()],
         });
         let b2 = coalescer.drain_due(Instant::now(), true).pop().unwrap();
-        let before_second = TEST_MESSAGE_COLS_INSPECT_CALLS.load(Ordering::Relaxed);
+        let before_second = read_test_counter(&TEST_MESSAGE_COLS_INSPECT_CALLS, "w7-delta-acct-cache");
         let p2 = hydrate_via_engine(&engine, &coalescer, &b2)
             .unwrap()
             .unwrap();
         assert_eq!(p2["delta"]["folderCounts"], p1["delta"]["folderCounts"]);
         assert_eq!(
-            TEST_MESSAGE_COLS_INSPECT_CALLS.load(Ordering::Relaxed),
+            read_test_counter(&TEST_MESSAGE_COLS_INSPECT_CALLS, "w7-delta-acct-cache"),
             before_second,
             "steady schema_version must hit MessageCols cache with zero PRAGMA table_info re-runs"
         );
@@ -1824,27 +1856,27 @@ mod tests {
             })
             .unwrap();
         coalescer.push(&DomainMutation::MessagesUpserted {
-            account_id: "acct-cache".to_owned(),
+            account_id: "w7-delta-acct-cache".to_owned(),
             folder: Some("INBOX".to_owned()),
             message_ids: vec!["m-1".to_owned()],
         });
         let b3 = coalescer.drain_due(Instant::now(), true).pop().unwrap();
-        let before_drop = TEST_MESSAGE_COLS_INSPECT_CALLS.load(Ordering::Relaxed);
+        let before_drop = read_test_counter(&TEST_MESSAGE_COLS_INSPECT_CALLS, "w7-delta-acct-cache");
         let err = hydrate_via_engine(&engine, &coalescer, &b3);
         assert!(
             err.is_err(),
             "DROP TABLE messages must invalidate cache and propagate SQLite error: {err:?}"
         );
         assert_eq!(
-            TEST_MESSAGE_COLS_INSPECT_CALLS.load(Ordering::Relaxed),
+            read_test_counter(&TEST_MESSAGE_COLS_INSPECT_CALLS, "w7-delta-acct-cache"),
             before_drop + 1,
             "schema_version bump must miss MessageCols cache"
         );
         // Empty schema (has_messages == false) must never be inserted into cache.
-        let before_retry = TEST_MESSAGE_COLS_INSPECT_CALLS.load(Ordering::Relaxed);
+        let before_retry = read_test_counter(&TEST_MESSAGE_COLS_INSPECT_CALLS, "w7-delta-acct-cache");
         assert!(hydrate_via_engine(&engine, &coalescer, &b3).is_err());
         assert_eq!(
-            TEST_MESSAGE_COLS_INSPECT_CALLS.load(Ordering::Relaxed),
+            read_test_counter(&TEST_MESSAGE_COLS_INSPECT_CALLS, "w7-delta-acct-cache"),
             before_retry + 1
         );
         let _ = dir;
@@ -1857,14 +1889,14 @@ mod tests {
         let folders = ["INBOX", "Archive", "Work", "Sent", "Projects", "Alerts"];
         engine
             .write_raw(WritePriority::Foreground, move |conn| {
-                conn.execute("INSERT INTO accounts (id) VALUES ('acct-flags')", [])?;
+                conn.execute("INSERT INTO accounts (id) VALUES ('w7-delta-acct-flags')", [])?;
                 for (fi, folder) in folders.iter().enumerate() {
                     for i in 0..4_i64 {
                         let id = format!("f{fi}-m{i}");
                         let unread = if i < 2 { 1 } else { 0 };
                         conn.execute(
                             "INSERT INTO messages (id, account_id, folder_path, unread, starred, list_sort_ts)
-                             VALUES (?1, 'acct-flags', ?2, ?3, 0, ?4)",
+                             VALUES (?1, 'w7-delta-acct-flags', ?2, ?3, 0, ?4)",
                             params![id, folder, unread, (fi as i64) * 100 + i],
                         )?;
                     }
@@ -1877,7 +1909,7 @@ mod tests {
 
         // Warm folder-counts cache with an initial flush.
         coalescer.push(&DomainMutation::FlagsChanged {
-            account_id: "acct-flags".to_owned(),
+            account_id: "w7-delta-acct-flags".to_owned(),
             message_ids: vec!["f0-m0".to_owned()],
         });
         let warm = coalescer.drain_due(Instant::now(), true).pop().unwrap();
@@ -1894,28 +1926,28 @@ mod tests {
         engine
             .write_raw(WritePriority::Foreground, |conn| {
                 conn.execute(
-                    "UPDATE messages SET unread = 0 WHERE account_id = 'acct-flags' AND id = 'f0-m0'",
+                    "UPDATE messages SET unread = 0 WHERE account_id = 'w7-delta-acct-flags' AND id = 'f0-m0'",
                     [],
                 )?;
                 Ok(())
             })
             .unwrap();
         coalescer.push(&DomainMutation::FlagsChanged {
-            account_id: "acct-flags".to_owned(),
+            account_id: "w7-delta-acct-flags".to_owned(),
             message_ids: vec!["f0-m0".to_owned()],
         });
         let b1 = coalescer.drain_due(Instant::now(), true).pop().unwrap();
-        let hits_before = TEST_SCOPED_UNREAD_FAST_PATH_HITS.load(Ordering::Relaxed);
-        let scans_before = TEST_FULL_FOLDER_COUNTS_SCANS.load(Ordering::Relaxed);
+        let hits_before = read_test_counter(&TEST_SCOPED_UNREAD_FAST_PATH_HITS, "w7-delta-acct-flags");
+        let scans_before = read_test_counter(&TEST_FULL_FOLDER_COUNTS_SCANS, "w7-delta-acct-flags");
         let p1 = hydrate_via_engine(&engine, &coalescer, &b1)
             .unwrap()
             .unwrap();
         assert_eq!(
-            TEST_SCOPED_UNREAD_FAST_PATH_HITS.load(Ordering::Relaxed),
+            read_test_counter(&TEST_SCOPED_UNREAD_FAST_PATH_HITS, "w7-delta-acct-flags"),
             hits_before + 1
         );
         assert_eq!(
-            TEST_FULL_FOLDER_COUNTS_SCANS.load(Ordering::Relaxed),
+            read_test_counter(&TEST_FULL_FOLDER_COUNTS_SCANS, "w7-delta-acct-flags"),
             scans_before
         );
         let ref1 = full_scan_via_engine(&engine, &b1).unwrap().unwrap();
@@ -1926,14 +1958,14 @@ mod tests {
         engine
             .write_raw(WritePriority::Foreground, |conn| {
                 conn.execute(
-                    "UPDATE messages SET unread = 0 WHERE account_id = 'acct-flags' AND id IN ('f2-m0', 'f2-m1', 'f1-m0')",
+                    "UPDATE messages SET unread = 0 WHERE account_id = 'w7-delta-acct-flags' AND id IN ('f2-m0', 'f2-m1', 'f1-m0')",
                     [],
                 )?;
                 Ok(())
             })
             .unwrap();
         coalescer.push(&DomainMutation::FlagsChanged {
-            account_id: "acct-flags".to_owned(),
+            account_id: "w7-delta-acct-flags".to_owned(),
             message_ids: vec![
                 "f2-m0".to_owned(),
                 "f2-m1".to_owned(),
@@ -1941,17 +1973,17 @@ mod tests {
             ],
         });
         let b2 = coalescer.drain_due(Instant::now(), true).pop().unwrap();
-        let hits_before = TEST_SCOPED_UNREAD_FAST_PATH_HITS.load(Ordering::Relaxed);
-        let scans_before = TEST_FULL_FOLDER_COUNTS_SCANS.load(Ordering::Relaxed);
+        let hits_before = read_test_counter(&TEST_SCOPED_UNREAD_FAST_PATH_HITS, "w7-delta-acct-flags");
+        let scans_before = read_test_counter(&TEST_FULL_FOLDER_COUNTS_SCANS, "w7-delta-acct-flags");
         let p2 = hydrate_via_engine(&engine, &coalescer, &b2)
             .unwrap()
             .unwrap();
         assert_eq!(
-            TEST_SCOPED_UNREAD_FAST_PATH_HITS.load(Ordering::Relaxed),
+            read_test_counter(&TEST_SCOPED_UNREAD_FAST_PATH_HITS, "w7-delta-acct-flags"),
             hits_before + 1
         );
         assert_eq!(
-            TEST_FULL_FOLDER_COUNTS_SCANS.load(Ordering::Relaxed),
+            read_test_counter(&TEST_FULL_FOLDER_COUNTS_SCANS, "w7-delta-acct-flags"),
             scans_before
         );
         let ref2 = full_scan_via_engine(&engine, &b2).unwrap().unwrap();
@@ -1963,14 +1995,14 @@ mod tests {
         engine
             .write_raw(WritePriority::Foreground, |conn| {
                 conn.execute(
-                    "UPDATE messages SET unread = 1 WHERE account_id = 'acct-flags' AND id = 'f2-m0'",
+                    "UPDATE messages SET unread = 1 WHERE account_id = 'w7-delta-acct-flags' AND id = 'f2-m0'",
                     [],
                 )?;
                 Ok(())
             })
             .unwrap();
         coalescer.push(&DomainMutation::FlagsChanged {
-            account_id: "acct-flags".to_owned(),
+            account_id: "w7-delta-acct-flags".to_owned(),
             message_ids: vec!["f2-m0".to_owned()],
         });
         let b3 = coalescer.drain_due(Instant::now(), true).pop().unwrap();
@@ -1983,7 +2015,7 @@ mod tests {
 
         // 4. Touch 5 distinct folders (> DELTA_MAX_SCOPED_UNREAD_FOLDERS) -> falls back to full scan with exact parity.
         coalescer.push(&DomainMutation::FlagsChanged {
-            account_id: "acct-flags".to_owned(),
+            account_id: "w7-delta-acct-flags".to_owned(),
             message_ids: vec![
                 "f0-m1".to_owned(),
                 "f1-m1".to_owned(),
@@ -1993,17 +2025,17 @@ mod tests {
             ],
         });
         let b4 = coalescer.drain_due(Instant::now(), true).pop().unwrap();
-        let hits_before = TEST_SCOPED_UNREAD_FAST_PATH_HITS.load(Ordering::Relaxed);
-        let scans_before = TEST_FULL_FOLDER_COUNTS_SCANS.load(Ordering::Relaxed);
+        let hits_before = read_test_counter(&TEST_SCOPED_UNREAD_FAST_PATH_HITS, "w7-delta-acct-flags");
+        let scans_before = read_test_counter(&TEST_FULL_FOLDER_COUNTS_SCANS, "w7-delta-acct-flags");
         let p4 = hydrate_via_engine(&engine, &coalescer, &b4)
             .unwrap()
             .unwrap();
         assert_eq!(
-            TEST_SCOPED_UNREAD_FAST_PATH_HITS.load(Ordering::Relaxed),
+            read_test_counter(&TEST_SCOPED_UNREAD_FAST_PATH_HITS, "w7-delta-acct-flags"),
             hits_before
         );
         assert_eq!(
-            TEST_FULL_FOLDER_COUNTS_SCANS.load(Ordering::Relaxed),
+            read_test_counter(&TEST_FULL_FOLDER_COUNTS_SCANS, "w7-delta-acct-flags"),
             scans_before + 1
         );
         let ref4 = full_scan_via_engine(&engine, &b4).unwrap().unwrap();
@@ -2016,7 +2048,7 @@ mod tests {
         let (_dir, engine) = open_test_engine();
         engine
             .write_raw(WritePriority::Foreground, |conn| {
-                conn.execute("INSERT INTO accounts (id) VALUES ('acct-struct')", [])?;
+                conn.execute("INSERT INTO accounts (id) VALUES ('w7-delta-acct-struct')", [])?;
                 for (id, folder, unread, ts) in [
                     ("m-1", "INBOX", 1_i64, 10_i64),
                     ("m-2", "INBOX", 1, 20),
@@ -2026,7 +2058,7 @@ mod tests {
                 ] {
                     conn.execute(
                         "INSERT INTO messages (id, account_id, folder_path, unread, list_sort_ts)
-                         VALUES (?1, 'acct-struct', ?2, ?3, ?4)",
+                         VALUES (?1, 'w7-delta-acct-struct', ?2, ?3, ?4)",
                         params![id, folder, unread, ts],
                     )?;
                 }
@@ -2035,44 +2067,44 @@ mod tests {
             .unwrap();
 
         let mut coalescer = UiDeltaCoalescer::default();
-        assert_eq!(coalescer.structural_gen("acct-struct"), 0);
+        assert_eq!(coalescer.structural_gen("w7-delta-acct-struct"), 0);
 
         // Warm cache + confirm pure FlagsChanged hits fast path.
         coalescer.push(&DomainMutation::FlagsChanged {
-            account_id: "acct-struct".to_owned(),
+            account_id: "w7-delta-acct-struct".to_owned(),
             message_ids: vec!["m-1".to_owned()],
         });
         let warm = coalescer.drain_due(Instant::now(), true).pop().unwrap();
         let _ = hydrate_via_engine(&engine, &coalescer, &warm)
             .unwrap()
             .unwrap();
-        assert_eq!(coalescer.structural_gen("acct-struct"), 0);
+        assert_eq!(coalescer.structural_gen("w7-delta-acct-struct"), 0);
 
         // Case A: Cross-folder move (MessagesUpserted { folder: None }) moves unread m-1 INBOX -> Archive.
         engine
             .write_raw(WritePriority::Foreground, |conn| {
                 conn.execute(
-                    "UPDATE messages SET folder_path = 'Archive' WHERE account_id = 'acct-struct' AND id = 'm-1'",
+                    "UPDATE messages SET folder_path = 'Archive' WHERE account_id = 'w7-delta-acct-struct' AND id = 'm-1'",
                     [],
                 )?;
                 Ok(())
             })
             .unwrap();
         coalescer.push(&DomainMutation::MessagesUpserted {
-            account_id: "acct-struct".to_owned(),
+            account_id: "w7-delta-acct-struct".to_owned(),
             folder: None,
             message_ids: vec!["m-1".to_owned()],
         });
-        assert_eq!(coalescer.structural_gen("acct-struct"), 1);
+        assert_eq!(coalescer.structural_gen("w7-delta-acct-struct"), 1);
         let move_batch = coalescer.drain_due(Instant::now(), true).pop().unwrap();
         assert_eq!(move_batch.structural_gen, 1);
 
-        let scans_before = TEST_FULL_FOLDER_COUNTS_SCANS.load(Ordering::Relaxed);
+        let scans_before = read_test_counter(&TEST_FULL_FOLDER_COUNTS_SCANS, "w7-delta-acct-struct");
         let move_payload = hydrate_via_engine(&engine, &coalescer, &move_batch)
             .unwrap()
             .unwrap();
         assert_eq!(
-            TEST_FULL_FOLDER_COUNTS_SCANS.load(Ordering::Relaxed),
+            read_test_counter(&TEST_FULL_FOLDER_COUNTS_SCANS, "w7-delta-acct-struct"),
             scans_before + 1,
             "MessagesUpserted must run full load_folder_counts"
         );
@@ -2092,34 +2124,34 @@ mod tests {
             .write_raw(WritePriority::Foreground, |conn| {
                 conn.execute(
                     "INSERT INTO messages (id, account_id, folder_path, unread, list_sort_ts)
-                     VALUES ('m-oob', 'acct-struct', 'INBOX', 1, 60)",
+                     VALUES ('m-oob', 'w7-delta-acct-struct', 'INBOX', 1, 60)",
                     [],
                 )?;
                 conn.execute(
-                    "UPDATE messages SET starred = 1 WHERE account_id = 'acct-struct' AND id = 'm-2'",
+                    "UPDATE messages SET starred = 1 WHERE account_id = 'w7-delta-acct-struct' AND id = 'm-2'",
                     [],
                 )?;
                 Ok(())
             })
             .unwrap();
         coalescer.push(&DomainMutation::FlagsChanged {
-            account_id: "acct-struct".to_owned(),
+            account_id: "w7-delta-acct-struct".to_owned(),
             message_ids: vec!["m-2".to_owned()],
         });
         let oob_batch = coalescer.drain_due(Instant::now(), true).pop().unwrap();
         assert_eq!(oob_batch.structural_gen, 1);
-        let hits_before = TEST_SCOPED_UNREAD_FAST_PATH_HITS.load(Ordering::Relaxed);
-        let scans_before = TEST_FULL_FOLDER_COUNTS_SCANS.load(Ordering::Relaxed);
+        let hits_before = read_test_counter(&TEST_SCOPED_UNREAD_FAST_PATH_HITS, "w7-delta-acct-struct");
+        let scans_before = read_test_counter(&TEST_FULL_FOLDER_COUNTS_SCANS, "w7-delta-acct-struct");
         let oob_payload = hydrate_via_engine(&engine, &coalescer, &oob_batch)
             .unwrap()
             .unwrap();
         assert_eq!(
-            TEST_SCOPED_UNREAD_FAST_PATH_HITS.load(Ordering::Relaxed),
+            read_test_counter(&TEST_SCOPED_UNREAD_FAST_PATH_HITS, "w7-delta-acct-struct"),
             hits_before,
             "MAX(rowid) advance must bypass scoped unread fast path"
         );
         assert_eq!(
-            TEST_FULL_FOLDER_COUNTS_SCANS.load(Ordering::Relaxed),
+            read_test_counter(&TEST_FULL_FOLDER_COUNTS_SCANS, "w7-delta-acct-struct"),
             scans_before + 1
         );
         let oob_ref = full_scan_via_engine(&engine, &oob_batch).unwrap().unwrap();
@@ -2132,41 +2164,41 @@ mod tests {
 
         // Case C: Live structural_gen race guard (structural mutation queued after drain_due).
         coalescer.push(&DomainMutation::FlagsChanged {
-            account_id: "acct-struct".to_owned(),
+            account_id: "w7-delta-acct-struct".to_owned(),
             message_ids: vec!["m-2".to_owned()],
         });
         let raced_batch = coalescer.drain_due(Instant::now(), true).pop().unwrap();
         assert_eq!(raced_batch.structural_gen, 1);
         coalescer.push(&DomainMutation::MessagesDeleted {
-            account_id: "acct-struct".to_owned(),
+            account_id: "w7-delta-acct-struct".to_owned(),
             message_ids: vec!["m-3".to_owned()],
         });
-        assert_eq!(coalescer.structural_gen("acct-struct"), 2);
-        let hits_before = TEST_SCOPED_UNREAD_FAST_PATH_HITS.load(Ordering::Relaxed);
-        let scans_before = TEST_FULL_FOLDER_COUNTS_SCANS.load(Ordering::Relaxed);
+        assert_eq!(coalescer.structural_gen("w7-delta-acct-struct"), 2);
+        let hits_before = read_test_counter(&TEST_SCOPED_UNREAD_FAST_PATH_HITS, "w7-delta-acct-struct");
+        let scans_before = read_test_counter(&TEST_FULL_FOLDER_COUNTS_SCANS, "w7-delta-acct-struct");
         let _ = hydrate_via_engine(&engine, &coalescer, &raced_batch)
             .unwrap()
             .unwrap();
         assert_eq!(
-            TEST_SCOPED_UNREAD_FAST_PATH_HITS.load(Ordering::Relaxed),
+            read_test_counter(&TEST_SCOPED_UNREAD_FAST_PATH_HITS, "w7-delta-acct-struct"),
             hits_before,
             "live structural_gen drift must reject scoped fast path"
         );
         assert_eq!(
-            TEST_FULL_FOLDER_COUNTS_SCANS.load(Ordering::Relaxed),
+            read_test_counter(&TEST_FULL_FOLDER_COUNTS_SCANS, "w7-delta-acct-struct"),
             scans_before + 1
         );
 
         // Case D: FlagsChanged overflow (> DELTA_MAX_FLAGS) triggers mark_invalidate and bumps structural_gen.
         let _ = coalescer.drain_due(Instant::now(), true);
-        let gen_before_overflow = coalescer.structural_gen("acct-struct");
+        let gen_before_overflow = coalescer.structural_gen("w7-delta-acct-struct");
         let overflow_ids: Vec<String> = (0..=DELTA_MAX_FLAGS).map(|i| format!("ov-{i}")).collect();
         coalescer.push(&DomainMutation::FlagsChanged {
-            account_id: "acct-struct".to_owned(),
+            account_id: "w7-delta-acct-struct".to_owned(),
             message_ids: overflow_ids,
         });
         assert_eq!(
-            coalescer.structural_gen("acct-struct"),
+            coalescer.structural_gen("w7-delta-acct-struct"),
             gen_before_overflow + 1
         );
         let ov_batch = coalescer.drain_due(Instant::now(), true).pop().unwrap();
