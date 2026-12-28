@@ -218,9 +218,40 @@ function dayBoundaries() {
   }
 }
 
+function calendarNarrowAndSurfaceCss() {
+  const appCss = fs.readFileSync(path.join(__dirname, "../renderer/app.css"), "utf8").replace(/\r\n/g, "\n");
+  const awCss = fs.readFileSync(path.join(__dirname, "../renderer/agent-workspace.css"), "utf8").replace(/\r\n/g, "\n");
+
+  const panelBlock = appCss.match(/#calendar-panel\s*\{[^}]+\}/);
+  assert.ok(panelBlock, "#calendar-panel rule must exist");
+  assert.match(panelBlock[0], /overflow:\s*hidden;/, "desktop #calendar-panel keeps overflow: hidden");
+
+  const detailBlock = appCss.match(/#calendar-detail\s*\{[^}]+\}/);
+  assert.ok(detailBlock, "#calendar-detail rule must exist");
+  assert.match(detailBlock[0], /max-height:\s*calc\(100%\s*-\s*76px\);/, "#calendar-detail caps max-height");
+  assert.match(detailBlock[0], /overflow-y:\s*auto;/, "#calendar-detail enables vertical scroll");
+
+  const narrow860 = appCss.match(/@media\s*\(max-width:\s*860px\)\s*\{[\s\S]*?\n\}/);
+  assert.ok(narrow860, "@media (max-width: 860px) block must exist");
+  assert.match(narrow860[0], /#calendar-detail\s*\{[^}]*max-height:\s*calc\(100%\s*-\s*68px\);/, "<=860px #calendar-detail caps max-height");
+
+  const narrow900 = appCss.match(/@media\s*\(max-width:\s*900px\)\s*\{[\s\S]*?\n\}/);
+  assert.ok(narrow900, "@media (max-width: 900px) block must exist");
+  assert.match(narrow900[0], /#calendar-layout\s*\{[^}]*overflow-y:\s*auto;[^}]*overflow-x:\s*hidden;/, "<=900px #calendar-layout scrolls vertically without horizontal overflow");
+  assert.match(narrow900[0], /#calendar-side\s*\{\s*max-height:\s*240px;\s*\}/, "<=900px #calendar-side caps height");
+
+  assert.match(appCss, /:root\[data-theme="dark"\]\s+dialog\s*\{\s*border:\s*1px\s+solid\s+var\(--line\);\s*\}/, "dark dialog has 1px hairline border");
+
+  assert.match(awCss, /\.agent-row-menu-item\.is-danger\s*\{[^}]*color:\s*var\(--aw-danger-ink,\s*var\(--danger,\s*#9f1239\)\);/, "agent row menu danger item uses danger token");
+  assert.match(awCss, /\.agent-row-menu-item\.is-danger:hover,\s*\.agent-row-menu-item\.is-danger:focus-visible\s*\{[^}]*background:\s*var\(--aw-danger-soft,/, "agent row menu danger item styles hover/focus");
+  const darkAw = awCss.match(/:root\[data-theme="dark"\]\s+#agent-panel,\s*:root\[data-theme="dark"\]\s+\.agent-row-menu\s*\{[^}]+\}/);
+  assert.ok(darkAw, "dark agent-row-menu token block must exist");
+  assert.match(darkAw[0], /--aw-danger-ink:\s*#fca5a5;/, "dark agent-row-menu defines accessible danger ink");
+}
+
 async function run() {
   const failures = [];
-  for (const test of [cancelThenReopen, canceledVisibleCalendar, newerEditorAndStaleRead, accountSwitchAndFailure, reorderedMonthReads, validationBeforeDescriptionDiff, mailControls]) {
+  for (const test of [cancelThenReopen, canceledVisibleCalendar, newerEditorAndStaleRead, accountSwitchAndFailure, reorderedMonthReads, validationBeforeDescriptionDiff, mailControls, calendarNarrowAndSurfaceCss]) {
     try { await test(); } catch (e) { failures.push(test.name); console.error(test.name + ": " + e.message); }
   }
   for (const tz of ["UTC", "America/New_York", "Asia/Hong_Kong", "America/Sao_Paulo"]) {

@@ -3729,6 +3729,9 @@ button.agenda-item {
   top: 64px;
   right: 24px;
   width: min(360px, calc(100% - 40px));
+  max-height: calc(100% - 76px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   margin: 0;
   padding: 14px 16px 12px;
   border: 1px solid var(--line);
@@ -3808,7 +3811,11 @@ button.agenda-item {
 @media (max-width: 860px) {
   #calendar-layout { grid-template-columns: 1fr; }
   #calendar-side { max-height: 240px; }
-  #calendar-detail { top: 56px; right: 12px; }
+  #calendar-detail {
+    top: 56px;
+    right: 12px;
+    max-height: calc(100% - 68px);
+  }
 }
 
 [data-theme="dark"] .calendar-day.is-focus { background: rgba(26, 115, 232, 0.12); }
@@ -6222,11 +6229,20 @@ dialog {
   box-shadow: var(--shadow-pop);
 }
 
+:root[data-theme="dark"] dialog {
+  border: 1px solid var(--line);
+}
+
 dialog > form,
 .dialog-body {
   max-height: calc(100vh - 32px);
   overflow: auto;
   padding: 20px 22px;
+}
+
+:root[data-theme="dark"] dialog > form,
+:root[data-theme="dark"] .dialog-body {
+  max-height: calc(100vh - 34px);
 }
 
 dialog::backdrop { background: rgba(16, 40, 34, 0.72); }
@@ -7473,6 +7489,12 @@ textarea { min-height: 140px; resize: vertical; }
   .settings-layout,
   #prefs,
   #prefs .checks { grid-template-columns: 1fr; }
+  #calendar-layout {
+    align-content: start;
+    overflow-y: auto;
+    overflow-x: hidden;
+  }
+  #calendar-side { max-height: 240px; }
 }
 
 @media (min-width: 801px) and (max-width: 1020px) {
