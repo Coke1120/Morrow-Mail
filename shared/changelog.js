@@ -7,6 +7,9 @@
   else root.morrowChangelog = api;
 })(typeof window === "object" ? window : globalThis, function () {
   const NOTES = {
+    "2.4.6": [
+      "Fix IMAP account connection and sync failures on mailboxes with large folder trees or RFC 3501 / Dovecot literal folder names by raising bounded IMAP LIST response limits (16,384 lines / 8 MiB total, preserving 64 KiB single-line and literal caps) and parsing literal folder names within a single line-budget slot (#1639).",
+    ],
     "2.4.5": [
       "Create inbox rules directly from any message menu with one-tap Subject and To suggestions, preview matching downloaded Inbox messages, and batch-apply rules safely in chunks with mid-run Stop and Escape cancellation (#1616).",
       "Read long threads and tables more comfortably with collapsible trailing quoted history (auto-expanding on Find matches), Select all and Clear actions in the table column picker, sticky headers and a First row as headers toggle in CSV/TSV previews, and cleaner table pasting in Compose (#1627, #1628).",
