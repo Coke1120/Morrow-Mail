@@ -20122,8 +20122,13 @@ fn p1_w3_a_live_core_wires_app_runtime_mail_db_engine_and_drains_on_drop() {
     assert!(!req_tok.is_cancelled());
     drop(host);
 
-    // Verify post-commit DomainMutation bumps db_cache_epoch and queues FTS dirty IDs outside locks.
+    // Verify post-commit DomainMutation preserves warm db_cache_epoch (DbCache refreshes via
+    // PRAGMA data_version rather than destructively closing/reopening), skips FTS dirtying on
+    // FlagsChanged, and queues FTS dirty IDs outside locks on content mutations (MessagesUpserted).
     let epoch_before = core.db_cache_epoch.load(std::sync::atomic::Ordering::SeqCst);
+    let _ = core.take_fts_dirty_ids();
+    core.fts_resync_needed.store(false, std::sync::atomic::Ordering::SeqCst);
+    core.fts_catch_up_clean.store(true, std::sync::atomic::Ordering::SeqCst);
     engine
         .write_with_mutations(WritePriority::Foreground, |tx| {
             tx.execute(
@@ -20135,19 +20140,53 @@ fn p1_w3_a_live_core_wires_app_runtime_mail_db_engine_and_drains_on_drop() {
                 (),
                 vec![DomainMutation::FlagsChanged {
                     account_id: "acct-p1".to_owned(),
+                    message_ids: vec!["m-flag-only".to_owned()],
+                }],
+            ))
+        })
+        .unwrap();
+    assert_eq!(
+        core.db_cache_epoch.load(std::sync::atomic::Ordering::SeqCst),
+        epoch_before,
+        "in-place FlagsChanged must not bump db_cache_epoch (DbCache refreshes via PRAGMA data_version)"
+    );
+    assert!(
+        core.snapshot_fts_dirty_ids().is_empty(),
+        "FlagsChanged must not queue dirty message IDs for FTS"
+    );
+    assert!(
+        !core.fts_resync_needed.load(std::sync::atomic::Ordering::SeqCst),
+        "FlagsChanged must not set fts_resync_needed"
+    );
+    assert!(
+        core.fts_catch_up_clean.load(std::sync::atomic::Ordering::SeqCst),
+        "FlagsChanged must not clear fts_catch_up_clean"
+    );
+    assert!(
+        core.delta_coalescer.lock().unwrap().has_pending(),
+        "FlagsChanged must still feed UiDeltaCoalescer"
+    );
+    engine
+        .write_with_mutations(WritePriority::Foreground, |tx| {
+            tx.execute("INSERT OR REPLACE INTO p1_w3_a_probe (id) VALUES ('m-1')", [])?;
+            Ok((
+                (),
+                vec![DomainMutation::MessagesUpserted {
+                    account_id: "acct-p1".to_owned(),
+                    folder: None,
                     message_ids: vec!["m-1".to_owned()],
                 }],
             ))
         })
         .unwrap();
-    let epoch_after = core.db_cache_epoch.load(std::sync::atomic::Ordering::SeqCst);
-    assert!(
-        epoch_after > epoch_before,
-        "post-commit DomainMutation must bump db_cache_epoch"
+    assert_eq!(
+        core.db_cache_epoch.load(std::sync::atomic::Ordering::SeqCst),
+        epoch_before,
+        "in-place MessagesUpserted must not bump db_cache_epoch (DbCache refreshes via PRAGMA data_version)"
     );
     assert!(
         core.snapshot_fts_dirty_ids().iter().any(|id| id == "m-1"),
-        "post-commit DomainMutation must queue dirty message IDs for FTS"
+        "post-commit MessagesUpserted must queue dirty message IDs for FTS"
     );
     let count: i64 = engine
         .read(ReadLane::Fast, Some(&req_tok), |conn| {

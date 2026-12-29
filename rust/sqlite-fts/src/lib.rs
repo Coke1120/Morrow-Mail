@@ -12,6 +12,7 @@ use icu_casemap::CaseMapper;
 use icu_locid::langid;
 use icu_properties::{maps, GeneralCategoryGroup};
 use std::{
+    borrow::Cow,
     cmp::{Ordering, Reverse},
     collections::{BinaryHeap, HashMap, HashSet},
     fmt::{self, Write},
@@ -109,24 +110,47 @@ struct RankedCandidate {
     ascending: bool,
 }
 
+#[inline]
+fn cmp_quality_parts(
+    rel_a: u32,
+    ts_a: i64,
+    id_a: &str,
+    rel_b: u32,
+    ts_b: i64,
+    id_b: &str,
+    ascending: bool,
+) -> Ordering {
+    rel_a
+        .cmp(&rel_b)
+        .then_with(|| if ascending { ts_b.cmp(&ts_a) } else { ts_a.cmp(&ts_b) })
+        .then_with(|| if ascending { id_b.cmp(id_a) } else { id_a.cmp(id_b) })
+}
+
+#[inline]
+fn cmp_score_same_id(
+    rel_a: u32,
+    ts_a: i64,
+    rel_b: u32,
+    ts_b: i64,
+    ascending: bool,
+) -> Ordering {
+    rel_a
+        .cmp(&rel_b)
+        .then_with(|| if ascending { ts_b.cmp(&ts_a) } else { ts_a.cmp(&ts_b) })
+}
+
 impl RankedCandidate {
+    #[inline]
     fn cmp_quality(&self, other: &Self) -> Ordering {
-        self.relevance
-            .cmp(&other.relevance)
-            .then_with(|| {
-                if self.ascending {
-                    other.sort_ts.cmp(&self.sort_ts)
-                } else {
-                    self.sort_ts.cmp(&other.sort_ts)
-                }
-            })
-            .then_with(|| {
-                if self.ascending {
-                    other.message_id.cmp(&self.message_id)
-                } else {
-                    self.message_id.cmp(&other.message_id)
-                }
-            })
+        cmp_quality_parts(
+            self.relevance,
+            self.sort_ts,
+            &self.message_id,
+            other.relevance,
+            other.sort_ts,
+            &other.message_id,
+            self.ascending,
+        )
     }
 }
 
@@ -171,7 +195,8 @@ where
     let k = options.limit;
     let ascending = options.ascending;
 
-    // Track best score per unique message_id and a min-heap of size <= k for O(1) K-th threshold.
+    // Track best score per unique message_id and a min-heap whose peek() is always kept non-stale
+    // after every mutation for O(1) K-th threshold pruning with zero clones on rejected postings.
     let mut best_by_id: HashMap<String, (u32, i64)> = HashMap::with_capacity(k.min(1024));
     let mut heap: BinaryHeap<Reverse<RankedCandidate>> = BinaryHeap::with_capacity(k + 1);
     let mut scanned: usize = 0;
@@ -199,55 +224,54 @@ where
         };
         scanned += 1;
 
-        let candidate = RankedCandidate {
-            relevance: entry.relevance,
-            sort_ts: entry.sort_ts,
-            message_id: entry.message_id,
-            ascending,
-        };
-
-        let should_update = match best_by_id.get(&candidate.message_id) {
-            Some(&(prev_rel, prev_ts)) => {
-                let prev = RankedCandidate {
-                    relevance: prev_rel,
-                    sort_ts: prev_ts,
-                    message_id: candidate.message_id.clone(),
+        let full = best_by_id.len() >= k;
+        // Fast-reject postings <= full k-heap minimum: since every tracked entry is >= worst,
+        // such a posting can neither promote a tracked ID nor displace worst (0 hash lookups, 0 clones).
+        let fast_rejected = full
+            && heap.peek().is_some_and(|Reverse(worst)| {
+                cmp_quality_parts(
+                    entry.relevance,
+                    entry.sort_ts,
+                    &entry.message_id,
+                    worst.relevance,
+                    worst.sort_ts,
+                    &worst.message_id,
                     ascending,
-                };
-                candidate.cmp_quality(&prev) == Ordering::Greater
-            }
-            None => true,
-        };
+                ) != Ordering::Greater
+            });
 
-        if should_update {
-            if best_by_id.len() < k || best_by_id.contains_key(&candidate.message_id) {
-                best_by_id.insert(
-                    candidate.message_id.clone(),
-                    (candidate.relevance, candidate.sort_ts),
-                );
-                heap.push(Reverse(candidate));
-                prune_stale_top(&mut heap, &best_by_id);
+        if !fast_rejected {
+            if let Some(slot) = best_by_id.get_mut(&entry.message_id) {
+                if cmp_score_same_id(entry.relevance, entry.sort_ts, slot.0, slot.1, ascending)
+                    == Ordering::Greater
+                {
+                    *slot = (entry.relevance, entry.sort_ts);
+                    heap.push(Reverse(RankedCandidate {
+                        relevance: entry.relevance,
+                        sort_ts: entry.sort_ts,
+                        message_id: entry.message_id,
+                        ascending,
+                    }));
+                    prune_stale_top(&mut heap, &best_by_id);
+                }
             } else {
-                prune_stale_top(&mut heap, &best_by_id);
-                let beats_worst = heap
-                    .peek()
-                    .is_none_or(|Reverse(worst)| candidate.cmp_quality(worst) == Ordering::Greater);
-                if beats_worst {
+                if full {
                     if let Some(Reverse(evicted)) = heap.pop() {
                         best_by_id.remove(&evicted.message_id);
                     }
-                    best_by_id.insert(
-                        candidate.message_id.clone(),
-                        (candidate.relevance, candidate.sort_ts),
-                    );
-                    heap.push(Reverse(candidate));
-                    prune_stale_top(&mut heap, &best_by_id);
                 }
+                best_by_id.insert(entry.message_id.clone(), (entry.relevance, entry.sort_ts));
+                heap.push(Reverse(RankedCandidate {
+                    relevance: entry.relevance,
+                    sort_ts: entry.sort_ts,
+                    message_id: entry.message_id,
+                    ascending,
+                }));
+                prune_stale_top(&mut heap, &best_by_id);
             }
         }
 
-        if best_by_id.len() >= k {
-            prune_stale_top(&mut heap, &best_by_id);
+        if entry.max_remaining_relevance.is_some() && best_by_id.len() >= k {
             if let Some(Reverse(worst)) = heap.peek() {
                 let can_early_stop = match entry.max_remaining_relevance {
                     Some(rem_rel) if rem_rel < worst.relevance => true,
@@ -371,13 +395,34 @@ fn is_cjk_or_hangul(ch: char) -> bool {
     is_cjk_char(ch) || is_hangul_char(ch)
 }
 
-fn fold_text(text: &str) -> String {
+fn fold_text(text: &str) -> Cow<'_, str> {
+    if text.is_ascii() {
+        if !text.bytes().any(|b| b.is_ascii_uppercase()) {
+            return Cow::Borrowed(text);
+        }
+        return Cow::Owned(text.to_ascii_lowercase());
+    }
+    thread_local! {
+        static CASE_MAPPER: CaseMapper = CaseMapper::new();
+    }
     let normalized: String = text.nfkc().collect();
-    CaseMapper::new()
-        .lowercase_to_string(&normalized, &langid!("und"))
-        .nfd()
-        .filter(|&ch| !unicode_normalization::char::is_combining_mark(ch))
-        .collect()
+    let lowered = CASE_MAPPER
+        .with(|mapper| mapper.lowercase_to_string(&normalized, &langid!("und")));
+    Cow::Owned(
+        lowered
+            .nfd()
+            .filter(|&ch| !unicode_normalization::char::is_combining_mark(ch))
+            .collect(),
+    )
+}
+
+#[inline]
+fn utf16_len(s: &str) -> usize {
+    if s.is_ascii() {
+        s.len()
+    } else {
+        s.encode_utf16().count()
+    }
 }
 
 fn word_runs(folded: &str) -> impl Iterator<Item = &str> {
@@ -385,7 +430,13 @@ fn word_runs(folded: &str) -> impl Iterator<Item = &str> {
     const WORD: GeneralCategoryGroup =
         GeneralCategoryGroup::Letter.union(GeneralCategoryGroup::Number);
     folded
-        .split(move |ch| !WORD.contains(categories.get(ch)))
+        .split(move |ch: char| {
+            if ch.is_ascii() {
+                !ch.is_ascii_alphanumeric()
+            } else {
+                !WORD.contains(categories.get(ch))
+            }
+        })
         .filter(|term| !term.is_empty())
 }
 
@@ -438,6 +489,7 @@ fn is_cjk_suffix_start(prev: char, ch: char) -> bool {
 /// `INDEX_CAP` and `TERM_LENGTH`.
 pub fn index_terms_with_cjk_substrings(text: &str) -> Vec<String> {
     let folded = fold_text(text);
+    let folded_is_ascii = folded.is_ascii();
     let mut tokens = Vec::new();
     let mut seen: HashSet<&str> = HashSet::new();
     let mut cjk_words: Vec<&str> = Vec::new();
@@ -446,8 +498,8 @@ pub fn index_terms_with_cjk_substrings(text: &str) -> Vec<String> {
         if tokens.len() >= INDEX_CAP {
             break;
         }
-        let has_cjk = word.chars().any(is_cjk_or_hangul);
-        if word.encode_utf16().count() <= TERM_LENGTH {
+        let has_cjk = !folded_is_ascii && !word.is_ascii() && word.chars().any(is_cjk_or_hangul);
+        if utf16_len(word) <= TERM_LENGTH {
             if seen.insert(word) {
                 tokens.push(word.to_owned());
                 if has_cjk {
@@ -505,11 +557,11 @@ fn extract_query_terms(query: &str, cap: usize) -> Vec<String> {
         if tokens.len() >= cap {
             break;
         }
-        if word.encode_utf16().count() <= TERM_LENGTH {
+        if utf16_len(word) <= TERM_LENGTH {
             if seen.insert(word) {
                 tokens.push(word.to_owned());
             }
-        } else if word.chars().any(is_cjk_or_hangul) {
+        } else if !word.is_ascii() && word.chars().any(is_cjk_or_hangul) {
             let mut rest = word;
             while !rest.is_empty() && tokens.len() < cap {
                 let chunk = clip_utf16_syllable_safe(rest, TERM_LENGTH);
@@ -531,7 +583,7 @@ fn inspect(text: &str, cap: usize) -> InspectedTerms {
     let mut inspected = InspectedTerms::default();
     let mut seen = HashSet::new();
     for term in word_runs(&folded) {
-        if term.encode_utf16().count() > TERM_LENGTH {
+        if utf16_len(term) > TERM_LENGTH {
             inspected.overlong += 1;
         } else if seen.insert(term) {
             inspected.tokens.push(term.to_owned());
@@ -721,6 +773,22 @@ fn count_terms<E>(
     )
 }
 
+fn count_subject_terms<E>(
+    token: &str,
+    upper: &str,
+    limit: u64,
+    count: &mut impl FnMut(&str, &[Value]) -> Result<u64, E>,
+) -> Result<u64, E> {
+    count(
+        "SELECT COUNT(*) FROM (SELECT 1 FROM message_fts WHERE term >= ? AND term < ? AND field = 'subject' LIMIT ?)",
+        &[
+            token.to_owned().into(),
+            upper.to_owned().into(),
+            (limit as i64).into(),
+        ],
+    )
+}
+
 /// Select ordered message IDs. Run the probes and result against the same read
 /// snapshot. The caller owns row projection and search excerpts.
 pub fn build_query<E>(
@@ -845,49 +913,138 @@ pub fn build_query<E>(
         !account_first && seed.0 > SCOPE_PROBE && matches!(options.sort, Some(SortField::Date));
     let high_freq_single_relevance =
         !account_first && seed.0 > SCOPE_PROBE && options.sort.is_none() && rest.is_empty();
+    let high_freq_multi_relevance =
+        !account_first && seed.0 > SCOPE_PROBE && options.sort.is_none() && !rest.is_empty();
 
     if high_freq_date_sort {
-        let mut bindings = vec![seed.1.to_owned().into(), seed.2.clone().into()];
-        let mut sql = String::from(
-            "WITH search_seed AS MATERIALIZED (SELECT f.message_id FROM message_fts f
-             WHERE f.term >= ? AND f.term < ? GROUP BY +f.message_id)",
-        );
-        let mut in_clauses = String::from("+m.id IN (SELECT message_id FROM search_seed)");
-        for (index, (_, token, upper)) in rest.iter().enumerate() {
-            let number = index + 1;
-            write!(
-                sql,
-                ", search_term_{number} AS MATERIALIZED (SELECT f.message_id
-                 FROM message_fts f WHERE f.term >= ? AND f.term < ? GROUP BY +f.message_id)"
-            )
-            .unwrap();
-            bindings.extend([(*token).to_owned().into(), upper.clone().into()]);
-            write!(
-                in_clauses,
-                " AND +m.id IN (SELECT message_id FROM search_term_{number})"
-            )
-            .unwrap();
-        }
+        let mut bindings = Vec::new();
         let mut m_filters = String::new();
         push_message_scope("m", &mut m_filters, &mut bindings, true, folder.is_none());
         if options.filter_to_me {
             m_filters.push_str(" AND EXISTS (SELECT 1 FROM accounts own WHERE own.id = m.account_id AND morrow_to_me(m.to_json, own.email) = 1)");
         }
+        let mut exists_clauses = String::from(
+            " AND EXISTS (SELECT 1 FROM message_fts f WHERE f.message_id = m.id AND f.term >= ? AND f.term < ?)",
+        );
+        bindings.extend([seed.1.to_owned().into(), seed.2.clone().into()]);
+        for (_, token, upper) in rest {
+            exists_clauses.push_str(
+                " AND EXISTS (SELECT 1 FROM message_fts f WHERE f.message_id = m.id AND f.term >= ? AND f.term < ?)",
+            );
+            bindings.extend([(*token).to_owned().into(), upper.clone().into()]);
+        }
         let direction = if options.ascending { "ASC" } else { "DESC" };
         bindings.push(limit.into());
-        write!(
-            sql,
-            " SELECT m.id AS message_key
+        let sql = format!(
+            "SELECT m.id AS message_key
               FROM messages m
               CROSS JOIN accounts connected ON connected.id = m.account_id
-              WHERE {in_clauses}{m_filters}
+              WHERE 1=1{m_filters}{exists_clauses}
               ORDER BY m.list_sort_ts {direction}, m.id {direction} LIMIT ?"
-        )
-        .unwrap();
+        );
         return Ok(Some(Query { sql, bindings }));
     }
 
     if high_freq_single_relevance {
+        let subj_size = count_subject_terms(seed.1, &seed.2, SCOPE_PROBE + 1, &mut count)?;
+        if subj_size > SCOPE_PROBE {
+            // High-frequency subject tier: walk messages in list_sort_ts DESC order across
+            // subject (6) -> sender (4) -> body (1), stopping as soon as LIMIT is satisfied
+            // without materializing a full-postings GROUP BY temp B-tree.
+            let mut bindings = Vec::new();
+            let mut subj_filters = String::new();
+            push_message_scope("m", &mut subj_filters, &mut bindings, true, folder.is_none());
+            if options.filter_to_me {
+                subj_filters.push_str(" AND EXISTS (SELECT 1 FROM accounts own WHERE own.id = m.account_id AND morrow_to_me(m.to_json, own.email) = 1)");
+            }
+            bindings.extend([
+                seed.1.to_owned().into(),
+                seed.2.clone().into(),
+                limit.into(),
+            ]);
+
+            bindings.push(limit.into());
+            let mut sender_filters = String::new();
+            push_message_scope(
+                "m",
+                &mut sender_filters,
+                &mut bindings,
+                true,
+                folder.is_none(),
+            );
+            if options.filter_to_me {
+                sender_filters.push_str(" AND EXISTS (SELECT 1 FROM accounts own WHERE own.id = m.account_id AND morrow_to_me(m.to_json, own.email) = 1)");
+            }
+            bindings.extend([
+                seed.1.to_owned().into(),
+                seed.2.clone().into(),
+                limit.into(),
+            ]);
+
+            bindings.push(limit.into());
+            let mut lo_filters = String::new();
+            push_message_scope("m", &mut lo_filters, &mut bindings, true, folder.is_none());
+            if options.filter_to_me {
+                lo_filters.push_str(" AND EXISTS (SELECT 1 FROM accounts own WHERE own.id = m.account_id AND morrow_to_me(m.to_json, own.email) = 1)");
+            }
+            bindings.extend([
+                seed.1.to_owned().into(),
+                seed.2.clone().into(),
+                limit.into(),
+                limit.into(),
+            ]);
+
+            let sql = format!(
+                "WITH search_subj AS MATERIALIZED (
+                   SELECT m.id AS message_key, m.list_sort_ts AS sort_key, 6 AS relevance
+                   FROM messages m
+                   CROSS JOIN accounts connected ON connected.id = m.account_id
+                   WHERE 1=1{subj_filters}
+                     AND EXISTS (
+                       SELECT 1 FROM message_fts f
+                       WHERE f.message_id = m.id AND f.term >= ? AND f.term < ? AND f.field = 'subject'
+                     )
+                   ORDER BY m.list_sort_ts DESC, m.id DESC LIMIT ?
+                 ), search_sender AS MATERIALIZED (
+                   SELECT m.id AS message_key, m.list_sort_ts AS sort_key, 4 AS relevance
+                   FROM messages m
+                   CROSS JOIN accounts connected ON connected.id = m.account_id
+                   WHERE (SELECT COUNT(*) FROM search_subj) < ?{sender_filters}
+                     AND EXISTS (
+                       SELECT 1 FROM message_fts f
+                       WHERE f.message_id = m.id AND f.term >= ? AND f.term < ? AND f.field = 'sender'
+                     )
+                     AND +m.id NOT IN (SELECT message_key FROM search_subj)
+                   ORDER BY m.list_sort_ts DESC, m.id DESC LIMIT ?
+                 ), search_lo AS MATERIALIZED (
+                   SELECT m.id AS message_key, m.list_sort_ts AS sort_key, 1 AS relevance
+                   FROM messages m
+                   CROSS JOIN accounts connected ON connected.id = m.account_id
+                   WHERE (SELECT COUNT(*) FROM search_subj) + (SELECT COUNT(*) FROM search_sender) < ?{lo_filters}
+                     AND EXISTS (
+                       SELECT 1 FROM message_fts f
+                       WHERE f.message_id = m.id AND f.term >= ? AND f.term < ?
+                     )
+                     AND +m.id NOT IN (SELECT message_key FROM search_subj)
+                     AND +m.id NOT IN (SELECT message_key FROM search_sender)
+                   ORDER BY m.list_sort_ts DESC, m.id DESC LIMIT ?
+                 ), search_page AS MATERIALIZED (
+                   SELECT message_key, sort_key, relevance FROM (
+                     SELECT message_key, sort_key, relevance FROM search_subj
+                     UNION ALL
+                     SELECT message_key, sort_key, relevance FROM search_sender
+                     UNION ALL
+                     SELECT message_key, sort_key, relevance FROM search_lo
+                   )
+                   ORDER BY relevance DESC, sort_key DESC, message_key DESC LIMIT ?
+                 ) SELECT message_key FROM search_page ORDER BY relevance DESC, sort_key DESC, message_key DESC"
+            );
+            return Ok(Some(Query { sql, bindings }));
+        }
+
+        // Low/moderate subject postings + high-frequency body postings: only group subject/sender
+        // in search_hi_seed (skipping body postings completely) and probe body matches lazily in
+        // list_sort_ts DESC order only if search_hi did not fill LIMIT.
         let mut bindings = vec![seed.1.to_owned().into(), seed.2.clone().into()];
         let mut hi_filters = String::new();
         push_message_scope("m", &mut hi_filters, &mut bindings, true, false);
@@ -896,25 +1053,28 @@ pub fn build_query<E>(
         }
         bindings.push(limit.into());
 
-        // search_lo checks COUNT(*) < limit before scanning m in list_sort_ts DESC order.
         bindings.push(limit.into());
         let mut lo_filters = String::new();
         push_message_scope("m", &mut lo_filters, &mut bindings, true, folder.is_none());
         if options.filter_to_me {
             lo_filters.push_str(" AND EXISTS (SELECT 1 FROM accounts own WHERE own.id = m.account_id AND morrow_to_me(m.to_json, own.email) = 1)");
         }
-        bindings.push(limit.into());
-        bindings.push(limit.into());
+        bindings.extend([
+            seed.1.to_owned().into(),
+            seed.2.clone().into(),
+            limit.into(),
+            limit.into(),
+        ]);
 
         let sql = format!(
-            "WITH search_seed AS MATERIALIZED (
-               SELECT f.message_id, MAX(CASE f.field WHEN 'subject' THEN 6 WHEN 'sender' THEN 4 ELSE 1 END) AS weight
+            "WITH search_hi_seed AS MATERIALIZED (
+               SELECT f.message_id, MAX(CASE f.field WHEN 'subject' THEN 6 ELSE 4 END) AS weight
                FROM message_fts f
-               WHERE f.term >= ? AND f.term < ?
+               WHERE f.term >= ? AND f.term < ? AND f.field IN ('subject', 'sender')
                GROUP BY +f.message_id
              ), search_hi AS MATERIALIZED (
                SELECT m.id AS message_key, m.list_sort_ts AS sort_key, t0.weight AS relevance
-               FROM search_seed t0
+               FROM search_hi_seed t0
                CROSS JOIN messages m ON m.id = t0.message_id
                CROSS JOIN accounts connected ON connected.id = m.account_id
                WHERE t0.weight >= 4{hi_filters}
@@ -923,8 +1083,12 @@ pub fn build_query<E>(
                SELECT m.id AS message_key, m.list_sort_ts AS sort_key, 1 AS relevance
                FROM messages m
                CROSS JOIN accounts connected ON connected.id = m.account_id
-               WHERE (SELECT COUNT(*) FROM search_hi) < ?
-                 AND +m.id IN (SELECT message_id FROM search_seed WHERE weight = 1){lo_filters}
+               WHERE (SELECT COUNT(*) FROM search_hi) < ?{lo_filters}
+                 AND EXISTS (
+                   SELECT 1 FROM message_fts f
+                   WHERE f.message_id = m.id AND f.term >= ? AND f.term < ?
+                 )
+                 AND +m.id NOT IN (SELECT message_key FROM search_hi)
                ORDER BY m.list_sort_ts DESC, m.id DESC LIMIT ?
              ), search_page AS MATERIALIZED (
                SELECT message_key, sort_key, relevance FROM (
@@ -936,6 +1100,129 @@ pub fn build_query<E>(
              ) SELECT message_key FROM search_page ORDER BY relevance DESC, sort_key DESC, message_key DESC"
         );
         return Ok(Some(Query { sql, bindings }));
+    }
+
+    if high_freq_multi_relevance {
+        let mut all_subj_high_freq =
+            count_subject_terms(seed.1, &seed.2, SCOPE_PROBE + 1, &mut count)? > SCOPE_PROBE;
+        if all_subj_high_freq {
+            for (_, token, upper) in rest {
+                if count_subject_terms(token, upper, SCOPE_PROBE + 1, &mut count)? <= SCOPE_PROBE {
+                    all_subj_high_freq = false;
+                    break;
+                }
+            }
+        }
+        if all_subj_high_freq {
+            // Every term has >SCOPE_PROBE subject postings: try the maximum relevance tier
+            // (all terms in subject -> relevance = 6 * term_count) in list_sort_ts DESC order.
+            // If that fills LIMIT, the fallback CTEs evaluate (SELECT COUNT(*) FROM search_max) < ?
+            // as false and scan 0 rows; otherwise fallback computes exact full relevance.
+            let max_rel = 6 * (1 + rest.len() as i64);
+            let mut bindings = Vec::new();
+            let mut max_filters = String::new();
+            push_message_scope("m", &mut max_filters, &mut bindings, true, folder.is_none());
+            if options.filter_to_me {
+                max_filters.push_str(" AND EXISTS (SELECT 1 FROM accounts own WHERE own.id = m.account_id AND morrow_to_me(m.to_json, own.email) = 1)");
+            }
+            let mut max_exists = String::from(
+                " AND EXISTS (SELECT 1 FROM message_fts f WHERE f.message_id = m.id AND f.term >= ? AND f.term < ? AND f.field = 'subject')",
+            );
+            bindings.extend([seed.1.to_owned().into(), seed.2.clone().into()]);
+            for (_, token, upper) in rest {
+                max_exists.push_str(
+                    " AND EXISTS (SELECT 1 FROM message_fts f WHERE f.message_id = m.id AND f.term >= ? AND f.term < ? AND f.field = 'subject')",
+                );
+                bindings.extend([(*token).to_owned().into(), upper.clone().into()]);
+            }
+            bindings.push(limit.into());
+
+            // Fallback CTEs (only scanned when COUNT(*) FROM search_max < limit).
+            bindings.push(limit.into());
+            bindings.extend([seed.1.to_owned().into(), seed.2.clone().into()]);
+            let mut fb_scope = String::new();
+            push_message_scope("scoped", &mut fb_scope, &mut bindings, true, false);
+            let fb_seed_from = if fb_scope.is_empty() {
+                "message_fts f"
+            } else {
+                "message_fts f CROSS JOIN messages scoped ON scoped.id = f.message_id"
+            };
+            let mut sql = format!(
+                "WITH search_max AS MATERIALIZED (
+                   SELECT m.id AS message_key, m.list_sort_ts AS sort_key, {max_rel} AS relevance
+                   FROM messages m
+                   CROSS JOIN accounts connected ON connected.id = m.account_id
+                   WHERE 1=1{max_filters}{max_exists}
+                   ORDER BY m.list_sort_ts DESC, m.id DESC LIMIT ?
+                 ), search_seed AS MATERIALIZED (
+                   SELECT f.message_id, MAX(CASE f.field WHEN 'subject' THEN 6 WHEN 'sender' THEN 4 ELSE 1 END) AS weight
+                   FROM {fb_seed_from}
+                   WHERE (SELECT COUNT(*) FROM search_max) < ?
+                     AND f.term >= ? AND f.term < ?{fb_scope}
+                   GROUP BY +f.message_id
+                 )"
+            );
+            let mut joins = String::new();
+            let mut rank = String::from("t0.weight");
+            for (index, (_, token, upper)) in rest.iter().enumerate() {
+                let number = index + 1;
+                write!(
+                    sql,
+                    ", search_term_{number} AS MATERIALIZED (
+                       SELECT f.message_id, MAX(CASE f.field WHEN 'subject' THEN 6 WHEN 'sender' THEN 4 ELSE 1 END) AS weight
+                       FROM message_fts f
+                       WHERE (SELECT COUNT(*) FROM search_max) < ?
+                         AND f.term >= ? AND f.term < ?
+                       GROUP BY +f.message_id
+                     )"
+                )
+                .unwrap();
+                bindings.push(limit.into());
+                bindings.extend([(*token).to_owned().into(), upper.clone().into()]);
+                write!(
+                    joins,
+                    " CROSS JOIN search_term_{number} t{number} ON t{number}.message_id = t0.message_id"
+                )
+                .unwrap();
+                write!(rank, " + t{number}.weight").unwrap();
+            }
+
+            let mut fb_filters = vec!["(SELECT COUNT(*) FROM search_max) < ?"];
+            bindings.push(limit.into());
+            if let Some(account) = account {
+                fb_filters.push("m.account_id = ?");
+                bindings.push(account.to_owned().into());
+            }
+            if options.filter_to_me {
+                fb_filters.push("EXISTS (SELECT 1 FROM accounts own WHERE own.id = m.account_id AND morrow_to_me(m.to_json, own.email) = 1)");
+            }
+            let fb_where = format!(" WHERE {}", fb_filters.join(" AND "));
+            bindings.push(limit.into());
+            bindings.push(limit.into());
+            bindings.push(limit.into());
+            bindings.push(limit.into());
+
+            write!(
+                sql,
+                ", search_fallback AS MATERIALIZED (
+                   SELECT m.id AS message_key, m.list_sort_ts AS sort_key, ({rank}) AS relevance
+                   FROM search_seed t0{joins} CROSS JOIN messages m ON m.id = t0.message_id
+                   CROSS JOIN accounts connected ON connected.id = m.account_id{fb_where}
+                   ORDER BY relevance DESC, sort_key DESC, message_key DESC LIMIT ?
+                 ), search_page AS MATERIALIZED (
+                   SELECT message_key, sort_key, relevance FROM (
+                     SELECT message_key, sort_key, relevance FROM search_max
+                     WHERE (SELECT COUNT(*) FROM search_max) >= ?
+                     UNION ALL
+                     SELECT message_key, sort_key, relevance FROM search_fallback
+                     WHERE (SELECT COUNT(*) FROM search_max) < ?
+                   )
+                   ORDER BY relevance DESC, sort_key DESC, message_key DESC LIMIT ?
+                 ) SELECT message_key FROM search_page ORDER BY relevance DESC, sort_key DESC, message_key DESC"
+            )
+            .unwrap();
+            return Ok(Some(Query { sql, bindings }));
+        }
     }
 
     let mut bindings = vec![seed.1.to_owned().into(), seed.2.clone().into()];
@@ -1697,7 +1984,7 @@ mod tests {
             "expected Hangul syllable-boundary suffix {expected_quarter:?} in {hangul_terms:?}"
         );
         assert!(
-            hangul_terms.iter().any(|t| t.starts_with(&expected_elec)),
+            hangul_terms.iter().any(|t| t.starts_with(expected_elec.as_ref())),
             "expected Hangul suffix starting with {expected_elec:?} in {hangul_terms:?}"
         );
         // No token may start on a Jungseong/Jongseong continuation jamo.
@@ -2127,6 +2414,251 @@ mod tests {
         assert_eq!(
             outcome_none.message_ids,
             vec!["s-500".to_owned(), "b-100".to_owned()]
+        );
+    }
+
+    #[test]
+    fn perf4_fold_text_ascii_fast_path_borrows_lowercase_and_matches_unicode() {
+        assert!(matches!(
+            fold_text("invoice-2026 alpha"),
+            Cow::Borrowed("invoice-2026 alpha")
+        ));
+        assert_eq!(
+            fold_text("Quarterly INVOICE #42").as_ref(),
+            "quarterly invoice #42"
+        );
+        assert_eq!(
+            fold_text("Ｃafé 東京タワー e\u{0301} İ").as_ref(),
+            "cafe 東京タワー e i"
+        );
+        assert_eq!(
+            inspect_terms("Quarterly INVOICE #42").tokens,
+            vec!["quarterly", "invoice", "42"]
+        );
+    }
+
+    #[test]
+    fn perf4_scan_postings_top_k_100k_deterministic_tie_breaking_and_promotions() {
+        let total = 100_000usize;
+        let k = 50usize;
+
+        for ascending in [false, true] {
+            let mut expected_best: HashMap<String, (u32, i64)> = HashMap::new();
+            let mut entries = Vec::with_capacity(total);
+            for i in 0..total {
+                // Deliberately include duplicate message IDs with both promotions and demotions,
+                // tied relevance, and tied sort_ts so deterministic message_id tie-breaking is exercised.
+                let msg_num = if i % 7 == 0 { i / 7 } else { i };
+                let id = format!("m-{msg_num:06}");
+                let rel = match i % 23 {
+                    0 => 6,
+                    1 | 2 => 4,
+                    _ => 1,
+                };
+                let ts = ((i * 7919) % 10_000) as i64;
+                expected_best
+                    .entry(id.clone())
+                    .and_modify(|prev| {
+                        if cmp_score_same_id(rel, ts, prev.0, prev.1, ascending)
+                            == Ordering::Greater
+                        {
+                            *prev = (rel, ts);
+                        }
+                    })
+                    .or_insert((rel, ts));
+                entries.push(PostingEntry {
+                    message_id: id,
+                    relevance: rel,
+                    sort_ts: ts,
+                    max_remaining_relevance: None,
+                    max_remaining_sort_ts: None,
+                });
+            }
+
+            let mut expected: Vec<(u32, i64, String)> = expected_best
+                .into_iter()
+                .map(|(id, (rel, ts))| (rel, ts, id))
+                .collect();
+            expected.sort_by(|a, b| {
+                cmp_quality_parts(b.0, b.1, &b.2, a.0, a.1, &a.2, ascending)
+            });
+            expected.truncate(k);
+            let expected_ids: Vec<String> = expected.into_iter().map(|(_, _, id)| id).collect();
+
+            let mut iter = entries.into_iter();
+            let outcome = scan_postings_top_k(
+                TopKOptions {
+                    limit: k,
+                    ascending,
+                    check_stride: CANCEL_CHECK_STRIDE,
+                },
+                || false,
+                || -> Result<_, ()> { Ok(iter.next()) },
+            )
+            .unwrap();
+            assert_eq!(outcome.scanned, total);
+            assert!(!outcome.early_terminated);
+            assert_eq!(outcome.message_ids, expected_ids);
+        }
+    }
+
+    #[test]
+    #[ignore = "100k Top-K and fold_text microbenchmark (run with --release -- --ignored --nocapture)"]
+    fn perf4_bench_100k_topk_and_fold_text_ascii() {
+        use std::time::Instant;
+
+        // 1. 100k scan_postings_top_k microbenchmark
+        let total = 100_000usize;
+        let k = 100usize;
+        let template: Vec<PostingEntry> = (0..total)
+            .map(|i| PostingEntry {
+                message_id: format!("fixture-msg-{i:06}"),
+                relevance: match i % 50 {
+                    0 => 6,
+                    1..=3 => 4,
+                    _ => 1,
+                },
+                sort_ts: ((i * 7919) % 50_000) as i64,
+                max_remaining_relevance: None,
+                max_remaining_sort_ts: None,
+            })
+            .collect();
+
+        // Baseline (legacy) algorithm that inserts into best_by_id & clones before checking heap worst
+        let legacy_scan = |entries: Vec<PostingEntry>| -> Vec<String> {
+            let mut best_by_id: HashMap<String, (u32, i64)> = HashMap::with_capacity(k);
+            let mut heap: BinaryHeap<Reverse<RankedCandidate>> = BinaryHeap::with_capacity(k + 1);
+            for entry in entries {
+                let candidate = RankedCandidate {
+                    relevance: entry.relevance,
+                    sort_ts: entry.sort_ts,
+                    message_id: entry.message_id,
+                    ascending: false,
+                };
+                let should_update = match best_by_id.get(&candidate.message_id) {
+                    Some(&(prev_rel, prev_ts)) => {
+                        let prev = RankedCandidate {
+                            relevance: prev_rel,
+                            sort_ts: prev_ts,
+                            message_id: candidate.message_id.clone(),
+                            ascending: false,
+                        };
+                        candidate.cmp_quality(&prev) == Ordering::Greater
+                    }
+                    None => true,
+                };
+                if should_update {
+                    if best_by_id.len() < k || best_by_id.contains_key(&candidate.message_id) {
+                        best_by_id.insert(
+                            candidate.message_id.clone(),
+                            (candidate.relevance, candidate.sort_ts),
+                        );
+                        heap.push(Reverse(candidate));
+                    } else {
+                        while let Some(Reverse(top)) = heap.peek() {
+                            match best_by_id.get(&top.message_id) {
+                                Some(&(rel, ts)) if rel == top.relevance && ts == top.sort_ts => break,
+                                _ => {
+                                    heap.pop();
+                                }
+                            }
+                        }
+                        if heap
+                            .peek()
+                            .is_none_or(|Reverse(worst)| candidate.cmp_quality(worst) == Ordering::Greater)
+                        {
+                            if let Some(Reverse(evicted)) = heap.pop() {
+                                best_by_id.remove(&evicted.message_id);
+                            }
+                            best_by_id.insert(
+                                candidate.message_id.clone(),
+                                (candidate.relevance, candidate.sort_ts),
+                            );
+                            heap.push(Reverse(candidate));
+                        }
+                    }
+                }
+            }
+            let mut ranked: Vec<RankedCandidate> = best_by_id
+                .into_iter()
+                .map(|(message_id, (relevance, sort_ts))| RankedCandidate {
+                    relevance,
+                    sort_ts,
+                    message_id,
+                    ascending: false,
+                })
+                .collect();
+            ranked.sort_by(|a, b| b.cmp_quality(a));
+            ranked.truncate(k);
+            ranked.into_iter().map(|c| c.message_id).collect()
+        };
+
+        let rounds = 5;
+        let mut topk_before = Vec::with_capacity(rounds);
+        let mut topk_after = Vec::with_capacity(rounds);
+        for _ in 0..rounds {
+            let e1 = template.clone();
+            let t0 = Instant::now();
+            let legacy_ids = legacy_scan(e1);
+            topk_before.push(t0.elapsed().as_secs_f64() * 1000.0);
+
+            let mut iter = template.clone().into_iter();
+            let t1 = Instant::now();
+            let fast = scan_postings_top_k(
+                TopKOptions::new(k),
+                || false,
+                || -> Result<_, ()> { Ok(iter.next()) },
+            )
+            .unwrap();
+            topk_after.push(t1.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(fast.message_ids, legacy_ids);
+        }
+        topk_before.sort_by(f64::total_cmp);
+        topk_after.sort_by(f64::total_cmp);
+        eprintln!(
+            "PERF4_100K_TOPK before_median_ms={:.3} after_median_ms={:.3} speedup={:.2}x reduction_pct={:.1}%",
+            topk_before[rounds / 2],
+            topk_after[rounds / 2],
+            topk_before[rounds / 2] / topk_after[rounds / 2].max(1e-6),
+            (1.0 - topk_after[rounds / 2] / topk_before[rounds / 2]) * 100.0
+        );
+
+        // 2. 100k fold_text ASCII microbenchmark (legacy Unicode pipeline vs ASCII fast-path)
+        let samples: Vec<String> = (0..100_000usize)
+            .map(|i| {
+                if i % 2 == 0 {
+                    format!("invoice-2026-q4-report-{i} billing@vendor.example")
+                } else {
+                    format!("Quarterly Invoice #{i} from Finance Team <billing@vendor.example>")
+                }
+            })
+            .collect();
+        let legacy_fold = |text: &str| -> String {
+            let normalized: String = text.nfkc().collect();
+            CaseMapper::new()
+                .lowercase_to_string(&normalized, &langid!("und"))
+                .nfd()
+                .filter(|&ch| !unicode_normalization::char::is_combining_mark(ch))
+                .collect()
+        };
+        let t0 = Instant::now();
+        let mut legacy_bytes = 0usize;
+        for s in &samples {
+            legacy_bytes += legacy_fold(s).len();
+        }
+        let fold_before_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = Instant::now();
+        let mut fast_bytes = 0usize;
+        for s in &samples {
+            fast_bytes += fold_text(s).len();
+        }
+        let fold_after_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(legacy_bytes, fast_bytes);
+        eprintln!(
+            "PERF4_100K_FOLD_ASCII before_ms={fold_before_ms:.2} after_ms={fold_after_ms:.2} speedup={:.1}x reduction_pct={:.1}%",
+            fold_before_ms / fold_after_ms.max(1e-6),
+            (1.0 - fold_after_ms / fold_before_ms) * 100.0
         );
     }
 }

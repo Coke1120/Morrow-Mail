@@ -2284,6 +2284,8 @@ button.signature-pick .hint { display: block; font-weight: 400; }
   #notice.collapsed { animation: none; }
 }
 
+:root[data-reduced-motion="1"] #notice.collapsed { animation: none; }
+
 #undo, #undo-send, #undo-schedule, #undo-details { padding: 2px 8px; }
 
 #undo-details-popover {
@@ -3727,6 +3729,9 @@ button.agenda-item {
   top: 64px;
   right: 24px;
   width: min(360px, calc(100% - 40px));
+  max-height: calc(100% - 76px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   margin: 0;
   padding: 14px 16px 12px;
   border: 1px solid var(--line);
@@ -3806,7 +3811,11 @@ button.agenda-item {
 @media (max-width: 860px) {
   #calendar-layout { grid-template-columns: 1fr; }
   #calendar-side { max-height: 240px; }
-  #calendar-detail { top: 56px; right: 12px; }
+  #calendar-detail {
+    top: 56px;
+    right: 12px;
+    max-height: calc(100% - 68px);
+  }
 }
 
 [data-theme="dark"] .calendar-day.is-focus { background: rgba(26, 115, 232, 0.12); }
@@ -4087,6 +4096,8 @@ button.provider-mini {
 @media (prefers-reduced-motion: reduce) {
   .provider-columns .provider-row { transition: none; }
 }
+
+:root[data-reduced-motion="1"] .provider-columns .provider-row { transition: none; }
 
 .provider-row:focus-visible {
   outline: 2px solid var(--accent-ink);
@@ -5422,6 +5433,8 @@ button.attachment-toggle:hover { background: var(--hover); }
   .attachment-toggle .attachment-chevron { transition: none; }
 }
 
+:root[data-reduced-motion="1"] .attachment-toggle .attachment-chevron { transition: none; }
+
 button.attachment-zip {
   display: inline-flex;
   align-items: center;
@@ -6116,6 +6129,9 @@ button.attachment-name:hover { text-decoration: underline; }
   .fold-loading-spin { animation: none; }
 }
 
+:root[data-reduced-motion="1"] :is(.quote-chevron, .rail, .fold-toggle svg) { transition: none; }
+:root[data-reduced-motion="1"] :is(button.is-syncing svg, .page-busy-spin, .fold-loading-spin) { animation: none; }
+
 .compose-quote-body {
   overflow: auto;
   flex: 1 1 auto;
@@ -6213,11 +6229,20 @@ dialog {
   box-shadow: var(--shadow-pop);
 }
 
+:root[data-theme="dark"] dialog {
+  border: 1px solid var(--line);
+}
+
 dialog > form,
 .dialog-body {
   max-height: calc(100vh - 32px);
   overflow: auto;
   padding: 20px 22px;
+}
+
+:root[data-theme="dark"] dialog > form,
+:root[data-theme="dark"] .dialog-body {
+  max-height: calc(100vh - 34px);
 }
 
 dialog::backdrop { background: rgba(16, 40, 34, 0.72); }
@@ -7464,6 +7489,12 @@ textarea { min-height: 140px; resize: vertical; }
   .settings-layout,
   #prefs,
   #prefs .checks { grid-template-columns: 1fr; }
+  #calendar-layout {
+    align-content: start;
+    overflow-y: auto;
+    overflow-x: hidden;
+  }
+  #calendar-side { max-height: 240px; }
 }
 
 @media (min-width: 801px) and (max-width: 1020px) {
@@ -7482,8 +7513,6 @@ textarea { min-height: 140px; resize: vertical; }
   html[data-nav="expanded"] {
     --rail-w: min(160px, 28vw);
   }
-  /* The stacked list can be shorter than its controls. Let them scroll away. */
-  .list-head { position: static; }
   .app { flex-direction: row; overflow-x: hidden; }
   .rail {
     flex-direction: column;
@@ -7502,7 +7531,8 @@ textarea { min-height: 140px; resize: vertical; }
   .actions { margin-left: auto; }
   .shell {
     grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: 180px 220px minmax(240px, 1fr);
+    grid-template-rows: 120px minmax(320px, 1.35fr) minmax(180px, 1fr);
+    overflow: auto;
     padding: 0 8px 8px;
     min-width: 0;
   }
@@ -7627,6 +7657,7 @@ textarea { min-height: 140px; resize: vertical; }
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+  min-width: 0;
   margin-top: 8px;
 }
 
@@ -7635,6 +7666,8 @@ textarea { min-height: 140px; resize: vertical; }
   flex-wrap: wrap;
   gap: 6px;
   flex: 1 1 100%;
+  min-width: 0;
+  max-width: 100%;
   margin: 0;
   padding: 0;
   list-style: none;
@@ -7644,24 +7677,51 @@ textarea { min-height: 140px; resize: vertical; }
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
   max-width: 100%;
+  box-sizing: border-box;
   padding: 2px 4px 2px 10px;
   border: 1px solid var(--line);
   border-radius: 999px;
   background: var(--hover);
   font-size: 12px;
+  overflow-wrap: anywhere;
 }
 
 .compose-attachments .name {
+  min-width: 0;
+  flex: 1 1 auto;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   max-width: 240px;
 }
 
-.compose-attachments .size { color: var(--muted); }
+.compose-attachments .size {
+  flex: 0 0 auto;
+  white-space: nowrap;
+  color: var(--muted);
+}
 
-.compose-attachments button { height: 24px; padding: 0 8px; }
+.compose-attachments button {
+  flex: 0 0 auto;
+  white-space: nowrap;
+  height: 24px;
+  padding: 0 8px;
+}
+
+@media (max-width: 480px) {
+  .compose-attachments li {
+    flex-wrap: wrap;
+    row-gap: 4px;
+    padding: 6px 8px 6px 10px;
+    border-radius: 14px;
+  }
+
+  .compose-attachments .name {
+    max-width: 100%;
+  }
+}
 
 #compose-attach-error { flex-basis: 100%; margin: 0; }
 
@@ -7861,9 +7921,6 @@ textarea { min-height: 140px; resize: vertical; }
   :is(#message-list, #reader, #folders)::-webkit-scrollbar-thumb { background: ButtonText; }
 }
 @media (prefers-contrast: more) { #message-list, #reader, #folders { --scroll-thumb: var(--ink, #1a2420); } }
-@media (max-width: 800px) {
-  .shell { grid-template-rows: 120px minmax(320px, auto) minmax(240px, 1fr); }
-}
 @supports selector(::-webkit-scrollbar) {
   #message-list, #reader, #folders { scrollbar-color: auto; }
 }
@@ -7871,6 +7928,9 @@ textarea { min-height: 140px; resize: vertical; }
   .side { overflow-x: hidden; overflow-y: auto; }
   #side-mail { flex: 0 0 auto; min-width: 0; }
   #folders { overflow-x: hidden; overflow-y: visible; }
+  /* The stacked list can be shorter than its controls. Let them scroll away with #messages. */
+  #messages { overflow-x: hidden; overflow-y: auto; }
+  #message-list { flex: 1 0 auto; min-height: 0; overflow-x: auto; overflow-y: visible; }
 }
 
 .delivery-receipt { width: min(760px, 90vw); padding: 24px; max-height: 85vh; overflow: auto; }
@@ -8489,11 +8549,11 @@ html[data-window="translate"] #reader .translate-column h2 {
 @media (max-width: 800px) {
   #shell[data-mail-layout] {
     grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: 120px minmax(var(--mail-list-min-height, 200px), 1fr) minmax(180px, 1fr);
+    grid-template-rows: 120px minmax(max(var(--mail-list-min-height, 200px), 320px), 1.35fr) minmax(180px, 1fr);
     overflow: auto;
   }
   #shell[data-mail-layout] > .side, #shell[data-mail-layout] > #messages, #shell[data-mail-layout] > #reader-area { grid-column: 1; grid-row: auto; }
-  #shell[data-mail-layout="window"] { grid-template-rows: 120px minmax(var(--mail-list-min-height, 200px), 1fr); }
+  #shell[data-mail-layout="window"] { grid-template-rows: 120px minmax(max(var(--mail-list-min-height, 200px), 320px), 1fr); }
 }
 
 /* First-use guide shares the shell's native dialog, theme, and motion. */
@@ -8501,12 +8561,12 @@ html[data-window="translate"] #reader .translate-column h2 {
 .setup-guide-sheet { display: flex; flex-direction: column; gap: 14px; }
 #setup-guide-steps { display: flex; flex-wrap: wrap; gap: 6px; }
 #setup-guide-steps button { flex: 1 1 120px; text-align: left; font-size: 12px; }
-#setup-guide-steps [aria-current="step"] { outline: 2px solid var(--accent, #193c34); outline-offset: -2px; }
-.setup-guide-card { border: 1px solid var(--border, #d6ddd9); border-radius: 14px; padding: 24px; }
+#setup-guide-steps [aria-current="step"] { outline: 2px solid var(--accent-ink); outline-offset: -2px; }
+.setup-guide-card { border: 1px solid var(--line); border-radius: 14px; padding: 24px; }
 .setup-guide-card h3 { font-size: 24px; margin: 4px 0 12px; }
 .setup-guide-card p { line-height: 1.6; }
 .setup-guide-footer { justify-content: space-between; }
-.setup-guide-settings { padding-bottom: 20px; margin-bottom: 20px; border-bottom: 1px solid var(--border, #d6ddd9); }
+.setup-guide-settings { padding-bottom: 20px; margin-bottom: 20px; border-bottom: 1px solid var(--line); }
 @media (max-width: 540px) { .setup-guide-card { padding: 16px; } #setup-guide-steps button { flex-basis: 45%; } }
 .setup-guide-sheet > * { flex-shrink: 0; }
 #setup-guide-steps button { height: auto; min-height: 42px; padding: 8px 10px; line-height: 1.35; }
@@ -9458,6 +9518,7 @@ button:is(.is-syncing, .is-fetching) svg {
   button svg,
   .btn svg,
   .folder-icon,
+  .rail,
   .rail-btn,
   button.chip,
   .features-tabs button,
@@ -9466,16 +9527,64 @@ button:is(.is-syncing, .is-fetching) svg {
   .agent-view-switch button,
   button.folder-twist svg,
   .folder-twist-mark svg,
+  .fold-toggle svg,
+  .quote-chevron,
+  .attachment-toggle .attachment-chevron,
+  .provider-columns .provider-row,
   .selection-bar,
   .row-actions,
   .row-opening-spin,
   .page-busy,
+  .page-busy-spin,
   .fold-loading,
   .fold-loading-spin,
-  .stage-busy
-) {
+  .stage-busy,
+  #attachment-preview-image,
+  #attachment-preview-pages,
+  #attachment-preview-message,
+  #attachment-preview-data,
+  .wk-dialog-backdrop,
+  #compose-find-panel,
+  .compose-find-row,
+  #schedule-zone-row,
+  #schedule-offset-row,
+  #compose-preview-recipient-changes,
+  #agent-safety-review > :not(summary),
+  .settings-disclosure > :not(summary),
+  .cli-guide details > :not(summary),
+  #compose-schedule-tools > :not(summary),
+  #compose-preview-recipient-domains > :not(summary),
+  .body-pending,
+  .reader-body-loading,
+  .mail-view-menu,
+  .mail-column-menu,
+  .organize-menu,
+  .compact-menu,
+  .body-sync-scroll,
+  .recipient-suggest,
+  .compose-color-palette,
+  .compose-ai-popover,
+  #undo-details-popover,
+  #notice,
+  .folder-operation-activity,
+  #attachment-transfer-activity,
+  .message-summary,
+  .agent-card-detail,
+  .body-sync[data-state="running"] #body-sync-label
+),
+:root[data-reduced-motion="1"] dialog::backdrop {
   animation: none !important;
   transition: none !important;
+}
+
+:root[data-reduced-motion="1"] button:is(.is-syncing, .is-fetching, .is-loading, [aria-busy="true"])::after {
+  animation: none !important;
+  display: none;
+}
+
+:root[data-reduced-motion="1"] button.is-syncing svg,
+:root[data-reduced-motion="1"] button.is-fetching svg {
+  animation: none !important;
 }
 
 :root[data-reduced-motion="1"] :is(button, .btn, button:hover, .btn:hover, button:active, .btn:active) {
@@ -9496,6 +9605,11 @@ button:is(.is-syncing, .is-fetching) svg {
   .folder-twist-mark[data-open="false"] svg
 ) {
   transform: rotate(-90deg);
+}
+
+:root[data-reduced-motion="1"] .row-actions {
+  opacity: 1;
+  transform: translateY(-50%);
 }
 
 @media print {

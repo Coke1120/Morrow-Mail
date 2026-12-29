@@ -2582,6 +2582,7 @@ let mailColumnResize = null;
 let mailColumnWidthSave = Promise.resolve();
 let mailColumnWidthRevision = 0;
 let mailColumnMeasureFrame = null;
+let mailColumnObservedWidth = null;
 const mailColumnDefaultMinimum = { star: 40, date: 80, recipient: 80, sender: 84, subject: 112, location: 100 };
 function mailColumnDefaultsForViewport() {
   const width = typeof window !== "undefined" ? Number(window.innerWidth) || 0 : 0;
@@ -2598,10 +2599,12 @@ function mailColumnWidthBounds(key) {
 }
 function paintMailColumnWidthValues(handles, saved) {
   // Collect all automatic widths before updating any accessible values.
+  let allAutomaticMeasured = true;
   const widths = handles.map(handle => {
     const key = handle.dataset.resizeColumn;
     if (Object.hasOwn(saved, key)) return saved[key];
     const measured = handle.parentElement.getBoundingClientRect?.().width || 0;
+    if (!handle.parentElement.hidden && !(measured > 0)) allAutomaticMeasured = false;
     const [min, max] = mailColumnWidthBounds(key);
     return Math.max(min, Math.min(max, Math.round(measured || mailColumnDefaultMinimum[key])));
   });
@@ -2610,14 +2613,26 @@ function paintMailColumnWidthValues(handles, saved) {
     handle.setAttribute("aria-valuenow", String(width));
     handle.setAttribute("aria-valuetext", width + " pixels" + (Object.hasOwn(saved, handle.dataset.resizeColumn) ? "" : ", automatic width"));
   });
+  return allAutomaticMeasured;
 }
-function applyMailColumnWidths(list = $("message-list"), deferMeasurements = false) {
-  if (mailColumnMeasureFrame !== null) {
-    if (typeof window.cancelAnimationFrame === "function") window.cancelAnimationFrame(mailColumnMeasureFrame);
-    mailColumnMeasureFrame = null;
+const mailColumnAppliedState = new WeakMap();
+function sameMailColumnHandles(prevHandles, nextHandles) {
+  if (!Array.isArray(prevHandles) || prevHandles.length !== nextHandles.length) return false;
+  for (let i = 0; i < nextHandles.length; i += 1) {
+    if (prevHandles[i] !== nextHandles[i]) return false;
   }
-  if (!list) return;
+  return true;
+}
+function applyMailColumnWidths(list = $("message-list"), deferMeasurements = false, forceMeasure = false) {
+  if (!list) {
+    if (mailColumnMeasureFrame !== null) {
+      if (typeof window.cancelAnimationFrame === "function") window.cancelAnimationFrame(mailColumnMeasureFrame);
+      mailColumnMeasureFrame = null;
+    }
+    return;
+  }
   const saved = normalizedMailColumnWidths();
+  const viewportWidth = typeof window !== "undefined" ? (Number(window.innerWidth) || 0) : 0;
   const minWidths = mailColumnDefaultsForViewport();
   const defaults = {
     star: "40px",
@@ -2628,21 +2643,74 @@ function applyMailColumnWidths(list = $("message-list"), deferMeasurements = fal
     location: `minmax(${minWidths.location}px, 1fr)`,
   };
   const visible = visibleMailColumns();
-  list.style.setProperty("--mail-star-column", String(visible.indexOf("star") + 1));
-  list.style.setProperty("--mail-columns", visible.map(key => Object.hasOwn(saved, key) ? saved[key] + "px" : defaults[key]).join(" "));
-  list.style.setProperty("--mail-columns-min", (visible.reduce((sum, key) => sum + (saved[key] ?? minWidths[key]), 54) + (visible.length - 1) * 10) + "px");
+  const starColumn = String(visible.indexOf("star") + 1);
+  const columns = visible.map(key => Object.hasOwn(saved, key) ? saved[key] + "px" : defaults[key]).join(" ");
+  const columnsMin = (visible.reduce((sum, key) => sum + (saved[key] ?? minWidths[key]), 54) + (visible.length - 1) * 10) + "px";
+  const savedKey = visible.filter(key => Object.hasOwn(saved, key)).map(key => `${key}:${saved[key]}`).join(",");
   const handles = [...list.querySelectorAll("[data-resize-column]")];
+  const automaticHandles = handles.filter(handle => !Object.hasOwn(saved, handle.dataset.resizeColumn));
+  const cached = mailColumnAppliedState.get(list);
+  const styleMatches = typeof list.style?.getPropertyValue === "function"
+    ? (list.style.getPropertyValue("--mail-star-column") === starColumn
+      && list.style.getPropertyValue("--mail-columns") === columns
+      && list.style.getPropertyValue("--mail-columns-min") === columnsMin)
+    : true;
+  const varsMatch = Boolean(
+    cached
+    && cached.starColumn === starColumn
+    && cached.columns === columns
+    && cached.columnsMin === columnsMin
+    && styleMatches
+  );
+  const tupleMatches = Boolean(
+    varsMatch
+    && cached.savedKey === savedKey
+    && sameMailColumnHandles(cached.handles, handles)
+  );
+  const measureContextMatches = Boolean(
+    cached
+    && cached.viewportWidth === viewportWidth
+    && cached.observedWidth === mailColumnObservedWidth
+  );
+  if (tupleMatches) {
+    if (!automaticHandles.length) return;
+    if (!forceMeasure && cached.measured && measureContextMatches) return;
+    if (!forceMeasure && deferMeasurements && mailColumnMeasureFrame !== null && measureContextMatches) return;
+  }
+  if (mailColumnMeasureFrame !== null) {
+    if (typeof window.cancelAnimationFrame === "function") window.cancelAnimationFrame(mailColumnMeasureFrame);
+    mailColumnMeasureFrame = null;
+  }
+  if (!varsMatch) {
+    list.style.setProperty("--mail-star-column", starColumn);
+    list.style.setProperty("--mail-columns", columns);
+    list.style.setProperty("--mail-columns-min", columnsMin);
+  }
+  const entry = {
+    starColumn,
+    columns,
+    columnsMin,
+    savedKey,
+    handles,
+    viewportWidth,
+    observedWidth: mailColumnObservedWidth,
+    measured: false,
+  };
+  mailColumnAppliedState.set(list, entry);
   if (!deferMeasurements || typeof window.requestAnimationFrame !== "function") {
-    paintMailColumnWidthValues(handles, saved);
+    entry.measured = paintMailColumnWidthValues(handles, saved);
     return;
   }
   paintMailColumnWidthValues(handles.filter(handle => Object.hasOwn(saved, handle.dataset.resizeColumn)), saved);
-  const automaticHandles = handles.filter(handle => !Object.hasOwn(saved, handle.dataset.resizeColumn));
-  if (!automaticHandles.length) return;
+  if (!automaticHandles.length) {
+    entry.measured = true;
+    return;
+  }
   // Layout can settle between frames before measuring the automatic columns.
   mailColumnMeasureFrame = window.requestAnimationFrame(() => {
     mailColumnMeasureFrame = null;
-    paintMailColumnWidthValues(automaticHandles, saved);
+    const allMeasured = paintMailColumnWidthValues(automaticHandles, saved);
+    if (mailColumnAppliedState.get(list) === entry) entry.measured = allMeasured;
   });
 }
 async function loadMailColumnWidths() {
@@ -2651,7 +2719,7 @@ async function loadMailColumnWidths() {
     const saved = await api.invoke("morrow:configGetMailColumnWidths");
     if (revision !== mailColumnWidthRevision) return;
     state.mailColumnWidths = normalizedMailColumnWidths(saved);
-    applyMailColumnWidths();
+    applyMailColumnWidths(undefined, true);
   } catch { /* Unavailable settings keep the responsive default. */ }
 }
 function saveMailColumnWidths(key) {
@@ -2699,7 +2767,7 @@ function wireMailColumnResize(cell, key) {
   handle.setAttribute("aria-valuemin", String(min));
   handle.setAttribute("aria-valuemax", String(max));
   handle.title = "Drag to resize. Left / Right: 10 pixels; Shift: 50 pixels. Home / End: minimum / maximum. Double-click or Delete: automatic width. Escape cancels a drag.";
-  handle.addEventListener("focus", () => { if (!mailColumnResize) applyMailColumnWidths(); });
+  handle.addEventListener("focus", () => { if (!mailColumnResize) applyMailColumnWidths(undefined, false, true); });
   handle.addEventListener("click", event => { event.preventDefault(); event.stopPropagation(); });
   handle.addEventListener("dragstart", event => { event.preventDefault(); event.stopPropagation(); });
   handle.addEventListener("dblclick", event => {
@@ -2973,7 +3041,7 @@ function wireMailColumns() {
   document.addEventListener("pointerdown", event => { if (!event.target.closest?.("#mail-column-menu")) closeMailColumnMenu(); }, true);
   window.addEventListener("resize", () => closeMailColumnMenu(true));
   window.addEventListener("blur", () => closeMailColumnMenu(true));
-  $("message-list").addEventListener("scroll", () => { if (Date.now() >= mailColumnLayoutScrollUntil) closeMailColumnMenu(true); });
+  $("message-list").addEventListener("scroll", () => { if (Date.now() >= mailColumnLayoutScrollUntil) closeMailColumnMenu(true); }, { passive: true });
   document.addEventListener("keydown", event => {
     if (event.key !== "Escape" || isImeComposing(event)) return;
     if (mailColumnDrag) { event.preventDefault(); event.stopPropagation(); cancelMailColumnDrag(); return; }
@@ -6103,7 +6171,23 @@ function wireMailView() {
   document.addEventListener("pointerdown", event => { if (!control.contains(event.target)) closeMailViewMenu(); });
   control.addEventListener("focusout", event => { if (!control.contains(event.relatedTarget)) closeMailViewMenu(); });
   if (typeof window.ResizeObserver === "function") {
-    const observer = new window.ResizeObserver(() => { syncMailListMinimum(); syncMailSplitterValues(); if (!mailColumnResize) applyMailColumnWidths(); });
+    const observer = new window.ResizeObserver((entries) => {
+      syncMailListMinimum();
+      syncMailSplitterValues();
+      const messagesEl = $("messages");
+      const messagesEntry = Array.isArray(entries)
+        ? entries.find(item => item && item.target === messagesEl)
+        : null;
+      if (messagesEntry?.contentRect) {
+        const observedWidth = messagesEntry.contentRect.width;
+        if (observedWidth !== mailColumnObservedWidth) {
+          mailColumnObservedWidth = observedWidth;
+          const cached = mailColumnAppliedState.get($("message-list"));
+          if (cached) cached.measured = false;
+        }
+      }
+      if (!mailColumnResize) applyMailColumnWidths(undefined, true);
+    });
     observer.observe($("list-head"));
     observer.observe($("list-paging"));
     observer.observe($("messages"));
@@ -11488,17 +11572,65 @@ function rowCheck(email, selected) {
   return box;
 }
 
-function syncRowActionIcons(row, active) {
-  const actions = row?.querySelector?.(".row-actions");
-  if (!actions) return;
+function buildRowActions(row, email) {
+  const actions = document.createElement("div");
+  actions.className = "row-actions";
+  actions.setAttribute("data-testid", "mail-row-actions");
+  if (!email) return actions;
+  if (email.outbox) {
+    const undo = rowAction("undo-outbox", "Undo send", null, undefined, true);
+    if (email.outboxStatus === "sending") undo.disabled = true;
+    actions.appendChild(undo);
+    return actions;
+  }
+  const hasStarOverlay = !!row?.querySelector?.(".row-star-overlay");
+  if (!hasStarOverlay) {
+    const starred = !!email.isStarred;
+    actions.appendChild(rowAction("star", starred ? "Unstar" : "Star", () => toggleStar(row.mailMessage, false), starIcon(starred, 16), true));
+  }
+  const unread = !!email.unread;
+  actions.append(
+    rowAction("read", unread ? "Mark read" : "Mark unread", null, undefined, true),
+    rowAction("reply", "Reply", null, undefined, true),
+    rowAction("reply-all", "Reply All", null, undefined, true),
+    rowAction("forward", "Forward", () => replyFromList(row.mailMessage, "forward"), undefined, true),
+    rowAction("delete", "Delete", null, undefined, true),
+  );
+  if (isLocalMail(email)) for (const action of actions.querySelectorAll('[data-action="reply"], [data-action="reply-all"], [data-action="forward"]')) action.remove();
+  if (state.query) {
+    const reveal = rowAction("show-in-folder", "Show in folder", null, false, true);
+    reveal.classList.add("show-in-folder");
+    reveal.textContent = "Show in folder";
+    actions.prepend(reveal);
+  }
+  return actions;
+}
+
+function rowActionsBusy(row) {
+  return !!row?.querySelector?.('.row-action:disabled, .row-action[aria-busy="true"]');
+}
+
+function syncRowActionIcons(row, active, opts = null) {
+  if (!row) return;
+  const actions = row.querySelector?.(".row-actions") || null;
+  if (!active) {
+    if (!actions) return;
+    const ignoreActiveElement = !!(opts && opts.ignoreActiveElement);
+    if (!ignoreActiveElement && typeof document !== "undefined" && row.contains?.(document.activeElement)) return;
+    if (row.mailMessage?.id && readerCurrentId() === row.mailMessage.id) return;
+    if (rowActionsBusy(row)) return;
+    actions.remove();
+    return;
+  }
+  if (!actions) {
+    if (!row.mailMessage) return;
+    row.appendChild(buildRowActions(row, row.mailMessage));
+    return;
+  }
   for (const button of actions.children) {
     if (!button.classList?.contains("row-action")) continue;
     const action = button.dataset.action;
     if (action === "show-in-folder") continue;
-    if (!active) {
-      if (button.firstChild) button.replaceChildren();
-      continue;
-    }
     if (button.firstElementChild) continue;
     const label = button.getAttribute("aria-label") || button.title || "";
     button.appendChild(action === "star" ? starIcon(!!row.mailMessage?.isStarred, 16) : rowIcon(label));
@@ -11514,21 +11646,30 @@ function ensureMailListDelegation(list) {
   if (delegation) return delegation;
   delegation = { hoveredRow: null, focusedRow: null };
   mailListDelegationState.set(list, delegation);
-  const keepIcons = (row) => !!row && (row === delegation.hoveredRow || row === delegation.focusedRow || row.contains(document.activeElement));
+  const keepActions = (row, focusOpts = null) => {
+    if (!row) return false;
+    if (row === delegation.hoveredRow || row === delegation.focusedRow) return true;
+    const focusNode = focusOpts && "focusTarget" in focusOpts
+      ? focusOpts.focusTarget
+      : (typeof document !== "undefined" ? document.activeElement : null);
+    if (focusNode && row.contains?.(focusNode)) return true;
+    if (row.mailMessage?.id && readerCurrentId() === row.mailMessage.id) return true;
+    return rowActionsBusy(row);
+  };
 
   list.addEventListener("mouseover", (event) => {
     const row = event.target?.closest?.(".message-row") || null;
     if (row === delegation.hoveredRow) return;
     const previous = delegation.hoveredRow;
     delegation.hoveredRow = row && list.contains(row) ? row : null;
-    if (previous && !keepIcons(previous)) syncRowActionIcons(previous, false);
+    if (previous && !keepActions(previous)) syncRowActionIcons(previous, false);
     if (delegation.hoveredRow) syncRowActionIcons(delegation.hoveredRow, true);
   });
 
   list.addEventListener("mouseleave", () => {
     const previous = delegation.hoveredRow;
     delegation.hoveredRow = null;
-    if (previous && !keepIcons(previous)) syncRowActionIcons(previous, false);
+    if (previous && !keepActions(previous)) syncRowActionIcons(previous, false);
   });
 
   list.addEventListener("focusin", (event) => {
@@ -11541,7 +11682,7 @@ function ensureMailListDelegation(list) {
     if (delegation.focusedRow && delegation.focusedRow !== next) {
       const previous = delegation.focusedRow;
       delegation.focusedRow = next;
-      if (!keepIcons(previous)) syncRowActionIcons(previous, false);
+      if (!keepActions(previous)) syncRowActionIcons(previous, false);
     } else {
       delegation.focusedRow = next;
     }
@@ -11554,7 +11695,9 @@ function ensureMailListDelegation(list) {
     if (delegation.focusedRow && delegation.focusedRow !== next) {
       const previous = delegation.focusedRow;
       delegation.focusedRow = next;
-      if (!keepIcons(previous)) syncRowActionIcons(previous, false);
+      if (!keepActions(previous, { focusTarget: event.relatedTarget || null })) {
+        syncRowActionIcons(previous, false, { ignoreActiveElement: true });
+      }
       if (delegation.focusedRow) syncRowActionIcons(delegation.focusedRow, true);
     }
   });
@@ -11584,14 +11727,20 @@ function ensureMailListDelegation(list) {
       if (actionButton.disabled) return;
       const action = actionButton.dataset.action;
       const rowKey = (email.accountId || "") + "\0" + (email.id || "");
+      const runGuarded = (fn, opts) => {
+        const task = guard(fn, opts);
+        if (task && typeof task.finally === "function") {
+          task.finally(() => { if (!keepActions(row)) syncRowActionIcons(row, false); });
+        }
+      };
       if (action === "forward") { if (!state.busy) attachmentAction(() => replyFromList(row.mailMessage, "forward")); }
-      else if (action === "star") guard(() => toggleStar(row.mailMessage, false), { key: "msg-action:star:" + rowKey, button: actionButton });
-      else if (action === "read") guard(() => setRead(row.mailMessage, !!row.mailMessage.unread), { key: "msg-action:read:" + rowKey, button: actionButton });
-      else if (action === "reply") guard(() => replyFromList(row.mailMessage, "reply"), { key: "msg-action:reply:" + rowKey, button: actionButton });
-      else if (action === "reply-all") guard(() => replyFromList(row.mailMessage, "all"), { key: "msg-action:reply-all:" + rowKey, button: actionButton });
-      else if (action === "delete") guard(() => deleteFromList(row.mailMessage), { button: actionButton });
-      else if (action === "undo-outbox") guard(() => undoOutboxItem(row.mailMessage), { button: actionButton });
-      else if (action === "show-in-folder") guard(() => showSearchResultInFolder(row.mailMessage), { key: "msg-action:show-in-folder:" + rowKey, button: actionButton });
+      else if (action === "star") runGuarded(() => toggleStar(row.mailMessage, false), { key: "msg-action:star:" + rowKey, button: actionButton });
+      else if (action === "read") runGuarded(() => setRead(row.mailMessage, !!row.mailMessage.unread), { key: "msg-action:read:" + rowKey, button: actionButton });
+      else if (action === "reply") runGuarded(() => replyFromList(row.mailMessage, "reply"), { key: "msg-action:reply:" + rowKey, button: actionButton });
+      else if (action === "reply-all") runGuarded(() => replyFromList(row.mailMessage, "all"), { key: "msg-action:reply-all:" + rowKey, button: actionButton });
+      else if (action === "delete") runGuarded(() => deleteFromList(row.mailMessage), { button: actionButton });
+      else if (action === "undo-outbox") runGuarded(() => undoOutboxItem(row.mailMessage), { button: actionButton });
+      else if (action === "show-in-folder") runGuarded(() => showSearchResultInFolder(row.mailMessage), { key: "msg-action:show-in-folder:" + rowKey, button: actionButton });
       return;
     }
 
@@ -11816,18 +11965,27 @@ function syncRowOpeningState(row, emailId) {
     if (opening) button.setAttribute("aria-busy", "true");
     else button.removeAttribute("aria-busy");
   }
-  const gutter = button?.querySelector?.(".gutter") || row.querySelector?.(".gutter");
-  if (!gutter) return opening;
-  let spin = gutter.querySelector?.(".row-opening-spin");
+  let gutter = button?.querySelector?.(".gutter") || row.querySelector?.(".gutter");
   if (opening) {
+    if (!gutter && button && typeof document.createElement === "function") {
+      gutter = document.createElement("span");
+      gutter.className = "gutter";
+      gutter.setAttribute("aria-hidden", "true");
+      if (typeof button.prepend === "function") button.prepend(gutter);
+      else button.appendChild(gutter);
+    }
+    if (!gutter) return opening;
+    let spin = gutter.querySelector?.(".row-opening-spin");
     if (!spin && typeof document.createElement === "function") {
       spin = document.createElement("span");
       spin.className = "row-opening-spin";
       spin.setAttribute("aria-hidden", "true");
       gutter.appendChild(spin);
     }
-  } else if (spin) {
-    spin.remove();
+  } else if (gutter) {
+    const spin = gutter.querySelector?.(".row-opening-spin");
+    if (spin) spin.remove();
+    if (!gutter.children?.length && typeof gutter.remove === "function") gutter.remove();
   }
   return opening;
 }
@@ -11855,46 +12013,55 @@ function messageRow(email, mailbox = null, columns = visibleMailColumns(), locat
     flag.textContent = "Unread";
     button.appendChild(flag);
   }
-  const name = senderName(email.from);
-  const gutter = document.createElement("span");
-  gutter.className = "gutter";
-  gutter.setAttribute("aria-hidden", "true");
+  const isCurrent = !!email.id && readerCurrentId() === email.id;
+  let gutter = null;
   if (email.unread) {
+    gutter = document.createElement("span");
+    gutter.className = "gutter";
+    gutter.setAttribute("aria-hidden", "true");
     const dot = document.createElement("span");
     dot.className = "unread-dot";
     gutter.appendChild(dot);
   }
-  const avatar = document.createElement("span");
-  avatar.className = "avatar";
-  avatar.setAttribute("aria-hidden", "true");
-  avatar.textContent = senderInitial(name);
-  avatar.style.backgroundColor = avatarColor(name);
+  const hasStarColumn = columns.includes("star");
+  const hasDateColumn = columns.includes("date");
+  const hasRecipientColumn = columns.includes("recipient");
+  const hasSenderColumn = columns.includes("sender");
   const main = document.createElement("span");
   main.className = "row-main";
-  const from = document.createElement("span");
-  from.className = "from";
-  from.append(email.from || "(no sender)");
-  from.title = email.from || "(no sender)";
+  let from = null;
+  if (hasSenderColumn) {
+    from = document.createElement("span");
+    from.className = "from";
+    from.append(email.from || "(no sender)");
+    from.title = email.from || "(no sender)";
+  }
   const subjectLine = document.createElement("span");
   subjectLine.className = "subject-line";
   const subject = document.createElement("span");
   subject.className = "subject";
   subject.textContent = email.subject || "(no subject)";
-  const when = document.createElement("time");
-  when.className = "when";
-  const stamp = email.date ? new Date(email.date) : null;
-  const validStamp = stamp && !Number.isNaN(stamp.getTime());
-  const stampTitle = validStamp ? shownWhen(stamp, true) + " · " + stamp.toISOString() : "No date or time";
-  if (validStamp) when.dateTime = stamp.toISOString();
-  when.textContent = validStamp ? mailListDateText(stamp, now) : "";
   subject.title = subject.textContent;
-  when.title = stampTitle;
-  when.setAttribute("aria-label", validStamp ? stampTitle : "Date and time unavailable");
-  const recipient = document.createElement("span");
-  recipient.className = "recipient";
-  recipient.textContent = mailRecipientText(email) || "(no recipient)";
-  recipient.title = recipient.textContent;
-  subjectLine.append(mailReplyForwardCell(email));
+  let when = null;
+  if (hasDateColumn) {
+    when = document.createElement("time");
+    when.className = "when";
+    const stamp = email.date ? new Date(email.date) : null;
+    const validStamp = stamp && !Number.isNaN(stamp.getTime());
+    const stampTitle = validStamp ? shownWhen(stamp, true) + " · " + stamp.toISOString() : "No date or time";
+    if (validStamp) when.dateTime = stamp.toISOString();
+    when.textContent = validStamp ? mailListDateText(stamp, now) : "";
+    when.title = stampTitle;
+    when.setAttribute("aria-label", validStamp ? stampTitle : "Date and time unavailable");
+  }
+  let recipient = null;
+  if (hasRecipientColumn) {
+    recipient = document.createElement("span");
+    recipient.className = "recipient";
+    recipient.textContent = mailRecipientText(email) || "(no recipient)";
+    recipient.title = recipient.textContent;
+  }
+  if (email.replied === true || email.forwarded === true || isCurrent) subjectLine.append(mailReplyForwardCell(email));
   if (email.hasAttachments === true) subjectLine.append(mailAttachmentPrefix());
   subjectLine.append(subject);
   const snippet = document.createElement("span");
@@ -11918,14 +12085,16 @@ function messageRow(email, mailbox = null, columns = visibleMailColumns(), locat
     attachmentMatchBadge.textContent = "Attachment: " + matchedAttachment;
     attachmentMatchBadge.title = attachmentMatchBadge.textContent;
   }
-  const starSlot = document.createElement("span");
-  starSlot.setAttribute("aria-hidden", "true");
+  let starSlot = null;
+  if (hasStarColumn) {
+    starSlot = document.createElement("span");
+    starSlot.setAttribute("aria-hidden", "true");
+  }
   const locationCell = location ? document.createElement("span") : null;
   if (locationCell) {
     locationCell.textContent = location;
     locationCell.title = location;
   }
-  const hasStarColumn = columns.includes("star");
   const cells = { star: starSlot, date: when, recipient, sender: from, subject: subjectLine, location: locationCell };
   for (const key of columns) {
     const cell = cells[key];
@@ -11934,44 +12103,27 @@ function messageRow(email, mailbox = null, columns = visibleMailColumns(), locat
   }
   main.append(snippet);
   if (attachmentMatchBadge) main.append(attachmentMatchBadge);
-  button.append(gutter, avatar, main);
-  const actions = document.createElement("div");
-  actions.className = "row-actions";
-  actions.setAttribute("data-testid", "mail-row-actions");
-  const unread = !!email.unread;
-  const starAction = rowAction("star", "Star", () => toggleStar(row.mailMessage, false), hasStarColumn && !email.outbox ? starIcon(false, 16) : false, true);
-  if (hasStarColumn && !email.outbox) {
-    const overlay = document.createElement("span");
-    overlay.className = "row-star-overlay";
-    overlay.appendChild(starAction);
-    row.append(rowCheck(email, selected), button, overlay, actions);
-  } else if (!email.outbox) {
-    actions.appendChild(starAction);
-    row.append(rowCheck(email, selected), button, actions);
-  }
-  actions.append(
-    rowAction("read", unread ? "Mark read" : "Mark unread", null, false, true),
-    rowAction("reply", "Reply", null, false, true),
-    rowAction("reply-all", "Reply All", null, false, true),
-    rowAction("forward", "Forward", () => replyFromList(row.mailMessage, "forward"), false, true),
-    rowAction("delete", "Delete", null, false, true),
-  );
-  if (isLocalMail(email)) for (const action of actions.querySelectorAll('[data-action="reply"], [data-action="reply-all"], [data-action="forward"]')) action.remove();
+  if (gutter) button.append(gutter, main);
+  else button.append(main);
   if (email.outbox) {
-    const undo = rowAction("undo-outbox", "Undo send", null, false, true);
-    if (email.outboxStatus === "sending") undo.disabled = true;
-    actions.replaceChildren(undo);
-    row.append(button, actions);
+    row.append(button);
+    if (isCurrent) row.appendChild(buildRowActions(row, email));
     syncRowOpeningState(row, email.id);
     return row;
   }
-  if (state.query) {
-    const reveal = rowAction("show-in-folder", "Show in folder", null, false, true);
-    reveal.classList.add("show-in-folder");
-    reveal.textContent = "Show in folder";
-    actions.prepend(reveal);
+  const starred = !!email.isStarred;
+  if (hasStarColumn) {
+    const starAction = rowAction("star", starred ? "Unstar" : "Star", () => toggleStar(row.mailMessage, false), starIcon(starred, 16), true);
+    const overlay = document.createElement("span");
+    overlay.className = "row-star-overlay";
+    overlay.appendChild(starAction);
+    row.append(rowCheck(email, selected), button, overlay);
+    if (starred) row.dataset.starred = "true";
+  } else {
+    row.append(rowCheck(email, selected), button);
+    if (starred) paintRowStar(row, true);
   }
-  paintRowStar(row, !!email.isStarred);
+  if (isCurrent) row.appendChild(buildRowActions(row, email));
   syncRowOpeningState(row, email.id);
   return row;
 }
@@ -12069,7 +12221,14 @@ function patchMessageRow(accountId, id, patch) {
       } else if (!unread && srFlag) {
         srFlag.remove();
       }
-      const gutter = button.querySelector(".gutter");
+      let gutter = button.querySelector(".gutter");
+      if (unread && !gutter) {
+        gutter = document.createElement("span");
+        gutter.className = "gutter";
+        gutter.setAttribute("aria-hidden", "true");
+        if (typeof button.prepend === "function") button.prepend(gutter);
+        else button.appendChild(gutter);
+      }
       if (gutter) {
         const dot = gutter.querySelector(".unread-dot");
         if (unread && !dot) {
@@ -12078,6 +12237,7 @@ function patchMessageRow(accountId, id, patch) {
           gutter.appendChild(nextDot);
         } else if (!unread && dot) {
           dot.remove();
+          if (!gutter.children?.length && typeof gutter.remove === "function") gutter.remove();
         }
       }
     }
@@ -12108,9 +12268,21 @@ function patchMessageRow(accountId, id, patch) {
       if ("forwarded" in patch) row.mailMessage.forwarded = nextForwarded;
     }
     if (cached.replied !== nextReplied || cached.forwarded !== nextForwarded) {
-      const previous = row.querySelector('[data-mail-column="subject"] .mail-reply-forward');
-      if (previous && typeof mailReplyForwardCell === "function") {
-        previous.replaceWith(mailReplyForwardCell({ replied: nextReplied, forwarded: nextForwarded }));
+      const subjectCol = row.querySelector('[data-mail-column="subject"]');
+      const previous = subjectCol
+        ? subjectCol.querySelector(".mail-reply-forward")
+        : row.querySelector('[data-mail-column="subject"] .mail-reply-forward');
+      if (nextReplied === true || nextForwarded === true) {
+        if (typeof mailReplyForwardCell === "function") {
+          const nextCell = mailReplyForwardCell({ replied: nextReplied, forwarded: nextForwarded });
+          if (previous) previous.replaceWith(nextCell);
+          else if (subjectCol) {
+            if (typeof subjectCol.prepend === "function") subjectCol.prepend(nextCell);
+            else subjectCol.appendChild(nextCell);
+          }
+        }
+      } else if (previous) {
+        previous.remove();
       }
       cached.replied = nextReplied;
       cached.forwarded = nextForwarded;
@@ -13042,8 +13214,20 @@ function renderList(patchHint = null) {
         const fallbackRow = cached.row;
         // Metadata refreshes must not replace a focused message or its actions.
         if (cached.replied !== email.replied || cached.forwarded !== email.forwarded) {
-          const previous = fallbackRow.querySelector('[data-mail-column="subject"] .mail-reply-forward');
-          if (previous) previous.replaceWith(mailReplyForwardCell(email));
+          const subjectCol = fallbackRow.querySelector('[data-mail-column="subject"]');
+          const previous = subjectCol
+            ? subjectCol.querySelector(".mail-reply-forward")
+            : fallbackRow.querySelector('[data-mail-column="subject"] .mail-reply-forward');
+          if (email.replied === true || email.forwarded === true) {
+            const nextCell = mailReplyForwardCell(email);
+            if (previous) previous.replaceWith(nextCell);
+            else if (subjectCol) {
+              if (typeof subjectCol.prepend === "function") subjectCol.prepend(nextCell);
+              else subjectCol.appendChild(nextCell);
+            }
+          } else if (previous) {
+            previous.remove();
+          }
           cached.replied = email.replied; cached.forwarded = email.forwarded;
         }
         const hasAttachments = email.hasAttachments === true;
@@ -13063,6 +13247,16 @@ function renderList(patchHint = null) {
           const button = fallbackRow.querySelector("button.message");
           if (isCurrent) button.setAttribute("aria-current", "true");
           else button.removeAttribute("aria-current");
+          if (isCurrent) {
+            syncRowActionIcons(fallbackRow, true);
+          } else {
+            if (!delegation || (fallbackRow !== delegation.hoveredRow && fallbackRow !== delegation.focusedRow && !fallbackRow.contains(document.activeElement))) {
+              syncRowActionIcons(fallbackRow, false);
+            }
+            if (email.replied !== true && email.forwarded !== true) {
+              fallbackRow.querySelector('[data-mail-column="subject"] .mail-reply-forward')?.remove();
+            }
+          }
         }
         if (cached.opening !== isOpening) {
           cached.opening = syncRowOpeningState(fallbackRow, email.id);
@@ -19333,6 +19527,7 @@ function accountFolderKey(account) {
 
 async function loadAccounts(preferredId, supplied, options = null) {
   const gen = ++accountGen;
+  window.morrowInboxRulesApply?.handleAccountContextChange?.("account-gen", gen);
   const previous = selectedAccount();
   let data = supplied;
   if (!supplied) {
@@ -20830,6 +21025,7 @@ function openOrganizeMenu(email, x, y, origin, { reader = false, body = null } =
     appendMenuAction(menu, "More from this sender", context.run(() => applySenderFilter(senderAddr)), senderReason);
   }
   window.morrowSpamBlock?.appendOrganizeActions?.(menu, email, context, { appendMenuAction });
+  window.morrowInboxRulesApply?.appendOrganizeActions?.(menu, email, context, { appendMenuAction });
   if (model.outlook.length) appendMenuAction(menu, "Move in Outlook…", context.run((rows, current) => openContextMove(rows, current, "outlook")));
   if (reader) appendGoogleGroupLeaveAction(menu, email);
   if (model.note) {
@@ -21867,7 +22063,7 @@ function wireOrganize() {
     if (!menu || menu.hidden || menu.dataset.open !== "1") return;
     if (event.target === menu || (event.target && menu.contains && menu.contains(event.target))) return;
     closeOrganizeMenu();
-  }, true);
+  }, { capture: true, passive: true });
 }
 
 function clearSearchDateRange() {
@@ -33587,6 +33783,7 @@ function clearInboxRuleForm() {
   $("inbox-rule-label").value = "";
   paintInboxRuleForm();
   inboxRuleBaseline = JSON.stringify(inboxRuleFieldsFromForm());
+  window.morrowInboxRulesApply?.clearPrefill?.();
 }
 
 function paintInboxRuleForm() {
@@ -33662,6 +33859,7 @@ function paintInboxRules() {
       edit.addEventListener("click", () => startInboxRuleEdit(row));
       line.append(edit);
     }
+    window.morrowInboxRulesApply?.decorateRuleRow?.(line, row, { account: owner, backend: data.backend, isBlockedRule });
     const del = document.createElement("button");
     del.type = "button";
     del.className = "ghost";
@@ -33676,11 +33874,13 @@ function paintInboxRules() {
     root.append(line);
   }
   paintInboxRuleForm();
+  window.morrowInboxRulesApply?.syncPanelState?.({ account: owner, state: data });
   if (hadPending && rows.length) motionApi()?.swapContent?.(root, { y: 3, duration: 0.14 });
 }
 
 function startInboxRuleEdit(row) {
   if (!row || row.editable === false) return;
+  window.morrowInboxRulesApply?.clearPrefill?.();
   inboxRuleEditId = row.id || "";
   const match = row.match || {};
   const actions = row.actions || {};
@@ -33726,6 +33926,7 @@ async function changeInboxRulesAccount(id) {
     if (!answer || !answer.ok) { $("inbox-rules-account").value = inboxRulesAccountId; return; }
   }
   inboxRulesAccountId = id;
+  window.morrowInboxRulesApply?.handleAccountContextChange?.("rules-account", id);
   clearInboxRuleForm();
   await loadInboxRules();
 }
@@ -33780,12 +33981,13 @@ async function submitInboxRule(event) {
     }
     if (inboxRuleAccount()?.id !== account.id || inboxRulesState.backend !== backend) throw new Error("The rules mailbox changed. Review the rule again.");
     showInboxRuleStatus("Saving…", false);
-    await call("mail:saveInboxRule", { accountId: account.id, rule: draft });
+    const savedRule = await call("mail:saveInboxRule", { accountId: account.id, rule: draft });
     if (inboxRulesAccountId !== account.id) return;
     clearInboxRuleForm();
     await loadInboxRules();
     showInboxRuleStatus(backend === "imap" ? "Local rule saved for " + accountLabel(account) + ". It applies to newly downloaded Inbox mail while Morrow is open."
       : "Rule saved on " + (backend === "gmail" ? "Gmail" : "Microsoft") + " for " + accountLabel(account) + ".", false);
+    window.morrowInboxRulesApply?.notifyRuleSaved?.({ account, backend, rule: savedRule || draft });
   } catch (error) { showInboxRuleStatus(error.message || String(error), true); }
   finally { setInboxRulesBusy(false); }
 }
@@ -33834,7 +34036,7 @@ async function openInboxRules() {
   else showBrainPane("rules");
 }
 
-function showBrainPane(name) {
+function showBrainPane(name, { skipRulesLoad = false } = {}) {
   const panes = brainPaneIds();
   const known = panes.some((row) => row[0] === name);
   const next = known ? name : "profile";
@@ -33856,7 +34058,7 @@ function showBrainPane(name) {
     }
   }
   if (next === "rules") {
-    loadInboxRules().catch((error) => {
+    if (!skipRulesLoad) loadInboxRules().catch((error) => {
       showInboxRuleStatus(error instanceof Error ? error.message : String(error), true);
     });
   } else if (next === "blocked") {
@@ -34394,10 +34596,10 @@ function brainIsOpen() {
   return !!(node && !node.hidden);
 }
 
-function openBrain(pane) {
+function openBrain(pane, options) {
   const name = typeof pane === "string" ? pane : "profile";
   showPrimary("brain", "brain");
-  showBrainPane(name);
+  showBrainPane(name, options);
   brainCategoriesReady = false;
   brainCategories = [];
   brainCategoryDefaults = [];
@@ -43838,15 +44040,26 @@ function wire() {
       sub.className = "search-suggest-sub";
       sub.textContent = item.subtitle;
       btn.append(title, sub);
-      btn.addEventListener("mousedown", (event) => {
-        event.preventDefault();
+      let activated = false;
+      const activate = () => {
+        if (activated || box.hidden || (typeof box.contains === "function" && !box.contains(btn))) return;
+        activated = true;
         selectSearchSuggestItem(item);
+      };
+      btn.addEventListener("mousedown", (event) => {
+        if (event.button !== 0) return;
+        event.preventDefault();
+        activate();
+      });
+      btn.addEventListener("click", () => {
+        activate();
       });
       return btn;
     });
     box.replaceChildren(...nodes);
     box.hidden = false;
     searchQuery?.setAttribute?.("aria-expanded", "true");
+    searchQuery?.removeAttribute?.("aria-activedescendant");
   }
 
   function scheduleSearchSuggest(event) {
@@ -44152,6 +44365,12 @@ function wire() {
     loadList: (...args) => loadList(...args), beginRemovalRequest, finishRemoval, renderReader: (...args) => renderReader(...args),
     invalidateReaderOpen, stampLabelIds, providerPayloadFor, providerLabelTree,
     showGmailSpamUndo: (text, plan) => showReadUndo(text, [plan], "gmail_spam"),
+  });
+  window.morrowInboxRulesApply?.wire?.({
+    call: (...a) => call(...a), state, accountLabel, isLocalMail, isReaderWindow, bareSenderAddress,
+    getAccountGen: () => accountGen, getInboxRulesAccountId: () => inboxRulesAccountId, getInboxRulesState: () => inboxRulesState, getInboxRuleSummary: inboxRuleSummary,
+    changeInboxRulesAccount, loadInboxRules, clearInboxRuleForm, showInboxRuleStatus, openBrain, showBrainPane, openDialog, closeDialog,
+    loadList: (...a) => loadList(...a), renderReader: (...a) => renderReader(...a),
   });
   $("inbox-rule-form").addEventListener("submit", (event) => {
     submitInboxRule(event).catch((error) => {

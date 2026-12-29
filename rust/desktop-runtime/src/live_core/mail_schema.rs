@@ -17,6 +17,7 @@ const DEFERRED_INDEXES_STATE_KEY: &str = "deferred_indexes_v1";
 const BODY_FILL_INDEX_STATE_KEY: &str = "body_fill_index_v1";
 const PERF_INDEXES_STATE_KEY: &str = "perf_indexes_v1";
 const MAIL_ACTIONS_MAINT_STATE_KEY: &str = "mail_actions_maint_v1";
+const ATTACHMENTS_META_INDEX_STATE_KEY: &str = "attachments_meta_index_v1";
 
 const CORE_TABLES_DDL: &str = r#"
 CREATE TABLE IF NOT EXISTS morrow_storage (
@@ -619,7 +620,8 @@ pub(crate) fn needs_deferred_mail_schema_maintenance(conn: &Connection) -> bool 
         && schema_state_flag(conn, DEFERRED_INDEXES_STATE_KEY)
         && schema_state_flag(conn, BODY_FILL_INDEX_STATE_KEY)
         && schema_state_flag(conn, PERF_INDEXES_STATE_KEY)
-        && schema_state_flag(conn, MAIL_ACTIONS_MAINT_STATE_KEY))
+        && schema_state_flag(conn, MAIL_ACTIONS_MAINT_STATE_KEY)
+        && schema_state_flag(conn, ATTACHMENTS_META_INDEX_STATE_KEY))
 }
 
 pub(crate) fn apply_deferred_mail_schema_maintenance(conn: &mut Connection) -> Result<bool, String> {
@@ -651,6 +653,11 @@ pub(crate) fn apply_deferred_mail_schema_maintenance(conn: &mut Connection) -> R
     if !schema_state_flag(&tx, MAIL_ACTIONS_MAINT_STATE_KEY) {
         db::ensure_mail_actions_maintenance(&tx)?;
         set_schema_state_flag(&tx, MAIL_ACTIONS_MAINT_STATE_KEY)?;
+        did_work = true;
+    }
+    if !schema_state_flag(&tx, ATTACHMENTS_META_INDEX_STATE_KEY) {
+        db::ensure_attachments_meta_mail_index(&tx)?;
+        set_schema_state_flag(&tx, ATTACHMENTS_META_INDEX_STATE_KEY)?;
         did_work = true;
     }
 
@@ -744,6 +751,8 @@ pub(crate) fn ensure_live_mail_db_with_options(
         set_schema_state_flag(&tx, BODY_FILL_INDEX_STATE_KEY)?;
         let _ = db::ensure_mail_actions_maintenance(&tx)?;
         set_schema_state_flag(&tx, MAIL_ACTIONS_MAINT_STATE_KEY)?;
+        indexed += db::ensure_attachments_meta_mail_index(&tx)?;
+        set_schema_state_flag(&tx, ATTACHMENTS_META_INDEX_STATE_KEY)?;
     } else if force_heal {
         let _ = tx.execute(
             "DELETE FROM mail_schema_state WHERE key = ?1",
@@ -973,6 +982,86 @@ mod tests {
         assert_eq!(
             index_columns(&rw, "messages_drafts_sort"),
             vec!["is_draft", "list_sort_ts", "id"]
+        );
+        assert!(!apply_deferred_mail_schema_maintenance(&mut rw).unwrap());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_large_db_with_prior_flags_defers_and_applies_attachments_meta_index() {
+        let dir = temp_dir("attachments-meta-upgrade");
+        let effects = LocalEffects;
+        ensure_live_mail_db(&effects, &dir).unwrap();
+
+        let db_path = dir.join(MAIL_DB);
+        // Small DB startup must immediately create messages_attachments_meta and set its state key.
+        {
+            let ro = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            assert!(schema_state_flag(&ro, ATTACHMENTS_META_INDEX_STATE_KEY));
+            assert_eq!(
+                index_columns(&ro, "messages_attachments_meta"),
+                vec![
+                    "account_id",
+                    "folder_path",
+                    "list_sort_ts",
+                    "id",
+                    "date_source",
+                    "is_draft",
+                ]
+            );
+        }
+
+        // Simulate an upgraded large DB (>2,000 rows) that already has deferred_indexes_v1 = '1'
+        // and perf_indexes_v1 = '1' (and all prior state flags) but lacks attachments_meta_index_v1.
+        {
+            let mut conn = Connection::open(&db_path).unwrap();
+            let tx = conn.transaction().unwrap();
+            for i in 0..2050 {
+                tx.execute(
+                    "INSERT INTO messages (id, account_id, folder_path, thread_id, list_sort_ts, is_draft, has_attachments)
+                     VALUES (?1, 'a1', 'INBOX', ?2, ?3, 0, ?4)",
+                    rusqlite::params![format!("m-{i}"), format!("t-{}", i / 5), i, if i % 10 == 0 { 1 } else { 0 }],
+                )
+                .unwrap();
+            }
+            tx.execute_batch(
+                "DROP INDEX IF EXISTS messages_attachments_meta;
+                 DELETE FROM mail_schema_state WHERE key = 'attachments_meta_index_v1';",
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+
+        // Synchronous startup on >2k DB defers creating the new partial index without blocking.
+        let notes = ensure_live_mail_db(&effects, &dir).unwrap();
+        assert!(
+            notes.iter().any(|n| n.contains("deferred")),
+            "expected deferred maintenance note, got {notes:?}"
+        );
+
+        let mut rw = Connection::open(&db_path).unwrap();
+        rw.pragma_update(None, "trusted_schema", false).unwrap();
+        assert!(schema_state_flag(&rw, DEFERRED_INDEXES_STATE_KEY));
+        assert!(schema_state_flag(&rw, PERF_INDEXES_STATE_KEY));
+        assert!(!schema_state_flag(&rw, ATTACHMENTS_META_INDEX_STATE_KEY));
+        assert!(index_columns(&rw, "messages_attachments_meta").is_empty());
+        assert!(needs_deferred_mail_schema_maintenance(&rw));
+
+        // Background deferred maintenance creates messages_attachments_meta and records attachments_meta_index_v1 = '1'.
+        assert!(apply_deferred_mail_schema_maintenance(&mut rw).unwrap());
+        assert!(!needs_deferred_mail_schema_maintenance(&rw));
+        assert!(schema_state_flag(&rw, ATTACHMENTS_META_INDEX_STATE_KEY));
+        assert_eq!(
+            index_columns(&rw, "messages_attachments_meta"),
+            vec![
+                "account_id",
+                "folder_path",
+                "list_sort_ts",
+                "id",
+                "date_source",
+                "is_draft",
+            ]
         );
         assert!(!apply_deferred_mail_schema_maintenance(&mut rw).unwrap());
 

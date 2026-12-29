@@ -8,7 +8,7 @@ use std::{
     path::Path,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
     },
     time::{Duration, Instant, UNIX_EPOCH},
 };
@@ -122,16 +122,30 @@ pub(crate) struct SummaryColumns {
 #[cfg(test)]
 std::thread_local! {
     static TEST_SCHEMA_PROBE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_OPEN_SCHEMA_PROBE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_MAILBOX_FILTER_PROBE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
 pub(crate) fn reset_schema_probe_counter() {
     TEST_SCHEMA_PROBE_CALLS.with(|c| c.set(0));
+    TEST_OPEN_SCHEMA_PROBE_CALLS.with(|c| c.set(0));
+    TEST_MAILBOX_FILTER_PROBE_CALLS.with(|c| c.set(0));
 }
 
 #[cfg(test)]
 pub(crate) fn schema_probe_counter() -> usize {
     TEST_SCHEMA_PROBE_CALLS.with(|c| c.get())
+}
+
+#[cfg(test)]
+pub(crate) fn open_schema_probe_counter() -> usize {
+    TEST_OPEN_SCHEMA_PROBE_CALLS.with(|c| c.get())
+}
+
+#[cfg(test)]
+pub(crate) fn mailbox_filter_probe_counter() -> usize {
+    TEST_MAILBOX_FILTER_PROBE_CALLS.with(|c| c.get())
 }
 
 impl SummaryColumns {
@@ -442,6 +456,8 @@ pub(crate) struct MailOpenSchemaCaps {
 
 impl MailOpenSchemaCaps {
     fn detect(db: &Connection) -> Self {
+        #[cfg(test)]
+        TEST_OPEN_SCHEMA_PROBE_CALLS.with(|c| c.set(c.get() + 1));
         let has_accounts = has_table(db, "accounts");
         let has_messages = has_table(db, "messages");
         Self {
@@ -500,6 +516,183 @@ impl Drop for ActiveVirtualTotalsCacheGuard {
         ACTIVE_VIRTUAL_TOTALS_CACHE.with(|slot| {
             *slot.borrow_mut() = prev;
         });
+        let prev_schema = self.prev_schema.take();
+        ACTIVE_CACHED_SCHEMA.with(|slot| {
+            *slot.borrow_mut() = prev_schema;
+        });
+    }
+}
+
+const ENGINE_SCHEMA_CACHE_MAX_ENTRIES: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EngineFileIdentity {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(windows)]
+    creation_time: u64,
+}
+
+fn engine_file_identity(path: &str) -> Option<EngineFileIdentity> {
+    if path.is_empty() {
+        return None;
+    }
+    let meta = fs::symlink_metadata(Path::new(path)).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    Some(EngineFileIdentity {
+        #[cfg(unix)]
+        dev: std::os::unix::fs::MetadataExt::dev(&meta),
+        #[cfg(unix)]
+        ino: std::os::unix::fs::MetadataExt::ino(&meta),
+        #[cfg(windows)]
+        creation_time: std::os::windows::fs::MetadataExt::creation_time(&meta),
+    })
+}
+
+/// Cross-checkout cache key for `MailDbEngine::read` schema metadata.
+///
+/// Verified against `rust/storage-core/src/reader.rs`: `ReadPool::execute` moves the
+/// checked-out `rusqlite::Connection` into a stack-local `CheckedOutReader`, so
+/// `std::ptr::from_ref(conn) as usize` is stable for the lifetime of a single closure
+/// (used in `ACTIVE_CACHED_SCHEMA.conn_ptr`), while `std::ptr::from_ref(engine) as usize`
+/// is heap-stable across Fast + Pooled checkouts and worker threads for a mounted
+/// `Arc<MailDbEngine>`. Pairing it with `conn.path()`, `EngineFileIdentity` (`dev`/`ino`
+/// on Unix, `creation_time` on Windows), and `PRAGMA main.schema_version` preserves
+/// `#![forbid(unsafe_code)]` while automatically invalidating on 60s idle-TTL reopen,
+/// remount/file replacement, and online DDL.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct EngineSchemaCacheKey {
+    engine_ptr: usize,
+    conn_path: String,
+    file_identity: EngineFileIdentity,
+    schema_version: i64,
+}
+
+#[derive(Clone, Copy)]
+struct CachedEngineSchema {
+    summary_cols: SummaryColumns,
+    mailbox_filter_caps: MailboxFilterCaps,
+    open_schema_caps: MailOpenSchemaCaps,
+}
+
+struct EngineSchemaCacheEntry {
+    key: EngineSchemaCacheKey,
+    schema: CachedEngineSchema,
+}
+
+static ENGINE_SCHEMA_CACHE: OnceLock<Mutex<Vec<EngineSchemaCacheEntry>>> = OnceLock::new();
+
+fn engine_schema_cache() -> &'static Mutex<Vec<EngineSchemaCacheEntry>> {
+    ENGINE_SCHEMA_CACHE
+        .get_or_init(|| Mutex::new(Vec::with_capacity(ENGINE_SCHEMA_CACHE_MAX_ENTRIES)))
+}
+
+fn lookup_engine_schema(key: &EngineSchemaCacheKey) -> Option<CachedEngineSchema> {
+    let mut entries = engine_schema_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let pos = entries.iter().position(|entry| entry.key == *key)?;
+    let entry = entries.remove(pos);
+    let schema = entry.schema;
+    entries.push(entry);
+    Some(schema)
+}
+
+fn store_engine_schema(key: EngineSchemaCacheKey, schema: CachedEngineSchema) {
+    let mut entries = engine_schema_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(pos) = entries.iter().position(|entry| {
+        entry.key.engine_ptr == key.engine_ptr && entry.key.conn_path == key.conn_path
+    }) {
+        entries.remove(pos);
+    } else if entries.len() >= ENGINE_SCHEMA_CACHE_MAX_ENTRIES {
+        entries.remove(0);
+    }
+    entries.push(EngineSchemaCacheEntry { key, schema });
+}
+
+#[cfg(test)]
+fn engine_schema_cache_len() -> usize {
+    engine_schema_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .len()
+}
+
+struct ActiveEngineSchemaGuard {
+    prev_schema: Option<ActiveCachedSchema>,
+}
+
+impl ActiveEngineSchemaGuard {
+    fn enter(
+        engine: &MailDbEngine,
+        conn: &Connection,
+        cancel_token: Option<&CancelToken>,
+    ) -> Result<Self, Value> {
+        if cancel_token.is_some_and(CancelToken::is_cancelled) {
+            return Err(error_envelope(QUERY_INTERRUPTED_CODE, "Read cancelled."));
+        }
+        let schema_version: Option<i64> =
+            match conn.pragma_query_value(None, "schema_version", |row| row.get::<_, i64>(0)) {
+                Ok(sv) => Some(sv),
+                Err(err) if recipient_index::is_interrupted(&err) => {
+                    return Err(error_envelope(QUERY_INTERRUPTED_CODE, "Read cancelled."));
+                }
+                Err(_) => None,
+            };
+        let cache_key = schema_version.and_then(|sv| {
+            let conn_path = conn.path()?;
+            let file_identity = engine_file_identity(conn_path)?;
+            Some(EngineSchemaCacheKey {
+                engine_ptr: std::ptr::from_ref(engine) as usize,
+                conn_path: conn_path.to_owned(),
+                file_identity,
+                schema_version: sv,
+            })
+        });
+
+        let schema = if let Some(cached) = cache_key.as_ref().and_then(lookup_engine_schema) {
+            cached
+        } else {
+            let open_schema_caps = MailOpenSchemaCaps::detect(conn);
+            let summary_cols = if open_schema_caps.has_messages {
+                SummaryColumns::detect(conn)
+            } else {
+                SummaryColumns::default()
+            };
+            let mailbox_filter_caps = MailboxFilterCaps::detect(conn, summary_cols);
+            if cancel_token.is_some_and(CancelToken::is_cancelled) {
+                return Err(error_envelope(QUERY_INTERRUPTED_CODE, "Read cancelled."));
+            }
+            let detected = CachedEngineSchema {
+                summary_cols,
+                mailbox_filter_caps,
+                open_schema_caps,
+            };
+            if let Some(key) = cache_key {
+                store_engine_schema(key, detected);
+            }
+            detected
+        };
+
+        let active = ActiveCachedSchema {
+            conn_ptr: std::ptr::from_ref(conn) as usize,
+            summary_cols: schema.summary_cols,
+            mailbox_filter_caps: Some(schema.mailbox_filter_caps),
+            open_schema_caps: Some(schema.open_schema_caps),
+        };
+        let prev_schema = ACTIVE_CACHED_SCHEMA.with(|slot| slot.replace(Some(active)));
+        Ok(Self { prev_schema })
+    }
+}
+
+impl Drop for ActiveEngineSchemaGuard {
+    fn drop(&mut self) {
         let prev_schema = self.prev_schema.take();
         ACTIVE_CACHED_SCHEMA.with(|slot| {
             *slot.borrow_mut() = prev_schema;
@@ -1705,6 +1898,26 @@ pub(crate) fn ensure_body_fill_mail_index(conn: &Connection) -> Result<usize, St
          WHERE body_complete = 0 AND is_draft = 0 AND draft_pending = 0 AND body_retry_blocked = 0;",
     )
     .map_err(|err| format!("Failed to ensure body-fill mail index: {err}"))?;
+    Ok(1)
+}
+
+pub(crate) fn ensure_attachments_meta_mail_index(conn: &Connection) -> Result<usize, String> {
+    if !has_column(conn, "messages", "account_id")
+        || !has_column(conn, "messages", "folder_path")
+        || !has_column(conn, "messages", "list_sort_ts")
+        || !has_column(conn, "messages", "id")
+        || !has_column(conn, "messages", "date_source")
+        || !has_column(conn, "messages", "is_draft")
+        || !has_column(conn, "messages", "has_attachments")
+    {
+        return Ok(0);
+    }
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS messages_attachments_meta \
+         ON messages(account_id, folder_path, list_sort_ts DESC, id, date_source, is_draft) \
+         WHERE has_attachments = 1;",
+    )
+    .map_err(|err| format!("Failed to ensure attachments-meta mail index: {err}"))?;
     Ok(1)
 }
 
@@ -3501,12 +3714,7 @@ fn attach_action_generations(db: &Connection, items: &mut [Value]) -> Result<(),
     Ok(())
 }
 
-pub fn read_full_email(
-    db: &Connection,
-    account_id: Option<&str>,
-    email_id: &str,
-) -> Result<Option<Value>, Value> {
-    let cols = summary_cols_for_conn(db);
+fn full_email_select_columns(cols: SummaryColumns) -> String {
     let starred_expr = if cols.has_starred {
         "starred"
     } else {
@@ -3532,28 +3740,17 @@ pub fn read_full_email(
     } else {
         "NULL AS list_unsubscribe_json"
     };
-    let full_sql = format!(
-        "SELECT id, account_id, folder_path, subject, from_addr, from_address, from_display_name,
-                date_iso, unread, has_body, body_complete, body_warning, thread_id, snippet,
-                list_sort_ts, text_body, html_body, to_json, cc_json, bcc_json,
-                attachments_json, is_draft, draft_pending, rfc_message_id, in_reply_to,
-                {starred_expr}, {disposition_expr},
-                {recipient_headers_expr}, {dsn_redraft_expr}, {list_unsubscribe_expr}
-         FROM main.messages
-         WHERE id COLLATE BINARY = ?1 AND (?2 IS NULL OR account_id COLLATE BINARY = ?2)"
-    );
-    let mut stmt = db
-        .prepare_cached(&full_sql)
-        .map_err(|err| map_db_err(err, "mail_db", "Message query failed."))?;
-    let mut rows = stmt
-        .query(params![email_id, account_id])
-        .map_err(|err| map_db_err(err, "mail_db", "Message query failed."))?;
-    let Some(row) = rows
-        .next()
-        .map_err(|err| map_db_err(err, "mail_db", "Message query failed."))?
-    else {
-        return Ok(None);
-    };
+    format!(
+        "id, account_id, folder_path, subject, from_addr, from_address, from_display_name,
+         date_iso, unread, has_body, body_complete, body_warning, thread_id, snippet,
+         list_sort_ts, text_body, html_body, to_json, cc_json, bcc_json,
+         attachments_json, is_draft, draft_pending, rfc_message_id, in_reply_to,
+         {starred_expr}, {disposition_expr},
+         {recipient_headers_expr}, {dsn_redraft_expr}, {list_unsubscribe_expr}"
+    )
+}
+
+fn row_to_full_email_value(row: &Row<'_>) -> (String, Value) {
     let row_id: String = row.get(0).unwrap_or_default();
     let row_account_id: String = row.get(1).unwrap_or_default();
     let row_folder_path: String = row.get(2).unwrap_or_default();
@@ -3689,11 +3886,7 @@ pub fn read_full_email(
     } else {
         String::new()
     };
-    let action_generation = load_action_generations(db, std::slice::from_ref(&row_id))?
-        .get(&row_id)
-        .copied()
-        .unwrap_or(0);
-    Ok(Some(json!({
+    let value = json!({
         "id": row_id,
         "accountId": row_account_id,
         "folderId": row_folder_path,
@@ -3729,8 +3922,98 @@ pub fn read_full_email(
         "unsubscribeChecked": unsubscribe_checked,
         "unsubscribe": unsubscribe,
         "bodyEpoch": 0,
-        "actionGeneration": action_generation,
-    })))
+        "actionGeneration": 0,
+    });
+    (row_id, value)
+}
+
+pub fn read_full_email(
+    db: &Connection,
+    account_id: Option<&str>,
+    email_id: &str,
+) -> Result<Option<Value>, Value> {
+    let cols = summary_cols_for_conn(db);
+    let select_cols = full_email_select_columns(cols);
+    let full_sql = format!(
+        "SELECT {select_cols}
+         FROM main.messages
+         WHERE id COLLATE BINARY = ?1 AND (?2 IS NULL OR account_id COLLATE BINARY = ?2)"
+    );
+    let mut stmt = db
+        .prepare_cached(&full_sql)
+        .map_err(|err| map_db_err(err, "mail_db", "Message query failed."))?;
+    let mut rows = stmt
+        .query(params![email_id, account_id])
+        .map_err(|err| map_db_err(err, "mail_db", "Message query failed."))?;
+    let Some(row) = rows
+        .next()
+        .map_err(|err| map_db_err(err, "mail_db", "Message query failed."))?
+    else {
+        return Ok(None);
+    };
+    let (row_id, mut email) = row_to_full_email_value(row);
+    let action_generation = load_action_generations(db, std::slice::from_ref(&row_id))?
+        .get(&row_id)
+        .copied()
+        .unwrap_or(0);
+    if action_generation > 0 {
+        email["actionGeneration"] = json!(action_generation);
+    }
+    Ok(Some(email))
+}
+
+fn read_full_emails_batch(
+    db: &Connection,
+    account_id: &str,
+    email_ids: &[&str],
+) -> Result<HashMap<String, Value>, Value> {
+    let mut by_id = HashMap::with_capacity(email_ids.len());
+    if email_ids.is_empty() {
+        return Ok(by_id);
+    }
+    if email_ids.len() == 1 {
+        if let Some(email) = read_full_email(db, Some(account_id), email_ids[0])? {
+            if let Some(id) = email["id"].as_str() {
+                by_id.insert(id.to_owned(), email);
+            }
+        }
+        return Ok(by_id);
+    }
+    let cols = summary_cols_for_conn(db);
+    let select_cols = full_email_select_columns(cols);
+    let placeholders = (0..email_ids.len())
+        .map(|idx| format!("?{}", idx + 2))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let full_sql = format!(
+        "SELECT {select_cols}
+         FROM main.messages
+         WHERE account_id COLLATE BINARY = ?1
+           AND id COLLATE BINARY IN ({placeholders})"
+    );
+    let mut stmt = db
+        .prepare_cached(&full_sql)
+        .map_err(|err| map_db_err(err, "mail_db", "Message query failed."))?;
+    let mut rows = stmt
+        .query(params_from_iter(
+            std::iter::once(account_id).chain(email_ids.iter().copied()),
+        ))
+        .map_err(|err| map_db_err(err, "mail_db", "Message query failed."))?;
+    let mut emails: Vec<Value> = Vec::with_capacity(email_ids.len());
+    while let Some(row) = rows
+        .next()
+        .map_err(|err| map_db_err(err, "mail_db", "Message query failed."))?
+    {
+        let (_, email) = row_to_full_email_value(row);
+        emails.push(email);
+    }
+    attach_action_generations(db, &mut emails)?;
+    for email in emails {
+        if let Some(id) = email["id"].as_str().map(str::to_owned) {
+            by_id.insert(id, email);
+        }
+    }
+    Ok(by_id)
 }
 
 pub fn read_thread(
@@ -4394,6 +4677,8 @@ struct MailboxFilterCaps {
 
 impl MailboxFilterCaps {
     fn detect(db: &Connection, cols: SummaryColumns) -> Self {
+        #[cfg(test)]
+        TEST_MAILBOX_FILTER_PROBE_CALLS.with(|c| c.set(c.get() + 1));
         let has_gmail_messages = cols.has_gmail_id && has_table(db, "gmail_messages");
         Self {
             cols,
@@ -6144,7 +6429,9 @@ pub(crate) fn handle_list_from_cache_with_db_and_dirty(
     let mut folder_initial_sync_done = true;
     let mut primary_union_pairs: Option<Vec<(String, String)>> = None;
     let count_scope: ListCountScope;
-    let caps = MailboxFilterCaps::detect(&cached.conn, cols);
+    let caps = cached
+        .mailbox_filter_caps
+        .unwrap_or_else(|| MailboxFilterCaps::detect(&cached.conn, cols));
     let has_gmail_messages = caps.has_gmail_messages;
     let has_folder_provider_id = caps.has_folder_provider_id;
     let mut is_snooze_sensitive_scope = false;
@@ -9787,8 +10074,8 @@ fn measure_cached_body_bytes(
 ) -> Result<Option<usize>, Value> {
     let total_bytes: Option<i64> = db
         .prepare_cached(
-            "SELECT COALESCE(LENGTH(CAST(html_body AS BLOB)), 0)
-                  + COALESCE(LENGTH(CAST(text_body AS BLOB)), 0)
+            "SELECT COALESCE(octet_length(html_body), 0)
+                  + COALESCE(octet_length(text_body), 0)
              FROM main.messages
              WHERE id COLLATE BINARY = ?1 AND account_id COLLATE BINARY = ?2",
         )
@@ -9797,6 +10084,54 @@ fn measure_cached_body_bytes(
         .optional()
         .map_err(|err| map_db_err(err, "mail_db", "Cached body size lookup failed."))?;
     Ok(total_bytes.map(|n| usize::try_from(n.max(0)).unwrap_or(usize::MAX)))
+}
+
+fn measure_cached_body_bytes_batch(
+    db: &Connection,
+    account_id: &str,
+    email_ids: &[&str],
+) -> Result<HashMap<String, usize>, Value> {
+    let mut sizes = HashMap::with_capacity(email_ids.len());
+    if email_ids.is_empty() {
+        return Ok(sizes);
+    }
+    if email_ids.len() == 1 {
+        if let Some(bytes) = measure_cached_body_bytes(db, account_id, email_ids[0])? {
+            sizes.insert(email_ids[0].to_owned(), bytes);
+        }
+        return Ok(sizes);
+    }
+    let placeholders = (0..email_ids.len())
+        .map(|idx| format!("?{}", idx + 2))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!(
+        "SELECT id,
+                COALESCE(octet_length(html_body), 0)
+              + COALESCE(octet_length(text_body), 0)
+         FROM main.messages
+         WHERE account_id COLLATE BINARY = ?1
+           AND id COLLATE BINARY IN ({placeholders})"
+    );
+    let mut stmt = db
+        .prepare_cached(&sql)
+        .map_err(|err| map_db_err(err, "mail_db", "Cached body size lookup failed."))?;
+    let mut rows = stmt
+        .query(params_from_iter(
+            std::iter::once(account_id).chain(email_ids.iter().copied()),
+        ))
+        .map_err(|err| map_db_err(err, "mail_db", "Cached body size lookup failed."))?;
+    while let Some(row) = rows
+        .next()
+        .map_err(|err| map_db_err(err, "mail_db", "Cached body size lookup failed."))?
+    {
+        let id: String = row.get(0).unwrap_or_default();
+        let n: i64 = row.get(1).unwrap_or(0);
+        if !id.is_empty() {
+            sizes.insert(id, usize::try_from(n.max(0)).unwrap_or(usize::MAX));
+        }
+    }
+    Ok(sizes)
 }
 
 fn warm_oversize_body_page_cache(
@@ -9875,32 +10210,52 @@ fn read_cached_body_batch_with_db(
     }
 
     let mut bodies: Vec<Value> = Vec::with_capacity(selected_ids.len());
-    for email_id in selected_ids {
+    if !selected_ids.is_empty() {
+        let measured = measure_cached_body_bytes_batch(db, account_id, &selected_ids)?;
         if cancel_token.is_some_and(CancelToken::is_cancelled) {
             return Err(error_envelope(QUERY_INTERRUPTED_CODE, "Read cancelled."));
         }
-        let Some(total_bytes) = measure_cached_body_bytes(db, account_id, email_id)? else {
-            continue;
+        let normal_ids: Vec<&str> = selected_ids
+            .iter()
+            .copied()
+            .filter(|id| {
+                measured
+                    .get(*id)
+                    .is_some_and(|&total_bytes| total_bytes <= READ_CACHED_BODY_MAX_BYTES_PER_ITEM)
+            })
+            .collect();
+        let mut fetched_by_id = if normal_ids.is_empty() {
+            HashMap::new()
+        } else {
+            read_full_emails_batch(db, account_id, &normal_ids)?
         };
-        if total_bytes > READ_CACHED_BODY_MAX_BYTES_PER_ITEM {
-            warm_oversize_body_page_cache(db, account_id, email_id)?;
-            bodies.push(json!({
-                "id": email_id,
-                "accountId": account_id,
-                "oversizeSkipped": true,
-                "byteLength": total_bytes,
-                "pageCacheWarmed": true,
-            }));
-            continue;
+        for email_id in selected_ids {
+            if cancel_token.is_some_and(CancelToken::is_cancelled) {
+                return Err(error_envelope(QUERY_INTERRUPTED_CODE, "Read cancelled."));
+            }
+            let Some(&total_bytes) = measured.get(email_id) else {
+                continue;
+            };
+            if total_bytes > READ_CACHED_BODY_MAX_BYTES_PER_ITEM {
+                warm_oversize_body_page_cache(db, account_id, email_id)?;
+                bodies.push(json!({
+                    "id": email_id,
+                    "accountId": account_id,
+                    "oversizeSkipped": true,
+                    "byteLength": total_bytes,
+                    "pageCacheWarmed": true,
+                }));
+                continue;
+            }
+            let Some(mut email) = fetched_by_id.remove(email_id) else {
+                continue;
+            };
+            if let Some(obj) = email.as_object_mut() {
+                obj.insert("byteLength".to_owned(), json!(total_bytes));
+                obj.insert("oversizeSkipped".to_owned(), json!(false));
+            }
+            bodies.push(email);
         }
-        let Some(mut email) = read_full_email(db, Some(account_id), email_id)? else {
-            continue;
-        };
-        if let Some(obj) = email.as_object_mut() {
-            obj.insert("byteLength".to_owned(), json!(total_bytes));
-            obj.insert("oversizeSkipped".to_owned(), json!(false));
-        }
-        bodies.push(email);
     }
 
     Ok(json!({
@@ -9978,9 +10333,26 @@ pub(crate) fn handle_read_cached_body_with_db_cancellable(
 /// Executes `mail:readCachedBody` against [`MailDbEngine`], routing optional `emailIds`
 /// neighbor prefetch batches exclusively to [`ReadLane::Pooled`] with cooperative cancellation
 /// so prefetching never contends with [`ReadLane::Fast`].
-#[allow(dead_code)]
 pub(crate) fn handle_read_cached_body_with_engine(
     engine: &MailDbEngine,
+    cancel_token: Option<&CancelToken>,
+    payload: &Value,
+) -> Result<Value, Value> {
+    let lane = if is_batch_read_cached_body_payload(payload) {
+        ReadLane::Pooled
+    } else {
+        ReadLane::Fast
+    };
+    handle_read_cached_body_with_engine_lane(engine, lane, cancel_token, payload)
+}
+
+/// Executes `mail:readCachedBody` against [`MailDbEngine`] on an explicit [`ReadLane`]
+/// (e.g. [`ReadLane::Pooled`] for `Window::Compose` slow-lane isolation), installing
+/// [`ActiveEngineSchemaGuard`] inside the checkout closure and preserving `SELECT 1`
+/// `sqlite3_interrupt` draining on cancelled checkouts.
+pub(crate) fn handle_read_cached_body_with_engine_lane(
+    engine: &MailDbEngine,
+    lane: ReadLane,
     cancel_token: Option<&CancelToken>,
     payload: &Value,
 ) -> Result<Value, Value> {
@@ -9995,13 +10367,13 @@ pub(crate) fn handle_read_cached_body_with_engine(
     if effective_cancel.is_some_and(CancelToken::is_cancelled) {
         return Err(error_envelope(QUERY_INTERRUPTED_CODE, "Read cancelled."));
     }
-    let lane = if is_batch_read_cached_body_payload(payload) {
-        ReadLane::Pooled
-    } else {
-        ReadLane::Fast
-    };
     let engine_res = engine.read(lane, effective_cancel, |conn| {
-        let out = handle_read_cached_body_with_db_cancellable(conn, payload, effective_cancel);
+        let out = match ActiveEngineSchemaGuard::enter(engine, conn, effective_cancel) {
+            Ok(_schema_guard) => {
+                handle_read_cached_body_with_db_cancellable(conn, payload, effective_cancel)
+            }
+            Err(err) => Err(err),
+        };
         if effective_cancel.is_some_and(CancelToken::is_cancelled) {
             // Drain any latched sqlite3_interrupt flag before returning the pooled connection.
             let _ = conn.query_row("SELECT 1", [], |_| Ok(()));
@@ -13983,5 +14355,684 @@ mod p3_w2a_2_pooled_prefetch_tests {
                 Ok(())
             })
             .unwrap();
+    }
+
+    #[test]
+    fn c3_octet_length_matches_utf8_bytes_and_batch_preserves_order_and_action_generation() {
+        let (_dir, engine) = open_seeded_engine();
+        let cjk_html = "<p>香港繁體中文測試🚀</p>".to_owned();
+        let cjk_text = "多字節 UTF-8 長度驗證".to_owned();
+        let expected_cjk_bytes = cjk_html.len() + cjk_text.len();
+        let oversize_body = "x".repeat(READ_CACHED_BODY_MAX_BYTES_PER_ITEM + 64);
+
+        engine
+            .write_raw(WritePriority::Foreground, move |conn| {
+                conn.execute_batch(
+                    "CREATE TABLE mail_actions (
+                        message_id TEXT NOT NULL,
+                        generation INTEGER NOT NULL
+                     );
+                     INSERT INTO mail_actions (message_id, generation) VALUES ('m-1', 7), ('m-3', 11);",
+                )?;
+                conn.execute(
+                    "UPDATE messages SET html_body = ?1, text_body = ?2 WHERE id = 'm-1'",
+                    params![cjk_html, cjk_text],
+                )?;
+                conn.execute(
+                    "UPDATE messages SET html_body = NULL, text_body = NULL WHERE id = 'm-2'",
+                    [],
+                )?;
+                conn.execute(
+                    "UPDATE messages SET html_body = ?1, text_body = NULL WHERE id = 'm-4'",
+                    params![oversize_body],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let res = handle_read_cached_body_with_engine(
+            &engine,
+            None,
+            &json!({
+                "accountId": "acct-1",
+                "emailIds": ["m-3", "m-4", "m-1", "m-3", "m-missing", "m-2", "m-5"]
+            }),
+        )
+        .unwrap();
+        assert_eq!(res["truncated"], true);
+        let bodies = res["bodies"].as_array().unwrap();
+        // Selected order after dedup + cap 4: ["m-3", "m-4", "m-1", "m-missing"] (m-missing skipped)
+        assert_eq!(bodies.len(), 3);
+        assert_eq!(bodies[0]["id"], "m-3");
+        assert_eq!(bodies[0]["oversizeSkipped"], false);
+        assert_eq!(bodies[0]["actionGeneration"], 11);
+
+        assert_eq!(bodies[1]["id"], "m-4");
+        assert_eq!(bodies[1]["oversizeSkipped"], true);
+        assert_eq!(bodies[1]["pageCacheWarmed"], true);
+        assert_eq!(
+            bodies[1]["byteLength"],
+            READ_CACHED_BODY_MAX_BYTES_PER_ITEM + 64
+        );
+
+        assert_eq!(bodies[2]["id"], "m-1");
+        assert_eq!(bodies[2]["oversizeSkipped"], false);
+        assert_eq!(bodies[2]["byteLength"], expected_cjk_bytes);
+        assert_eq!(bodies[2]["actionGeneration"], 7);
+
+        // NULL html_body + NULL text_body -> 0 bytes.
+        let zero_res = handle_read_cached_body_with_engine(
+            &engine,
+            None,
+            &json!({
+                "accountId": "acct-1",
+                "emailIds": ["m-2"]
+            }),
+        )
+        .unwrap();
+        assert_eq!(zero_res["bodies"][0]["byteLength"], 0);
+        assert_eq!(zero_res["bodies"][0]["oversizeSkipped"], false);
+    }
+
+    #[test]
+    fn c3_engine_schema_cache_eliminates_repeat_detects_and_invalidates_on_ddl_and_remount() {
+        let (dir, engine) = open_seeded_engine();
+        reset_schema_probe_counter();
+
+        // 1. First read misses cache and runs exactly 1 SummaryColumns + 1 MailOpenSchemaCaps detect.
+        let r1 = handle_read_cached_body_with_engine(
+            &engine,
+            None,
+            &json!({
+                "accountId": "acct-1",
+                "emailIds": ["m-1", "m-2", "m-3", "m-4"]
+            }),
+        )
+        .unwrap();
+        assert_eq!(r1["bodies"].as_array().unwrap().len(), 4);
+        assert_eq!(schema_probe_counter(), 1);
+        assert_eq!(open_schema_probe_counter(), 1);
+
+        // 2. Subsequent reads across Pooled + Fast lanes hit ENGINE_SCHEMA_CACHE with 0 extra detects.
+        for _ in 0..5 {
+            let _ = handle_read_cached_body_with_engine(
+                &engine,
+                None,
+                &json!({
+                    "accountId": "acct-1",
+                    "emailIds": ["m-1", "m-2", "m-3", "m-4"]
+                }),
+            )
+            .unwrap();
+            let _ = handle_read_cached_body_with_engine(
+                &engine,
+                None,
+                &json!({
+                    "accountId": "acct-1",
+                    "emailId": "m-1",
+                    "bodyEpoch": 0
+                }),
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            schema_probe_counter(),
+            1,
+            "warm ReadPool schema cache must execute 0 extra SummaryColumns::detect probes"
+        );
+        assert_eq!(
+            open_schema_probe_counter(),
+            1,
+            "warm ReadPool schema cache must execute 0 extra MailOpenSchemaCaps::detect probes"
+        );
+
+        // 3. Online DDL bumps PRAGMA main.schema_version -> automatic invalidation + fresh detection.
+        engine
+            .write_raw(WritePriority::Foreground, |conn| {
+                conn.execute_batch(
+                    "CREATE TABLE mail_actions (message_id TEXT NOT NULL, generation INTEGER NOT NULL);
+                     INSERT INTO mail_actions (message_id, generation) VALUES ('m-1', 42);",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let after_ddl = handle_read_cached_body_with_engine(
+            &engine,
+            None,
+            &json!({
+                "accountId": "acct-1",
+                "emailId": "m-1",
+                "bodyEpoch": 0
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            after_ddl["email"]["actionGeneration"], 42,
+            "online DDL creating mail_actions must invalidate schema cache and expose actionGeneration"
+        );
+        assert_eq!(schema_probe_counter(), 2);
+        assert_eq!(open_schema_probe_counter(), 2);
+
+        // Steady state after DDL hits cache again (0 extra probes).
+        let _ = handle_read_cached_body_with_engine(
+            &engine,
+            None,
+            &json!({
+                "accountId": "acct-1",
+                "emailIds": ["m-1", "m-2"]
+            }),
+        )
+        .unwrap();
+        assert_eq!(schema_probe_counter(), 2);
+        assert_eq!(open_schema_probe_counter(), 2);
+
+        // 4. Remount with replaced file at the exact same path -> file_identity invalidates cache.
+        let db_file = dir.path().join("mail.db");
+        drop(engine);
+        let _ = std::fs::remove_file(&db_file);
+        let config2 = MailDbConfig::new(dir.path(), "mail.db")
+            .with_policy(JournalPolicy::LiveDeleteFallback);
+        let engine2 = MailDbEngine::open(config2).unwrap();
+        engine2
+            .write_raw(WritePriority::Foreground, |conn| {
+                conn.execute_batch(
+                    "CREATE TABLE messages (
+                        id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+                        subject TEXT NOT NULL DEFAULT '', from_addr TEXT NOT NULL DEFAULT '',
+                        from_address TEXT, from_display_name TEXT, date_iso TEXT NOT NULL,
+                        unread INTEGER NOT NULL DEFAULT 0, has_body INTEGER NOT NULL DEFAULT 1,
+                        body_complete INTEGER NOT NULL DEFAULT 1, body_warning TEXT,
+                        thread_id TEXT, snippet TEXT NOT NULL DEFAULT '',
+                        list_sort_ts INTEGER NOT NULL DEFAULT 0, text_body TEXT, html_body TEXT,
+                        to_json TEXT, cc_json TEXT, bcc_json TEXT, attachments_json TEXT,
+                        is_draft INTEGER NOT NULL DEFAULT 0, draft_pending INTEGER NOT NULL DEFAULT 0,
+                        rfc_message_id TEXT, in_reply_to TEXT
+                     );
+                     INSERT INTO messages (id, account_id, folder_path, subject, date_iso, text_body)
+                     VALUES ('m-new', 'acct-1', 'INBOX', 'Remounted', '2026-12-28T02:00:00Z', 'fresh');",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let remount_res = handle_read_cached_body_with_engine(
+            &engine2,
+            None,
+            &json!({
+                "accountId": "acct-1",
+                "emailId": "m-new",
+                "bodyEpoch": 0
+            }),
+        )
+        .unwrap();
+        assert_eq!(remount_res["email"]["textBody"], "fresh");
+        assert_eq!(remount_res["email"]["isStarred"], false);
+        assert_eq!(schema_probe_counter(), 3);
+        assert_eq!(open_schema_probe_counter(), 3);
+
+        // 5. Bounded cache never exceeds ENGINE_SCHEMA_CACHE_MAX_ENTRIES (16).
+        let mut extra_engines = Vec::new();
+        for _ in 0..20 {
+            let (d, e) = open_seeded_engine();
+            let _ = handle_read_cached_body_with_engine(
+                &e,
+                None,
+                &json!({
+                    "accountId": "acct-1",
+                    "emailIds": ["m-1"]
+                }),
+            )
+            .unwrap();
+            extra_engines.push((d, e));
+        }
+        assert!(
+            engine_schema_cache_len() <= ENGINE_SCHEMA_CACHE_MAX_ENTRIES,
+            "engine schema cache must remain bounded <= {ENGINE_SCHEMA_CACHE_MAX_ENTRIES}"
+        );
+    }
+
+    #[test]
+    fn c3_list_from_cache_reuses_cached_mailbox_filter_caps() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join(MAIL_DB);
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT NOT NULL);
+                 CREATE TABLE folders (account_id TEXT NOT NULL, path TEXT NOT NULL, name TEXT NOT NULL, well_known TEXT, provider_id TEXT, PRIMARY KEY (account_id, path));
+                 CREATE TABLE messages (
+                     id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+                     subject TEXT NOT NULL DEFAULT '', from_addr TEXT NOT NULL DEFAULT '',
+                     from_address TEXT, from_display_name TEXT, date_iso TEXT NOT NULL,
+                     list_sort_ts INTEGER NOT NULL DEFAULT 0, unread INTEGER NOT NULL DEFAULT 1,
+                     starred INTEGER NOT NULL DEFAULT 0, is_draft INTEGER NOT NULL DEFAULT 0,
+                     has_attachments INTEGER NOT NULL DEFAULT 0, has_body INTEGER NOT NULL DEFAULT 1,
+                     body_complete INTEGER NOT NULL DEFAULT 1, body_warning TEXT,
+                     thread_id TEXT, snippet TEXT NOT NULL DEFAULT '',
+                     to_json TEXT NOT NULL DEFAULT '[]', cc_json TEXT NOT NULL DEFAULT '[]',
+                     bcc_json TEXT NOT NULL DEFAULT '[]', attachments_json TEXT NOT NULL DEFAULT '[]'
+                 );
+                 INSERT INTO accounts (id, email) VALUES ('acct-1', 'a@example.invalid');
+                 INSERT INTO folders (account_id, path, name, well_known) VALUES ('acct-1', 'INBOX', 'Inbox', 'inbox');
+                 INSERT INTO messages (id, account_id, folder_path, subject, date_iso, list_sort_ts)
+                 VALUES ('m-1', 'acct-1', 'INBOX', 'Hello', '2026-12-28T01:00:00Z', 1000);",
+            )
+            .unwrap();
+        }
+        let conn = Connection::open(&db_path).unwrap();
+        let cols = SummaryColumns::detect(&conn);
+        let filter_caps = MailboxFilterCaps::detect(&conn, cols);
+        let mut cached = CachedDb {
+            conn,
+            fingerprint: FileFingerprint::empty(),
+            data_version: 1,
+            schema_version: 1,
+            opened_epoch: 0,
+            count_cache: Vec::new(),
+            virtual_folder_totals_cache: Arc::new(Mutex::new(VirtualFolderTotalsCache::default())),
+            attachment_meta_cache: None,
+            summary_cols: cols,
+            mailbox_filter_caps: Some(filter_caps),
+            open_schema_caps: Some(MailOpenSchemaCaps::detect(
+                &Connection::open(&db_path).unwrap(),
+            )),
+            db_identity: None,
+            has_fts: false,
+            has_fts_doc: false,
+            has_fts_meta: false,
+            fts_doc_complete: None,
+            fts_cjk_substrings_ready: None,
+        };
+        reset_schema_probe_counter();
+        let res = handle_list_from_cache_with_db(
+            &mut cached,
+            &json!({ "accountId": "acct-1", "folderId": "INBOX", "limit": 10, "offset": 0 }),
+        )
+        .unwrap();
+        assert_eq!(res["emails"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            mailbox_filter_probe_counter(),
+            0,
+            "handle_list_from_cache_with_db must reuse cached.mailbox_filter_caps without re-probing"
+        );
+    }
+
+    #[test]
+    fn c3_microbenchmark_before_vs_after_octet_length_and_pooled_batch() {
+        let (_dir, engine) = open_seeded_engine();
+        let big_html = "A".repeat(3_150_000);
+        let medium_html = "B".repeat(100_000);
+        engine
+            .write_raw(WritePriority::Foreground, move |conn| {
+                conn.execute_batch(
+                    "CREATE TABLE mail_actions (message_id TEXT NOT NULL, generation INTEGER NOT NULL);
+                     INSERT INTO mail_actions (message_id, generation) VALUES ('m-1', 1), ('m-2', 2), ('m-3', 3), ('m-4', 4);",
+                )?;
+                for i in 1..=4_i64 {
+                    conn.execute(
+                        "UPDATE messages SET html_body = ?1, text_body = 'plain text body' WHERE id = ?2",
+                        params![medium_html, format!("m-{i}")],
+                    )?;
+                }
+                for i in 7..=10_i64 {
+                    conn.execute(
+                        "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, date_iso, list_sort_ts, text_body, html_body)
+                         VALUES (?1, 'acct-1', 'INBOX', ?2, 1, ?1, 'Big', '', 'a@example.invalid', '2026-12-25T05:00:00Z', ?3, NULL, ?4)",
+                        params![format!("m-big-{i}"), i, 2000 + i, big_html],
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        let median_us = |samples: &mut [u128]| -> f64 {
+            samples.sort_unstable();
+            samples[samples.len() / 2] as f64
+        };
+
+        // 1. Measure 4 x 3.15 MiB oversize size check: legacy CAST AS BLOB vs new octet_length.
+        let big_ids = ["m-big-7", "m-big-8", "m-big-9", "m-big-10"];
+        let mut legacy_size_us = Vec::with_capacity(11);
+        let mut octet_size_us = Vec::with_capacity(11);
+        engine
+            .read(ReadLane::Pooled, None, |conn| {
+                for _ in 0..11 {
+                    let t0 = Instant::now();
+                    for id in &big_ids {
+                        let _: i64 = conn
+                            .prepare_cached(
+                                "SELECT COALESCE(LENGTH(CAST(html_body AS BLOB)), 0)
+                                      + COALESCE(LENGTH(CAST(text_body AS BLOB)), 0)
+                                 FROM main.messages
+                                 WHERE id COLLATE BINARY = ?1 AND account_id COLLATE BINARY = ?2",
+                            )?
+                            .query_row(params![id, "acct-1"], |r| r.get(0))?;
+                    }
+                    legacy_size_us.push(t0.elapsed().as_micros());
+
+                    let t1 = Instant::now();
+                    let sizes = measure_cached_body_bytes_batch(conn, "acct-1", &big_ids).unwrap();
+                    assert_eq!(sizes.len(), 4);
+                    octet_size_us.push(t1.elapsed().as_micros());
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        // 2. Measure 4-item normal batch (4 x 100 KiB): legacy 3N uncached vs new engine pooled batch.
+        let norm_ids = ["m-1", "m-2", "m-3", "m-4"];
+        let mut legacy_batch_us = Vec::with_capacity(11);
+        let mut legacy_detects = 0usize;
+        for iter in 0..11 {
+            if iter == 1 {
+                reset_schema_probe_counter();
+            }
+            let t0 = Instant::now();
+            engine
+                .read(ReadLane::Pooled, None, |conn| {
+                    for id in &norm_ids {
+                        let _: i64 = conn
+                            .prepare_cached(
+                                "SELECT COALESCE(LENGTH(CAST(html_body AS BLOB)), 0)
+                                      + COALESCE(LENGTH(CAST(text_body AS BLOB)), 0)
+                                 FROM main.messages
+                                 WHERE id COLLATE BINARY = ?1 AND account_id COLLATE BINARY = ?2",
+                            )?
+                            .query_row(params![id, "acct-1"], |r| r.get(0))?;
+                        let email = read_full_email(conn, Some("acct-1"), id).unwrap();
+                        assert!(email.is_some());
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            legacy_batch_us.push(t0.elapsed().as_micros());
+            if iter == 1 {
+                legacy_detects = schema_probe_counter() + open_schema_probe_counter();
+            }
+        }
+
+        // Warm once, then measure 11 iterations of new pooled batch with ActiveEngineSchemaGuard.
+        let batch_payload = json!({
+            "accountId": "acct-1",
+            "emailIds": ["m-1", "m-2", "m-3", "m-4"]
+        });
+        let _ = handle_read_cached_body_with_engine(&engine, None, &batch_payload).unwrap();
+        reset_schema_probe_counter();
+        let mut new_batch_us = Vec::with_capacity(11);
+        for _ in 0..11 {
+            let t0 = Instant::now();
+            let res = handle_read_cached_body_with_engine(&engine, None, &batch_payload).unwrap();
+            assert_eq!(res["bodies"].as_array().unwrap().len(), 4);
+            new_batch_us.push(t0.elapsed().as_micros());
+        }
+        let new_detects = schema_probe_counter() + open_schema_probe_counter();
+
+        let leg_sz = median_us(&mut legacy_size_us);
+        let oct_sz = median_us(&mut octet_size_us);
+        let leg_b = median_us(&mut legacy_batch_us);
+        let new_b = median_us(&mut new_batch_us);
+        eprintln!(
+            "[C-#3 microbench] 4x3.15MiB size_check: CAST_AS_BLOB={:.3}ms vs octet_length_batch={:.3}ms ({:.1}x) | 4x100KiB batch: legacy_3N={:.3}ms (detects/call={}) vs pooled_batched_cached={:.3}ms (detects/11calls={})",
+            leg_sz / 1000.0,
+            oct_sz / 1000.0,
+            leg_sz / oct_sz.max(1.0),
+            leg_b / 1000.0,
+            legacy_detects,
+            new_b / 1000.0,
+            new_detects,
+        );
+        assert_eq!(new_detects, 0);
+        assert_eq!(legacy_detects, 8, "legacy uncached 4-item read ran 4 SummaryColumns + 4 MailOpenSchemaCaps detects");
+        assert!(oct_sz < leg_sz, "octet_length batch must be faster than CAST AS BLOB");
+    }
+}
+
+#[cfg(test)]
+mod attachments_meta_index_tests {
+    use super::*;
+
+    const WARM_ATTACHMENT_META_SQL: &str =
+        "SELECT m.id, m.account_id, m.folder_path, m.list_sort_ts,                 CASE WHEN m.date_source IS 'unknown' THEN 1 ELSE 0 END,                 COALESCE(m.is_draft, 0)          FROM main.messages m          CROSS JOIN main.accounts connected ON connected.id = m.account_id          WHERE m.has_attachments = 1";
+
+    fn explain_query_plan(conn: &Connection, sql: &str) -> String {
+        let mut stmt = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .expect("prepare EXPLAIN QUERY PLAN");
+        stmt.query_map([], |row| row.get::<_, String>(3))
+            .expect("query EXPLAIN QUERY PLAN")
+            .map(Result::unwrap)
+            .collect::<Vec<_>>()
+            .join(" | ")
+    }
+
+    fn seed_messages_db(total_rows: usize, attachment_every: usize) -> Connection {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "trusted_schema", false).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT NOT NULL);
+             CREATE TABLE messages (
+                 id TEXT PRIMARY KEY,
+                 account_id TEXT NOT NULL,
+                 folder_path TEXT NOT NULL,
+                 list_sort_ts INTEGER NOT NULL,
+                 date_source TEXT,
+                 is_draft INTEGER NOT NULL DEFAULT 0,
+                 has_attachments INTEGER NOT NULL DEFAULT 0,
+                 attachments_json TEXT NOT NULL DEFAULT '[]'
+             );
+             INSERT INTO accounts (id, email) VALUES ('acct-1', 'user@example.invalid');",
+        )
+        .unwrap();
+        let tx = conn.transaction().unwrap();
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO messages
+                        (id, account_id, folder_path, list_sort_ts, date_source, is_draft, has_attachments, attachments_json)
+                     VALUES (?1, 'acct-1', 'INBOX', ?2, ?3, ?4, ?5, ?6)",
+                )
+                .unwrap();
+            for i in 0..total_rows {
+                let has_att = if attachment_every > 0 && i % attachment_every == 0 {
+                    1
+                } else {
+                    0
+                };
+                let date_src = if i % 7 == 0 { "unknown" } else { "header" };
+                let is_draft = if i % 50 == 0 { 1 } else { 0 };
+                let att_json = if has_att == 1 {
+                    r#"[{"filename":"invoice.pdf","contentType":"application/pdf","size":1024}]"#
+                } else {
+                    "[]"
+                };
+                stmt.execute(rusqlite::params![
+                    format!("msg-{i}"),
+                    (1_700_000_000_000_i64) + (i as i64) * 1000,
+                    date_src,
+                    is_draft,
+                    has_att,
+                    att_json
+                ])
+                .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+        conn
+    }
+
+    #[test]
+    fn warm_attachment_meta_cache_uses_covering_partial_index() {
+        let mut conn = seed_messages_db(200, 10);
+
+        let before_plan = explain_query_plan(&conn, WARM_ATTACHMENT_META_SQL);
+        assert!(
+            !before_plan.contains("USING COVERING INDEX messages_attachments_meta"),
+            "unexpected covering index before DDL: {before_plan}"
+        );
+        assert!(
+            before_plan.contains("SCAN m"),
+            "expected full table scan before DDL, got: {before_plan}"
+        );
+
+        assert_eq!(ensure_attachments_meta_mail_index(&conn).unwrap(), 1);
+
+        let after_plan = explain_query_plan(&conn, WARM_ATTACHMENT_META_SQL);
+        assert!(
+            after_plan.contains("USING COVERING INDEX messages_attachments_meta"),
+            "expected covering partial index after DDL, got: {after_plan}"
+        );
+
+        // Verify warm_attachment_meta_cache executes cleanly against the covering index.
+        let cols = SummaryColumns::detect(&conn);
+        let cache = Arc::new(Mutex::new(AttachmentMetaCache::default()));
+        {
+            let tx = conn.transaction().unwrap();
+            let warmed = warm_attachment_meta_cache(&tx, cols, &cache, 1).unwrap();
+            assert!(warmed, "warm_attachment_meta_cache should succeed");
+            tx.commit().unwrap();
+        }
+        let guard = cache.lock().unwrap();
+        assert_eq!(guard.entries.len(), 20);
+        assert!(guard.entries.contains_key("msg-0"));
+        assert!(!guard.entries.contains_key("msg-1"));
+    }
+
+    #[test]
+    fn ensure_attachments_meta_mail_index_skips_minimal_schema_missing_any_required_column() {
+        let all_cols = [
+            ("account_id", "TEXT NOT NULL"),
+            ("folder_path", "TEXT NOT NULL"),
+            ("list_sort_ts", "INTEGER NOT NULL"),
+            ("id", "TEXT PRIMARY KEY"),
+            ("date_source", "TEXT"),
+            ("is_draft", "INTEGER NOT NULL DEFAULT 0"),
+            ("has_attachments", "INTEGER NOT NULL DEFAULT 0"),
+        ];
+
+        for omit_idx in 0..all_cols.len() {
+            let conn = Connection::open_in_memory().unwrap();
+            conn.pragma_update(None, "trusted_schema", false).unwrap();
+            let cols_ddl = all_cols
+                .iter()
+                .enumerate()
+                .filter(|(idx, _)| *idx != omit_idx)
+                .map(|(_, (name, ty))| format!("{name} {ty}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            conn.execute_batch(&format!("CREATE TABLE messages ({cols_ddl});"))
+                .unwrap();
+
+            assert_eq!(
+                ensure_attachments_meta_mail_index(&conn).unwrap(),
+                0,
+                "expected Ok(0) when omitting column {}",
+                all_cols[omit_idx].0
+            );
+            let exists: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'messages_attachments_meta'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                exists, 0,
+                "index must not be created when omitting column {}",
+                all_cols[omit_idx].0
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "synthetic 10k/50k/100k warm_attachment_meta_cache benchmark; run with --ignored --nocapture"]
+    fn bench_warm_attachment_meta_cache_10k_50k_100k() {
+        use std::time::Instant;
+
+        let body_pad = "x".repeat(1024);
+        for total_rows in [10_000_usize, 50_000_usize, 100_000_usize] {
+            let dir = tempfile::tempdir().unwrap();
+            let db_file = dir.path().join("bench-mail.sqlite");
+            let mut conn = Connection::open(&db_file).unwrap();
+            conn.pragma_update(None, "trusted_schema", false).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT NOT NULL);
+                 CREATE TABLE messages (
+                     id TEXT PRIMARY KEY,
+                     account_id TEXT NOT NULL,
+                     folder_path TEXT NOT NULL,
+                     list_sort_ts INTEGER NOT NULL,
+                     date_source TEXT,
+                     is_draft INTEGER NOT NULL DEFAULT 0,
+                     has_attachments INTEGER NOT NULL DEFAULT 0,
+                     attachments_json TEXT NOT NULL DEFAULT '[]',
+                     text_body TEXT
+                 );
+                 INSERT INTO accounts (id, email) VALUES ('acct-1', 'user@example.invalid');",
+            )
+            .unwrap();
+            {
+                let tx = conn.transaction().unwrap();
+                let mut stmt = tx
+                    .prepare(
+                        "INSERT INTO messages
+                            (id, account_id, folder_path, list_sort_ts, date_source, is_draft, has_attachments, attachments_json, text_body)
+                         VALUES (?1, 'acct-1', 'INBOX', ?2, 'header', 0, ?3, ?4, ?5)",
+                    )
+                    .unwrap();
+                for i in 0..total_rows {
+                    let has_att = if i % 20 == 0 { 1 } else { 0 };
+                    let att_json = if has_att == 1 {
+                        r#"[{"filename":"invoice.pdf","contentType":"application/pdf","size":1024}]"#
+                    } else {
+                        "[]"
+                    };
+                    stmt.execute(rusqlite::params![
+                        format!("msg-{i}"),
+                        (1_700_000_000_000_i64) + (i as i64) * 1000,
+                        has_att,
+                        att_json,
+                        &body_pad
+                    ])
+                    .unwrap();
+                }
+                drop(stmt);
+                tx.commit().unwrap();
+            }
+
+            let cols = SummaryColumns::detect(&conn);
+            let before_plan = explain_query_plan(&conn, WARM_ATTACHMENT_META_SQL);
+
+            let measure_warm = |conn: &mut Connection| -> f64 {
+                let cache = Arc::new(Mutex::new(AttachmentMetaCache::default()));
+                {
+                    let tx = conn.transaction().unwrap();
+                    let ok = warm_attachment_meta_cache(&tx, cols, &cache, 1).unwrap();
+                    assert!(ok);
+                    tx.commit().unwrap();
+                }
+                let mut samples_ms = Vec::with_capacity(7);
+                for run in 2..=8_i64 {
+                    let tx = conn.transaction().unwrap();
+                    let t0 = Instant::now();
+                    let ok = warm_attachment_meta_cache(&tx, cols, &cache, run).unwrap();
+                    let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    assert!(ok);
+                    tx.commit().unwrap();
+                    samples_ms.push(dt_ms);
+                }
+                samples_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                samples_ms[samples_ms.len() / 2]
+            };
+
+            let before_ms = measure_warm(&mut conn);
+            assert_eq!(ensure_attachments_meta_mail_index(&conn).unwrap(), 1);
+            let after_plan = explain_query_plan(&conn, WARM_ATTACHMENT_META_SQL);
+            assert!(after_plan.contains("USING COVERING INDEX messages_attachments_meta"));
+            let after_ms = measure_warm(&mut conn);
+            let speedup = before_ms / after_ms.max(0.001);
+            println!(
+                "BENCH rows={total_rows} att_rows={} before_ms={before_ms:.3} after_ms={after_ms:.3} speedup={speedup:.2}x before_plan=[{before_plan}] after_plan=[{after_plan}]",
+                total_rows / 20
+            );
+        }
     }
 }

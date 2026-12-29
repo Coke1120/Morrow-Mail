@@ -169,11 +169,10 @@ pub fn open_mail_db(profile_dir: Option<&Path>) -> Result<Connection, ApiError> 
 }
 
 fn table_exists(db: &Connection, table: &str) -> bool {
-    db.query_row(
+    db.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = ?1)",
-        [table],
-        |row| row.get::<_, i64>(0),
     )
+    .and_then(|mut stmt| stmt.query_row([table], |row| row.get::<_, i64>(0)))
     .is_ok_and(|v| v != 0)
 }
 
@@ -255,7 +254,8 @@ pub fn account_by_id(db: &Connection, id: &str) -> Option<AccountRow> {
         col_or("created_at", "0"),
         col_or("gmail_generation", "NULL"),
     );
-    db.query_row(&sql, [id], |row| {
+    db.prepare_cached(&sql)
+        .and_then(|mut stmt| stmt.query_row([id], |row| {
         Ok(AccountRow {
             id: row.get(0)?,
             email: row.get(1)?,
@@ -276,7 +276,7 @@ pub fn account_by_id(db: &Connection, id: &str) -> Option<AccountRow> {
             created_at: row.get::<_, i64>(9).unwrap_or(0),
             gmail_generation: row.get::<_, Option<i64>>(10)?,
         })
-    })
+    }))
     .optional()
     .ok()
     .flatten()
@@ -342,7 +342,7 @@ pub fn folders_for(db: &Connection, account_id: &str) -> Vec<FolderRow> {
     let sql = format!(
         "SELECT path, COALESCE(name, path), COALESCE(well_known, ''), {provider_id_expr}, {uid_cursor_expr} FROM folders WHERE account_id = ?1 ORDER BY path ASC"
     );
-    let Ok(mut stmt) = db.prepare(&sql) else {
+    let Ok(mut stmt) = db.prepare_cached(&sql) else {
         return Vec::new();
     };
     stmt.query_map([account_id], |row| {
@@ -929,7 +929,7 @@ pub fn own_account_emails(db: &Connection) -> HashSet<String> {
         "NULL"
     };
     let sql = format!("SELECT email, {user_expr}, {send_as_expr} FROM accounts");
-    let Ok(mut stmt) = db.prepare(&sql) else {
+    let Ok(mut stmt) = db.prepare_cached(&sql) else {
         return own;
     };
     let rows = stmt
@@ -980,7 +980,9 @@ pub fn list_blocked_sender_rules_map(
         return Ok(HashMap::new());
     }
     let mut stmt = db
-        .prepare("SELECT rule_id, sender_email FROM blocked_sender_rules WHERE account_id = ?1")
+        .prepare_cached(
+            "SELECT rule_id, sender_email FROM blocked_sender_rules WHERE account_id = ?1",
+        )
         .map_err(|_| ApiError::new("mail_db", "Blocked sender rules query failed."))?;
     let rows = stmt
         .query_map([account_id], |row| {
@@ -999,11 +1001,11 @@ pub fn upsert_blocked_sender_rule(
     sender_email: &str,
 ) -> Result<(), ApiError> {
     ensure_blocked_sender_rules_table(db)?;
-    db.execute(
+    db.prepare_cached(
         "INSERT OR REPLACE INTO blocked_sender_rules (account_id, rule_id, sender_email, created_at)
          VALUES (?1, ?2, ?3, ?4)",
-        params![account_id, rule_id, sender_email, now_iso_utc()],
     )
+    .and_then(|mut stmt| stmt.execute(params![account_id, rule_id, sender_email, now_iso_utc()]))
     .map_err(|_| ApiError::new("mail_db", "Could not record blocked sender rule."))?;
     Ok(())
 }
@@ -1014,11 +1016,9 @@ pub fn delete_blocked_sender_rule(
     rule_id: &str,
 ) -> Result<(), ApiError> {
     ensure_blocked_sender_rules_table(db)?;
-    db.execute(
-        "DELETE FROM blocked_sender_rules WHERE account_id = ?1 AND rule_id = ?2",
-        params![account_id, rule_id],
-    )
-    .map_err(|_| ApiError::new("mail_db", "Could not remove blocked sender rule."))?;
+    db.prepare_cached("DELETE FROM blocked_sender_rules WHERE account_id = ?1 AND rule_id = ?2")
+        .and_then(|mut stmt| stmt.execute(params![account_id, rule_id]))
+        .map_err(|_| ApiError::new("mail_db", "Could not remove blocked sender rule."))?;
     Ok(())
 }
 
@@ -1213,7 +1213,7 @@ pub fn list_local_rules(db: &Connection, account_id: &str) -> Result<Vec<Value>,
     }
     let blocked_map = list_blocked_sender_rules_map(db, account_id)?;
     let mut stmt = db
-        .prepare(
+        .prepare_cached(
             "SELECT id, name, enabled, match_json, actions_json, since_uid, position, updated_at
              FROM inbox_rules WHERE account_id = ?1 ORDER BY position ASC, id ASC",
         )
@@ -1229,12 +1229,11 @@ pub fn list_local_rules(db: &Connection, account_id: &str) -> Result<Vec<Value>,
 
 pub fn local_rule_by_id(db: &Connection, account_id: &str, id: &str) -> Option<Value> {
     let mut rule = db
-        .query_row(
+        .prepare_cached(
             "SELECT id, name, enabled, match_json, actions_json, since_uid, position, updated_at
              FROM inbox_rules WHERE account_id = ?1 AND id = ?2",
-            params![account_id, id],
-            decode_local_rule,
         )
+        .and_then(|mut stmt| stmt.query_row(params![account_id, id], decode_local_rule))
         .optional()
         .ok()
         .flatten()?;
@@ -2150,6 +2149,19 @@ pub struct DownloadedInboxMessage {
 }
 
 impl DownloadedInboxMessage {
+    pub fn as_borrowed_message(&self) -> crate::imap::BorrowedMessage<'_> {
+        crate::imap::BorrowedMessage {
+            from_addr: &self.from_addr,
+            from_address: &self.from_address,
+            to_json: &self.to_json,
+            cc_json: &self.cc_json,
+            subject: &self.subject,
+            snippet: &self.snippet,
+            text_body: &self.text_body,
+            has_attachments: self.has_attachments,
+        }
+    }
+
     pub fn to_matcher_value(&self) -> Value {
         json!({
             "id": self.id,
@@ -2194,6 +2206,20 @@ pub fn list_downloaded_inbox_headers(
     inbox_paths: &[String],
     email_ids: Option<&[String]>,
 ) -> Result<Vec<DownloadedInboxMessage>, ApiError> {
+    list_downloaded_inbox_headers_projected(db, account_id, inbox_paths, email_ids, true, true)
+}
+
+/// Projected variant of [`list_downloaded_inbox_headers`] that skips reading `to_json`/`cc_json`
+/// and/or `text_body` when the compiled rule has no recipient/text conditions, avoiding overflow
+/// page reads and per-row heap allocations while preserving exact scan order and semantics.
+pub fn list_downloaded_inbox_headers_projected(
+    db: &Connection,
+    account_id: &str,
+    inbox_paths: &[String],
+    email_ids: Option<&[String]>,
+    include_recipients: bool,
+    include_text_body: bool,
+) -> Result<Vec<DownloadedInboxMessage>, ApiError> {
     if inbox_paths.is_empty() || !table_exists(db, "messages") {
         return Ok(Vec::new());
     }
@@ -2212,7 +2238,9 @@ pub fn list_downloaded_inbox_headers(
         }
     };
 
-    let mut bound: Vec<rusqlite::types::Value> = Vec::new();
+    let mut bound: Vec<rusqlite::types::Value> = Vec::with_capacity(
+        2 + inbox_paths.len() + email_ids.map_or(0, <[String]>::len),
+    );
     bound.push(rusqlite::types::Value::Text(account_id.to_owned()));
 
     let mut folder_placeholders = Vec::with_capacity(inbox_paths.len());
@@ -2253,6 +2281,22 @@ pub fn list_downloaded_inbox_headers(
     ));
     let limit_param = bound.len();
 
+    let to_expr = if include_recipients {
+        col_or("to_json", "'[]'")
+    } else {
+        "''".to_owned()
+    };
+    let cc_expr = if include_recipients {
+        col_or("cc_json", "'[]'")
+    } else {
+        "''".to_owned()
+    };
+    let text_body_expr = if include_text_body {
+        col_or("text_body", "''")
+    } else {
+        "''".to_owned()
+    };
+
     let sql = format!(
         "SELECT id, {}, folder_path, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}
          FROM messages
@@ -2263,11 +2307,11 @@ pub fn list_downloaded_inbox_headers(
         col_or("from_addr", "''"),
         col_or("from_address", "''"),
         col_or("from_display_name", "''"),
-        col_or("to_json", "'[]'"),
-        col_or("cc_json", "'[]'"),
+        to_expr,
+        cc_expr,
         col_or("subject", "''"),
         col_or("snippet", "''"),
-        col_or("text_body", "''"),
+        text_body_expr,
         col_or("date_iso", "''"),
         col_or("unread", "0"),
         col_or("starred", "0"),
@@ -2277,34 +2321,48 @@ pub fn list_downloaded_inbox_headers(
         order_by,
     );
 
-    let mut stmt = db
-        .prepare(&sql)
-        .map_err(|_| ApiError::new("mail_db", "Inbox header query failed."))?;
-    let rows = stmt
-        .query_map(rusqlite::params_from_iter(bound.iter()), |row| {
-            Ok(DownloadedInboxMessage {
-                id: row.get(0)?,
-                uid: row.get(1)?,
-                folder_path: row.get(2)?,
-                from_addr: row.get(3)?,
-                from_address: row.get(4)?,
-                from_display_name: row.get(5)?,
-                to_json: row.get(6)?,
-                cc_json: row.get(7)?,
-                subject: row.get(8)?,
-                snippet: row.get(9)?,
-                text_body: row.get(10)?,
-                date_iso: row.get(11)?,
-                unread: row.get::<_, i64>(12)? != 0,
-                starred: row.get::<_, i64>(13)? != 0,
-                has_attachments: row.get::<_, i64>(14)? != 0,
-                gmail_id: row.get(15)?,
-            })
+    let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<DownloadedInboxMessage> {
+        Ok(DownloadedInboxMessage {
+            id: row.get(0)?,
+            uid: row.get(1)?,
+            folder_path: row.get(2)?,
+            from_addr: row.get(3)?,
+            from_address: row.get(4)?,
+            from_display_name: row.get(5)?,
+            to_json: row.get(6)?,
+            cc_json: row.get(7)?,
+            subject: row.get(8)?,
+            snippet: row.get(9)?,
+            text_body: row.get(10)?,
+            date_iso: row.get(11)?,
+            unread: row.get::<_, i64>(12)? != 0,
+            starred: row.get::<_, i64>(13)? != 0,
+            has_attachments: row.get::<_, i64>(14)? != 0,
+            gmail_id: row.get(15)?,
         })
-        .map_err(|_| ApiError::new("mail_db", "Inbox header query failed."))?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(|_| ApiError::new("mail_db", "Inbox header query failed."))?;
-    Ok(rows)
+    };
+
+    if email_ids.is_none() {
+        let mut stmt = db
+            .prepare_cached(&sql)
+            .map_err(|_| ApiError::new("mail_db", "Inbox header query failed."))?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(bound.iter()), map_row)
+            .map_err(|_| ApiError::new("mail_db", "Inbox header query failed."))?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|_| ApiError::new("mail_db", "Inbox header query failed."))?;
+        Ok(rows)
+    } else {
+        let mut stmt = db
+            .prepare(&sql)
+            .map_err(|_| ApiError::new("mail_db", "Inbox header query failed."))?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(bound.iter()), map_row)
+            .map_err(|_| ApiError::new("mail_db", "Inbox header query failed."))?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|_| ApiError::new("mail_db", "Inbox header query failed."))?;
+        Ok(rows)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2454,15 +2512,16 @@ pub enum LocalApplyOutcome {
     Skipped,
 }
 
-fn refresh_folder_counts_in_tx(tx: &Transaction<'_>, account_id: &str, folder_path: &str) {
-    if folder_path.is_empty() {
+fn refresh_folder_counts_in_tx(
+    tx: &Transaction<'_>,
+    account_id: &str,
+    folder_path: &str,
+    mcols: &HashSet<String>,
+    fcols: &HashSet<String>,
+) {
+    if folder_path.is_empty() || !fcols.contains("unread") || !fcols.contains("total") {
         return;
     }
-    let fcols = table_columns(tx, "folders");
-    if !fcols.contains("unread") || !fcols.contains("total") {
-        return;
-    }
-    let mcols = table_columns(tx, "messages");
     let draft_guard = if mcols.contains("draft_pending") {
         "AND COALESCE(draft_pending, 0) = 0"
     } else {
@@ -2476,13 +2535,16 @@ fn refresh_folder_counts_in_tx(tx: &Transaction<'_>, account_id: &str, folder_pa
     let sql = format!(
         "SELECT COUNT(*), {unread_expr} FROM messages WHERE account_id = ?1 AND folder_path = ?2 {draft_guard}"
     );
-    if let Ok((total, unread)) = tx.query_row(&sql, params![account_id, folder_path], |r| {
-        Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+    if let Ok((total, unread)) = tx.prepare_cached(&sql).and_then(|mut stmt| {
+        stmt.query_row(params![account_id, folder_path], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+        })
     }) {
-        let _ = tx.execute(
-            "UPDATE folders SET total = ?1, unread = ?2 WHERE account_id = ?3 AND path = ?4",
-            params![total, unread, account_id, folder_path],
-        );
+        let _ = tx
+            .prepare_cached(
+                "UPDATE folders SET total = ?1, unread = ?2 WHERE account_id = ?3 AND path = ?4",
+            )
+            .and_then(|mut stmt| stmt.execute(params![total, unread, account_id, folder_path]));
     }
 }
 
@@ -2517,8 +2579,11 @@ pub fn apply_rule_action_local_tx(
         "SELECT folder_path, {draft_expr}, {pending_expr} FROM messages WHERE account_id = ?1 AND id = ?2 LIMIT 1"
     );
     let current: Option<(String, i64, i64)> = tx
-        .query_row(&select_sql, params![account_id, message_id], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        .prepare_cached(&select_sql)
+        .and_then(|mut stmt| {
+            stmt.query_row(params![account_id, message_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
         })
         .optional()
         .map_err(|_| ApiError::new("mail_db", "Could not verify inbox message before update."))?;
@@ -2531,26 +2596,22 @@ pub fn apply_rule_action_local_tx(
     }
 
     if action.mark_read && mcols.contains("unread") {
-        tx.execute(
-            "UPDATE messages SET unread = 0 WHERE account_id = ?1 AND id = ?2",
-            params![account_id, message_id],
-        )
-        .map_err(|_| ApiError::new("mail_db", "Could not mark message read."))?;
+        tx.prepare_cached("UPDATE messages SET unread = 0 WHERE account_id = ?1 AND id = ?2")
+            .and_then(|mut stmt| stmt.execute(params![account_id, message_id]))
+            .map_err(|_| ApiError::new("mail_db", "Could not mark message read."))?;
     }
     if action.star && mcols.contains("starred") {
-        tx.execute(
-            "UPDATE messages SET starred = 1 WHERE account_id = ?1 AND id = ?2",
-            params![account_id, message_id],
-        )
-        .map_err(|_| ApiError::new("mail_db", "Could not star message."))?;
+        tx.prepare_cached("UPDATE messages SET starred = 1 WHERE account_id = ?1 AND id = ?2")
+            .and_then(|mut stmt| stmt.execute(params![account_id, message_id]))
+            .map_err(|_| ApiError::new("mail_db", "Could not star message."))?;
     }
     let mut touched_dest: Option<&str> = None;
     if let Some(ref dest) = action.target_folder {
         if !dest.is_empty() && dest != &current_folder {
-            tx.execute(
+            tx.prepare_cached(
                 "UPDATE messages SET folder_path = ?1 WHERE account_id = ?2 AND id = ?3",
-                params![dest, account_id, message_id],
             )
+            .and_then(|mut stmt| stmt.execute(params![dest, account_id, message_id]))
             .map_err(|_| ApiError::new("mail_db", "Could not move message."))?;
             touched_dest = Some(dest.as_str());
         }
@@ -2558,11 +2619,10 @@ pub fn apply_rule_action_local_tx(
 
     if !gmail_id.is_empty() && table_exists(&tx, "gmail_messages") {
         let existing_labels: Option<String> = tx
-            .query_row(
+            .prepare_cached(
                 "SELECT labels_json FROM gmail_messages WHERE account_id = ?1 AND provider_id = ?2",
-                params![account_id, gmail_id],
-                |r| r.get(0),
             )
+            .and_then(|mut stmt| stmt.query_row(params![account_id, gmail_id], |r| r.get(0)))
             .optional()
             .map_err(|_| ApiError::new("mail_db", "Could not read Gmail labels."))?;
         if let Some(raw) = existing_labels {
@@ -2593,17 +2653,18 @@ pub fn apply_rule_action_local_tx(
                 }
             }
             let updated_json = serde_json::to_string(&labels).unwrap_or_else(|_| "[]".into());
-            tx.execute(
+            tx.prepare_cached(
                 "UPDATE gmail_messages SET labels_json = ?1 WHERE account_id = ?2 AND provider_id = ?3",
-                params![updated_json, account_id, gmail_id],
             )
+            .and_then(|mut stmt| stmt.execute(params![updated_json, account_id, gmail_id]))
             .map_err(|_| ApiError::new("mail_db", "Could not update Gmail labels."))?;
         }
     }
 
-    refresh_folder_counts_in_tx(&tx, account_id, &current_folder);
+    let fcols = table_columns(&tx, "folders");
+    refresh_folder_counts_in_tx(&tx, account_id, &current_folder, &mcols, &fcols);
     if let Some(dest) = touched_dest {
-        refresh_folder_counts_in_tx(&tx, account_id, dest);
+        refresh_folder_counts_in_tx(&tx, account_id, dest, &mcols, &fcols);
     }
 
     tx.commit()
@@ -3171,5 +3232,91 @@ mod tests {
         let limit_err = save_local_rule(&valid_db, "acc-1", &valid_rule)
             .expect_err("101st local rule must fail with too_many");
         assert_eq!(limit_err.code, "too_many");
+    }
+
+    #[test]
+    fn perf4_projected_inbox_scan_and_local_apply_avoid_redundant_table_info_probes() {
+        let db = Connection::open_in_memory().expect("in-memory sqlite");
+        db.execute_batch(
+            "CREATE TABLE folders (account_id TEXT, path TEXT, name TEXT, well_known TEXT, total INTEGER, unread INTEGER);
+             CREATE TABLE messages (
+                 id TEXT PRIMARY KEY,
+                 account_id TEXT NOT NULL,
+                 folder_path TEXT NOT NULL,
+                 uid INTEGER,
+                 from_addr TEXT,
+                 from_address TEXT,
+                 from_display_name TEXT,
+                 to_json TEXT,
+                 cc_json TEXT,
+                 subject TEXT,
+                 snippet TEXT,
+                 text_body TEXT,
+                 date_iso TEXT,
+                 list_sort_ts INTEGER,
+                 unread INTEGER,
+                 starred INTEGER,
+                 has_attachments INTEGER,
+                 is_draft INTEGER,
+                 draft_pending INTEGER,
+                 gmail_id TEXT
+             );
+             INSERT INTO folders VALUES ('acc-1', 'INBOX', 'Inbox', 'inbox', 1, 1);
+             INSERT INTO folders VALUES ('acc-1', 'Archive', 'Archive', 'archive', 0, 0);
+             INSERT INTO messages VALUES (
+                 'm-1', 'acc-1', 'INBOX', 10, 'Billing <billing@vendor.example>', 'billing@vendor.example',
+                 'Billing', '[\"me@example.com\"]', '[\"cc@example.com\"]', 'Invoice 1', 'Snippet 1',
+                 'Huge body payload', '2026-12-01T10:00:00Z', 1764583200000, 1, 0, 1, 0, 0, 'gm-1'
+             );",
+        )
+        .expect("seed db");
+
+        let inbox_paths = vec!["INBOX".to_owned()];
+        let projected = list_downloaded_inbox_headers_projected(
+            &db,
+            "acc-1",
+            &inbox_paths,
+            None,
+            false,
+            false,
+        )
+        .expect("projected scan");
+        assert_eq!(projected.len(), 1);
+        assert_eq!(projected[0].id, "m-1");
+        assert_eq!(projected[0].subject, "Invoice 1");
+        assert!(projected[0].to_json.is_empty());
+        assert!(projected[0].cc_json.is_empty());
+        assert!(projected[0].text_body.is_empty());
+
+        let full = list_downloaded_inbox_headers(&db, "acc-1", &inbox_paths, None)
+            .expect("full scan");
+        assert_eq!(full[0].to_preview_json(), projected[0].to_preview_json());
+        assert_eq!(full[0].text_body, "Huge body payload");
+
+        // Even on an in-memory DB (where schema cache is skipped), apply_rule_action_local_tx
+        // moving between folders must probe PRAGMA table_info only twice total (1 messages + 1 folders),
+        // not re-probing messages/folders inside each refresh_folder_counts_in_tx call.
+        let action = BatchApplyAction {
+            mark_read: true,
+            star: false,
+            archive: true,
+            trash: false,
+            move_to_id: String::new(),
+            add_label_ids: Vec::new(),
+            target_folder: Some("Archive".to_owned()),
+            remote_archive_dest_id: None,
+        };
+        let before = TABLE_INFO_PRAGMA_EXECUTIONS.with(std::cell::Cell::get);
+        let outcome =
+            apply_rule_action_local_tx(&db, "acc-1", "m-1", "gm-1", &inbox_paths, &action)
+                .expect("local apply");
+        let after = TABLE_INFO_PRAGMA_EXECUTIONS.with(std::cell::Cell::get);
+        assert_eq!(outcome, LocalApplyOutcome::Applied);
+        assert_eq!(
+            after - before,
+            2,
+            "expected exactly 1 messages + 1 folders PRAGMA table_info probe, got {}",
+            after - before
+        );
     }
 }

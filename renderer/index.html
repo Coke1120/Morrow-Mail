@@ -21,6 +21,7 @@
     <link rel="stylesheet" href="./ai-consent.css" />
     <link rel="stylesheet" href="./timeline.css" />
     <link rel="stylesheet" href="./spam-block.css" />
+    <link rel="stylesheet" href="./inbox-rules-apply.css" />
   <link rel="stylesheet" href="./icon-motion.css" />
   <link rel="stylesheet" href="./agent-workspace.css" />
   <link rel="stylesheet" href="./cursor-companion.css" />
@@ -238,7 +239,7 @@
           </div>
           <form id="search-form" role="search">
             <label class="sr" for="search-query">Search downloaded mail</label>
-            <input id="search-query" type="search" placeholder="Search downloaded mail" title="Press Enter to search. Clear the search field to return to the message list. Matches all typed word prefixes in downloaded subject, sender, and available message text. Gmail query operators are not supported." autocomplete="off" spellcheck="false" />
+            <input id="search-query" type="search" role="combobox" aria-controls="search-instant-suggest" aria-autocomplete="list" aria-expanded="false" placeholder="Search downloaded mail" title="Press Enter to search. Clear the search field to return to the message list. Matches all typed word prefixes in downloaded subject, sender, and available message text. Gmail query operators are not supported." autocomplete="off" spellcheck="false" />
           </form>
           <p class="sr" id="to-me-help">To Me shows downloaded messages whose To field includes the primary email address of that message's mailbox. Cc, Bcc, aliases and delivery headers do not match. It keeps the current folder, other filters and sort. It also applies to search before its 100-result limit. Sent mail to yourself can match. Outbox is excluded.</p>
           <p id="list-coverage" class="list-filter-note" role="status"></p>
@@ -749,8 +750,11 @@
         <p id="inbox-rules-owner" class="hint"></p>
         <p class="hint" id="inbox-rules-note">Match mail, then mark it, file it, or trash it. Gmail and Outlook keep the rule on the provider. Other accounts run it here when new Inbox mail arrives.</p>
         <p id="inbox-rules-status" role="status"></p>
+        <p id="inbox-rules-apply-guidance" class="hint inbox-rule-guidance" hidden></p>
+        <div id="inbox-rule-post-save" class="inbox-rule-post-save" role="status" hidden></div>
         <div id="inbox-rules-list"></div>
         <form id="inbox-rule-form">
+          <div id="inbox-rule-prefill-bar" class="inbox-rule-prefill" hidden></div>
           <div id="inbox-rule-name-field">
             <label for="inbox-rule-name">Name</label>
             <input id="inbox-rule-name" type="text" maxlength="200" autocomplete="off" placeholder="File invoices" />
@@ -2768,6 +2772,27 @@
         </div>
       </form>
     </dialog>
+    <dialog id="inbox-rule-apply-dialog" aria-labelledby="inbox-rule-apply-title" aria-describedby="inbox-rule-apply-scope">
+      <div class="inbox-rule-apply-body">
+        <h2 id="inbox-rule-apply-title">Apply rule to downloaded Inbox</h2>
+        <div class="inbox-rule-apply-meta-bar">
+          <span id="inbox-rule-apply-account" class="inbox-rule-apply-account-badge"></span>
+          <p id="inbox-rule-apply-rule-summary" class="inbox-rule-apply-rule-summary"></p>
+        </div>
+        <p id="inbox-rule-apply-scope" class="inbox-rule-apply-scope">Scans downloaded Inbox messages only. Sent, Archive, Trash, and Drafts are never touched, and messages are never permanently deleted.</p>
+        <p id="inbox-rule-apply-cap-note" class="inbox-rule-apply-cap-note" hidden></p>
+        <p id="inbox-rule-apply-status" class="inbox-rule-apply-status" role="status"></p>
+        <div id="inbox-rule-apply-progress-wrap" class="inbox-rule-apply-progress-wrap" hidden>
+          <progress id="inbox-rule-apply-progress" class="inbox-rule-apply-progress" max="100" value="0"></progress>
+        </div>
+        <div id="inbox-rule-apply-matches" class="inbox-rule-apply-matches"></div>
+        <div class="inbox-rule-apply-footer">
+          <button type="button" class="primary" id="inbox-rule-apply-confirm" disabled>Apply</button>
+          <button type="button" class="ghost" id="inbox-rule-apply-stop" hidden>Stop</button>
+          <button type="button" class="ghost" id="inbox-rule-apply-cancel">Cancel</button>
+        </div>
+      </div>
+    </dialog>
     <aside id="folder-operation-activity" class="folder-operation-activity" aria-label="Pending folder actions" hidden></aside>
     <aside id="attachment-transfer-activity" aria-label="Attachment transfers" hidden>
       <div class="attachment-task-list" data-attachment-tasks="all" hidden></div>
@@ -2849,6 +2874,7 @@
     { "src": "./compact-mail.js", "roles": ["reader"] },
     { "src": "./mail-templates.js", "roles": ["compose"] },
     { "src": "./spam-block.js", "roles": ["reader"] },
+    { "src": "./inbox-rules-apply.js", "roles": ["reader"] },
     { "src": "./eml-export.js", "roles": ["reader"] },
     { "src": "./selection-digest.js" },
     { "src": "./cursor-companion.js", "roles": ["reader", "compose"] },

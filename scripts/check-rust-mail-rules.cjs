@@ -264,8 +264,11 @@ async function main() {
   ]) {
     assert.ok(rulesIpcSrc.includes(`"${ch}"`), `mail-rules ipc.rs missing channel ${ch}`);
   }
+  assert.ok(rulesIpcSrc.includes("matches_borrowed("), "mail-rules ipc.rs must use zero-alloc matches_borrowed()");
+  assert.ok(!rulesIpcSrc.includes("to_matcher_value("), "mail-rules ipc.rs must not allocate per-row to_matcher_value() in hot scans");
   const rulesStoreSrc = fs.readFileSync(path.join(root, "rust/mail-rules/src/rules_store.rs"), "utf8");
   assert.ok(rulesStoreSrc.includes("blocked_sender_rules"), "rules_store.rs missing blocked_sender_rules");
+  assert.ok(rulesStoreSrc.includes("prepare_cached("), "rules_store.rs missing prepare_cached() for hot queries");
   console.log(`rust-mail-rules-ok (${requests.length} synthetic cases + block_sender exact IMAP + SEC-07 127.0.0.1:0 loopback + 5 B4-2 IPC channels)`);
 }
 

@@ -52,12 +52,31 @@ function run(el, keyframes, options) {
   catch { reset(el); return Promise.resolve(); }
 }
 
-media.addEventListener("change", () => {
-  if (reduced()) {
-    document.querySelectorAll("[data-motion]").forEach(reset);
-    document.querySelectorAll(".is-btn-activated").forEach((el) => el.classList.remove("is-btn-activated"));
-  }
-});
+function clearActiveMotion() {
+  if (!reduced() || typeof document === "undefined" || typeof document.querySelectorAll !== "function") return;
+  document.querySelectorAll("[data-motion]").forEach(reset);
+  document.querySelectorAll(".is-btn-activated").forEach((el) => {
+    const timer = pulseTimers.get(el);
+    if (timer) {
+      clearTimeout(timer);
+      pulseTimers.delete(el);
+    }
+    el.classList.remove("is-btn-activated");
+  });
+}
+
+media.addEventListener("change", clearActiveMotion);
+
+const ReducedMotionObserver = typeof MutationObserver === "function"
+  ? MutationObserver
+  : (typeof window !== "undefined" && typeof window.MutationObserver === "function" ? window.MutationObserver : null);
+if (ReducedMotionObserver && typeof document !== "undefined" && document.documentElement) {
+  const reducedMotionObserver = new ReducedMotionObserver(clearActiveMotion);
+  reducedMotionObserver.observe(document.documentElement, {
+    attributes: true,
+    attributeFilter: ["data-reduced-motion"],
+  });
+}
 
 function whenDone(animation, ms) {
   return new Promise((resolve) => {

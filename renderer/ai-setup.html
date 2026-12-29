@@ -24,7 +24,11 @@
         --btn-ghost-hover: #f4f8f5;
         --btn-ghost-hover-border: #b7cfc0;
       }
+      :root[data-theme="light"] {
+        color-scheme: light;
+      }
       :root[data-theme="dark"] {
+        color-scheme: dark;
         --bg: #161a18;
         --paper: #1f2421;
         --ink: #ecf3ee;
@@ -67,6 +71,21 @@
       h1 { font-size: 20px; margin: 0 0 8px; }
       .kicker { margin: 0 0 4px; color: var(--accent-ink); font-size: 12px; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; }
       p { margin: 0 0 16px; color: var(--muted); }
+      a,
+      a:visited {
+        color: var(--accent-ink);
+        text-decoration: underline;
+        text-underline-offset: 2px;
+      }
+      a:hover {
+        color: var(--ink);
+      }
+      a:focus-visible {
+        color: var(--ink);
+        outline: 2px solid var(--accent-ink);
+        outline-offset: 2px;
+        border-radius: 3px;
+      }
       label { display: block; font-weight: 600; margin: 14px 0 6px; color: var(--ink); }
       input:not([type="checkbox"]), select { width: 100%; box-sizing: border-box; background: var(--paper); color: var(--ink); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; font: inherit; }
       .row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 18px; }
@@ -93,10 +112,20 @@
       @media (prefers-reduced-motion: reduce) {
         button,
         button:hover,
-        button:active {
+        button:active,
+        .ai-automatic,
+        .ai-automatic-option {
           transition: none !important;
           transform: none !important;
         }
+      }
+      :root[data-reduced-motion="1"] button,
+      :root[data-reduced-motion="1"] button:hover,
+      :root[data-reduced-motion="1"] button:active,
+      :root[data-reduced-motion="1"] .ai-automatic,
+      :root[data-reduced-motion="1"] .ai-automatic-option {
+        transition: none !important;
+        transform: none !important;
       }
       [hidden] { display: none !important; }
       input[type="checkbox"] { width: auto; }

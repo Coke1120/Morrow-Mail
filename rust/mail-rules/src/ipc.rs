@@ -10,7 +10,7 @@ use crate::rules_store::{
     apply_rule_action_local_tx, assert_not_self_block, backend_for, clean_rule_id,
     create_graph_rule_with_sequence, delete_blocked_sender_rule, delete_gmail_rule,
     delete_graph_rule, delete_local_rule, enable_local_rule, folders_for, inbox_folder_paths,
-    is_equivalent_block_sender_rule, list_blocked_sender_rules_map, list_downloaded_inbox_headers,
+    is_equivalent_block_sender_rule, list_blocked_sender_rules_map, list_downloaded_inbox_headers_projected,
     list_gmail_destinations, list_gmail_rules, list_graph_folders, list_graph_rules,
     list_local_rules, local_rule_by_id, normalize_block_sender_email, normalize_draft,
     prune_stale_blocked_sender_rules, reject_permanent_delete, resolve_batch_apply_action,
@@ -1425,12 +1425,21 @@ pub fn preview_apply_rule(
     let backend = backend_for(&account);
     let (rule_id, rule) = resolve_rule_for_inbox_op(host, &account, backend, payload)?;
 
+    let compiled = CompiledRule::compile(&rule);
+    let include_recipients = compiled.needs_recipients();
+    let include_text_body = compiled.needs_text_body();
     let headers = with_mail_db_read(host, |db| {
         let inbox_paths = inbox_folder_paths(db, &account.id);
-        list_downloaded_inbox_headers(db, &account.id, &inbox_paths, None)
+        list_downloaded_inbox_headers_projected(
+            db,
+            &account.id,
+            &inbox_paths,
+            None,
+            include_recipients,
+            include_text_body,
+        )
     })?;
 
-    let compiled = CompiledRule::compile(&rule);
     let scanned_count = headers.len();
     let mut total_matched: usize = 0;
     let mut matches = Vec::new();
@@ -1441,7 +1450,7 @@ pub fn preview_apply_rule(
             cancelled = true;
             break;
         }
-        if compiled.matches_message(&msg.to_matcher_value()) {
+        if compiled.matches_borrowed(msg.as_borrowed_message()) {
             total_matched += 1;
             if matches.len() < batch_limit {
                 matches.push(msg.to_preview_json());
@@ -1528,26 +1537,31 @@ pub fn apply_rule_to_inbox(
 
     let (rule_id, rule) = resolve_rule_for_inbox_op(host, &account, backend, payload)?;
 
+    let compiled = CompiledRule::compile(&rule);
+    let include_recipients = compiled.needs_recipients();
+    let include_text_body = compiled.needs_text_body();
+
     // Read-only SQLite phase: resolve action, INBOX paths, and candidate headers; release lock before any remote I/O.
     let (inbox_paths, action, candidates) = with_mail_db_read(host, |db| {
         let action = resolve_batch_apply_action(db, &account.id, backend, &rule)?;
         let inbox_paths = inbox_folder_paths(db, &account.id);
-        let candidates = list_downloaded_inbox_headers(
+        let candidates = list_downloaded_inbox_headers_projected(
             db,
             &account.id,
             &inbox_paths,
             confirmed_email_ids.as_deref(),
+            include_recipients,
+            include_text_body,
         )?;
         Ok((inbox_paths, action, candidates))
     })?;
 
-    let compiled = CompiledRule::compile(&rule);
     let mut matched = Vec::new();
     let mut skipped_ids: Vec<String> = Vec::new();
     let mut matched_id_set = HashSet::new();
 
     for msg in candidates {
-        if compiled.matches_message(&msg.to_matcher_value()) {
+        if compiled.matches_borrowed(msg.as_borrowed_message()) {
             matched_id_set.insert(msg.id.clone());
             matched.push(msg);
         } else if confirmed_email_ids.is_some() {
@@ -4963,5 +4977,102 @@ mod tests {
         assert_eq!(r_401["value"]["data"]["skippedIds"], json!([]));
         assert_eq!(r_401["value"]["data"]["remainingCount"], 2);
         assert_eq!(hit_count.load(Ordering::Acquire), 3, "must abort immediately after 401 without calling next message");
+    }
+
+    #[test]
+    fn perf4_preview_apply_rule_10k_inbox_borrowed_parity_and_cap() {
+        let mut host = TestHost::new("preview-10k-inbox");
+        let db = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        seed_messages_table(&db);
+        db.execute(
+            "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, created_at)
+             VALUES ('acct-10k', 'me@example.test', 'me@example.test', 'custom', 'imap.example.test', 993, 1, 'smtp.example.test', 465, 1, 100)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO folders (account_id, path, name, well_known, unread, total, uid_cursor)
+             VALUES ('acct-10k', 'INBOX', 'Inbox', 'inbox', 10000, 10000, 10000)",
+            [],
+        )
+        .unwrap();
+
+        let body_pad = "Lorem ipsum dolor sit amet, consectetur adipiscing elit. ".repeat(32);
+        let tx = db.unchecked_transaction().unwrap();
+        {
+            let mut ins = tx
+                .prepare(
+                    "INSERT INTO messages (id, account_id, folder_path, uid, subject, snippet, from_addr, from_address, from_display_name, to_json, cc_json, text_body, date_iso, list_sort_ts, unread, starred, has_attachments, is_draft)
+                     VALUES (?1, 'acct-10k', 'INBOX', ?2, ?3, ?4, ?5, ?6, ?7, '[\"me@example.test\"]', '[]', ?8, '2026-12-01T10:00:00Z', ?9, 1, 0, ?10, 0)",
+                )
+                .unwrap();
+            for i in 0..10_000i64 {
+                let is_hit = i % 40 == 0; // 250 matches (> 200 cap)
+                let (from_addr, from_address, from_name, subject) = if is_hit {
+                    (
+                        "Billing Alerts <billing@vendor.example>",
+                        "billing@vendor.example",
+                        "Billing Alerts",
+                        format!("Invoice #{i} ready"),
+                    )
+                } else {
+                    (
+                        "Newsletter <news@digest.example>",
+                        "news@digest.example",
+                        "Newsletter",
+                        format!("Daily digest #{i}"),
+                    )
+                };
+                ins.execute(rusqlite::params![
+                    format!("m-{i:05}"),
+                    i + 1,
+                    subject,
+                    "short snippet",
+                    from_addr,
+                    from_address,
+                    from_name,
+                    body_pad,
+                    1_764_583_200_000i64 + i,
+                    i64::from(is_hit),
+                ])
+                .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+
+        let rule = json!({
+            "name": "Vendor invoices",
+            "match": {
+                "from": "billing@vendor.example",
+                "subject": "invoice",
+                "hasAttachment": true
+            },
+            "actions": { "markRead": true, "archive": true }
+        });
+
+        let preview = dispatch(
+            &mut host,
+            "mail:listInboxRules",
+            &json!({
+                "action": "preview_apply_rule",
+                "accountId": "acct-10k",
+                "batchLimit": 200,
+                "rule": rule,
+            }),
+        )
+        .unwrap();
+        assert_eq!(preview["value"]["success"], true, "{preview}");
+        let data = &preview["value"]["data"];
+        assert_eq!(data["scannedCount"], 10_000);
+        assert_eq!(data["totalMatched"], 250);
+        assert_eq!(data["returnedCount"], 200);
+        assert_eq!(data["batchLimit"], 200);
+        assert_eq!(data["capped"], true);
+        assert_eq!(data["truncated"], true);
+        assert_eq!(data["readOnly"], true);
+        assert_eq!(data["cancelled"], false);
+        assert_eq!(data["matches"].as_array().unwrap().len(), 200);
+        // Newest matching message first (i = 9960).
+        assert_eq!(data["matches"][0]["id"], "m-09960");
     }
 }

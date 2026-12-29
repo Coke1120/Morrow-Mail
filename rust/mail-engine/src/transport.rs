@@ -51,6 +51,7 @@ use reqwest::redirect::Policy;
 use rusqlite::{params, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::path::Path;
@@ -4855,6 +4856,17 @@ fn max_history_id(a: &str, b: &str) -> String {
 }
 
 fn decode_gmail_base64url(encoded: &str) -> Option<Vec<u8>> {
+    if encoded.is_empty() {
+        return None;
+    }
+    if !encoded.bytes().any(|b| b.is_ascii_whitespace()) {
+        let bytes = encoded.as_bytes();
+        return URL_SAFE_NO_PAD
+            .decode(bytes)
+            .or_else(|_| URL_SAFE.decode(bytes))
+            .or_else(|_| BASE64_STD.decode(bytes))
+            .ok();
+    }
     let compact: Vec<u8> = encoded
         .bytes()
         .filter(|b| !b.is_ascii_whitespace())
@@ -5145,7 +5157,7 @@ fn extract_gmail_mime_parts_with_ext(
         if let Some(encoded) = part["body"]["data"].as_str().filter(|s| !s.is_empty()) {
             if let Some(raw_bytes) = decode_gmail_base64url(encoded) {
                 let charset = extract_header_param(ct_header, "charset").unwrap_or_default();
-                let decoded = decode_charset_bytes(&raw_bytes, &charset);
+                let decoded = decode_charset_owned(raw_bytes, &charset);
                 if mime_lower == "text/html" {
                     if html_out.is_empty() {
                         *html_out = decoded;
@@ -8155,19 +8167,48 @@ fn decode_windows_1252(bytes: &[u8]) -> String {
         .collect()
 }
 
-fn decode_charset_bytes(bytes: &[u8], charset: &str) -> String {
-    let norm = charset
-        .split('*')
-        .next()
-        .unwrap_or(charset)
-        .trim()
-        .to_ascii_lowercase();
-    match norm.as_str() {
-        "" | "utf-8" | "utf8" | "us-ascii" | "ascii" => String::from_utf8_lossy(bytes).into_owned(),
-        "iso-8859-1" | "iso8859-1" | "iso_8859-1" | "latin1" | "latin-1" => decode_latin1(bytes),
-        "windows-1252" | "cp1252" => decode_windows_1252(bytes),
-        _ => String::from_utf8_lossy(bytes).into_owned(),
+fn decode_utf8_cow(bytes: Cow<'_, [u8]>) -> String {
+    match bytes {
+        Cow::Owned(vec) => String::from_utf8(vec)
+            .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned()),
+        Cow::Borrowed(slice) => match std::str::from_utf8(slice) {
+            Ok(s) => s.to_owned(),
+            Err(_) => String::from_utf8_lossy(slice).into_owned(),
+        },
     }
+}
+
+fn decode_charset_cow(bytes: Cow<'_, [u8]>, charset: &str) -> String {
+    let prefix = charset.split('*').next().unwrap_or(charset).trim();
+    if prefix.is_empty()
+        || prefix.eq_ignore_ascii_case("utf-8")
+        || prefix.eq_ignore_ascii_case("utf8")
+        || prefix.eq_ignore_ascii_case("us-ascii")
+        || prefix.eq_ignore_ascii_case("ascii")
+    {
+        decode_utf8_cow(bytes)
+    } else if prefix.eq_ignore_ascii_case("iso-8859-1")
+        || prefix.eq_ignore_ascii_case("iso8859-1")
+        || prefix.eq_ignore_ascii_case("iso_8859-1")
+        || prefix.eq_ignore_ascii_case("latin1")
+        || prefix.eq_ignore_ascii_case("latin-1")
+    {
+        decode_latin1(bytes.as_ref())
+    } else if prefix.eq_ignore_ascii_case("windows-1252") || prefix.eq_ignore_ascii_case("cp1252")
+    {
+        decode_windows_1252(bytes.as_ref())
+    } else {
+        decode_utf8_cow(bytes)
+    }
+}
+
+fn decode_charset_owned(bytes: Vec<u8>, charset: &str) -> String {
+    decode_charset_cow(Cow::Owned(bytes), charset)
+}
+
+#[allow(dead_code)]
+fn decode_charset_bytes(bytes: &[u8], charset: &str) -> String {
+    decode_charset_cow(Cow::Borrowed(bytes), charset)
 }
 
 fn decode_rfc2047_word(token: &str) -> Option<String> {
@@ -8185,7 +8226,7 @@ fn decode_rfc2047_word(token: &str) -> Option<String> {
     } else {
         return None;
     };
-    Some(decode_charset_bytes(&bytes, charset))
+    Some(decode_charset_owned(bytes, charset))
 }
 
 fn decode_header_value(raw: &str) -> String {
@@ -8290,7 +8331,7 @@ fn decode_rfc2231_value(raw: &str) -> Option<String> {
         decoded.push(bytes[i]);
         i += 1;
     }
-    let text = decode_charset_bytes(&decoded, charset);
+    let text = decode_charset_owned(decoded, charset);
     let cleaned: String = text.chars().filter(|c| !c.is_control()).collect();
     (!cleaned.is_empty()).then_some(cleaned)
 }
@@ -8346,20 +8387,26 @@ fn extract_header_param(header_val: &str, key: &str) -> Option<String> {
 
 fn decode_body_bytes(bytes: &[u8], cte: &str, charset: &str) -> String {
     let decoded = if cte.eq_ignore_ascii_case("base64") {
-        let compact: Vec<u8> = bytes
-            .iter()
-            .copied()
-            .filter(|b| !b.is_ascii_whitespace())
-            .collect();
-        BASE64_STD
-            .decode(&compact)
-            .unwrap_or_else(|_| bytes.to_vec())
+        let base64_res = if !bytes.iter().any(u8::is_ascii_whitespace) {
+            BASE64_STD.decode(bytes)
+        } else {
+            let compact: Vec<u8> = bytes
+                .iter()
+                .copied()
+                .filter(|b| !b.is_ascii_whitespace())
+                .collect();
+            BASE64_STD.decode(&compact)
+        };
+        match base64_res {
+            Ok(d) => Cow::Owned(d),
+            Err(_) => Cow::Borrowed(bytes),
+        }
     } else if cte.eq_ignore_ascii_case("quoted-printable") {
-        decode_quoted_printable(bytes)
+        Cow::Owned(decode_quoted_printable(bytes))
     } else {
-        bytes.to_vec()
+        Cow::Borrowed(bytes)
     };
-    decode_charset_bytes(&decoded, charset)
+    decode_charset_cow(decoded, charset)
 }
 
 fn strip_html_tags(html: &str) -> String {
@@ -8560,7 +8607,7 @@ fn bs_param_lookup(val: &BsVal, key: &str) -> Option<String> {
                     combined.extend_from_slice(raw_val.as_bytes());
                 }
             }
-            let text = decode_charset_bytes(&combined, &charset);
+            let text = decode_charset_owned(combined, &charset);
             let cleaned: String = text.chars().filter(|c| !c.is_control()).collect();
             if !cleaned.is_empty() {
                 return Some(cleaned);
@@ -9276,6 +9323,14 @@ fn extract_imap_mime_parts_with_cid(
     extract_imap_mime_parts_with_cid_opts(headers, raw_body, body_cap, collect_inline_cid, true)
 }
 
+fn truncate_chars_in_place(s: &mut String, max_chars: usize) {
+    if s.len() > max_chars {
+        if let Some((byte_idx, _)) = s.char_indices().nth(max_chars) {
+            s.truncate(byte_idx);
+        }
+    }
+}
+
 fn extract_imap_mime_parts_with_cid_opts(
     headers: &[(String, String)],
     raw_body: &[u8],
@@ -9299,11 +9354,9 @@ fn extract_imap_mime_parts_with_cid_opts(
         }
     }
     if body_cap > 0 {
-        out.text_body = out.text_body.chars().take(body_cap).collect();
-        if let Some(ref html) = out.html_body {
-            if html.chars().count() > body_cap {
-                out.html_body = Some(html.chars().take(body_cap).collect());
-            }
+        truncate_chars_in_place(&mut out.text_body, body_cap);
+        if let Some(ref mut html) = out.html_body {
+            truncate_chars_in_place(html, body_cap);
         }
     }
     if collect_inline_cid && !out.inline_cid.images.is_empty() {
@@ -11771,7 +11824,7 @@ fn process_gmail_full_detail(
                             if raw_bytes.len() > cap {
                                 oversize_text_body = true;
                             } else {
-                                let decoded = decode_charset_bytes(&raw_bytes, &pt.charset);
+                                let decoded = decode_charset_owned(raw_bytes, &pt.charset);
                                 if decoded.len() > cap {
                                     oversize_text_body = true;
                                 } else if pt.is_html {
@@ -12213,16 +12266,16 @@ async fn execute_imap_selective_body_fetch(
             return Some(Ok(String::new()));
         }
         let decoded_raw = match decode_mime_part_raw_bytes_classified(raw_bytes, cte, cap) {
-            BoundedMimeDecodeResult::Decoded(bytes) => bytes,
+            BoundedMimeDecodeResult::Decoded(bytes) => Cow::Owned(bytes),
             BoundedMimeDecodeResult::Oversize => return Some(Err(())),
             BoundedMimeDecodeResult::InvalidBase64 => {
                 if raw_bytes.len() > cap {
                     return Some(Err(()));
                 }
-                raw_bytes.to_vec()
+                Cow::Borrowed(raw_bytes.as_slice())
             }
         };
-        let text = decode_charset_bytes(&decoded_raw, &charset_owned);
+        let text = decode_charset_cow(decoded_raw, &charset_owned);
         if text.len() > cap {
             Some(Err(()))
         } else {
@@ -40996,5 +41049,112 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w7_decode_gmail_base64url_fast_path_and_whitespace_parity() {
+        assert_eq!(decode_gmail_base64url(""), None);
+        assert_eq!(decode_gmail_base64url("   \r\n\t  "), None);
+        assert_eq!(decode_gmail_base64url("!!!not-base64!!!"), None);
+
+        let payload: Vec<u8> = (0..(4 * 1024 * 1024)).map(|i| (i % 251) as u8).collect();
+        let encoded_no_pad = URL_SAFE_NO_PAD.encode(&payload);
+        let decoded_fast = decode_gmail_base64url(&encoded_no_pad).expect("4 MiB fast-path decode");
+        assert_eq!(decoded_fast.len(), payload.len());
+        assert_eq!(decoded_fast, payload);
+
+        let sample = b"Hello+World/Gmail?Base64url=Parity\x00\xff";
+        let url_no_pad = URL_SAFE_NO_PAD.encode(sample);
+        let url_pad = URL_SAFE.encode(sample);
+        let std_pad = BASE64_STD.encode(sample);
+        let with_ws = format!("  {}\r\n{}\t ", &url_no_pad[..8], &url_no_pad[8..]);
+        assert_eq!(decode_gmail_base64url(&url_no_pad).as_deref(), Some(&sample[..]));
+        assert_eq!(decode_gmail_base64url(&url_pad).as_deref(), Some(&sample[..]));
+        assert_eq!(decode_gmail_base64url(&std_pad).as_deref(), Some(&sample[..]));
+        assert_eq!(decode_gmail_base64url(&with_ws).as_deref(), Some(&sample[..]));
+    }
+
+    #[test]
+    fn w7_decode_charset_owned_and_body_bytes_zero_copy_and_parity() {
+        // 1 MiB valid UTF-8 Vec<u8> moves into String with identical heap pointer (zero-copy O(1)).
+        let raw_utf8 = "Morrow Mail UTF-8 日本語テスト\n".repeat(32_768).into_bytes();
+        assert!(raw_utf8.len() >= 1024 * 1024);
+        let raw_ptr = raw_utf8.as_ptr();
+        let expected_utf8 = String::from_utf8_lossy(&raw_utf8).into_owned();
+        let decoded = decode_charset_owned(raw_utf8, "UTF-8*en");
+        assert_eq!(decoded.as_ptr(), raw_ptr, "valid UTF-8 owned decode must be zero-copy");
+        assert_eq!(decoded, expected_utf8);
+
+        // Leading UTF-8 BOM is preserved (must not be stripped).
+        let bom_vec = b"\xEF\xBB\xBFHello BOM".to_vec();
+        let bom_ptr = bom_vec.as_ptr();
+        let bom_decoded = decode_charset_owned(bom_vec, "utf-8");
+        assert_eq!(bom_decoded.as_ptr(), bom_ptr);
+        assert_eq!(bom_decoded, "\u{FEFF}Hello BOM");
+        assert_eq!(decode_charset_bytes(b"\xEF\xBB\xBFHello BOM", ""), "\u{FEFF}Hello BOM");
+
+        // Invalid UTF-8 falls back to U+FFFD lossy parity; us-ascii/ascii do NOT remap to Windows-1252.
+        let bad_bytes = b"prefix\x80\xFF\xFEsuffix";
+        let lossy_expected = String::from_utf8_lossy(bad_bytes).into_owned();
+        assert_eq!(decode_charset_owned(bad_bytes.to_vec(), "utf-8"), lossy_expected);
+        assert_eq!(decode_charset_owned(bad_bytes.to_vec(), "us-ascii"), lossy_expected);
+        assert_eq!(decode_charset_owned(bad_bytes.to_vec(), "ASCII"), lossy_expected);
+        assert_eq!(decode_charset_bytes(bad_bytes, "us-ascii"), lossy_expected);
+
+        // Windows-1252 and ISO-8859-1 parity.
+        let win1252 = b"\x80\x93quoted\x94\xE9";
+        assert_eq!(decode_charset_owned(win1252.to_vec(), "Windows-1252"), "€\u{201C}quoted\u{201D}é");
+        assert_eq!(decode_charset_bytes(win1252, "CP1252"), "€\u{201C}quoted\u{201D}é");
+        assert_eq!(decode_charset_owned(b"caf\xE9".to_vec(), "ISO-8859-1"), "café");
+
+        // decode_body_bytes parity across base64 (fast-path, whitespace, invalid), QP, and 7bit/8bit.
+        let b64_clean = BASE64_STD.encode("你好 BOM \u{FEFF} world");
+        let b64_ws = format!("{}\r\n{}", &b64_clean[..8], &b64_clean[8..]);
+        assert_eq!(decode_body_bytes(b64_clean.as_bytes(), "base64", "utf-8"), "你好 BOM \u{FEFF} world");
+        assert_eq!(decode_body_bytes(b64_ws.as_bytes(), "BASE64", "utf-8"), "你好 BOM \u{FEFF} world");
+        assert_eq!(decode_body_bytes(b"!!!invalid-b64!!!", "base64", "utf-8"), "!!!invalid-b64!!!");
+        assert_eq!(decode_body_bytes(b"caf=E9", "quoted-printable", "iso-8859-1"), "café");
+        assert_eq!(decode_body_bytes(bad_bytes, "8bit", "utf-8"), lossy_expected);
+    }
+
+    #[test]
+    fn w7_truncate_chars_in_place_ascii_and_cjk_boundaries() {
+        let mut ascii_short = String::from("hello");
+        let ptr_short = ascii_short.as_ptr();
+        truncate_chars_in_place(&mut ascii_short, 5);
+        assert_eq!(ascii_short, "hello");
+        assert_eq!(ascii_short.as_ptr(), ptr_short);
+
+        let mut ascii_long = String::from("abcdefghij");
+        let ptr_long = ascii_long.as_ptr();
+        truncate_chars_in_place(&mut ascii_long, 4);
+        assert_eq!(ascii_long, "abcd");
+        assert_eq!(ascii_long.as_ptr(), ptr_long);
+
+        // Multibyte CJK: byte len (12) > cap (5), char count (4) <= cap -> must NOT truncate.
+        let mut cjk_fit = String::from("你好世界");
+        let ptr_fit = cjk_fit.as_ptr();
+        truncate_chars_in_place(&mut cjk_fit, 5);
+        assert_eq!(cjk_fit, "你好世界");
+        assert_eq!(cjk_fit.as_ptr(), ptr_fit);
+        truncate_chars_in_place(&mut cjk_fit, 4);
+        assert_eq!(cjk_fit, "你好世界");
+        assert_eq!(cjk_fit.as_ptr(), ptr_fit);
+
+        // Multibyte mixed ASCII + CJK exceeding cap -> exact char boundary, in-place.
+        let mut cjk_over = String::from("a你b世c界");
+        let ptr_over = cjk_over.as_ptr();
+        truncate_chars_in_place(&mut cjk_over, 3);
+        assert_eq!(cjk_over, "a你b");
+        assert_eq!(cjk_over.as_ptr(), ptr_over);
+
+        // End-to-end check through extract_imap_mime_parts_with_cid_opts.
+        let raw_headers = vec![(
+            "content-type".to_owned(),
+            "text/plain; charset=utf-8".to_owned(),
+        )];
+        let raw_body = "a你b世c界".as_bytes();
+        let parts = extract_imap_mime_parts_with_cid_opts(&raw_headers, raw_body, 4, false, false);
+        assert_eq!(parts.text_body, "a你b世");
     }
 }

@@ -7,6 +7,12 @@
   else root.morrowChangelog = api;
 })(typeof window === "object" ? window : globalThis, function () {
   const NOTES = {
+    "2.4.5": [
+      "Create inbox rules directly from any message menu with one-tap Subject and To suggestions, preview matching downloaded Inbox messages, and batch-apply rules safely in chunks with mid-run Stop and Escape cancellation (#1616).",
+      "Read long threads and tables more comfortably with collapsible trailing quoted history (auto-expanding on Find matches), Select all and Clear actions in the table column picker, sticky headers and a First row as headers toggle in CSV/TSV previews, and cleaner table pasting in Compose (#1627, #1628).",
+      "Enjoy smoother narrow-window layouts, dark mode, and Reduced Motion across the app—including active filter and view count badges, accessible popover focus wrapping, scrollable narrow mail lists and Calendar views, non-clipping Compose attachment pills, and synced theme and Reduced Motion in Receipt PDF and AI Setup windows (#1615, #1621, #1622, #1626, #1631, #1632, #1636, #1637).",
+      "Accelerate browsing, search, sync, and archive workflows across Rust, SQLite, and the renderer—preserving warm database caches across flag updates, adding a deferred attachment metadata index and O(1) FTS pending queue, pooling cached body reads, streaming MBOX archives with up to 94% less memory, speeding up ZIP CRC32 by 7.6x, and lazily mounting mail row action controls (#1613, #1614, #1617–#1620, #1623–#1625, #1629, #1630, #1633–#1635).",
+    ],
     "2.4.4": [
       "Stabilize macOS-15 AppleWebKit desktop smoke checks by trimming Reader body innerText before comparing rendered text in rust/desktop-fixture/smoke.js (#1609).",
       "First published release carrying the Apache 2.0-NC source-available license (LicenseRef-Apache-2.0-NC, where -NC denotes the No Claude exclusion and commercial use remains welcome, preserving earlier MIT and Apache-2.0 grants in LICENSE-MIT and LICENSE-APACHE-2.0), synchronized v2.4.x documentation, and the macOS AppleWebKit cursor-companion top-layer fix (#1605, #1607).",

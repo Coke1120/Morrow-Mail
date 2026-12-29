@@ -43,7 +43,7 @@ use morrow_mail_engine::transport::{
 };
 use morrow_mail_protocol_parse::unsubscribe::{SourceRecord, StoredMetadata, UnsubscribeError};
 use morrow_receipt_pdf::local_link;
-use morrow_storage_core::WritePriority;
+use morrow_storage_core::{ReadLane, WritePriority};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Value};
 
@@ -3708,6 +3708,17 @@ fn handle_read_cached_body_live<E: PlatformEffects>(
         core.with_effects(|effects| {
             local_archive_read::handle_local_read_cached_body(effects, &core.directory, payload)
         })
+    } else if let Some(engine) = core.mail_db_engine() {
+        if window_key.window() == Window::Compose {
+            db::handle_read_cached_body_with_engine_lane(
+                &engine,
+                ReadLane::Pooled,
+                None,
+                payload,
+            )
+        } else {
+            db::handle_read_cached_body_with_engine(&engine, None, payload)
+        }
     } else if window_key.window() == Window::Compose {
         core.with_slow_mail_db(|cached| db::handle_read_cached_body_with_db(&cached.conn, payload))
     } else {
@@ -19470,15 +19481,22 @@ mod bg_body_2_tests {
         );
         let epoch_before = core.db_cache_epoch.load(Ordering::SeqCst);
 
-        // First markRead initializes mailbox-state auxiliary tables (one-time schema_version bump).
+        // First markRead (with accountId, matching production IPC payloads so
+        // emit_post_commit_domain_mutation actually runs) initializes mailbox-state
+        // auxiliary tables (one-time schema_version bump).
         let r1 = core.reply(
             Window::Main,
             &json!({
                 "channel": "mail:markRead",
-                "payload": { "emailId": "m-warm-1", "isRead": true }
+                "payload": { "accountId": "acct-warm", "emailId": "m-warm-1", "isRead": true }
             }),
         );
         assert_eq!(r1["value"]["success"], true, "{r1}");
+        assert!(
+            core.delta_coalescer.lock().unwrap().has_pending(),
+            "markRead with accountId must emit post-commit DomainMutation::FlagsChanged"
+        );
+        let _ = core.flush_pending_deltas_now();
         assert!(
             core.has_cached_mail(),
             "live_sqlite markRead must keep fast_db_cache warm"
@@ -19486,7 +19504,7 @@ mod bg_body_2_tests {
         assert_eq!(
             core.db_cache_epoch.load(Ordering::SeqCst),
             epoch_before,
-            "live_sqlite in-place write must not bump db_cache_epoch"
+            "live_sqlite in-place write with accountId must not bump db_cache_epoch"
         );
 
         let after_read = core.reply(
@@ -19497,23 +19515,46 @@ mod bg_body_2_tests {
             }),
         );
         assert_eq!(after_read["value"]["data"]["emails"][0]["unread"], false);
+        let accts_after_read = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:listAccounts", "payload": {} }),
+        );
+        assert_eq!(accts_after_read["value"]["success"], true, "{accts_after_read}");
+        assert_eq!(
+            accts_after_read["value"]["data"][0]["unreadCount"], 0,
+            "listAccounts unreadCount must refresh via PRAGMA data_version without stale cache: {accts_after_read}"
+        );
         assert!(core.has_cached_mail());
         let dv_steady_0 = core
             .fast_cached_mail_data_version()
             .expect("cached mail data_version must be present");
 
-        // Steady-state in-place markRead writes must reuse the warm fast_db_cache connection
-        // with 0 MAIL_DB reopens and advancing PRAGMA data_version.
+        // Mark FTS clean before steady-state flag mutations so we also prove
+        // FlagsChanged does not dirty FTS state.
+        let _ = core.take_fts_dirty_ids();
+        core.fts_resync_needed.store(false, Ordering::SeqCst);
+        core.fts_catch_up_clean.store(true, Ordering::SeqCst);
+
+        // Steady-state in-place markRead writes (with accountId) must reuse the warm
+        // fast_db_cache connection with 0 MAIL_DB reopens and advancing PRAGMA data_version.
         let r2 = core.reply(
             Window::Main,
             &json!({
                 "channel": "mail:markRead",
-                "payload": { "emailId": "m-warm-1", "isRead": false }
+                "payload": { "accountId": "acct-warm", "emailId": "m-warm-1", "isRead": false }
             }),
         );
         assert_eq!(r2["value"]["success"], true, "{r2}");
+        assert!(
+            core.delta_coalescer.lock().unwrap().has_pending(),
+            "steady-state markRead with accountId must emit post-commit DomainMutation"
+        );
+        let _ = core.flush_pending_deltas_now();
         assert!(core.has_cached_mail());
         assert_eq!(core.db_cache_epoch.load(Ordering::SeqCst), epoch_before);
+        assert!(core.snapshot_fts_dirty_ids().is_empty());
+        assert!(!core.fts_resync_needed.load(Ordering::SeqCst));
+        assert!(core.fts_catch_up_clean.load(Ordering::SeqCst));
 
         let opens_before_after_unread = mail_db_opens.load(Ordering::SeqCst);
         let after_unread = core.reply(
@@ -19524,10 +19565,19 @@ mod bg_body_2_tests {
             }),
         );
         assert_eq!(after_unread["value"]["data"]["emails"][0]["unread"], true);
+        let accts_after_unread = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:listAccounts", "payload": {} }),
+        );
+        assert_eq!(accts_after_unread["value"]["success"], true, "{accts_after_unread}");
+        assert_eq!(
+            accts_after_unread["value"]["data"][0]["unreadCount"], 1,
+            "listAccounts unreadCount must reflect unread=true via PRAGMA data_version without stale cache: {accts_after_unread}"
+        );
         assert_eq!(
             mail_db_opens.load(Ordering::SeqCst),
             opens_before_after_unread,
-            "listFromCache after in-place markRead must reuse warm fast_db_cache without reopening MAIL_DB"
+            "listFromCache/listAccounts after in-place markRead must reuse warm fast_db_cache without reopening MAIL_DB"
         );
         let dv_steady_1 = core
             .fast_cached_mail_data_version()
@@ -19541,10 +19591,12 @@ mod bg_body_2_tests {
             Window::Main,
             &json!({
                 "channel": "mail:markRead",
-                "payload": { "emailId": "m-warm-1", "isRead": true }
+                "payload": { "accountId": "acct-warm", "emailId": "m-warm-1", "isRead": true }
             }),
         );
         assert_eq!(r3["value"]["success"], true, "{r3}");
+        assert!(core.delta_coalescer.lock().unwrap().has_pending());
+        let _ = core.flush_pending_deltas_now();
         assert!(core.has_cached_mail());
         assert_eq!(core.db_cache_epoch.load(Ordering::SeqCst), epoch_before);
 
@@ -19569,6 +19621,87 @@ mod bg_body_2_tests {
             dv_steady_2 > dv_steady_1,
             "warm cached connection must advance PRAGMA data_version on subsequent markRead ({dv_steady_1} -> {dv_steady_2})"
         );
+
+        // Steady-state toggleStar (with accountId) must also keep fast_db_cache warm,
+        // refresh unread/starred state via PRAGMA data_version, and leave FTS clean.
+        let r4 = core.reply(
+            Window::Main,
+            &json!({
+                "channel": "mail:toggleStar",
+                "payload": { "accountId": "acct-warm", "emailId": "m-warm-1", "isStarred": true }
+            }),
+        );
+        assert_eq!(r4["value"]["success"], true, "{r4}");
+        assert!(core.delta_coalescer.lock().unwrap().has_pending());
+        let _ = core.flush_pending_deltas_now();
+        assert!(core.has_cached_mail());
+        assert_eq!(core.db_cache_epoch.load(Ordering::SeqCst), epoch_before);
+        let opens_before_after_star = mail_db_opens.load(Ordering::SeqCst);
+        let after_star = core.reply(
+            Window::Main,
+            &json!({
+                "channel": "mail:listFromCache",
+                "payload": { "accountId": "acct-warm", "folderId": "INBOX", "limit": 10, "offset": 0 }
+            }),
+        );
+        assert_eq!(after_star["value"]["data"]["emails"][0]["unread"], false);
+        assert_eq!(after_star["value"]["data"]["emails"][0]["isStarred"], true);
+        let accts_after_star = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:listAccounts", "payload": {} }),
+        );
+        assert_eq!(accts_after_star["value"]["success"], true, "{accts_after_star}");
+        let starred_total = accts_after_star["value"]["data"][0]["folders"]["primary"]
+            .as_array()
+            .and_then(|folders| folders.iter().find(|f| f["id"] == "__morrow_starred__"))
+            .and_then(|f| f["totalCount"].as_i64());
+        assert_eq!(
+            starred_total,
+            Some(1),
+            "listAccounts __morrow_starred__ virtual total must refresh via PRAGMA data_version: {accts_after_star}"
+        );
+        assert_eq!(
+            mail_db_opens.load(Ordering::SeqCst),
+            opens_before_after_star,
+            "listFromCache/listAccounts after in-place toggleStar must reuse warm fast_db_cache without reopening MAIL_DB"
+        );
+        let dv_steady_3 = core
+            .fast_cached_mail_data_version()
+            .expect("cached mail data_version must remain present");
+        assert!(
+            dv_steady_3 > dv_steady_2,
+            "warm cached connection must advance PRAGMA data_version across toggleStar ({dv_steady_2} -> {dv_steady_3})"
+        );
+
+        // DomainMutationSink::FlagsChanged must NOT bump db_cache_epoch or dirty FTS,
+        // while still queuing UiDeltaCoalescer.
+        let sink = core.domain_mutation_sink();
+        sink(DomainMutation::FlagsChanged {
+            account_id: "acct-warm".to_owned(),
+            message_ids: vec!["m-warm-1".to_owned()],
+        });
+        assert_eq!(
+            core.db_cache_epoch.load(Ordering::SeqCst),
+            epoch_before,
+            "DomainMutation::FlagsChanged must not bump db_cache_epoch"
+        );
+        assert!(
+            core.snapshot_fts_dirty_ids().is_empty(),
+            "DomainMutation::FlagsChanged must not queue fts_dirty_ids"
+        );
+        assert!(
+            !core.fts_resync_needed.load(Ordering::SeqCst),
+            "DomainMutation::FlagsChanged must not set fts_resync_needed"
+        );
+        assert!(
+            core.fts_catch_up_clean.load(Ordering::SeqCst),
+            "DomainMutation::FlagsChanged must not clear fts_catch_up_clean"
+        );
+        assert!(
+            core.delta_coalescer.lock().unwrap().has_pending(),
+            "DomainMutation::FlagsChanged must still feed UiDeltaCoalescer"
+        );
+        let _ = core.flush_pending_deltas_now();
 
         // Replacing mail.db on disk with a new inode must invalidate the cached slot and reopen.
         #[cfg(unix)]
@@ -20973,5 +21106,204 @@ mod bg_body_2_tests {
             })
             .expect("cached connection must remain clean after drained interrupt");
         assert_eq!(follow_up, 42);
+    }
+
+    #[test]
+    fn c3_read_cached_body_live_routes_batch_and_compose_to_pooled_and_preserves_synthetic_fallback() {
+        let dir = fresh_temp_dir("morrow-c3-read-cached-body-lanes");
+        let effects = BgTestEffects::new();
+        super::super::mail_schema::ensure_live_mail_db(&effects, &dir).unwrap();
+        {
+            let conn = rusqlite::Connection::open(dir.join(super::super::MAIL_DB)).unwrap();
+            conn.execute(
+                "INSERT INTO accounts (id, email, label, profile) VALUES ('acct-c3', 'c3@example.invalid', 'C3', 'custom')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO folders (account_id, path, name, well_known) VALUES ('acct-c3', 'INBOX', 'Inbox', 'inbox')",
+                [],
+            )
+            .unwrap();
+            for i in 1..=3_i64 {
+                conn.execute(
+                    "INSERT INTO messages (
+                       id, account_id, folder_path, subject, from_addr, from_address, from_display_name,
+                       date_iso, list_sort_ts, unread, starred, has_body, body_complete, snippet, text_body,
+                       to_json, cc_json, bcc_json, attachments_json
+                     ) VALUES (
+                       ?1, 'acct-c3', 'INBOX', ?2, 'sender@example.invalid',
+                       'sender@example.invalid', 'Sender', '2026-12-28T01:00:00Z', ?3,
+                       1, 0, 1, 1, 'Snippet', ?4, '[\"c3@example.invalid\"]', '[]', '[]', '[]'
+                     )",
+                    rusqlite::params![
+                        format!("m-c3-{i}"),
+                        format!("Subject {i}"),
+                        1798000000000_i64 + i,
+                        format!("Body content {i}")
+                    ],
+                )
+                .unwrap();
+            }
+        }
+
+        // 1. Live SQLite mode: engine is mounted.
+        let raw_core = LiveCore::new_with_options(dir.clone(), effects, false, true).unwrap();
+        let _cancel_guard = Arc::clone(&raw_core.cancel_on_drop);
+        let core = raw_core.clone_without_scheduler();
+        drop(raw_core);
+        core.close_cached_db();
+
+        let engine = core
+            .mail_db_engine()
+            .expect("live_sqlite core must expose MailDbEngine");
+        assert!(!engine.stats().readers.fast_open);
+        assert_eq!(engine.stats().readers.pooled_idle, 0);
+
+        // 1a. Window::Main batch emailIds -> ReadLane::Pooled (never opens ReadLane::Fast or fast_db_cache).
+        let batch_reply = core.reply(
+            Window::Main,
+            &json!({
+                "channel": "mail:readCachedBody",
+                "payload": {
+                    "accountId": "acct-c3",
+                    "emailIds": ["m-c3-2", "m-c3-1", "m-c3-2"]
+                }
+            }),
+        );
+        assert_eq!(batch_reply["value"]["success"], true, "{batch_reply}");
+        let batch_bodies = batch_reply["value"]["data"]["bodies"].as_array().unwrap();
+        assert_eq!(batch_bodies.len(), 2);
+        assert_eq!(batch_bodies[0]["id"], "m-c3-2");
+        assert_eq!(batch_bodies[1]["id"], "m-c3-1");
+        let after_batch = engine.stats().readers;
+        assert!(
+            !after_batch.fast_open && !after_batch.fast_in_use,
+            "Main batch readCachedBody must stay on ReadLane::Pooled: {after_batch:?}"
+        );
+        assert!(
+            after_batch.pooled_idle >= 1 && after_batch.pooled_in_use == 0,
+            "Main batch readCachedBody must use and release ReadLane::Pooled: {after_batch:?}"
+        );
+        assert!(
+            !core.has_cached_mail(),
+            "Main batch readCachedBody must not contend with legacy fast_db_cache"
+        );
+
+        // 1b. Window::Compose single emailId -> ReadLane::Pooled (slow-lane isolation from ReadLane::Fast).
+        let compose_reply = core.reply(
+            Window::Compose,
+            &json!({
+                "channel": "mail:readCachedBody",
+                "payload": {
+                    "accountId": "acct-c3",
+                    "emailId": "m-c3-1",
+                    "bodyEpoch": 0
+                }
+            }),
+        );
+        assert_eq!(compose_reply["value"]["success"], true, "{compose_reply}");
+        assert_eq!(compose_reply["value"]["data"]["email"]["id"], "m-c3-1");
+        assert_eq!(
+            compose_reply["value"]["data"]["email"]["textBody"],
+            "Body content 1"
+        );
+        let after_compose = engine.stats().readers;
+        assert!(
+            !after_compose.fast_open && !after_compose.fast_in_use,
+            "Window::Compose single readCachedBody must stay isolated on ReadLane::Pooled: {after_compose:?}"
+        );
+        assert!(after_compose.pooled_idle >= 1 && after_compose.pooled_in_use == 0);
+
+        // 1c. Window::Main single emailId -> ReadLane::Fast.
+        let main_single = core.reply(
+            Window::Main,
+            &json!({
+                "channel": "mail:readCachedBody",
+                "payload": {
+                    "accountId": "acct-c3",
+                    "emailId": "m-c3-3",
+                    "bodyEpoch": 0
+                }
+            }),
+        );
+        assert_eq!(main_single["value"]["success"], true, "{main_single}");
+        assert_eq!(main_single["value"]["data"]["email"]["id"], "m-c3-3");
+        let after_main_single = engine.stats().readers;
+        assert!(
+            after_main_single.fast_open && !after_main_single.fast_in_use,
+            "Window::Main single readCachedBody must use ReadLane::Fast: {after_main_single:?}"
+        );
+
+        // 1d. Window::Reader single emailId -> ReadLane::Fast (seeded reader window).
+        core.with_state(|s| {
+            s.reader_seed = Some(json!({ "accountId": "acct-c3", "messageId": "m-c3-2" }));
+        });
+        let reader_single = core.reply(
+            Window::Reader,
+            &json!({
+                "channel": "mail:readCachedBody",
+                "payload": {
+                    "accountId": "acct-c3",
+                    "emailId": "m-c3-2",
+                    "bodyEpoch": 0
+                }
+            }),
+        );
+        assert_eq!(reader_single["value"]["success"], true, "{reader_single}");
+        assert_eq!(reader_single["value"]["data"]["email"]["id"], "m-c3-2");
+        assert!(!engine.stats().readers.fast_in_use);
+
+        // 2. Non-live_sqlite synthetic fallback: mail_db_engine() is None, still succeeds via with_mail_db / with_slow_mail_db.
+        let synth_effects = BgTestEffects::new();
+        let synth_raw = LiveCore::new_with_options(dir.clone(), synth_effects, false, false).unwrap();
+        let _synth_cancel = Arc::clone(&synth_raw.cancel_on_drop);
+        let synth_core = synth_raw.clone_without_scheduler();
+        drop(synth_raw);
+        assert!(synth_core.mail_db_engine().is_none());
+
+        let synth_main = synth_core.reply(
+            Window::Main,
+            &json!({
+                "channel": "mail:readCachedBody",
+                "payload": {
+                    "accountId": "acct-c3",
+                    "emailId": "m-c3-1",
+                    "bodyEpoch": 0
+                }
+            }),
+        );
+        assert_eq!(synth_main["value"]["success"], true, "{synth_main}");
+        assert_eq!(synth_main["value"]["data"]["email"]["textBody"], "Body content 1");
+
+        let synth_compose = synth_core.reply(
+            Window::Compose,
+            &json!({
+                "channel": "mail:readCachedBody",
+                "payload": {
+                    "accountId": "acct-c3",
+                    "emailId": "m-c3-2",
+                    "bodyEpoch": 0
+                }
+            }),
+        );
+        assert_eq!(synth_compose["value"]["success"], true, "{synth_compose}");
+        assert_eq!(synth_compose["value"]["data"]["email"]["textBody"], "Body content 2");
+
+        let synth_batch = synth_core.reply(
+            Window::Main,
+            &json!({
+                "channel": "mail:readCachedBody",
+                "payload": {
+                    "accountId": "acct-c3",
+                    "emailIds": ["m-c3-1", "m-c3-3"]
+                }
+            }),
+        );
+        assert_eq!(synth_batch["value"]["success"], true, "{synth_batch}");
+        assert_eq!(
+            synth_batch["value"]["data"]["bodies"].as_array().unwrap().len(),
+            2
+        );
     }
 }

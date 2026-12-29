@@ -114,7 +114,7 @@ where
     }
 
     fn headers(&mut self, start: u64) -> Result<Message, Error> {
-        let mut head = Vec::new();
+        let mut head = Vec::with_capacity(256);
         let mut field = false;
         let mut malformed = false;
         while let Some((_, line)) = self.next()? {

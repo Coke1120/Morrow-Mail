@@ -155,3 +155,8 @@
     transition: none;
   }
 }
+
+:root[data-reduced-motion="1"] .ai-automatic,
+:root[data-reduced-motion="1"] .ai-automatic-option {
+  transition: none;
+}

@@ -141,7 +141,8 @@ test('subject prefix icons only describe explicit positive flags, with no status
     assert.equal(cell.hidden,count===0);
     if(count)assert.match(cell.textContent,/saved evidence/);
     const row=f.ui.run('messageRow(email)');
-    assert.equal(row.querySelector('[data-mail-column="subject"]').firstElementChild.className,'mail-reply-forward');
+    if(count)assert.equal(row.querySelector('[data-mail-column="subject"]').firstElementChild.className,'mail-reply-forward');
+    else assert.equal(row.querySelector('[data-mail-column="subject"] .mail-reply-forward'),null);
     assert.equal(row.querySelector('[data-mail-column="status"]'),null);
     for(const icon of cell.querySelectorAll('svg'))assert.equal(icon.getAttribute('aria-hidden'),'true');
   }
@@ -484,7 +485,7 @@ test('boot isolates non-critical loader failures with Promise.allSettled so the 
   assert.equal(events.at(-1), 'configured-list');
 });
 
-test('delegated row actions hydrate SVGs only on hover/focus and route actions cleanly', async t => {
+test('delegated row actions lazily mount only on hover/focus/current, protect busy/focused rows, and route actions cleanly', async t => {
   const f = uiFixture(t);
   f.ui.run(`
     renderList = productionRenderList;
@@ -505,28 +506,66 @@ test('delegated row actions hydrate SVGs only on hover/focus and route actions c
   assert.equal(rows.length, 3);
   for (const row of rows) {
     assert.equal(row.querySelector('.row-check').childElementCount, 0);
+    assert.equal(row.querySelectorAll('.row-actions').length, 0);
+    assert.equal(row.querySelectorAll('.row-actions button').length, 0);
     assert.equal(row.querySelectorAll('.row-actions svg').length, 0);
-    const labels = [...row.querySelectorAll('.row-actions button')].map(b => b.getAttribute('aria-label'));
-    assert.equal(labels.length, 5);
-    assert.ok(labels.every(Boolean));
+    assert.equal(row.querySelector('.mail-reply-forward'), null);
   }
+
+  // Hover mounts .row-actions with 5 buttons + 5 SVGs and accessible labels; mouseleave unmounts to 0.
   rows[0].dispatchEvent(new f.window.MouseEvent('mouseover', { bubbles: true }));
+  assert.equal(rows[0].querySelectorAll('[data-testid="mail-row-actions"]').length, 1);
+  assert.equal(rows[0].querySelectorAll('.row-actions button').length, 5);
   assert.equal(rows[0].querySelectorAll('.row-actions svg').length, 5);
-  assert.equal(rows[1].querySelectorAll('.row-actions svg').length, 0);
-  list.dispatchEvent(new f.window.MouseEvent('mouseleave', { bubbles: false }));
-  assert.equal(rows[0].querySelectorAll('.row-actions svg').length, 0);
-
-  rows[1].querySelector('button.message').dispatchEvent(new f.window.FocusEvent('focusin', { bubbles: true }));
-  assert.equal(rows[1].querySelectorAll('.row-actions svg').length, 5);
-  rows[1].querySelector('button.message').dispatchEvent(new f.window.FocusEvent('focusout', { bubbles: true, relatedTarget: null }));
-  assert.equal(rows[1].querySelectorAll('.row-actions svg').length, 0);
-
+  assert.ok([...rows[0].querySelectorAll('.row-actions button')].every(b => b.getAttribute('aria-label') && b.title));
+  assert.equal(rows[1].querySelectorAll('.row-actions').length, 0);
   rows[0].querySelector('[data-action="read"]').click();
   await settle();
   rows[0].querySelector('[data-action="forward"]').click();
   await settle();
-  rows[1].querySelector('[data-action="delete"]').click();
+  list.dispatchEvent(new f.window.MouseEvent('mouseleave', { bubbles: false }));
+  assert.equal(rows[0].querySelectorAll('.row-actions').length, 0);
+
+  // Keyboard focusin synchronously mounts .row-actions; activeElement inside row survives mouseleave; focusout unmounts.
+  const msgBtn1 = rows[1].querySelector('button.message');
+  msgBtn1.focus();
+  msgBtn1.dispatchEvent(new f.window.FocusEvent('focusin', { bubbles: true }));
+  assert.equal(rows[1].querySelectorAll('.row-actions button').length, 5);
+  assert.equal(rows[1].querySelectorAll('.row-actions svg').length, 5);
+  const delBtn1 = rows[1].querySelector('[data-action="delete"]');
+  delBtn1.focus();
+  list.dispatchEvent(new f.window.MouseEvent('mouseleave', { bubbles: false }));
+  assert.equal(rows[1].querySelectorAll('.row-actions').length, 1, 'focused row-action must not unmount on mouseleave');
+  assert.equal(f.document.activeElement, delBtn1, 'activeElement must not drop to document.body');
+  delBtn1.click();
   await settle();
+  delBtn1.dispatchEvent(new f.window.FocusEvent('focusout', { bubbles: true, relatedTarget: null }));
+  assert.equal(rows[1].querySelectorAll('.row-actions').length, 0);
+
+  // Busy/disabled action button keeps .row-actions mounted through mouseleave/focusout until resolved.
+  rows[2].dispatchEvent(new f.window.MouseEvent('mouseover', { bubbles: true }));
+  const busyBtn = rows[2].querySelector('[data-action="read"]');
+  busyBtn.disabled = true;
+  busyBtn.setAttribute('aria-busy', 'true');
+  list.dispatchEvent(new f.window.MouseEvent('mouseleave', { bubbles: false }));
+  assert.equal(rows[2].querySelectorAll('.row-actions').length, 1, 'disabled/aria-busy row-action must stay mounted');
+  busyBtn.disabled = false;
+  busyBtn.removeAttribute('aria-busy');
+  rows[2].dispatchEvent(new f.window.MouseEvent('mouseover', { bubbles: true }));
+  list.dispatchEvent(new f.window.MouseEvent('mouseleave', { bubbles: false }));
+  assert.equal(rows[2].querySelectorAll('.row-actions').length, 0);
+
+  // Current open reader row pre-mounts .row-actions (at most 1 row) and survives mouseleave.
+  f.window.HTMLElement.prototype.scrollIntoView = () => {};
+  f.ui.run("state.email = { id: 'm3' }; renderList();");
+  assert.equal(list.querySelectorAll('.row-actions').length, 1);
+  assert.equal(rows[2].querySelectorAll('.row-actions button').length, 5);
+  rows[2].dispatchEvent(new f.window.MouseEvent('mouseover', { bubbles: true }));
+  list.dispatchEvent(new f.window.MouseEvent('mouseleave', { bubbles: false }));
+  assert.equal(rows[2].querySelectorAll('.row-actions').length, 1, 'current reader row keeps .row-actions on mouseleave');
+  f.ui.run("state.email = null; renderList();");
+  assert.equal(list.querySelectorAll('.row-actions').length, 0, 'clearing current reader row unmounts .row-actions');
+
   assert.deepEqual(JSON.parse(f.ui.run('JSON.stringify(delegatedActions)')), [
     ['read', 'm1', true],
     ['reply', 'm1', 'forward'],
@@ -534,7 +573,7 @@ test('delegated row actions hydrate SVGs only on hover/focus and route actions c
   ]);
 });
 
-test('replacing a hovered or focused row during renderList keeps row action SVGs hydrated without a fresh mouseover', t => {
+test('replacing a hovered or focused row during renderList keeps row actions mounted and unmounts cleanly on leave', t => {
   const f = uiFixture(t);
   f.ui.run(`
     renderList = productionRenderList;
@@ -548,17 +587,26 @@ test('replacing a hovered or focused row during renderList keeps row action SVGs
   `);
   const list = f.get('message-list');
   const oldRow = list.querySelector('.message-row[data-email-id="m1"]');
+  assert.equal(oldRow.querySelectorAll('.row-actions').length, 0);
   oldRow.dispatchEvent(new f.window.MouseEvent('mouseover', { bubbles: true }));
   assert.equal(oldRow.querySelectorAll('.row-actions svg').length, 5);
 
   f.ui.run('state.emails[0].unread = false; renderList();');
   const newRow = list.querySelector('.message-row[data-email-id="m1"]');
   assert.notEqual(newRow, oldRow);
+  assert.equal(newRow.querySelectorAll('.row-actions button').length, 5);
   assert.equal(newRow.querySelectorAll('.row-actions svg').length, 5);
   assert.equal(newRow.querySelector('[data-action="read"]').getAttribute('aria-label'), 'Mark unread');
 
+  // Dynamic reply/forward badge mounts when true and removes when back to false.
+  assert.equal(newRow.querySelector('.mail-reply-forward'), null);
+  f.ui.run('state.emails[0].replied = true; renderList();');
+  assert.ok(newRow.querySelector('[data-mail-column="subject"] .mail-reply-forward'), 'replied=true mounts .mail-reply-forward');
+  f.ui.run('state.emails[0].replied = false; renderList();');
+  assert.equal(newRow.querySelector('[data-mail-column="subject"] .mail-reply-forward'), null, 'replied=false removes .mail-reply-forward');
+
   list.dispatchEvent(new f.window.MouseEvent('mouseleave', { bubbles: false }));
-  assert.equal(newRow.querySelectorAll('.row-actions svg').length, 0);
+  assert.equal(newRow.querySelectorAll('.row-actions').length, 0);
 });
 
 test('collapsed thread and compose quote blocks declare content-visibility: auto with intrinsic sizes', () => {
@@ -676,4 +724,218 @@ test('opening Connect or Reconnect before deferred loadPresets resolves preserve
   f.ui.run(`fillPresets(${JSON.stringify(cards)});`);
   assert.equal(f.get('profile').value, 'yahoo', 'late fillPresets must restore target reconnect preset');
   assert.equal(f.get('custom-fields').hidden, true, 'custom fields remain hidden for yahoo preset');
+});
+
+test('applyMailColumnWidths memoizes unchanged column tuples for zero sync reflow and loadMailColumnWidths defers measurements', async t => {
+  const f = uiFixture(t);
+  const queuedFrames = [];
+  let frameSeq = 0;
+  f.window.requestAnimationFrame = cb => {
+    const id = ++frameSeq;
+    queuedFrames.push({ id, cb });
+    return id;
+  };
+  f.window.cancelAnimationFrame = id => {
+    const idx = queuedFrames.findIndex(item => item.id === id);
+    if (idx >= 0) queuedFrames.splice(idx, 1);
+  };
+  const list = f.get('message-list');
+  let rectReads = 0;
+  for (const cell of list.querySelectorAll('[data-sort-key]')) {
+    cell.getBoundingClientRect = () => { rectReads += 1; return { width: 220 }; };
+  }
+
+  // Initial change measures once in rAF, then repeated unchanged calls perform zero layout reads or style writes.
+  f.ui.run("state.mailColumnWidths = { sender: 240 }; applyMailColumnWidths($('message-list'), true);");
+  assert.equal(rectReads, 0);
+  assert.equal(queuedFrames.length, 1);
+  queuedFrames.splice(0, 1)[0].cb(16);
+  const readsAfterFirstMeasure = rectReads;
+  assert.ok(readsAfterFirstMeasure > 0);
+
+  let styleWrites = 0;
+  const origSetProp = list.style.setProperty.bind(list.style);
+  list.style.setProperty = (...args) => { styleWrites += 1; return origSetProp(...args); };
+  f.ui.run("applyMailColumnWidths($('message-list'));");
+  assert.equal(rectReads, readsAfterFirstMeasure, 'unchanged applyMailColumnWidths must perform zero getBoundingClientRect calls');
+  assert.equal(styleWrites, 0, 'unchanged applyMailColumnWidths must skip redundant CSS property writes');
+
+  // loadMailColumnWidths defers automatic column measurement to rAF when widths change.
+  f.window.morrow.invoke = async channel => channel === 'morrow:configGetMailColumnWidths' ? { sender: 260 } : null;
+  await f.ui.run('loadMailColumnWidths()');
+  assert.equal(rectReads, readsAfterFirstMeasure, 'loadMailColumnWidths must not force sync layout reads');
+  assert.equal(queuedFrames.length, 1, 'loadMailColumnWidths queues automatic column measurement in rAF');
+  assert.equal(list.querySelector('[data-resize-column="sender"]').getAttribute('aria-valuenow'), '260');
+});
+
+test('renderer/app.js registers #message-list and document capture scroll listeners as passive', () => {
+  const src = fs.readFileSync(require.resolve('../renderer/app.js'), 'utf8');
+  assert.match(src, /\$\("message-list"\)\.addEventListener\("scroll",[\s\S]*?,\s*\{\s*passive:\s*true\s*\}\);/);
+  assert.match(src, /document\.addEventListener\("scroll",[\s\S]*?closeOrganizeMenu\(\);[\s\S]*?\},\s*\{\s*capture:\s*true,\s*passive:\s*true\s*\}\);/);
+});
+
+test('applyMailColumnWidths re-measures automatic columns on resize, ResizeObserver width change, hidden-to-visible transition, and handle focus without redundant style writes', t => {
+  const f = uiFixture(t);
+  const queuedFrames = [];
+  let frameSeq = 0;
+  f.window.requestAnimationFrame = cb => {
+    const id = ++frameSeq;
+    queuedFrames.push({ id, cb });
+    return id;
+  };
+  f.window.cancelAnimationFrame = id => {
+    const idx = queuedFrames.findIndex(item => item.id === id);
+    if (idx >= 0) queuedFrames.splice(idx, 1);
+  };
+  const flushFrames = () => {
+    while (queuedFrames.length) queuedFrames.shift().cb(16);
+  };
+
+  let roCallback = null;
+  f.window.ResizeObserver = class FakeResizeObserver {
+    constructor(cb) { roCallback = cb; }
+    observe() {}
+    disconnect() {}
+  };
+  f.ui.run("wireMailView();");
+  assert.equal(typeof roCallback, "function", "wireMailView registers ResizeObserver");
+
+  const list = f.get('message-list');
+  const subjectCell = list.querySelector('[data-sort-key="subject"]');
+  const subjectHandle = subjectCell.querySelector('[data-resize-column="subject"]');
+  let visibleWidth = 520;
+  let rectReads = 0;
+  for (const cell of list.querySelectorAll('[data-sort-key]')) {
+    const key = cell.dataset.sortKey;
+    cell.getBoundingClientRect = () => {
+      rectReads += 1;
+      if (visibleWidth === 0) return { width: 0 };
+      if (key === 'subject') return { width: visibleWidth };
+      return { width: key === 'star' ? 40 : 120 };
+    };
+  }
+
+  Object.defineProperty(f.window, 'innerWidth', { configurable: true, writable: true, value: 1400 });
+  f.ui.run("state.mailColumnWidths = {}; applyMailColumnWidths($('message-list'), true);");
+  flushFrames();
+  assert.equal(subjectHandle.getAttribute('aria-valuenow'), '520');
+  assert.equal(subjectHandle.getAttribute('aria-valuetext'), '520 pixels, automatic width');
+
+  let styleWrites = 0;
+  const origSetProp = list.style.setProperty.bind(list.style);
+  list.style.setProperty = (...args) => { styleWrites += 1; return origSetProp(...args); };
+
+  // 1) Same-breakpoint window resize (1400 -> 1100, CSS vars unchanged) defers re-measurement via rAF without style writes.
+  f.window.innerWidth = 1100;
+  visibleWidth = 360;
+  const readsBeforeResize = rectReads;
+  f.ui.run("applyMailColumnWidths($('message-list'), true);");
+  assert.equal(styleWrites, 0, 'same-breakpoint resize skips redundant CSS property writes');
+  assert.equal(rectReads, readsBeforeResize, 'same-breakpoint resize defers measurement to rAF');
+  assert.equal(queuedFrames.length, 1);
+  flushFrames();
+  assert.equal(subjectHandle.getAttribute('aria-valuenow'), '360');
+  assert.equal(subjectHandle.getAttribute('aria-valuetext'), '360 pixels, automatic width');
+
+  // 2) ResizeObserver #messages width change (splitter drag with same innerWidth) re-measures via rAF; unchanged width stays memoized.
+  visibleWidth = 310;
+  const readsBeforeRo = rectReads;
+  roCallback([{ target: f.get('messages'), contentRect: { width: 780 } }]);
+  assert.equal(styleWrites, 0, 'ResizeObserver width change skips redundant CSS property writes');
+  assert.equal(rectReads, readsBeforeRo, 'ResizeObserver width change performs zero sync column reflow');
+  assert.equal(queuedFrames.length, 1);
+  flushFrames();
+  assert.equal(subjectHandle.getAttribute('aria-valuenow'), '310');
+
+  const readsAfterRo = rectReads;
+  roCallback([{ target: f.get('messages'), contentRect: { width: 780 } }]);
+  assert.equal(queuedFrames.length, 0, 'unchanged ResizeObserver width remains memoized');
+  assert.equal(rectReads, readsAfterRo);
+
+  // 3) Hidden (0px) measurement must not lock cached.measured=true, so hidden->visible always re-measures.
+  visibleWidth = 0;
+  roCallback([{ target: f.get('messages'), contentRect: { width: 0 } }]);
+  flushFrames();
+  assert.equal(subjectHandle.getAttribute('aria-valuenow'), '140');
+  visibleWidth = 480;
+  // Even without another ResizeObserver width change, cached.measured=false ensures re-measurement once visible.
+  f.ui.run("applyMailColumnWidths($('message-list'), true);");
+  assert.equal(queuedFrames.length, 1, 'hidden 0px measurement must not mark entry measured');
+  flushFrames();
+  assert.equal(subjectHandle.getAttribute('aria-valuenow'), '480');
+  assert.equal(subjectHandle.getAttribute('aria-valuetext'), '480 pixels, automatic width');
+
+  // 4) handle.focus explicitly forces fresh automatic measurement without redundant style writes.
+  visibleWidth = 415;
+  subjectHandle.dispatchEvent(new f.window.Event('focus'));
+  assert.equal(styleWrites, 0, 'handle.focus skips redundant CSS property writes');
+  assert.equal(subjectHandle.getAttribute('aria-valuenow'), '415');
+  assert.equal(subjectHandle.getAttribute('aria-valuetext'), '415 pixels, automatic width');
+});
+
+test('applyMailColumnWidths updates aria-valuetext when toggling between automatic and default-pixel saved widths (date/star)', t => {
+  const f = uiFixture(t);
+  const queuedFrames = [];
+  let frameSeq = 0;
+  f.window.requestAnimationFrame = cb => {
+    const id = ++frameSeq;
+    queuedFrames.push({ id, cb });
+    return id;
+  };
+  f.window.cancelAnimationFrame = id => {
+    const idx = queuedFrames.findIndex(item => item.id === id);
+    if (idx >= 0) queuedFrames.splice(idx, 1);
+  };
+  const flushFrames = () => {
+    while (queuedFrames.length) queuedFrames.shift().cb(16);
+  };
+
+  const list = f.get('message-list');
+  const dateHandle = list.querySelector('[data-resize-column="date"]');
+  const starHandle = list.querySelector('[data-resize-column="star"]');
+  for (const cell of list.querySelectorAll('[data-sort-key]')) {
+    const key = cell.dataset.sortKey;
+    cell.getBoundingClientRect = () => ({ width: key === 'star' ? 40 : key === 'date' ? (f.window.innerWidth <= 960 ? 100 : 80) : 220 });
+  }
+
+  Object.defineProperty(f.window, 'innerWidth', { configurable: true, writable: true, value: 1280 });
+  f.ui.run("state.mailColumnWidths = {}; applyMailColumnWidths($('message-list'));");
+  assert.equal(dateHandle.getAttribute('aria-valuenow'), '80');
+  assert.equal(dateHandle.getAttribute('aria-valuetext'), '80 pixels, automatic width');
+  assert.equal(starHandle.getAttribute('aria-valuenow'), '40');
+  assert.equal(starHandle.getAttribute('aria-valuetext'), '40 pixels, automatic width');
+
+  let styleWrites = 0;
+  const origSetProp = list.style.setProperty.bind(list.style);
+  list.style.setProperty = (...args) => { styleWrites += 1; return origSetProp(...args); };
+
+  // {} -> { date: 80 } (matches default 80px) must remove ", automatic width" without rewriting CSS vars.
+  f.ui.run("state.mailColumnWidths = { date: 80 }; applyMailColumnWidths($('message-list'));");
+  assert.equal(styleWrites, 0, 'default-pixel saved width skips redundant CSS property writes');
+  assert.equal(dateHandle.getAttribute('aria-valuenow'), '80');
+  assert.equal(dateHandle.getAttribute('aria-valuetext'), '80 pixels');
+
+  // { date: 80 } -> {} must restore ", automatic width".
+  f.ui.run("state.mailColumnWidths = {}; applyMailColumnWidths($('message-list'));");
+  assert.equal(dateHandle.getAttribute('aria-valuenow'), '80');
+  assert.equal(dateHandle.getAttribute('aria-valuetext'), '80 pixels, automatic width');
+
+  // {} <-> { star: 40 } in deferred mode must also toggle ", automatic width".
+  f.ui.run("state.mailColumnWidths = { star: 40 }; applyMailColumnWidths($('message-list'), true);");
+  assert.equal(starHandle.getAttribute('aria-valuetext'), '40 pixels');
+  flushFrames();
+  f.ui.run("state.mailColumnWidths = {}; applyMailColumnWidths($('message-list'), true);");
+  flushFrames();
+  assert.equal(starHandle.getAttribute('aria-valuetext'), '40 pixels, automatic width');
+
+  // Narrow viewport (<=960px, default date 100px): {} <-> { date: 100 }.
+  f.window.innerWidth = 900;
+  f.ui.run("state.mailColumnWidths = {}; applyMailColumnWidths($('message-list'));");
+  assert.equal(dateHandle.getAttribute('aria-valuenow'), '100');
+  assert.equal(dateHandle.getAttribute('aria-valuetext'), '100 pixels, automatic width');
+  f.ui.run("state.mailColumnWidths = { date: 100 }; applyMailColumnWidths($('message-list'));");
+  assert.equal(dateHandle.getAttribute('aria-valuenow'), '100');
+  assert.equal(dateHandle.getAttribute('aria-valuetext'), '100 pixels');
+  f.ui.run("state.mailColumnWidths = {}; applyMailColumnWidths($('message-list'));");
+  assert.equal(dateHandle.getAttribute('aria-valuetext'), '100 pixels, automatic width');
 });

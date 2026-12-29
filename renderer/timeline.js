@@ -417,6 +417,12 @@
         element("p", "AI-generated; verify against source mail. Displayed dates are mail timestamps, not dates of events mentioned in the text. Unknown and older cached timestamps are not reliable date evidence."));
       const report = documentValue.case_report;
       if (report) {
+        const eventIndexBySourceId = new Map();
+        for (const [index, event] of events.entries()) {
+          if (!eventIndexBySourceId.has(event.source_message_id)) {
+            eventIndexBySourceId.set(event.source_message_id, index);
+          }
+        }
         const scope = documentValue.case_scope;
         output.append(element("p", `Downloaded mail in one account · ${scope.search_count} local searches · ${scope.limited_search_count} limited queries. Selected sources only; neither mailbox nor search is complete. To/Cc are local evidence and were not independently supplied to AI.`, "hint"));
         for (const [key, heading] of [["current_status", "Current status · as of selected correspondence"], ["follow_ups", "Follow-ups for review"], ["gaps", "Unresolved gaps and contradictions"], ["dates", "Mentioned events and deadlines · separate from mail dates"]]) {
@@ -426,7 +432,7 @@
             const point = element("div", "", "timeline-case-item");
             point.append(element("p", `${item.kind ? `${item.kind === "deadline" ? "Deadline" : "Event"}: ${item.date_text} · ` : ""}${item.text}`), element("p", `Uncertainty: ${item.uncertainty}`, "hint"));
             for (const id of item.source_message_ids) {
-              const index = events.findIndex(event => event.source_message_id === id);
+              const index = eventIndexBySourceId.get(id) ?? -1;
               point.append(sourceButton(`Read source ${index + 1}`, { id: documentValue.timeline_id, sourceMessageId: id }));
             }
             section.append(point);
@@ -438,14 +444,20 @@
       output.append(element("h3", report ? "Correspondence · Main / Background" : "Correspondence"));
       const sequence = element("ol", "", "timeline-sequence");
       sequence.setAttribute("aria-label", "Correspondence, oldest first; undated mail last");
-      output.append(sequence);
+      let dayFormatter = null;
+      let dateFormatter = null;
       let previousDay = null;
       for (const [index, event] of events.entries()) {
         const section = element("li", "", "timeline-event");
         if (event.phase) { section.dataset.phase = event.phase; section.append(element("p", event.phase === "main" ? "Main" : "Background", "timeline-phase")); }
-        const day = event.occurred_at ? new Intl.DateTimeFormat(undefined, { timeZone: documentValue.display_timezone, dateStyle: "long" }).format(new Date(event.occurred_at)) : "Undated correspondence";
+        const occurredAt = event.occurred_at ? new Date(event.occurred_at) : null;
+        if (occurredAt && !dayFormatter) {
+          dayFormatter = new Intl.DateTimeFormat(undefined, { timeZone: documentValue.display_timezone, dateStyle: "long" });
+          dateFormatter = new Intl.DateTimeFormat(undefined, { timeZone: documentValue.display_timezone, dateStyle: "medium", timeStyle: "short" });
+        }
+        const day = occurredAt ? dayFormatter.format(occurredAt) : "Undated correspondence";
         if (day !== previousDay) { section.append(element("h3", day, "timeline-day")); previousDay = day; }
-        const date = event.occurred_at ? new Intl.DateTimeFormat(undefined, { timeZone: documentValue.display_timezone, dateStyle: "medium", timeStyle: "short" }).format(new Date(event.occurred_at)) : "Unknown date";
+        const date = occurredAt ? dateFormatter.format(occurredAt) : "Unknown date";
         const time = element("time", `${index + 1}. ${date} · ${event.date_source}`, "hint");
         if (event.occurred_at) time.dateTime = event.occurred_at;
         section.append(time, element("p", event.summary, "timeline-summary"), element("p", `From: ${address(event.from)}`));
@@ -470,7 +482,9 @@
             for (const entry of sequence.children) entry.hidden = phase !== "all" && entry.dataset.phase !== phase;
           }); filters.append(button);
         }
-        output.insertBefore(filters, sequence);
+        output.append(filters, sequence);
+      } else {
+        output.append(sequence);
       }
       root.morrowMotion?.swapContent?.(output);
       buttons();

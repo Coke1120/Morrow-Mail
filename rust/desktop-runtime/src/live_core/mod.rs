@@ -1461,7 +1461,6 @@ impl<E: PlatformEffects> LiveCore<E> {
         let delta_push_wake = Arc::new(ScheduledWake::default());
         let (mail_db_engine, engine_note) = if live_sqlite {
             let mutation_sink = Self::build_domain_mutation_sink(
-                Arc::clone(&db_cache_epoch),
                 Arc::clone(&recipient_index),
                 Arc::clone(&fts_catch_up_clean),
                 Arc::clone(&fts_resync_needed),
@@ -1904,13 +1903,19 @@ impl<E: PlatformEffects> LiveCore<E> {
             .map(MailDbEngine::into_storage_handle)
     }
 
-    /// Builds a post-commit [`DomainMutationSink`] that invalidates read caches,
-    /// marks `RecipientIndex` dirty, queues `fts_sync` updates, and feeds
-    /// `UiDeltaCoalescer` strictly outside SQLite write locks (never holding a DB
-    /// lock across `.await` or UI observers).
+    /// Builds a post-commit [`DomainMutationSink`] that marks `RecipientIndex`
+    /// dirty, queues `fts_sync` updates for content/structural mutations, and
+    /// feeds `UiDeltaCoalescer` strictly outside SQLite write locks (never
+    /// holding a DB lock across `.await` or UI observers).
+    ///
+    /// In-place SQLite commits intentionally do NOT bump `db_cache_epoch`:
+    /// `DbCache::ensure_slot_once` preserves its warm 64 MiB page cache,
+    /// prepared statements, `AttachmentMetaCache`, and `VirtualFolderTotalsCache`,
+    /// refreshing volatile caches via `PRAGMA data_version` (and reopening on
+    /// `PRAGMA schema_version` or file-identity change). Destructive file swaps
+    /// still bump `db_cache_epoch` via `close_cached_db` / `release_cached_db_for_write`.
     #[allow(clippy::too_many_arguments)]
     fn build_domain_mutation_sink(
-        sink_epoch: Arc<AtomicU64>,
         sink_recipients: Arc<Mutex<recipient_index::RecipientIndex>>,
         sink_clean: Arc<AtomicBool>,
         sink_resync: Arc<AtomicBool>,
@@ -1922,7 +1927,6 @@ impl<E: PlatformEffects> LiveCore<E> {
         Arc::new(move |mutation: DomainMutation| {
             // Runs strictly AFTER tx.commit() releases SQLite locks.
             // Never triggers UI observers or awaits under a DB lock.
-            sink_epoch.fetch_add(1, Ordering::SeqCst);
             {
                 let mut idx = match sink_recipients.lock() {
                     Ok(g) => g,
@@ -1932,10 +1936,11 @@ impl<E: PlatformEffects> LiveCore<E> {
             }
             let (dirty_ids, needs_full_resync): (Vec<String>, bool) = match &mutation {
                 DomainMutation::MessagesUpserted { message_ids, .. }
-                | DomainMutation::FlagsChanged { message_ids, .. }
                 | DomainMutation::MessagesDeleted { message_ids, .. } => {
                     (message_ids.clone(), message_ids.is_empty())
                 }
+                // FTS only indexes subject/sender/snippet/body (never unread/starred flags).
+                DomainMutation::FlagsChanged { .. } => (Vec::new(), false),
                 DomainMutation::DraftChanged { draft_id, .. } => {
                     if draft_id.is_empty() {
                         (Vec::new(), true)
@@ -1968,12 +1973,12 @@ impl<E: PlatformEffects> LiveCore<E> {
         })
     }
 
-    /// Returns a post-commit [`DomainMutationSink`] that invalidates read caches,
-    /// notifies `RecipientIndex`, queues FTS updates, and feeds `UiDeltaCoalescer`
-    /// strictly outside SQLite write locks.
+    /// Returns a post-commit [`DomainMutationSink`] that notifies `RecipientIndex`,
+    /// queues FTS updates for content/structural mutations, and feeds
+    /// `UiDeltaCoalescer` strictly outside SQLite write locks while keeping warm
+    /// `DbCache` connections intact (refreshed via `PRAGMA data_version`).
     pub fn domain_mutation_sink(&self) -> DomainMutationSink {
         Self::build_domain_mutation_sink(
-            Arc::clone(&self.db_cache_epoch),
             Arc::clone(&self.recipient_index),
             Arc::clone(&self.fts_catch_up_clean),
             Arc::clone(&self.fts_resync_needed),
@@ -1987,9 +1992,9 @@ impl<E: PlatformEffects> LiveCore<E> {
     /// Records a post-commit [`DomainMutation`] from a production write path whose
     /// FTS synchronization has already been handled (e.g. `dispatch_spoke` after
     /// `fts_sync::sync_after_write` or background sync/action settlement).
-    /// Runs strictly outside SQLite write locks with zero I/O.
+    /// Runs strictly outside SQLite write locks with zero I/O, preserving warm
+    /// `DbCache` connections (which refresh volatile caches via `PRAGMA data_version`).
     pub(crate) fn emit_post_commit_domain_mutation(&self, mutation: DomainMutation) {
-        self.db_cache_epoch.fetch_add(1, Ordering::SeqCst);
         {
             let mut idx = match self.recipient_index.lock() {
                 Ok(g) => g,

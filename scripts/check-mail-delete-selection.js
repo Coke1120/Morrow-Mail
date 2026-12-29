@@ -147,6 +147,7 @@ test('one selected message beats an unrelated or absent preview, even during a f
 
 test('row Delete and independent-reader Delete retain their own single-message targets', async t => {
   const row=fixture(t); row.select('b','c');
+  row.document.querySelector('[data-email-id="b"]').dispatchEvent(new row.window.MouseEvent('mouseover',{bubbles:true}));
   row.document.querySelector('[data-email-id="b"] [data-action="delete"]').click(); await row.confirm();
   assert.equal(row.writes()[0].params.emailId,'b'); assert.equal(row.run('storeRows[2].folderId'),'INBOX');
   for (const action of ['button','key']) {

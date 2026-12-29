@@ -266,6 +266,23 @@ async function testMotionPrimitivesJsdom() {
       assert.equal(dlg.open, false, "reducedMotion closeModal closes synchronously");
       assert.equal(dlg.dataset.closing, undefined);
       await cRed;
+
+      // App-level data-reduced-motion="1" attribute mutation cancels active animations & clears tokens
+      f.setReducedMotion(false);
+      const attrBox = f.document.createElement("div");
+      const attrBtn = f.document.createElement("button");
+      attrBtn.className = "is-btn-activated";
+      f.document.body.append(attrBox, attrBtn);
+      const pAttr = m.swapContent(attrBox, { duration: 1 });
+      const activeAnims = attrBox.getAnimations();
+      assert.ok(attrBox.dataset.motion && activeAnims.length > 0, "swapContent starts active animation before attribute toggle");
+      f.document.documentElement.dataset.reducedMotion = "1";
+      await tick(0);
+      assert.equal(attrBox.dataset.motion, undefined, "data-reduced-motion=1 clears [data-motion]");
+      assert.equal(activeAnims.every(a => a.cancelled), true, "data-reduced-motion=1 cancels in-flight WAAPI animations");
+      assert.equal(attrBtn.classList.contains("is-btn-activated"), false, "data-reduced-motion=1 clears .is-btn-activated");
+      await pAttr;
+      delete f.document.documentElement.dataset.reducedMotion;
     } finally {
       f.close();
     }
@@ -422,6 +439,105 @@ async function testSubmodulesAndSpinnersJsdom() {
     assert.match(aiSetup, /@media\s*\(prefers-reduced-motion:\s*reduce\)/);
   } finally {
     dom.window.close();
+  }
+}
+
+async function testReceiptPdfThemeReducedMotionAndFocusJsdom() {
+  const receiptCss = fs.readFileSync(path.join(rendererRoot, "receipt-pdf-preview.css"), "utf8");
+  assert.match(receiptCss, /:root\[data-theme="light"\]\s*\{[^}]*color-scheme:\s*light;/s, "receipt-pdf-preview.css must override light color-scheme");
+  assert.match(receiptCss, /:root\[data-theme="dark"\]\s*\{[^}]*color-scheme:\s*dark;/s, "receipt-pdf-preview.css must override dark color-scheme");
+  assert.match(receiptCss, /:root\[data-reduced-motion="1"\]/, "receipt-pdf-preview.css must guard data-reduced-motion=1");
+
+  const receiptHtml = fs.readFileSync(path.join(rendererRoot, "receipt-pdf-preview.html"), "utf8");
+  const receiptJs = fs.readFileSync(path.join(rendererRoot, "receipt-pdf-preview.js"), "utf8");
+
+  // 1. Storage read + live storage sync + pagehide cleanup + focus #retry on failure (when focus is on BODY)
+  {
+    const dom = new JSDOM(receiptHtml, { url: "https://morrow.localhost/renderer/receipt-pdf-preview.html", runScripts: "outside-only" });
+    try {
+      const { window } = dom;
+      const { document } = window;
+      window.localStorage.setItem("morrow.lookSync", JSON.stringify({ theme: "dark", accent: "#193C34", t: 1000 }));
+      window.localStorage.setItem("morrow.reducedMotion", "1");
+      let attempt = 0;
+      window.receiptPdf = {
+        bytes: async () => {
+          attempt += 1;
+          if (attempt === 1) throw new Error("transient preview error");
+          return new Uint8Array([37, 80, 68, 70]);
+        },
+        ready: async () => true,
+        save: async () => ({ ok: true }),
+        cancel: async () => {},
+      };
+      window.morrowPdf = {
+        render: async ({ onFirstPage }) => { onFirstPage(); },
+      };
+      vm.runInContext(receiptJs, dom.getInternalVMContext(), { filename: "receipt-pdf-preview.js" });
+      await tick(10);
+
+      assert.equal(document.documentElement.dataset.theme, "dark", "initial boot must sync dark theme from morrow.lookSync");
+      assert.equal(document.documentElement.dataset.reducedMotion, "1", "initial boot must sync data-reduced-motion=1");
+      const retry = document.getElementById("retry");
+      assert.ok(retry && !retry.hidden, "preview failure must reveal #retry");
+      assert.equal(document.activeElement, retry, "preview failure must move focus from BODY to #retry");
+
+      // Live storage updates: theme dark -> light, reducedMotion "1" -> "0", then morrow.lookSync reducedMotion: true
+      const lightPayload = JSON.stringify({ theme: "light", accent: "#193C34", t: 2000 });
+      window.localStorage.setItem("morrow.lookSync", lightPayload);
+      window.dispatchEvent(new window.StorageEvent("storage", { key: "morrow.lookSync", newValue: lightPayload }));
+      assert.equal(document.documentElement.dataset.theme, "light", "storage event must hot-switch theme to light");
+
+      window.localStorage.setItem("morrow.reducedMotion", "0");
+      window.dispatchEvent(new window.StorageEvent("storage", { key: "morrow.reducedMotion", newValue: "0" }));
+      assert.equal(document.documentElement.dataset.reducedMotion, undefined, "storage event=0 must clear data-reduced-motion");
+
+      window.localStorage.removeItem("morrow.reducedMotion");
+      const lookRmPayload = JSON.stringify({ theme: "dark", reducedMotion: true, t: 3000 });
+      window.localStorage.setItem("morrow.lookSync", lookRmPayload);
+      window.dispatchEvent(new window.StorageEvent("storage", { key: "morrow.lookSync", newValue: lookRmPayload }));
+      assert.equal(document.documentElement.dataset.theme, "dark");
+      assert.equal(document.documentElement.dataset.reducedMotion, "1", "morrow.lookSync reducedMotion=true must enable data-reduced-motion=1");
+
+      // pagehide aborts listeners so later storage events are ignored cleanly
+      window.dispatchEvent(new window.Event("pagehide"));
+      const postHide = JSON.stringify({ theme: "light", reducedMotion: false, t: 4000 });
+      window.dispatchEvent(new window.StorageEvent("storage", { key: "morrow.lookSync", newValue: postHide }));
+      assert.equal(document.documentElement.dataset.theme, "dark", "pagehide must detach storage listener");
+    } finally {
+      dom.window.close();
+    }
+  }
+
+  // 2. SecurityError resilience when localStorage throws + focus preserved on #cancel during failure
+  {
+    const dom = new JSDOM(receiptHtml, { url: "https://morrow.localhost/renderer/receipt-pdf-preview.html", runScripts: "outside-only" });
+    try {
+      const { window } = dom;
+      const { document } = window;
+      Object.defineProperty(window, "localStorage", {
+        configurable: true,
+        get() { throw new Error("SecurityError: storage blocked"); },
+      });
+      let failBytes;
+      window.receiptPdf = {
+        bytes: () => new Promise((_, rej) => { failBytes = () => rej(new Error("boom")); }),
+        ready: async () => true,
+        save: async () => ({ ok: true }),
+        cancel: async () => {},
+      };
+      window.morrowPdf = { render: async () => {} };
+      vm.runInContext(receiptJs, dom.getInternalVMContext(), { filename: "receipt-pdf-preview.js" });
+      const cancelBtn = document.getElementById("cancel");
+      cancelBtn.focus();
+      assert.equal(document.activeElement, cancelBtn);
+      failBytes();
+      await tick(10);
+      assert.equal(document.getElementById("retry").hidden, false);
+      assert.equal(document.activeElement, cancelBtn, "preview failure must not steal focus already on #cancel");
+    } finally {
+      dom.window.close();
+    }
   }
 }
 
@@ -824,7 +940,16 @@ async function testRealChromiumSubmodulesAndPreview() {
       assert.ok(geom.dx <= 4, `receipt spinner X delta (${viewport.width}x${viewport.height}): ${geom.dx}`);
       assert.ok(geom.dy <= 16, `receipt spinner Y delta (${viewport.width}x${viewport.height}): ${geom.dy}`);
       if (reduced === "reduce") assert.equal(geom.spinAnim, "none");
-      else assert.notEqual(geom.spinAnim, "none");
+      else {
+        assert.notEqual(geom.spinAnim, "none");
+        const attrSpinAnim = await pdfPage.evaluate(() => {
+          document.documentElement.dataset.reducedMotion = "1";
+          const res = getComputedStyle(document.querySelector(".stage-busy-spin")).animationName;
+          delete document.documentElement.dataset.reducedMotion;
+          return res;
+        });
+        assert.equal(attrSpinAnim, "none", "receipt-pdf-preview stage-busy-spin must stop under data-reduced-motion=1");
+      }
 
       await pdfPage.evaluate(() => window.__releasePdf());
       await pdfPage.waitForFunction(() => document.getElementById("stage-busy").hidden === true && !document.getElementById("save").disabled);
@@ -832,7 +957,101 @@ async function testRealChromiumSubmodulesAndPreview() {
       await ctxPdf.close();
     }
 
-    // Part C: ai-setup.html button transitions & reduced-motion guard
+
+    // Part B2: receipt-pdf-preview.html persisted in-app theme + data-reduced-motion="1" + live storage sync + error focus #retry
+    {
+      const ctxSync = await browser.newContext({
+        viewport: { width: 1024, height: 768 },
+        colorScheme: "light",
+        reducedMotion: "no-preference",
+      });
+      const syncPage = await ctxSync.newPage();
+      syncPage.setDefaultTimeout(8000);
+      syncPage.on("pageerror", err => errors.push(`pdf(sync) pageerror: ${err.message}`));
+      syncPage.on("console", msg => { if (msg.type() === "error") errors.push(`pdf(sync) console: ${msg.text()}`); });
+      await syncPage.route("**/*", route => {
+        const url = new URL(route.request().url());
+        if (url.origin === baseUrl) return route.continue();
+        external.push(url.href);
+        return route.abort();
+      });
+      await syncPage.addInitScript(() => {
+        localStorage.setItem("morrow.lookSync", JSON.stringify({ theme: "dark", accent: "#193C34", t: 1000 }));
+        localStorage.setItem("morrow.reducedMotion", "1");
+        window.__failPdf = null;
+        window.receiptPdf = {
+          bytes: () => new Promise((_, rej) => { window.__failPdf = () => rej(new Error("synthetic preview failure")); }),
+          ready: async () => true,
+          save: async () => ({}),
+          cancel: async () => {},
+        };
+      });
+      await syncPage.goto(`${baseUrl}/renderer/receipt-pdf-preview.html`);
+      await syncPage.waitForSelector("#stage-busy .stage-busy-spin");
+
+      const darkRm = await syncPage.evaluate(() => {
+        const root = document.documentElement;
+        const rs = getComputedStyle(root);
+        return {
+          theme: root.dataset.theme,
+          reducedMotion: root.dataset.reducedMotion,
+          colorScheme: rs.colorScheme,
+          bg: rs.backgroundColor,
+          color: rs.color,
+          spinAnim: getComputedStyle(document.querySelector(".stage-busy-spin")).animationName,
+          btnTransition: getComputedStyle(document.getElementById("cancel")).transitionDuration,
+        };
+      });
+      assert.equal(darkRm.theme, "dark", "receipt-pdf-preview must read dark theme from morrow.lookSync");
+      assert.equal(darkRm.reducedMotion, "1", "receipt-pdf-preview must set data-reduced-motion=1 from storage");
+      assert.equal(darkRm.colorScheme, "dark", "dark theme must force color-scheme: dark even under light OS");
+      assert.equal(darkRm.bg, "rgb(20, 20, 20)", "dark theme must apply Morrow dark surface");
+      assert.equal(darkRm.color, "rgb(255, 255, 255)", "dark theme must apply Morrow dark ink");
+      assert.equal(darkRm.spinAnim, "none", "persisted data-reduced-motion=1 must stop .stage-busy-spin animation");
+      assert.equal(darkRm.btnTransition, "0s", "persisted data-reduced-motion=1 must disable button transitions");
+
+      // Live storage hot-sync: switch to light theme & disable reduced motion
+      const lightLive = await syncPage.evaluate(() => {
+        const payload = JSON.stringify({ theme: "light", accent: "#193C34", t: 2000 });
+        localStorage.setItem("morrow.lookSync", payload);
+        window.dispatchEvent(new StorageEvent("storage", { key: "morrow.lookSync", newValue: payload }));
+        localStorage.setItem("morrow.reducedMotion", "0");
+        window.dispatchEvent(new StorageEvent("storage", { key: "morrow.reducedMotion", newValue: "0" }));
+        const root = document.documentElement;
+        const rs = getComputedStyle(root);
+        return {
+          theme: root.dataset.theme,
+          reducedMotion: root.dataset.reducedMotion ?? null,
+          colorScheme: rs.colorScheme,
+          bg: rs.backgroundColor,
+          color: rs.color,
+          spinAnim: getComputedStyle(document.querySelector(".stage-busy-spin")).animationName,
+          btnTransition: getComputedStyle(document.getElementById("cancel")).transitionDuration,
+        };
+      });
+      assert.equal(lightLive.theme, "light", "storage event must switch data-theme to light");
+      assert.equal(lightLive.reducedMotion, null, "storage event=0 must clear data-reduced-motion");
+      assert.equal(lightLive.colorScheme, "light", "light theme must force color-scheme: light");
+      assert.equal(lightLive.bg, "rgb(255, 255, 255)", "light theme must apply Morrow light surface");
+      assert.equal(lightLive.color, "rgb(16, 40, 34)", "light theme must apply Morrow light ink");
+      assert.notEqual(lightLive.spinAnim, "none", "clearing reduced motion must resume spinner animation");
+      assert.notEqual(lightLive.btnTransition, "0s", "clearing reduced motion must restore button transitions");
+
+      // Preview failure must disable #save, show #retry, and move focus to #retry
+      await syncPage.evaluate(() => window.__failPdf());
+      await syncPage.waitForSelector("#retry:not([hidden])");
+      const errFocus = await syncPage.evaluate(() => ({
+        activeId: document.activeElement?.id || "",
+        saveDisabled: document.getElementById("save").disabled,
+        retryHidden: document.getElementById("retry").hidden,
+      }));
+      assert.equal(errFocus.saveDisabled, true, "#save must remain disabled on preview error");
+      assert.equal(errFocus.retryHidden, false, "#retry must be visible on preview error");
+      assert.equal(errFocus.activeId, "retry", "preview failure must move keyboard focus to #retry");
+      await ctxSync.close();
+    }
+
+    // Part C: ai-setup.html OS x in-app theme sync, link contrast >= 4.5:1, and reduced-motion guard
     for (const reduced of ["no-preference", "reduce"]) {
       const ctxSetup = await browser.newContext({ viewport: { width: 800, height: 700 }, reducedMotion: reduced });
       const setupPage = await ctxSetup.newPage();
@@ -863,6 +1082,75 @@ async function testRealChromiumSubmodulesAndPreview() {
       await ctxSetup.close();
     }
 
+    for (const [osScheme, appTheme] of [
+      ["light", "light"],
+      ["light", "dark"],
+      ["dark", "light"],
+      ["dark", "dark"],
+    ]) {
+      const ctxAiSync = await browser.newContext({
+        viewport: { width: 800, height: 700 },
+        colorScheme: osScheme,
+        reducedMotion: "no-preference",
+      });
+      const aiPage = await ctxAiSync.newPage();
+      aiPage.on("pageerror", err => errors.push(`ai-setup(${osScheme}/${appTheme}) pageerror: ${err.message}`));
+      aiPage.on("console", msg => { if (msg.type() === "error") errors.push(`ai-setup(${osScheme}/${appTheme}) console: ${msg.text()}`); });
+      await aiPage.route("**/*", route => {
+        const url = new URL(route.request().url());
+        if (url.origin === baseUrl) return route.continue();
+        external.push(url.href);
+        return route.abort();
+      });
+      await aiPage.addInitScript(({ theme }) => {
+        localStorage.setItem("morrow.lookSync", JSON.stringify({ theme, accent: "#193C34", t: 1000 }));
+        localStorage.setItem("morrow.reducedMotion", "1");
+        window.aiSetup = {
+          get: async () => ({ authMode: "chatgpt", baseUrl: "", model: "", hasKey: false, chatgptModel: "gpt-5" }),
+          save: async c => c,
+          listModels: async () => ({ ok: true, models: [], choices: [] }),
+          test: async () => ({ ok: true, preview: "ok" }),
+          consentStatus: async () => ({ ready: true, manual: true, background: false, token: "t" }),
+          consentGrant: async () => ({}),
+          consentRevoke: async () => ({}),
+          chatgptStatus: async () => ({ available: true, connected: true, activeId: "c1", planEnabled: true, accounts: [{ id: "c1", label: "a@b.test", connected: true }] }),
+        };
+      }, { theme: appTheme });
+      await aiPage.goto(`${baseUrl}/renderer/ai-setup.html`);
+      await aiPage.waitForSelector('a[href*="chatgpt.com"]');
+      const metrics = await aiPage.evaluate(() => {
+        const parseRgb = s => (s.match(/\d+(\.\d+)?/g) || [0, 0, 0]).slice(0, 3).map(Number);
+        const lum = ([r, g, b]) => [r, g, b].map(v => {
+          v /= 255;
+          return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+        }).reduce((acc, v, i) => acc + v * [0.2126, 0.7152, 0.0722][i], 0);
+        const contrast = (c1, c2) => {
+          const l1 = lum(parseRgb(c1)), l2 = lum(parseRgb(c2));
+          return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+        };
+        const root = document.documentElement;
+        const a = document.querySelector('a[href*="chatgpt.com"]');
+        const bg = getComputedStyle(document.body).backgroundColor;
+        const btnLeaks = [...document.querySelectorAll("button")].filter(b => {
+          const st = getComputedStyle(b);
+          return st.transitionDuration !== "0s" || st.transform !== "none";
+        }).map(b => b.id);
+        return {
+          theme: root.dataset.theme,
+          reducedMotion: root.dataset.reducedMotion,
+          colorScheme: getComputedStyle(root).colorScheme,
+          linkContrast: contrast(getComputedStyle(a).color, bg),
+          btnLeaks,
+        };
+      });
+      assert.equal(metrics.theme, appTheme, `ai-setup(${osScheme}/${appTheme}) must sync data-theme`);
+      assert.equal(metrics.reducedMotion, "1", `ai-setup(${osScheme}/${appTheme}) must sync data-reduced-motion=1`);
+      assert.equal(metrics.colorScheme, appTheme, `ai-setup(${osScheme}/${appTheme}) must force color-scheme=${appTheme}`);
+      assert.ok(metrics.linkContrast >= 4.5, `ai-setup(${osScheme}/${appTheme}) link contrast must be >= 4.5:1 (got ${metrics.linkContrast.toFixed(2)})`);
+      assert.deepEqual(metrics.btnLeaks, [], `ai-setup(${osScheme}/${appTheme}) reduced-motion button leaks: ${JSON.stringify(metrics.btnLeaks)}`);
+      await ctxAiSync.close();
+    }
+
     assert.deepEqual(errors, [], `Browser errors: ${JSON.stringify(errors)}`);
     assert.deepEqual(external, [], `External requests blocked: ${JSON.stringify(external)}`);
   } finally {
@@ -874,6 +1162,7 @@ async function testRealChromiumSubmodulesAndPreview() {
 async function run() {
   await testMotionPrimitivesJsdom();
   await testSubmodulesAndSpinnersJsdom();
+  await testReceiptPdfThemeReducedMotionAndFocusJsdom();
   await testRealChromiumSubmodulesAndPreview();
   console.log("motion-submodules-and-preview-ok");
 }

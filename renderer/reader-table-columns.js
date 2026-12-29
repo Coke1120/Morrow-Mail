@@ -192,10 +192,12 @@ window.morrowReaderTableColumns = (() => {
       const labels = headersOf(table, wrapper, initial);
       if (!labels) continue;
       const details = make("details");
+      details.className = "reader-table-picker";
       details.dataset.readerTableColumns = "";
       const summary = labels.slice(0, 3).join(", ") + (labels.length > 3 ? ", …" : "");
       details.append(make("summary", `Table ${index + 1} · Choose columns` + (labelHeaders ? ` (${summary})` : "")));
       const panel = make("div");
+      panel.className = "reader-table-picker-panel";
       details.append(panel);
       controls.append(details);
 
@@ -209,7 +211,9 @@ window.morrowReaderTableColumns = (() => {
           return;
         }
         const fields = make("fieldset");
+        fields.className = "reader-table-picker-fields";
         fields.append(make("legend", "Select columns in paste order"));
+        const checks = [];
         for (const [column, name] of labels.entries()) {
           const label = make("label");
           label.className = "check";
@@ -217,37 +221,75 @@ window.morrowReaderTableColumns = (() => {
           check.type = "checkbox";
           check.checked = selected.includes(column);
           check.addEventListener("change", () => {
-            if (check.checked) selected.push(column);
-            else selected.splice(selected.indexOf(column), 1);
+            if (check.checked) {
+              if (!selected.includes(column)) selected.push(column);
+            } else {
+              const idx = selected.indexOf(column);
+              if (idx >= 0) selected.splice(idx, 1);
+            }
             update();
           });
+          checks.push(check);
           label.append(check, make("span", name));
           fields.append(label);
         }
+        const actions = make("div");
+        actions.className = "reader-table-picker-actions";
+        const copy = make("button", "Copy visible data rows");
+        copy.type = "button";
+        copy.className = "ghost reader-table-copy";
+        copy.dataset.tableAction = "copy";
+        const selectAll = make("button", "Select all");
+        selectAll.type = "button";
+        selectAll.className = "ghost reader-table-select-all";
+        selectAll.dataset.tableAction = "select-all";
+        selectAll.addEventListener("click", () => {
+          for (let column = 0; column < labels.length; column++) {
+            if (!selected.includes(column)) selected.push(column);
+            checks[column].checked = true;
+          }
+          update();
+        });
+        const clearSelection = make("button", "Clear");
+        clearSelection.type = "button";
+        clearSelection.className = "ghost reader-table-clear";
+        clearSelection.dataset.tableAction = "clear";
+        clearSelection.addEventListener("click", () => {
+          selected.length = 0;
+          for (const check of checks) check.checked = false;
+          update();
+        });
+        actions.append(copy, selectAll, clearSelection);
+
         const order = make("p");
+        order.className = "reader-table-order";
         order.setAttribute("aria-live", "polite");
         const preview = make("div");
+        preview.className = "reader-table-preview";
         preview.tabIndex = 0;
         preview.setAttribute("role", "region");
         preview.setAttribute("aria-label", "Table data preview");
-        preview.style.overflowX = "auto";
-        const copy = make("button", "Copy visible data rows");
-        copy.type = "button";
-        copy.className = "ghost";
+        preview.style.overflow = "auto";
+        preview.style.maxHeight = "240px";
+        const note = make("p", "Paste into cells formatted as Text to keep values such as leading zeros.");
+        note.className = "reader-table-note";
         const status = make("p");
+        status.className = "reader-table-status";
         status.setAttribute("role", "status");
-        panel.append(fields, order, preview, make("p", "Paste into cells formatted as Text to keep values such as leading zeros."), copy, status);
+        panel.append(fields, actions, order, preview, note, status);
 
         let value;
         function update() {
           status.textContent = "";
           preview.replaceChildren();
           preview.hidden = !selected.length;
+          selectAll.disabled = selected.length === labels.length;
+          clearSelection.disabled = selected.length === 0;
           order.textContent = selected.length
             ? "Paste order: " + selected.map((column, i) => `${i + 1}. ${labels[column]}`).join(" → ")
-            : "Choose at least one column.";
+            : "Select one or more columns to preview.";
           const projected = rows.map(row => selected.map(column => row[column]));
-          if (projected.some(row => row.includes(null))) {
+          if (projected.some(row => row.some(cell => cell === null))) {
             value = "";
             copy.disabled = true;
             status.textContent = "A selected column contains a value that cannot be copied as plain rows. Deselect it or copy manually.";
@@ -259,12 +301,15 @@ window.morrowReaderTableColumns = (() => {
           if (!selected.length) return;
           if (blankRecords) status.textContent = "A blank row in one column may be lost on paste. Select another column or copy manually.";
           const grid = make("table");
+          grid.className = "reader-table-preview-grid";
           grid.append(make("caption", rows.length > PREVIEW_ROWS
             ? `Preview · first ${PREVIEW_ROWS} of ${rows.length} rows` : `Preview · ${rows.length} data rows`));
           const head = grid.createTHead().insertRow();
           for (const column of selected) {
             const cell = make("th", labels[column]);
             cell.scope = "col";
+            cell.style.position = "sticky";
+            cell.style.top = "0";
             head.append(cell);
           }
           const content = grid.createTBody();
