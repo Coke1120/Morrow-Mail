@@ -540,6 +540,9 @@ async fn upgrade_tls_stream(
 pub(crate) const MAX_IMAP_PROTOCOL_LINE_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_IMAP_FETCH_HEADER_LINE_BYTES: usize = 512 * 1024;
 const MAX_IMAP_IDLE_LINES: usize = 1024;
+const MAX_IMAP_LIST_LINES: usize = 16_384;
+const MAX_IMAP_LIST_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_IMAP_LIST_LITERAL_BYTES: usize = MAX_IMAP_PROTOCOL_LINE_BYTES;
 const IMAP_IDLE_LINE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1436,40 +1439,148 @@ fn build_folder_specs_from_list_with_utf8(
     (delimiter, folders)
 }
 
-async fn read_imap_tagged<R: AsyncBufReadExt + Unpin>(
+async fn read_imap_list_literal_bytes<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+    lit_len: usize,
+    total_bytes: &mut usize,
+    max_response_bytes: usize,
+    line_timeout: Duration,
+) -> Result<Vec<u8>, String> {
+    if lit_len > MAX_IMAP_LIST_LITERAL_BYTES
+        || total_bytes.saturating_add(lit_len) > max_response_bytes
+    {
+        return Err("IMAP response exceeded size limit.".to_owned());
+    }
+    let mut raw = Vec::with_capacity(lit_len);
+    if lit_len == 0 {
+        return Ok(raw);
+    }
+    let deadline = tokio::time::Instant::now() + line_timeout;
+    let mut chunk = vec![0u8; lit_len.min(8 * 1024)];
+    let mut remaining = lit_len;
+    while remaining > 0 {
+        let Some(left) = deadline.checked_duration_since(tokio::time::Instant::now()) else {
+            return Err("IMAP server timed out.".to_owned());
+        };
+        if left.is_zero() {
+            return Err("IMAP server timed out.".to_owned());
+        }
+        let to_read = remaining.min(chunk.len());
+        let n = tokio::time::timeout(left, reader.read(&mut chunk[..to_read]))
+            .await
+            .map_err(|_| "IMAP server timed out.".to_owned())?
+            .map_err(|_| "IMAP connection closed unexpectedly.".to_owned())?;
+        if n == 0 {
+            return Err("IMAP server closed the connection.".to_owned());
+        }
+        raw.extend_from_slice(&chunk[..n]);
+        remaining -= n;
+    }
+    *total_bytes = total_bytes.saturating_add(lit_len);
+    Ok(raw)
+}
+
+async fn read_imap_list_response_with_limits<R: AsyncBufReadExt + Unpin>(
     reader: &mut R,
     tag: &str,
-) -> Result<Vec<String>, String> {
+    line_timeout: Duration,
+    max_lines: usize,
+    max_response_bytes: usize,
+) -> Result<(bool, String, Vec<String>), String> {
     let mut lines = Vec::new();
     let mut total_bytes = 0usize;
-    for _ in 0..512 {
-        let Some(line) = read_bounded_line_timeout(
+    for _ in 0..max_lines {
+        let remaining = max_response_bytes.saturating_sub(total_bytes);
+        if remaining == 0 {
+            return Err("IMAP response exceeded size limit.".to_owned());
+        }
+        let mut buf = Vec::new();
+        if !read_bounded_line_bytes_timeout(
             reader,
-            Duration::from_secs(10),
-            MAX_IMAP_PROTOCOL_LINE_BYTES,
+            &mut buf,
+            line_timeout,
+            remaining.min(MAX_IMAP_PROTOCOL_LINE_BYTES),
             "IMAP server timed out.",
             "IMAP connection closed unexpectedly.",
             "IMAP response exceeded size limit.",
         )
         .await?
-        else {
+        {
             return Err("IMAP server closed the connection.".to_owned());
-        };
-        total_bytes = total_bytes.saturating_add(line.len());
-        if total_bytes > MAX_IMAP_RESPONSE_BYTES {
-            return Err("IMAP response exceeded size limit.".to_owned());
         }
-        let trimmed = line.trim_end_matches(['\r', '\n']).to_owned();
+        total_bytes = total_bytes.saturating_add(buf.len());
+        let trimmed = String::from_utf8_lossy(&buf)
+            .trim_end_matches(['\r', '\n'])
+            .to_owned();
         if let Some(ok) = match_imap_tagged_status(&trimmed, tag) {
-            if !ok {
-                return Err("IMAP server rejected the request.".to_owned());
+            return Ok((ok, trimmed, lines));
+        }
+        if trimmed
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("* LIST "))
+        {
+            if let Some((open, lit_len)) = extract_trailing_imap_literal(&trimmed) {
+                if open > 0 && trimmed.as_bytes()[open - 1] == b' ' {
+                    let raw = read_imap_list_literal_bytes(
+                        reader,
+                        lit_len,
+                        &mut total_bytes,
+                        max_response_bytes,
+                        line_timeout,
+                    )
+                    .await?;
+                    let tail_remaining = max_response_bytes.saturating_sub(total_bytes);
+                    if tail_remaining == 0 {
+                        return Err("IMAP response exceeded size limit.".to_owned());
+                    }
+                    let mut tail_buf = Vec::new();
+                    if !read_bounded_line_bytes_timeout(
+                        reader,
+                        &mut tail_buf,
+                        line_timeout,
+                        tail_remaining.min(MAX_IMAP_PROTOCOL_LINE_BYTES),
+                        "IMAP server timed out.",
+                        "IMAP connection closed unexpectedly.",
+                        "IMAP response exceeded size limit.",
+                    )
+                    .await?
+                    {
+                        return Err("IMAP server closed the connection.".to_owned());
+                    }
+                    total_bytes = total_bytes.saturating_add(tail_buf.len());
+                    let mut assembled = String::with_capacity(open + raw.len() + 2);
+                    assembled.push_str(&trimmed[..open]);
+                    append_imap_quoted_literal(&mut assembled, &raw);
+                    lines.push(assembled);
+                    continue;
+                }
             }
-            lines.push(trimmed);
-            return Ok(lines);
         }
         lines.push(trimmed);
     }
     Err("IMAP response exceeded line limit.".to_owned())
+}
+
+async fn read_imap_list_response_timeout<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+    tag: &str,
+    line_timeout: Duration,
+) -> Result<(bool, String, Vec<String>), String> {
+    read_imap_list_response_with_limits(
+        reader,
+        tag,
+        line_timeout,
+        MAX_IMAP_LIST_LINES,
+        MAX_IMAP_LIST_RESPONSE_BYTES,
+    )
+    .await
+}
+
+async fn read_imap_list_response<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+    tag: &str,
+) -> Result<(bool, String, Vec<String>), String> {
+    read_imap_list_response_timeout(reader, tag, Duration::from_secs(10)).await
 }
 
 fn xoauth2_sasl_base64(user: &str, access_token: &str) -> String {
@@ -1523,7 +1634,10 @@ async fn imap_list_with_auth(
     wr.flush()
         .await
         .map_err(|_| "IMAP LIST flush failed.".to_owned())?;
-    let list_lines = read_imap_tagged(&mut reader, &list_tag).await?;
+    let (list_ok, _, list_lines) = read_imap_list_response(&mut reader, &list_tag).await?;
+    if !list_ok {
+        return Err("IMAP server rejected the request.".to_owned());
+    }
 
     let logout_tag = format!("A{tag_num:03}");
     let _ = wr
@@ -10758,8 +10872,7 @@ fn sync_imap_folder(
                     && wr.flush().await.is_ok()
                 {
                     if let Ok((true, _, list_lines)) =
-                        read_imap_tagged_bounded_timeout(&mut reader, &list_tag, list_timeout)
-                            .await
+                        read_imap_list_response_timeout(&mut reader, &list_tag, list_timeout).await
                     {
                         let (delim, parsed) =
                             build_folder_specs_from_list_with_utf8(&list_lines, utf8_accept);
@@ -11041,7 +11154,7 @@ fn sync_imap_folder(
                 let list_cmd = format!("{list_tag} LIST \"\" \"*\"\r\n");
                 if wr.write_all(list_cmd.as_bytes()).await.is_ok() && wr.flush().await.is_ok() {
                     if let Ok((true, _, list_lines)) =
-                        read_imap_tagged_bounded_timeout(&mut reader, &list_tag, list_timeout).await
+                        read_imap_list_response_timeout(&mut reader, &list_tag, list_timeout).await
                     {
                         let (delim, parsed) =
                             build_folder_specs_from_list_with_utf8(&list_lines, utf8_accept);
@@ -16114,7 +16227,7 @@ fn imap_create_and_verify(
             wr.flush()
                 .await
                 .map_err(|_| ("list", "IMAP LIST failed.".to_owned()))?;
-            let (list_ok, _, list_lines) = read_imap_tagged_bounded(&mut reader, &list_tag)
+            let (list_ok, _, list_lines) = read_imap_list_response(&mut reader, &list_tag)
                 .await
                 .map_err(|e| ("list", e))?;
             let logout_tag = format!("A{tag_num:03}");
@@ -16262,7 +16375,7 @@ fn imap_rename_and_verify(
             wr.flush()
                 .await
                 .map_err(|_| ("list", "IMAP LIST failed.".to_owned()))?;
-            let (list_ok, _, list_lines) = read_imap_tagged_bounded(&mut reader, &list_tag)
+            let (list_ok, _, list_lines) = read_imap_list_response(&mut reader, &list_tag)
                 .await
                 .map_err(|e| ("list", e))?;
             if !list_ok {
@@ -16374,7 +16487,7 @@ fn imap_rename_and_verify(
                     wr.flush()
                         .await
                         .map_err(|_| "IMAP LIST failed.".to_owned())?;
-                    read_imap_tagged_bounded(&mut reader, &ltag).await
+                    read_imap_list_response(&mut reader, &ltag).await
                 }
                 .await;
                 match list2_res {
@@ -41156,5 +41269,218 @@ mod tests {
         let raw_body = "a你b世c界".as_bytes();
         let parts = extract_imap_mime_parts_with_cid_opts(&raw_headers, raw_body, 4, false, false);
         assert_eq!(parts.text_body, "a你b世");
+    }
+
+    #[test]
+    fn imap_verify_and_list_handles_large_dovecot_folder_list_over_2048() {
+        use std::io::{BufRead, BufReader as StdBufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback IMAP");
+        let port = listener.local_addr().unwrap().port();
+        let saw_enable = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_enable_srv = Arc::clone(&saw_enable);
+
+        let srv = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept IMAP client");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            stream
+                .write_all(
+                    b"* OK [CAPABILITY IMAP4rev1 SASL-IR LOGIN-REFERRALS ID ENABLE IDLE LITERAL+ UTF8=ACCEPT AUTH=PLAIN AUTH=LOGIN AUTH=SYNOAUTH] Dovecot ready.\r\n",
+                )
+                .unwrap();
+            let mut reader = StdBufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let n = reader.read_line(&mut line).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                let trimmed = line.trim();
+                let mut parts = trimmed.splitn(2, ' ');
+                let tag = parts.next().unwrap_or("");
+                let rest = parts.next().unwrap_or("");
+                let upper = rest.to_ascii_uppercase();
+                if upper.starts_with("LOGIN ") {
+                    let resp = format!(
+                        "{tag} OK [CAPABILITY IMAP4rev1 ENABLE UTF8=ACCEPT LITERAL+] Logged in\r\n"
+                    );
+                    stream.write_all(resp.as_bytes()).unwrap();
+                } else if upper == "ENABLE UTF8=ACCEPT" {
+                    saw_enable_srv.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let resp = format!("* ENABLED UTF8=ACCEPT\r\n{tag} OK Enabled\r\n");
+                    stream.write_all(resp.as_bytes()).unwrap();
+                } else if upper == "LIST \"\" \"*\"" {
+                    let mut payload = String::with_capacity(256 * 1024);
+                    payload.push_str("* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n");
+                    payload.push_str("* LIST (\\HasNoChildren \\Sent) \"/\" \"Sent\"\r\n");
+                    let utf8_name = "Archive/客戶 \"2026\" 報表";
+                    payload.push_str(&format!(
+                        "* LIST (\\HasNoChildren) \"/\" {{{}}}\r\n{utf8_name}\r\n",
+                        utf8_name.len()
+                    ));
+                    for idx in 1..=2500 {
+                        payload.push_str(&format!(
+                            "* LIST (\\HasNoChildren) \"/\" \"Archive/2026/Folder-{idx:04}\"\r\n"
+                        ));
+                    }
+                    payload.push_str(&format!("{tag} OK List completed.\r\n"));
+                    stream.write_all(payload.as_bytes()).unwrap();
+                } else if upper == "LOGOUT" {
+                    let resp = format!("* BYE Logging out\r\n{tag} OK Logout completed\r\n");
+                    let _ = stream.write_all(resp.as_bytes());
+                    break;
+                } else {
+                    let resp = format!("{tag} BAD unexpected command\r\n");
+                    let _ = stream.write_all(resp.as_bytes());
+                    break;
+                }
+            }
+        });
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (delim, folders) = rt
+            .block_on(imap_verify_and_list(
+                "127.0.0.1",
+                port,
+                993,
+                true,
+                true,
+                "backup@example.com",
+                "secret-pass",
+            ))
+            .expect("large Dovecot LIST (>2048 folders) should succeed");
+        srv.join().unwrap();
+
+        assert!(saw_enable.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(delim, "/");
+        assert_eq!(folders.len(), 2503);
+        assert_eq!(folders[0].0, "INBOX");
+        assert_eq!(folders[1].0, "Sent");
+        assert_eq!(folders[2].0, "Archive/客戶 \"2026\" 報表");
+        assert_eq!(folders[3].0, "Archive/2026/Folder-0001");
+        assert_eq!(folders[2502].0, "Archive/2026/Folder-2500");
+    }
+
+    #[test]
+    fn imap_list_response_parses_utf8_and_quoted_literals_within_single_line_budget() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let utf8_box = "客戶/報表";
+        let quoted_box = r#"Archive/Client "A" \ 2026"#;
+        let plus_box = "LiteralPlus/Box";
+        let wire = format!(
+            concat!(
+                "* LIST (\\HasNoChildren) \"/\" {{{}}}\r\n{}\r\n",
+                "* LIST (\\HasNoChildren) \"/\" {{{}}}\r\n{}\r\n",
+                "* LIST (\\HasNoChildren) NIL {{{}+}}\r\n{}\r\n",
+                "* LIST (\\HasNoChildren) \"/\" \"Normal/Folder\"\r\n",
+                "A003 OK List completed.\r\n"
+            ),
+            utf8_box.len(),
+            utf8_box,
+            quoted_box.len(),
+            quoted_box,
+            plus_box.len(),
+            plus_box,
+        );
+
+        let (ok, _, lines) = rt
+            .block_on(async {
+                let mut reader = BufReader::new(wire.as_bytes());
+                // Exact budget of 5 lines (4 LIST items + 1 tagged OK) proves literals do not consume 2 lines.
+                read_imap_list_response_with_limits(
+                    &mut reader,
+                    "A003",
+                    Duration::from_secs(2),
+                    5,
+                    MAX_IMAP_LIST_RESPONSE_BYTES,
+                )
+                .await
+            })
+            .expect("literal LIST items should parse within single-line-per-entry quota");
+
+        assert!(ok);
+        let (_, folders) = build_folder_specs_from_list_with_utf8(&lines, true);
+        let paths: Vec<&str> = folders.iter().map(|f| f.0.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec![utf8_box, quoted_box, plus_box, "Normal/Folder"]
+        );
+    }
+
+    #[test]
+    fn imap_list_response_enforces_line_size_and_literal_dos_limits() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            // 1. Exceeding line limit returns exact line-limit error.
+            let mut too_many_lines = String::new();
+            for idx in 0..4 {
+                too_many_lines.push_str(&format!(
+                    "* LIST (\\HasNoChildren) \"/\" \"F{idx}\"\r\n"
+                ));
+            }
+            too_many_lines.push_str("A003 OK Done\r\n");
+            let mut r_lines = BufReader::new(too_many_lines.as_bytes());
+            let err_lines = read_imap_list_response_with_limits(
+                &mut r_lines,
+                "A003",
+                Duration::from_secs(2),
+                4,
+                MAX_IMAP_LIST_RESPONSE_BYTES,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err_lines, "IMAP response exceeded line limit.");
+
+            // 2. Exceeding total response byte budget returns exact size-limit error.
+            let mut r_bytes = BufReader::new(too_many_lines.as_bytes());
+            let err_bytes = read_imap_list_response_with_limits(
+                &mut r_bytes,
+                "A003",
+                Duration::from_secs(2),
+                64,
+                64,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err_bytes, "IMAP response exceeded size limit.");
+
+            // 3. Oversize literal header fails closed immediately before reading/allocating.
+            let hostile_literal =
+                b"* LIST (\\HasNoChildren) \"/\" {999999999}\r\nnot-enough-bytes\r\n";
+            let mut r_lit = BufReader::new(&hostile_literal[..]);
+            let err_lit =
+                read_imap_list_response_timeout(&mut r_lit, "A003", Duration::from_secs(2))
+                    .await
+                    .unwrap_err();
+            assert_eq!(err_lit, "IMAP response exceeded size limit.");
+
+            // 4. Production MAX_IMAP_LIST_LINES cap still triggers exact line-limit error.
+            let mut over_prod_cap = String::with_capacity(MAX_IMAP_LIST_LINES * 32);
+            for idx in 0..MAX_IMAP_LIST_LINES {
+                over_prod_cap.push_str(&format!("* LIST (\\HasNoChildren) \"/\" \"F{idx}\"\r\n"));
+            }
+            over_prod_cap.push_str("A003 OK Done\r\n");
+            let mut r_prod = BufReader::new(over_prod_cap.as_bytes());
+            let err_prod =
+                read_imap_list_response_timeout(&mut r_prod, "A003", Duration::from_secs(2))
+                    .await
+                    .unwrap_err();
+            assert_eq!(err_prod, "IMAP response exceeded line limit.");
+        });
     }
 }
