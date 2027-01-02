@@ -42,10 +42,58 @@ function pdfPreviewBitmap(pageWidth, pageHeight, cssWidth, pixelRatio) {
   return { bitmapWidth, bitmapHeight };
 }
 
-function contentWidth(pages) {
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+function createPdfIcon(className, parts) {
+  if (typeof document === "undefined" || typeof document.createElementNS !== "function") return null;
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("class", "ico " + className);
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("width", "15");
+  svg.setAttribute("height", "15");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "2");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  svg.setAttribute("aria-hidden", "true");
+  for (const [tag, attrs] of parts) {
+    const node = document.createElementNS(SVG_NS, tag);
+    for (const [key, val] of Object.entries(attrs)) {
+      node.setAttribute(key, String(val));
+    }
+    svg.appendChild(node);
+  }
+  return svg;
+}
+
+function readHorizontalPadding(pages) {
   const style = getComputedStyle(pages);
-  const pad = (parseFloat(style.paddingLeft) || 0) + (parseFloat(style.paddingRight) || 0);
+  return (parseFloat(style.paddingLeft) || 0) + (parseFloat(style.paddingRight) || 0);
+}
+
+function contentWidth(pages, cachedPadding) {
+  const pad = cachedPadding === null || cachedPadding === undefined ? readHorizontalPadding(pages) : cachedPadding;
   return Math.max(0, pages.clientWidth - pad);
+}
+
+function extractObservedContentWidth(records, pages, stage) {
+  if (!Array.isArray(records) || !records.length) return null;
+  let fallback = null;
+  for (const record of records) {
+    if (!record) continue;
+    const isPages = record.target === pages;
+    if (!isPages && !(record.target === stage && pages === stage)) continue;
+    const box = Array.isArray(record.contentBoxSize) ? record.contentBoxSize[0] : record.contentBoxSize;
+    const inlineSize = box && Number.isFinite(box.inlineSize) ? box.inlineSize : null;
+    const rectWidth = record.contentRect && Number.isFinite(record.contentRect.width) ? record.contentRect.width : null;
+    const width = inlineSize !== null && inlineSize >= 2 ? inlineSize : (rectWidth !== null && rectWidth >= 2 ? rectWidth : null);
+    if (width !== null) {
+      if (isPages) return width;
+      fallback = width;
+    }
+  }
+  return fallback;
 }
 
 function isCancelled(error) {
@@ -69,6 +117,12 @@ function mountPdfPreviewControls({ stage, total, entries, getEntry, readText, qu
     const node = control("button", text, label);
     node.type = type;
     node.className = "ghost";
+    return node;
+  };
+  const iconButton = (fallbackText, label, iconClass, parts) => {
+    const svg = createPdfIcon(iconClass, parts);
+    const node = button(svg ? "" : fallbackText, label);
+    if (svg) node.appendChild(svg);
     return node;
   };
   const toolbar = control("div", "", "PDF preview controls");
@@ -96,10 +150,20 @@ function mountPdfPreviewControls({ stage, total, entries, getEntry, readText, qu
   pageInput.inputMode = "numeric";
   pageInput.value = "1";
   pageInput.size = 3;
-  const previous = button("‹", "Previous PDF match");
-  const next = button("›", "Next PDF match");
-  const left = button("↶", "Rotate current PDF page counterclockwise");
-  const right = button("↷", "Rotate current PDF page clockwise");
+  const previous = iconButton("‹", "Previous PDF match", "ico-chev-l", [
+    ["polyline", { class: "ico-p ico-head", points: "15 18 9 12 15 6" }],
+  ]);
+  const next = iconButton("›", "Next PDF match", "ico-chev-r", [
+    ["polyline", { class: "ico-p ico-head", points: "9 18 15 12 9 6" }],
+  ]);
+  const left = iconButton("↶", "Rotate current PDF page counterclockwise", "ico-rotate-ccw", [
+    ["path", { class: "ico-p", d: "M3 12a9 9 0 1 0 3-6.7L3 8" }],
+    ["polyline", { class: "ico-p", points: "3 3 3 8 8 8" }],
+  ]);
+  const right = iconButton("↷", "Rotate current PDF page clockwise", "ico-rotate-cw", [
+    ["path", { class: "ico-p", d: "M21 12a9 9 0 1 1-3-6.7L21 8" }],
+    ["polyline", { class: "ico-p", points: "21 3 21 8 16 8" }],
+  ]);
   for (const action of [previous, next, left, right]) action.title = action.getAttribute("aria-label");
   navigation.append(pageInput, control("span", "of " + total), button("Go", "Go to PDF page", "submit"), left, right);
   const search = control("form", "", "Find in PDF");
@@ -364,6 +428,7 @@ async function renderPdfPages(options) {
   const stage = options && options.stage;
   const signal = options && options.signal;
   if (!pages || !stage) throw new Error("PDF preview is unavailable.");
+  if (signal && signal.aborted) return;
   let releaseChain = () => {};
   const gate = new Promise((resolve) => {
     releaseChain = resolve;
@@ -378,22 +443,81 @@ async function renderPdfPages(options) {
   let syncAlignment = () => {};
   let settled = false;
   let armed = false;
+  let ownedBusy = null;
+  let cachedContentWidth = 0;
+  let cachedHorizontalPadding = null;
+  let lastResizeWidth = 0;
+  let readyForResizeRepaint = false;
   const entries = [];
   let paintChain = Promise.resolve();
   let paintInFlight = false;
   let paintsCompleted = 0;
+
+  const removeStageBusy = () => {
+    if (ownedBusy) {
+      ownedBusy.remove();
+      ownedBusy = null;
+    }
+  };
+  const mountStageBusy = () => {
+    if (ownedBusy || settled || (signal && signal.aborted)) return;
+    const existing = typeof stage.querySelector === "function" ? stage.querySelector(".stage-busy") : null;
+    if (existing && !existing.hidden) return;
+    if (typeof stage.appendChild !== "function") return;
+    const overlay = document.createElement("div");
+    overlay.className = "stage-busy pdf-preview-busy";
+    overlay.setAttribute("role", "status");
+    overlay.setAttribute("aria-live", "polite");
+    const spin = document.createElement("div");
+    spin.className = "page-busy-spin stage-busy-spin";
+    spin.setAttribute("aria-hidden", "true");
+    const label = document.createElement("p");
+    label.className = "page-busy-label stage-busy-label";
+    label.textContent = "Rendering PDF…";
+    overlay.append(spin, label);
+    stage.appendChild(overlay);
+    ownedBusy = overlay;
+  };
+  const measureContentWidth = (force = false) => {
+    if (!force && cachedContentWidth >= 2) return cachedContentWidth;
+    if (force || cachedHorizontalPadding === null) {
+      cachedHorizontalPadding = readHorizontalPadding(pages);
+    }
+    const width = contentWidth(pages, cachedHorizontalPadding);
+    cachedContentWidth = width >= 2 ? width : 0;
+    return width;
+  };
+  const onPreAbort = () => {
+    removeStageBusy();
+    pages.removeAttribute("aria-busy");
+  };
+
+  pages.setAttribute("aria-busy", "true");
+  mountStageBusy();
+  if (signal) signal.addEventListener("abort", onPreAbort, { once: true });
+
   const shutdown = () => {
     if (settled) return;
     settled = true;
-    if (signal) signal.removeEventListener("abort", shutdown);
+    if (signal) {
+      signal.removeEventListener("abort", onPreAbort);
+      signal.removeEventListener("abort", shutdown);
+    }
     syncAlignment = () => {};
     if (resizeTimer) {
       clearTimeout(resizeTimer);
       resizeTimer = null;
     }
-    if (observer) observer.disconnect();
-    if (resize) resize.disconnect();
+    if (observer) {
+      observer.disconnect();
+      observer = null;
+    }
+    if (resize) {
+      resize.disconnect();
+      resize = null;
+    }
     disposeControls?.();
+    removeStageBusy();
     pages.removeAttribute("aria-busy");
     for (const entry of entries) {
       entry.dropped = true;
@@ -535,10 +659,10 @@ async function renderPdfPages(options) {
     const paint = async (entry) => {
       if (settled || entry.dropped || (signal && signal.aborted)) return;
       const token = ++entry.token;
-      let cssWidth = contentWidth(pages);
+      let cssWidth = measureContentWidth(false);
       if (cssWidth < 2) {
         await new Promise((resolve) => requestAnimationFrame(resolve));
-        cssWidth = contentWidth(pages);
+        cssWidth = measureContentWidth(true);
       }
       if (settled || token !== entry.token || entry.dropped || (signal && signal.aborted)) return;
       if (cssWidth < 2) throw new Error("PDF preview has no space.");
@@ -685,9 +809,34 @@ async function renderPdfPages(options) {
       })());
       return requests.get(pageNumber);
     };
+    resize = new ResizeObserver((records) => {
+      if (settled) return;
+      cachedHorizontalPadding = null;
+      const observed = extractObservedContentWidth(records, pages, stage);
+      cachedContentWidth = observed !== null ? observed : 0;
+      if (!readyForResizeRepaint) return;
+      if (resizeTimer) clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(() => {
+        resizeTimer = null;
+        if (settled) return;
+        const width = cachedContentWidth >= 2 ? cachedContentWidth : measureContentWidth(true);
+        if (width < 2 || Math.abs(width - lastResizeWidth) < 2) return;
+        lastResizeWidth = width;
+        for (const entry of entries) {
+          if (!entry.visible) continue;
+          queuePaint(entry);
+        }
+      }, 120);
+    });
+    resize.observe(pages);
+    if (stage !== pages) resize.observe(stage);
+
     first.visible = true;
     await enqueue(() => paint(first));
     if (settled || (signal && signal.aborted)) return;
+    lastResizeWidth = first.atWidth || measureContentWidth(false);
+    readyForResizeRepaint = true;
+    removeStageBusy();
     if (options.onFirstPage) options.onFirstPage();
     if (settled || (signal && signal.aborted)) return;
     pages.removeAttribute("aria-busy");
@@ -719,24 +868,6 @@ async function renderPdfPages(options) {
       }
     }, { root: stage, rootMargin: "800px 0px" });
     observer.observe(first.slot);
-
-    let lastResizeWidth = contentWidth(pages);
-    resize = new ResizeObserver(() => {
-      if (settled) return;
-      if (resizeTimer) clearTimeout(resizeTimer);
-      resizeTimer = setTimeout(() => {
-        resizeTimer = null;
-        if (settled) return;
-        const width = contentWidth(pages);
-        if (Math.abs(width - lastResizeWidth) < 2) return;
-        lastResizeWidth = width;
-        for (const entry of entries) {
-          if (!entry.visible) continue;
-          queuePaint(entry);
-        }
-      }, 120);
-    });
-    resize.observe(stage);
 
     if (stage.parentElement) {
       const mountedControls = mountPdfPreviewControls({

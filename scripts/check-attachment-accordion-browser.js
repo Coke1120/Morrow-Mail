@@ -75,17 +75,17 @@ async function run() {
     const requestCount = channel => page.evaluate(channel => requests.filter(row => row.channel === channel).length, channel);
     const shot = name => page.screenshot({ path: path.join(output, name + ".png") });
 
-    assert.equal(await toggle().getAttribute("aria-expanded"), "false");
-    assert.equal(await list().isVisible(), false); assert.equal(await zip().isVisible(), true);
+    assert.equal(await toggle().getAttribute("aria-expanded"), "true");
+    assert.equal(await list().isVisible(), true); assert.equal(await zip().isVisible(), true);
     assert.equal(await requestCount("mail:fetchAttachmentBytes"), 0);
     assert.equal(await toggle().getAttribute("aria-label"), "Attachments (8)");
-    await shot("desktop-collapsed");
-    await toggle().focus(); await page.keyboard.press("Tab");
-    assert.equal(await zip().evaluate(el => el === document.activeElement), true, "collapsed file actions are excluded from Tab order");
-    await page.keyboard.press("Shift+Tab"); await page.keyboard.press("Space");
-    assert.equal(await list().isVisible(), true); assert.equal(await toggle().getAttribute("aria-expanded"), "true");
+    await shot("desktop-expanded-initial");
+    await toggle().focus(); await page.keyboard.press("Space");
+    assert.equal(await list().isVisible(), false); assert.equal(await toggle().getAttribute("aria-expanded"), "false");
     assert.equal(await toggle().evaluate(el => el === document.activeElement), true);
-    await page.keyboard.press("Enter"); assert.equal(await list().isVisible(), false);
+    await shot("desktop-collapsed");
+    await page.keyboard.press("Tab");
+    assert.equal(await zip().evaluate(el => el === document.activeElement), true, "collapsed file actions are excluded from Tab order");
     await zip().click(); await page.waitForFunction(() => requests.some(row => row.channel === "mail:downloadAttachmentsZip"));
     assert.equal(await toggle().getAttribute("aria-expanded"), "false", "ZIP does not toggle the list");
     assert.deepEqual(await page.evaluate(() => {
@@ -93,11 +93,14 @@ async function run() {
       return { accountId: entry?.payload?.accountId, attachmentIds: entry?.payload?.attachmentIds };
     }), { accountId: "fixture", attachmentIds: ["image-1", "image-2", "image-3", "image-4", "sheet-1", "sheet-2", "sheet-3", "sheet-4"] });
 
-    await toggle().click(); await page.keyboard.press("Tab");
+    await toggle().focus(); await page.keyboard.press("Enter");
+    assert.equal(await list().isVisible(), true); assert.equal(await toggle().getAttribute("aria-expanded"), "true");
+    await page.keyboard.press("Tab");
     assert.equal(await zip().evaluate(el => el === document.activeElement), true);
     await page.keyboard.press("Tab");
     assert.equal(await page.locator("#reader .attachment-name").first().evaluate(el => el === document.activeElement), true);
     await page.getByRole("button", { name: "Save image001.jpg, attachment 3 of 8", exact: true }).click();
+    await page.locator("#reader .attachments li").nth(3).locator("summary.attachment-more-toggle").click();
     await page.getByRole("button", { name: "Open image001.jpg, attachment 4 of 8", exact: true }).click();
     await page.getByRole("button", { name: "Save Project records for review.xlsx", exact: true }).click();
     assert.deepEqual(await page.evaluate(() => {
@@ -108,7 +111,9 @@ async function run() {
       const entry = requests.find(row => row.channel === "mail:openAttachmentExternally");
       return { accountId: entry?.payload?.accountId, attachmentId: entry?.payload?.attachmentId };
     }), { accountId: "fixture", attachmentId: "image-4" });
+    await page.locator("#reader .attachments li").nth(4).locator("summary.attachment-more-toggle").click();
     assert.equal(await page.locator("#reader .attachments li").nth(4).getByRole("button", { name: /^Preview/ }).count(), 0);
+    await page.locator("#reader .attachments li").nth(1).locator("summary.attachment-more-toggle").click();
     await page.locator("#reader .attachment-actions").nth(1).getByRole("button", { name: /^Preview/ }).click();
     await page.locator("#attachment-preview[open]").waitFor();
     await page.waitForFunction(() => $("attachment-preview-image").naturalWidth === 1);
@@ -133,11 +138,13 @@ async function run() {
     await toggle().click();
     await page.evaluate(() => { state.email = { ...fixtureMail, textBody: fixtureMail.textBody + "\nUpdated." }; renderReader(false); });
     assert.equal(await toggle().getAttribute("aria-expanded"), "true");
+    const openRenameMore = () => page.locator("#reader .attachments li").nth(2).locator("summary.attachment-more-toggle").click();
     const rename = page.getByRole("button", { name: "Save image001.jpg, attachment 3 of 8 under a different name", exact: true });
     const nameReview = page.getByRole("dialog", { name: "Save attachment under a different name" });
     const newName = nameReview.getByRole("textbox", { name: "New name (without .jpg)", exact: true });
     const destination = nameReview.getByRole("button", { name: "Choose destination…" });
     const saves = await requestCount("mail:downloadAttachment");
+    await openRenameMore();
     await rename.click();
     assert.equal(await nameReview.isVisible(), true);
     assert.equal(await newName.inputValue(), "image001");
@@ -159,10 +166,12 @@ async function run() {
     assert.equal(picked.payload.folderId, "Inbox");
     assert.equal(picked.payload.bodyEpoch, 0);
     assert.equal(await page.locator("#reader .attachment-name").nth(2).innerText(), "image001.jpg");
+    await openRenameMore();
     await rename.click();
     await nameReview.getByRole("button", { name: "Cancel", exact: true }).click();
     await nameReview.waitFor({ state: "hidden" });
     assert.equal(await requestCount("mail:downloadAttachment"), saves + 1);
+    await openRenameMore();
     await rename.click();
     await newName.fill("Old view");
     await page.evaluate(() => { state.email = { ...fixtureMail, id: "other" }; });
@@ -203,7 +212,7 @@ async function run() {
       delete document.documentElement.dataset.window; state.prefs.mailView.layout = "right"; applyMailView();
       state.email = { ...fixtureMail, id: "another-message" }; renderReader(false);
     });
-    assert.equal(await list().isVisible(), false, "a different message starts collapsed");
+    assert.equal(await list().isVisible(), true, "a different message starts expanded");
     await page.evaluate(() => {
       requests.length = 0;
       const localMail = {
@@ -223,8 +232,8 @@ async function run() {
     });
     await zip().click();
     await page.waitForFunction(() => requests.some(row => row.channel === "mail:downloadAttachmentsZip" && row.payload?.accountId === "__morrow_local__"));
-    await toggle().click();
     await page.getByRole("button", { name: "Save receipt.png", exact: true }).click();
+    await page.locator("#reader .attachments li").nth(1).locator("summary.attachment-more-toggle").click();
     await page.getByRole("button", { name: "Open statement.xlsx", exact: true }).click();
     await page.getByRole("button", { name: "Preview receipt.png", exact: true }).first().click();
     await page.locator("#attachment-preview[open]").waitFor();
@@ -241,7 +250,7 @@ async function run() {
     ]);
     await page.evaluate(() => { paintFeatureCatalog(); showFeatures(); });
     const help = page.locator("#features-catalog");
-    assert.match(await help.textContent(), /Message attachments start collapsed/);
+    assert.match(await help.textContent(), /Message attachments start expanded/);
     assert.match(await help.textContent(), /Collapse does not cancel transfers/);
     assert.match(await help.textContent(), /Save as… to name a local copy/);
     await shot("features-help");

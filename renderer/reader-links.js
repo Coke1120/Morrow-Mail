@@ -3,6 +3,7 @@
 
   let mounted;
   const dialogId = "reader-links-dialog";
+  const SVG_NS = "http://www.w3.org/2000/svg";
   const clipped = /^(hidden|clip)$/;
   const asciiEdgeSpace = /^[ \t\r\n\f]+|[ \t\r\n\f]+$/g;
   const idnDomainChars = /^[a-z0-9.\-\u0080-\u{10ffff}]+$/iu;
@@ -141,6 +142,40 @@
     return links;
   }
 
+  function makeIcon(doc, familyClass, shapes, size = 14) {
+    if (!doc || typeof doc.createElementNS !== "function") return null;
+    const svg = doc.createElementNS(SVG_NS, "svg");
+    svg.setAttribute("class", `ico ${familyClass}`);
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("width", String(size));
+    svg.setAttribute("height", String(size));
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "2");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    svg.setAttribute("aria-hidden", "true");
+    for (const shape of shapes) {
+      const node = doc.createElementNS(SVG_NS, shape.tag);
+      if (shape.part) node.setAttribute("class", `ico-p ${shape.part}`);
+      for (const [k, v] of Object.entries(shape.attrs || {})) {
+        node.setAttribute(k, String(v));
+      }
+      if (Array.isArray(shape.children)) {
+        for (const child of shape.children) {
+          const childNode = doc.createElementNS(SVG_NS, child.tag);
+          if (child.part) childNode.setAttribute("class", `ico-p ${child.part}`);
+          for (const [ck, cv] of Object.entries(child.attrs || {})) {
+            childNode.setAttribute(ck, String(cv));
+          }
+          node.appendChild(childNode);
+        }
+      }
+      svg.appendChild(node);
+    }
+    return svg;
+  }
+
   function clear() {
     mounted?.dismiss(false, true);
     mounted?.removeLinkHandler();
@@ -157,13 +192,60 @@
       return node;
     }
 
-    function button(label, run) {
-      const control = element("button", label);
+    function button(label, run, iconSpec) {
+      const control = doc.createElement("button");
       control.type = "button";
       control.className = "ghost";
+      const svg = iconSpec ? makeIcon(doc, iconSpec.family, iconSpec.shapes, iconSpec.size || 13) : null;
+      if (svg && typeof doc.createTextNode === "function") {
+        control.replaceChildren(svg, doc.createTextNode(label));
+      } else {
+        control.textContent = label;
+      }
       control.addEventListener("click", run);
       return control;
     }
+
+    const closeIcon = {
+      family: "ico-close",
+      shapes: [{
+        tag: "g",
+        part: "ico-cross",
+        children: [
+          { tag: "line", attrs: { x1: 18, y1: 6, x2: 6, y2: 18 } },
+          { tag: "line", attrs: { x1: 6, y1: 6, x2: 18, y2: 18 } },
+        ],
+      }],
+    };
+    const copyIcon = {
+      family: "ico-copy",
+      shapes: [
+        { tag: "rect", part: "ico-front", attrs: { x: 9, y: 9, width: 13, height: 13, rx: 2, ry: 2 } },
+        { tag: "path", part: "ico-back", attrs: { d: "M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" } },
+      ],
+    };
+    const externalIcon = {
+      family: "ico-external",
+      shapes: [
+        { tag: "path", part: "ico-frame", attrs: { d: "M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" } },
+        {
+          tag: "g",
+          part: "ico-arrow",
+          children: [
+            { tag: "polyline", attrs: { points: "15 3 21 3 21 9" } },
+            { tag: "line", attrs: { x1: 10, y1: 14, x2: 21, y2: 3 } },
+          ],
+        },
+      ],
+    };
+    const linkIcon = {
+      family: "ico-link",
+      size: 14,
+      shapes: [
+        { tag: "path", part: "ico-link-a", attrs: { d: "M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" } },
+        { tag: "path", part: "ico-link-b", attrs: { d: "M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" } },
+      ],
+    };
 
     let dialog;
     function showOpenError(status, error) {
@@ -255,9 +337,9 @@
       const heading = element("h2", "Links in this email");
       heading.id = "reader-links-heading";
       const header = doc.createElement("header");
-      const close = button("Close", () => dismiss(true));
+      const close = button("Close", () => dismiss(true), closeIcon);
       header.append(heading, close);
-      const status = element("p", links.length ? "" : "No links in the displayed message.");
+      const status = element("p", links.length ? "" : "No links in this message.");
       status.setAttribute("role", "status");
       const list = doc.createElement("ol");
       for (const [index, { link, label, address, host }] of links.entries()) {
@@ -274,9 +356,9 @@
             await doc.defaultView.navigator.clipboard.writeText(address);
             status.textContent = "Copied link " + (index + 1) + ".";
           } catch {
-            status.textContent = "Could not copy the address. You can select it above.";
+            status.textContent = "Couldn’t copy link. Select it above.";
           }
-        });
+        }, copyIcon);
         const open = button("Open", async () => {
           if (!isCurrent() || !root.contains(link)) return;
           status.textContent = "";
@@ -288,7 +370,7 @@
           } finally {
             open.disabled = false;
           }
-        });
+        }, externalIcon);
         for (const control of [copy, open]) {
           control.setAttribute("aria-label", control.textContent + " link " + (index + 1));
           control.setAttribute("aria-describedby", description.id);
@@ -313,7 +395,7 @@
     function isCurrent() {
       return mounted?.trigger === trigger && root.isConnected && current();
     }
-    const trigger = button("Links in this email", inspect);
+    const trigger = button("Links in this email", inspect, linkIcon);
     trigger.classList.add("reader-links-trigger");
     trigger.setAttribute("aria-haspopup", "dialog");
     root.addEventListener("click", onBodyLink);

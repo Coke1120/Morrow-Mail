@@ -5,11 +5,12 @@
 })(typeof window === "object" ? window : globalThis, function () {
   "use strict";
 
-  const NO_JUNK_FOLDER_MESSAGE = "This IMAP server has no Spam or Junk folder. Create a \u201cJunk\u201d folder in Folders & labels first, or use Move to trash.";
-  const NO_JUNK_OR_TRASH_MESSAGE = "This IMAP server has no Junk or Trash folder. Create a \u201cJunk\u201d folder first.";
+  const NO_JUNK_FOLDER_MESSAGE = "IMAP server has no Spam or Junk folder. Create a \u201cJunk\u201d folder or move to Trash.";
+  const NO_JUNK_OR_TRASH_MESSAGE = "IMAP server has no Junk or Trash folder. Create a \u201cJunk\u201d folder first.";
   const SELF_BLOCK_MESSAGE = "You cannot block your own email address.";
-  const INVALID_EMAIL_MESSAGE = "Enter a single valid email address to block.";
+  const INVALID_EMAIL_MESSAGE = "Enter a valid email address.";
   const PROTECTED_GMAIL_LABELS = new Set(["__gmail_all__", "SENT", "DRAFT", "TRASH", "SPAM", "UNREAD", "STARRED", "IMPORTANT", "CHAT"]);
+  const SVG_NS = "http://www.w3.org/2000/svg";
 
   let host = null;
   let dialogSession = null;
@@ -33,6 +34,91 @@
     return typeof document === "object" && typeof document.getElementById === "function"
       ? document.getElementById(id)
       : null;
+  }
+
+  function makeIcon(familyClass, shapes, size = 14) {
+    if (typeof document !== "object" || typeof document.createElementNS !== "function") return null;
+    const svg = document.createElementNS(SVG_NS, "svg");
+    svg.setAttribute("class", `ico ${familyClass}`);
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("width", String(size));
+    svg.setAttribute("height", String(size));
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "2");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    svg.setAttribute("aria-hidden", "true");
+    for (const shape of shapes) {
+      const node = document.createElementNS(SVG_NS, shape.tag);
+      if (shape.part) node.setAttribute("class", `ico-p ${shape.part}`);
+      for (const [k, v] of Object.entries(shape.attrs || {})) {
+        node.setAttribute(k, String(v));
+      }
+      if (Array.isArray(shape.children)) {
+        for (const child of shape.children) {
+          const childNode = document.createElementNS(SVG_NS, child.tag);
+          if (child.part) childNode.setAttribute("class", `ico-p ${child.part}`);
+          for (const [ck, cv] of Object.entries(child.attrs || {})) {
+            childNode.setAttribute(ck, String(cv));
+          }
+          node.appendChild(childNode);
+        }
+      }
+      svg.appendChild(node);
+    }
+    return svg;
+  }
+
+  function shieldIcon(size = 14) {
+    return makeIcon("ico-shield", [
+      { tag: "path", part: "ico-shield-body", attrs: { d: "M12 2l8 4v6c0 5.5-3.4 9.7-8 11-4.6-1.3-8-5.5-8-11V6l8-4z" } },
+      { tag: "path", part: "ico-stem", attrs: { d: "M12 8v5" } },
+      { tag: "path", part: "ico-dot", attrs: { d: "M12 16h.01" } },
+    ], size);
+  }
+
+  function banIcon(size = 14) {
+    return makeIcon("ico-ban", [
+      { tag: "circle", attrs: { cx: 12, cy: 12, r: 9 } },
+      { tag: "line", part: "ico-slash", attrs: { x1: 5.6, y1: 5.6, x2: 18.4, y2: 18.4 } },
+    ], size);
+  }
+
+  function keyIcon(size = 14) {
+    return makeIcon("ico-key", [
+      {
+        tag: "g",
+        part: "ico-key-body",
+        children: [
+          { tag: "circle", attrs: { cx: 7.5, cy: 15.5, r: 5.5 } },
+          { tag: "path", attrs: { d: "m21 2-9.6 9.6" } },
+          { tag: "path", attrs: { d: "m15.5 7.5 3 3L22 7l-3-3" } },
+        ],
+      },
+    ], size);
+  }
+
+  function closeIcon(size = 13) {
+    return makeIcon("ico-close", [
+      {
+        tag: "g",
+        part: "ico-cross",
+        children: [
+          { tag: "line", attrs: { x1: 18, y1: 6, x2: 6, y2: 18 } },
+          { tag: "line", attrs: { x1: 6, y1: 6, x2: 18, y2: 18 } },
+        ],
+      },
+    ], size);
+  }
+
+  function setButtonIconLabel(btn, svg, label) {
+    if (!btn) return;
+    if (svg && typeof document === "object" && typeof document.createTextNode === "function") {
+      btn.replaceChildren(svg, document.createTextNode(label));
+    } else {
+      btn.textContent = label;
+    }
   }
 
   function isAscii(text) {
@@ -256,10 +342,10 @@
 
   function spamEligibility(email, account) {
     if (!email || isLocalMessage(email)) {
-      return { allowed: false, inSpam: false, reason: "Local Folders messages cannot be marked as spam." };
+      return { allowed: false, inSpam: false, reason: "Not available for Local Folders." };
     }
     if (email.isDraft || email.outbox) {
-      return { allowed: false, inSpam: false, reason: "Save and send or discard drafts before marking mail as spam." };
+      return { allowed: false, inSpam: false, reason: "Not available for drafts." };
     }
     const folder = foldersOf(account).find(f => f && String(f.id) === String(email.folderId));
     const role = canonicalRole(folder?.wellKnownName || folder?.wellKnown || email.folderWellKnownName);
@@ -267,7 +353,7 @@
       return { allowed: false, inSpam: false, reason: "Drafts cannot be marked as spam." };
     }
     if (role === "sentitems") {
-      return { allowed: false, inSpam: false, reason: "Sent messages cannot be marked as spam." };
+      return { allowed: false, inSpam: false, reason: "Sent mail cannot be marked as spam." };
     }
     const inSpam = role === "junkemail"
       || String(folder?.providerId || "").toUpperCase() === "SPAM"
@@ -277,19 +363,19 @@
 
   function blockEligibility(email, account) {
     if (!email || isLocalMessage(email)) {
-      return { allowed: false, addr: "", reason: "Local Folders messages cannot block senders." };
+      return { allowed: false, addr: "", reason: "Not available for Local Folders." };
     }
     if (email.isDraft || email.outbox) {
-      return { allowed: false, addr: "", reason: "Drafts cannot block senders." };
+      return { allowed: false, addr: "", reason: "Not available for drafts." };
     }
     const folder = foldersOf(account).find(f => f && String(f.id) === String(email.folderId));
     const role = canonicalRole(folder?.wellKnownName || folder?.wellKnown || email.folderWellKnownName);
     if (role === "drafts" || role === "sentitems") {
-      return { allowed: false, addr: "", reason: "Sent and draft messages cannot block senders." };
+      return { allowed: false, addr: "", reason: "Not available for sent or draft mail." };
     }
     const addr = extractSenderAddress(email);
     if (!addr) {
-      return { allowed: false, addr: "", reason: "No valid sender email address was found for this message." };
+      return { allowed: false, addr: "", reason: "No valid sender address." };
     }
     if (isSelfBlock(addr, accountList())) {
       return { allowed: false, addr, reason: SELF_BLOCK_MESSAGE };
@@ -321,18 +407,18 @@
 
   function blockPreviewDetail(backend, account) {
     if (backend === "gmail") {
-      return "Gmail saves a server filter that moves future messages from this address to Trash and marks them read, even when Morrow Mail is closed.";
+      return "Saves a Gmail server filter. Future mail moves to Trash, even offline.";
     }
     if (backend === "microsoft") {
-      return "Outlook saves a server rule on your mailbox that moves future messages from this address to Junk Email and marks them read, even when Morrow Mail is closed.";
+      return "Saves an Outlook server rule. Future mail moves to Junk Email, even offline.";
     }
     const junk = findJunkFolder(account);
     const trash = findTrashFolder(account);
     if (junk) {
-      return `IMAP has no server block command. Morrow Mail saves a local rule that moves newly downloaded Inbox mail from this address to ${junk.name || junk.id} and marks it read while Morrow is open.`;
+      return `Saves a local rule moving new Inbox mail to ${junk.name || junk.id} while Morrow is open.`;
     }
     if (trash) {
-      return "IMAP has no server block command and no Junk folder was found. Morrow Mail saves a local rule that moves newly downloaded Inbox mail from this address to Trash and marks it read while Morrow is open.";
+      return "No Junk folder found. Saves a local rule moving new Inbox mail to Trash while open.";
     }
     return NO_JUNK_OR_TRASH_MESSAGE;
   }
@@ -614,6 +700,8 @@
     if (grantBtn) {
       grantBtn.hidden = !s.needsGrant;
       grantBtn.disabled = busy;
+      grantBtn.classList.add("spam-block-icon-btn");
+      setButtonIconLabel(grantBtn, keyIcon(14), "Grant rules access");
     }
     if (confirmBtn) confirmBtn.disabled = busy;
     if (cancelBtn) cancelBtn.disabled = busy;
@@ -624,9 +712,9 @@
       const isImapNoJunk = !isGmailApi(account) && !junk;
       if (summary) {
         if (isGmailApi(account)) {
-          summary.textContent = `Move this message out of Inbox and All Mail into Spam (${accountDisplayLabel(account)}).`;
+          summary.textContent = `Move to Spam (${accountDisplayLabel(account)}).`;
         } else if (junk) {
-          summary.textContent = `Move this message to ${junk.name || junk.id} (${accountDisplayLabel(account)}).`;
+          summary.textContent = `Move to ${junk.name || junk.id} (${accountDisplayLabel(account)}).`;
         } else {
           summary.textContent = `Account: ${accountDisplayLabel(account)}`;
         }
@@ -640,14 +728,14 @@
       if (checkWrap) checkWrap.hidden = !canOfferBlock;
       if (readerNote) {
         readerNote.hidden = !readerOnly;
-        readerNote.textContent = readerOnly ? "Open the main window to block future mail from this sender." : "";
+        readerNote.textContent = readerOnly ? "Switch to the main window to block senders." : "";
       }
       if (canOfferBlock && checkbox && checkLabel) {
         const selfBlocked = !!(s.senderEmail && isSelfBlock(s.senderEmail, accountList()));
         const missingAddr = !s.senderEmail;
         const noImapTargets = backend === "imap" && !junk && !findTrashFolder(account);
         const disableReason = missingAddr
-          ? "No valid sender email address was found for this message."
+          ? "No valid sender address."
           : selfBlocked
             ? SELF_BLOCK_MESSAGE
             : noImapTargets
@@ -674,14 +762,20 @@
         if (previewDetail) previewDetail.textContent = blockPreviewDetail(backend, account);
       }
       if (confirmBtn) {
-        confirmBtn.textContent = isImapNoJunk && s.alsoBlock ? "Block future mail" : "Mark as spam";
+        confirmBtn.classList.add("spam-block-icon-btn");
+        const blockOnly = isImapNoJunk && s.alsoBlock;
+        setButtonIconLabel(
+          confirmBtn,
+          blockOnly ? banIcon(14) : shieldIcon(14),
+          blockOnly ? "Block future mail" : "Mark as spam"
+        );
       }
       return;
     }
 
     // mode === "block"
     if (title) title.textContent = "Block sender";
-    if (summary) summary.textContent = `Confirm blocking future mail on ${accountDisplayLabel(account)}.`;
+    if (summary) summary.textContent = `Block future mail on ${accountDisplayLabel(account)}.`;
     if (warning) {
       warning.hidden = true;
       warning.textContent = "";
@@ -692,7 +786,10 @@
     if (previewAddr) previewAddr.textContent = `Block sender: ${s.senderEmail}`;
     if (previewScope) previewScope.textContent = `${accountDisplayLabel(account)} · ${blockScopeDescription(backend, account, null)}`;
     if (previewDetail) previewDetail.textContent = blockPreviewDetail(backend, account);
-    if (confirmBtn) confirmBtn.textContent = "Block sender";
+    if (confirmBtn) {
+      confirmBtn.classList.add("spam-block-icon-btn");
+      setButtonIconLabel(confirmBtn, banIcon(14), "Block sender");
+    }
   }
 
   function closeSpamBlockDialog(expectedSession) {
@@ -777,7 +874,7 @@
           } else if (isImapNoJunk && !moveError) {
             closeSpamBlockDialog(s);
             host?.showStatus?.(
-              `Blocked future mail from ${res.addr}. This message stayed in place because this IMAP server has no Spam or Junk folder.`,
+              `Blocked ${res.addr}. Message stayed in place (no Spam or Junk folder).`,
               false
             );
           } else {
@@ -845,8 +942,8 @@
       if (dialogSession !== s) return;
       const outcome = grantApiOutcome(
         saved,
-        "Permission granted. Click confirm to save the block rule.",
-        "Inbox rules need a provider grant."
+        "Permission granted. Click confirm to save.",
+        "Rules permission required."
       );
       if (!outcome.ok) {
         s.needsGrant = true;
@@ -1018,11 +1115,11 @@
         row.className = "blocked-grant-row";
         const msg = document.createElement("p");
         msg.className = "hint";
-        msg.textContent = `${accountDisplayLabel(item.account)}: ${item.message || "Grant rules access to view and manage blocked senders on this mailbox."}`;
+        msg.textContent = `${accountDisplayLabel(item.account)}: ${item.message || "Grant rules access to manage blocked senders."}`;
         const btn = document.createElement("button");
         btn.type = "button";
-        btn.className = "ghost";
-        btn.textContent = item.backend === "microsoft" ? "Grant Outlook rules" : "Grant Gmail filters";
+        btn.className = "ghost spam-block-icon-btn";
+        setButtonIconLabel(btn, keyIcon(14), item.backend === "microsoft" ? "Grant Outlook rules" : "Grant Gmail filters");
         btn.addEventListener("click", () => {
           grantAccountRules(item.account).catch(err => setBlockedStatus(err.message || String(err), true));
         });
@@ -1038,7 +1135,7 @@
     if (!accounts.length) {
       const p = document.createElement("p");
       p.className = "hint";
-      p.textContent = "Connect an account to manage blocked senders.";
+      p.textContent = "Connect an account first.";
       list.appendChild(p);
       return;
     }
@@ -1098,9 +1195,9 @@
       const key = `${row.account.id}:${row.rule.id}`;
       const unblockBtn = document.createElement("button");
       unblockBtn.type = "button";
-      unblockBtn.className = "ghost";
+      unblockBtn.className = "ghost spam-block-icon-btn";
       unblockBtn.dataset.action = "unblock";
-      unblockBtn.textContent = unblockBusy.has(key) ? "Unblocking…" : "Unblock";
+      setButtonIconLabel(unblockBtn, closeIcon(13), unblockBusy.has(key) ? "Unblocking…" : "Unblock");
       unblockBtn.disabled = unblockBusy.has(key);
       unblockBtn.setAttribute("aria-label", `Unblock ${row.senderEmail} on ${accountDisplayLabel(row.account)}`);
       unblockBtn.addEventListener("click", () => {
@@ -1139,7 +1236,7 @@
         ruleId: row.rule.id,
       });
       blockedState.rows = blockedState.rows.filter(r => !(r.account.id === row.account.id && r.rule.id === row.rule.id));
-      setBlockedStatus(`Unblocked ${row.senderEmail} for ${accountDisplayLabel(row.account)}. Existing mail in Junk or Trash stays where it is.`, false);
+      setBlockedStatus(`Unblocked ${row.senderEmail} for ${accountDisplayLabel(row.account)}.`, false);
       await loadBlockedSenders();
     } finally {
       unblockBusy.delete(key);
@@ -1320,8 +1417,8 @@
 
     const manage = document.createElement("button");
     manage.type = "button";
-    manage.className = "ghost";
-    manage.textContent = "Manage in Blocked Senders";
+    manage.className = "ghost spam-block-icon-btn";
+    setButtonIconLabel(manage, shieldIcon(14), "Manage in Blocked Senders");
     manage.addEventListener("click", () => {
       if (typeof openBlockedTab === "function") openBlockedTab();
     });

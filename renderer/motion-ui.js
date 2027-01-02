@@ -148,12 +148,19 @@ function dialogIn(dialog) {
     clearStyles(dialog);
     return Promise.resolve();
   }
+  clearStyles(dialog);
   const value = token(dialog);
+  const options = {
+    type: spring,
+    visualDuration: 0.22,
+    bounce: 0.06,
+    opacity: { duration: 0.15, ease: [0.22, 1, 0.36, 1] },
+  };
   try {
     if (typeof dialog.animate === "function") {
       dialog.animate(
         [{ opacity: 0 }, { opacity: 1 }],
-        { duration: 140, easing: "cubic-bezier(0.22, 1, 0.36, 1)", pseudoElement: "::backdrop" },
+        { duration: 150, easing: "cubic-bezier(0.22, 1, 0.36, 1)", pseudoElement: "::backdrop" },
       );
     }
   } catch { /* pseudoElement ::backdrop animation may be unsupported */ }
@@ -161,7 +168,8 @@ function dialogIn(dialog) {
     return finish(
       dialog,
       value,
-      animate(dialog, { opacity: [0, 1], y: [8, 0], scale: [0.97, 1] }, { type: spring, visualDuration: 0.2, bounce: 0.08, opacity: { duration: 0.16 } }),
+      animate(dialog, { opacity: [0, 1], y: [6, 0], scale: [0.975, 1] }, options),
+      finishTimeoutMs(options),
     );
   } catch {
     reset(dialog);
@@ -170,11 +178,25 @@ function dialogIn(dialog) {
 }
 
 function dialogOut(dialog) {
-  if (!dialog || reduced()) return Promise.resolve();
+  if (!dialog || reduced() || document.hidden) return Promise.resolve();
+  if (dialog.getAnimations) {
+    for (const animation of dialog.getAnimations()) animation.cancel();
+  }
   // New token so the open animation does not clear styles before close.
   token(dialog);
   try {
-    return whenDone(animate(dialog, { opacity: 0, y: 5, scale: 0.97 }, { duration: 0.12 }), 240);
+    if (typeof dialog.animate === "function") {
+      dialog.animate(
+        [{ opacity: 1 }, { opacity: 0 }],
+        { duration: 110, easing: "cubic-bezier(0.32, 0, 0.67, 0)", pseudoElement: "::backdrop" },
+      );
+    }
+  } catch { /* pseudoElement ::backdrop animation may be unsupported */ }
+  try {
+    return whenDone(
+      animate(dialog, { opacity: 0, y: 4, scale: 0.975 }, { duration: 0.12, ease: [0.32, 0, 0.67, 0] }),
+      240,
+    );
   } catch {
     return Promise.resolve();
   }
@@ -256,11 +278,16 @@ function menuIn(el, origin = "top") {
     reset(el);
     return Promise.resolve();
   }
-  const offset = origin === "bottom" ? 6 : -6;
+  const offset = origin === "bottom" ? 5 : -5;
   return run(
     el,
-    { opacity: [0, 1], y: [offset, 0], scale: [0.96, 1] },
-    { type: spring, visualDuration: 0.16, bounce: 0.12, opacity: { duration: 0.11 } },
+    { opacity: [0, 1], y: [offset, 0], scale: [0.965, 1] },
+    {
+      type: spring,
+      visualDuration: 0.17,
+      bounce: 0.08,
+      opacity: { duration: 0.12, ease: [0.22, 1, 0.36, 1] },
+    },
   );
 }
 
@@ -272,12 +299,15 @@ function swapContent(el, options) {
     return Promise.resolve();
   }
   const offset = options && Number.isFinite(options.y) ? options.y : 3;
-  const duration = options && Number.isFinite(options.duration) ? options.duration : 0.14;
-  return run(
-    el,
-    { opacity: [0, 1], y: [offset, 0] },
-    { duration, ease: [0.22, 1, 0.36, 1] },
-  );
+  const timing = options && Number.isFinite(options.duration)
+    ? { duration: options.duration, ease: [0.22, 1, 0.36, 1] }
+    : {
+        type: spring,
+        visualDuration: 0.16,
+        bounce: 0.04,
+        opacity: { duration: 0.13, ease: [0.22, 1, 0.36, 1] },
+      };
+  return run(el, { opacity: [0, 1], y: [offset, 0] }, timing);
 }
 
 function wantsCloseMotion() {

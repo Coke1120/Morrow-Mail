@@ -1,7 +1,47 @@
-#compose-paste-table { width: min(640px, calc(100% - 32px)); }
+#compose-paste-table {
+  width: min(640px, calc(100% - 32px));
+}
+#compose-paste-table-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+#compose-paste-table-title svg.ico {
+  flex: none;
+  color: var(--accent-ink, #193c34);
+}
 #compose-paste-table-text {
   min-height: 64px;
   unicode-bidi: plaintext;
+}
+.compose-paste-table-busy {
+  position: absolute;
+  inset: 0;
+  z-index: 6;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 20px;
+  border-radius: inherit;
+  background: rgba(90, 98, 94, 0.22);
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 600;
+  text-align: center;
+}
+.compose-paste-table-busy[hidden] { display: none; }
+.compose-paste-table-spin {
+  width: 24px;
+  height: 24px;
+  border: 2.5px solid var(--line);
+  border-top-color: var(--accent-ink, #193c34);
+  border-radius: 50%;
+  animation: compose-table-spin 0.8s linear infinite;
+}
+@keyframes compose-table-spin {
+  to { transform: rotate(360deg); }
 }
 #compose-paste-table-options {
   display: flex;
@@ -19,10 +59,15 @@
   font-size: 13px;
   font-weight: 500;
   color: var(--ink);
+  white-space: nowrap;
   cursor: pointer;
   user-select: none;
 }
 .compose-paste-table-header-toggle input {
+  width: auto;
+  min-width: 0;
+  padding: 0;
+  flex: none;
   margin: 0;
   accent-color: var(--accent-ink, #193c34);
 }
@@ -48,10 +93,13 @@
   max-height: 220px;
   margin-block: 8px;
 }
-#compose-paste-table-preview table { border-collapse: collapse; }
+#compose-paste-table-preview table {
+  border-collapse: collapse;
+  border-spacing: 0;
+}
 #compose-paste-table-preview :is(th, td) {
   border: 1px solid var(--line);
-  padding: 4px 8px;
+  padding: 5px 9px;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   min-width: 2ch;
@@ -67,6 +115,44 @@
 :root[data-theme="dark"] #compose-paste-table-preview th {
   background: #2c3330;
   color: #ffffff;
+}
+
+/* Clean 1px collapsed borders for pasted tables in Compose, Send Preview, and Reader. */
+#compose-editor table:is(.compose-pasted-table, .mmail-compose-pasted-table) {
+  border-collapse: collapse;
+  border-spacing: 0;
+  margin-block: 8px;
+  max-width: 100%;
+}
+#compose-editor table:is(.compose-pasted-table, .mmail-compose-pasted-table) :is(th, td) {
+  border: 1px solid var(--line);
+  padding: 6px 10px;
+  text-align: start;
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+#compose-editor table:is(.compose-pasted-table, .mmail-compose-pasted-table) th {
+  background: var(--hover);
+  color: var(--ink);
+  font-weight: 600;
+}
+:is(#compose-preview-body, #reader .body) table:is(.compose-pasted-table, .mmail-compose-pasted-table) {
+  border-collapse: collapse;
+  border-spacing: 0;
+  margin-block: 8px;
+  max-width: 100%;
+}
+:is(#compose-preview-body, #reader .body) table:is(.compose-pasted-table, .mmail-compose-pasted-table) :is(th, td) {
+  border: 1px solid #d5ddd8;
+  padding: 6px 10px;
+  text-align: start;
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+:is(#compose-preview-body, #reader .body) table:is(.compose-pasted-table, .mmail-compose-pasted-table) th {
+  background: #f2f6f3;
+  color: var(--mail-paper-ink, #1c1c1c);
+  font-weight: 600;
 }
 
 @keyframes table-paste-backdrop-in {
@@ -90,7 +176,8 @@
 @media (prefers-reduced-motion: reduce) {
   #compose-paste-table,
   #compose-paste-table::backdrop,
-  #compose-paste-table-preview {
+  #compose-paste-table-preview,
+  .compose-paste-table-spin {
     animation: none !important;
     transition: none !important;
   }
@@ -99,6 +186,11 @@
 :root[data-reduced-motion="1"] #compose-paste-table,
 :root[data-reduced-motion="1"] #compose-paste-table::backdrop,
 :root[data-reduced-motion="1"] #compose-paste-table-preview {
+  animation: none !important;
+  transition: none !important;
+}
+
+:root[data-reduced-motion="1"] .compose-paste-table-spin {
   animation: none !important;
   transition: none !important;
 }

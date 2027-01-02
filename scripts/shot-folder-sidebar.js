@@ -795,8 +795,11 @@ const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   for (const profile of ["custom", "gmail", "outlook"]) {
     assert.deepEqual(await evaluate(`(() => {
       const rows = [...document.querySelectorAll('button.folder[data-account-id="${profile}"]')];
-      return rows.map(row => row.querySelector('.folder-icon').textContent);
-    })()`), ["📥", "📤", "📤", "📤", "📝", "✉️", "📦"]);
+      return rows.map(row => {
+        const svg = row.querySelector('.folder-icon svg.ico');
+        return svg ? [...svg.classList].find(cls => cls.startsWith('ico-')) : null;
+      });
+    })()`), ["ico-folder", "ico-send", "ico-send", "ico-send", "ico-pen", "ico-mail", "ico-archive"]);
   }
   await clickSelector('button.folder[data-account-id="outlook"][data-folder-id="Sent Items"]');
   assert.deepEqual(await chipNames(), ["Inbox", "Sent", "Drafts", "Unread"]);

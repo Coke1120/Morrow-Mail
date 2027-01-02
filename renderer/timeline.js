@@ -21,6 +21,110 @@
     let origin = null, selected = new Map(), candidates = [], searchSerial = 0, evidenceSerial = 0, sourceTrigger = null;
     let pendingEmail = null, accountsUpdatedTimer = null;
     const caseMode = () => node("timeline-mode").value === "case";
+    const SVG_NS = "http://www.w3.org/2000/svg";
+    function svgNode(tag, attrs = {}, children = []) {
+      const el = document.createElementNS(SVG_NS, tag);
+      for (const [key, value] of Object.entries(attrs)) {
+        if (value !== undefined && value !== null) el.setAttribute(key, String(value));
+      }
+      for (const child of children) el.appendChild(child);
+      return el;
+    }
+    function makeIcon(family, size = 14) {
+      const icons = {
+        "ico-doc": [
+          svgNode("path", { d: "M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" }),
+          svgNode("polyline", { points: "14 2 14 8 20 8" }),
+          svgNode("line", { class: "ico-p ico-line-1", x1: "8", y1: "13", x2: "16", y2: "13" }),
+          svgNode("line", { class: "ico-p ico-line-2", x1: "8", y1: "17", x2: "16", y2: "17" }),
+          svgNode("line", { class: "ico-p ico-line-3", x1: "8", y1: "9", x2: "10", y2: "9" }),
+        ],
+        "ico-clock": [
+          svgNode("circle", { cx: "12", cy: "12", r: "9" }),
+          svgNode("line", { class: "ico-p ico-hand-min", x1: "12", y1: "7", x2: "12", y2: "12" }),
+          svgNode("line", { class: "ico-p ico-hand-hr", x1: "12", y1: "12", x2: "15.5", y2: "14" }),
+        ],
+        "ico-search": [
+          svgNode("g", { class: "ico-p ico-lens" }, [
+            svgNode("circle", { cx: "11", cy: "11", r: "7" }),
+            svgNode("line", { x1: "20", y1: "20", x2: "16.65", y2: "16.65" }),
+          ]),
+        ],
+        "ico-sparkles": [
+          svgNode("path", { class: "ico-p ico-spark-main", d: "M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9Z" }),
+          svgNode("path", { class: "ico-p ico-spark-a", d: "M19 3v3M17.5 4.5h3" }),
+          svgNode("path", { class: "ico-p ico-spark-b", d: "M5 17v3M3.5 18.5h3" }),
+        ],
+        "ico-download": [
+          svgNode("path", { d: "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" }),
+          svgNode("g", { class: "ico-p ico-arrow" }, [
+            svgNode("polyline", { points: "7 10 12 15 17 10" }),
+            svgNode("line", { x1: "12", y1: "15", x2: "12", y2: "3" }),
+          ]),
+        ],
+        "ico-trash": [
+          svgNode("g", { class: "ico-p ico-lid" }, [
+            svgNode("polyline", { points: "3 6 5 6 21 6" }),
+            svgNode("path", { d: "M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" }),
+          ]),
+          svgNode("g", { class: "ico-p ico-bin" }, [
+            svgNode("path", { d: "M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" }),
+            svgNode("line", { x1: "10", y1: "11", x2: "10", y2: "17" }),
+            svgNode("line", { x1: "14", y1: "11", x2: "14", y2: "17" }),
+          ]),
+        ],
+        "ico-close": [
+          svgNode("path", { class: "ico-p ico-cross", d: "M18 6 6 18M6 6l12 12" }),
+        ],
+        "ico-check": [
+          svgNode("polyline", { class: "ico-p ico-tick", points: "20 6 9 17 4 12" }),
+        ],
+        "ico-info": [
+          svgNode("circle", { cx: "12", cy: "12", r: "9" }),
+          svgNode("line", { x1: "12", y1: "16", x2: "12", y2: "12" }),
+          svgNode("circle", { class: "ico-p ico-dot", cx: "12", cy: "8", r: "0.5", fill: "currentColor" }),
+        ],
+        "ico-alert": [
+          svgNode("circle", { cx: "12", cy: "12", r: "9" }),
+          svgNode("line", { class: "ico-p ico-stem", x1: "12", y1: "8", x2: "12", y2: "12" }),
+          svgNode("circle", { class: "ico-p ico-dot", cx: "12", cy: "16", r: "0.5", fill: "currentColor" }),
+        ],
+        "ico-calendar": [
+          svgNode("g", { class: "ico-p ico-body" }, [
+            svgNode("rect", { x: "3", y: "4", width: "18", height: "18", rx: "2" }),
+            svgNode("line", { x1: "16", y1: "2", x2: "16", y2: "6" }),
+            svgNode("line", { x1: "8", y1: "2", x2: "8", y2: "6" }),
+            svgNode("line", { x1: "3", y1: "10", x2: "21", y2: "10" }),
+          ]),
+        ],
+        "ico-list": [
+          svgNode("line", { class: "ico-p ico-line-1", x1: "8", y1: "6", x2: "21", y2: "6" }),
+          svgNode("line", { class: "ico-p ico-line-2", x1: "8", y1: "12", x2: "21", y2: "12" }),
+          svgNode("line", { class: "ico-p ico-line-3", x1: "8", y1: "18", x2: "21", y2: "18" }),
+          svgNode("circle", { cx: "4", cy: "6", r: "0.8", fill: "currentColor" }),
+          svgNode("circle", { cx: "4", cy: "12", r: "0.8", fill: "currentColor" }),
+          svgNode("circle", { cx: "4", cy: "18", r: "0.8", fill: "currentColor" }),
+        ],
+      };
+      return svgNode("svg", {
+        class: `ico ${family}`,
+        viewBox: "0 0 24 24",
+        width: size,
+        height: size,
+        fill: "none",
+        stroke: "currentColor",
+        "stroke-width": "2",
+        "stroke-linecap": "round",
+        "stroke-linejoin": "round",
+        "aria-hidden": "true",
+      }, icons[family] || []);
+    }
+    function decorateButton(button, family, size = 14) {
+      if (!button || button.querySelector?.("svg")) return button;
+      button.classList?.add("timeline-icon-btn");
+      button.prepend(makeIcon(family, size));
+      return button;
+    }
     function createCenterLoader(labelText) {
       const pending = document.createElement("div");
       pending.className = "body-pending";
@@ -33,11 +137,24 @@
       pending.append(spin, label);
       return pending;
     }
+    for (const [id, family] of [
+      ["timeline-search-button", "ico-search"],
+      ["timeline-review-case", "ico-check"],
+      ["timeline-generate", "ico-sparkles"],
+      ["timeline-cancel", "ico-close"],
+      ["timeline-export", "ico-download"],
+      ["timeline-delete", "ico-trash"],
+      ["timeline-source-close", "ico-close"],
+    ]) {
+      decorateButton(node(id), family, 14);
+    }
     let busyNode = node("timeline-busy");
     if (!busyNode) {
       busyNode = createCenterLoader("");
       busyNode.id = "timeline-busy";
       busyNode.classList.add("timeline-busy");
+      busyNode.setAttribute("role", "status");
+      busyNode.setAttribute("aria-live", "polite");
       busyNode.hidden = true;
       const resultNode = node("timeline-result");
       if (resultNode?.parentNode) resultNode.before(busyNode);
@@ -143,8 +260,8 @@
     }
     function accountScope(accounts = []) {
       const account = accounts.length === 1 ? accounts[0] : null;
-      node("timeline-thread-scope").textContent = account ? `Scope: this downloaded thread · ${account}` : "Scope: this downloaded thread · account not verified";
-      node("timeline-case-scope").textContent = account ? `Search in: ${account} · downloaded mail only. Other accounts are not searched.` : "Search account not verified.";
+      node("timeline-thread-scope").textContent = account ? `Scope: downloaded thread · ${account}` : "Scope: downloaded thread · account unverified";
+      node("timeline-case-scope").textContent = account ? `Search in: ${account} · downloaded mail only.` : "Search account unverified.";
     }
     function preview(value) {
       accountScope(value.accounts);
@@ -152,15 +269,17 @@
       prepared = value;
       const coverage = value.coverage;
       if (!previous || previous.selected_message_count !== coverage.selected_message_count || previous.omitted_message_count !== coverage.omitted_message_count) node("timeline-partial").checked = false;
-      const account = value.accounts?.length === 1 ? `Account: ${value.accounts[0]} · ` : "";
-      node("timeline-preview").textContent = `${account}${coverage.included_message_count} included / ${coverage.selected_message_count} selected · ${value.threads} threads · ${coverage.omitted_message_count} omitted (missing, incomplete or unsupported). AI: ${value.provider} · ${value.destination} · ${value.model}. ${caseMode() ? "Case overview adds synthesis requests under the same run limits; the estimate covers initial extraction only. " : ""}AI receives body text (including quoted history; verified repeats may be left in their earlier source instead of sent again), subject, sender, mail dates/provenance, attachment names and optional focus. To/Cc remain local evidence; body text and focus can still contain recipient addresses. No attachment file contents. ${value.locality || ""} ${value.providerTerms || ""}`;
+      const account = value.accounts?.length === 1 ? `${value.accounts[0]} · ` : "";
+      const omitted = coverage.omitted_message_count ? ` · ${coverage.omitted_message_count} omitted` : "";
+      const meta = [value.locality, value.providerTerms].filter(Boolean).join(" ");
+      node("timeline-preview").textContent = `${account}${coverage.included_message_count}/${coverage.selected_message_count} included · ${value.threads} thread${value.threads === 1 ? "" : "s"}${omitted}. AI: ${value.provider} · ${value.destination} (${value.model}). Sends body text, headers, attachment names and focus; attachment files stay local.${meta ? ` ${meta}` : ""}`;
       const processing = value.processing;
       node("timeline-processing").hidden = !processing;
-      const bodyCounts = processing ? `Email body text: ${processing.sourceBytes.toLocaleString()} bytes / ${(value.limits.captureBytes ?? value.limits.sourceBytes).toLocaleString()}-byte local scan limit.` : "";
-      const repeatCounts = processing?.omittedRepeatBlocks ? ` ${processing.omittedRepeatBlocks.toLocaleString()} exact repeated quote blocks will not be sent again; their text is included in earlier selected emails. ${processing.omittedRepeatBytes.toLocaleString()} repeated body bytes stay local.` : "";
-      const planCounts = processing?.planned === false ? " No valid body-processing or extraction plan; reduce selection or focus. No AI request was started." : processing ? ` Literal body text processed: ${processing.processedBodyBytes.toLocaleString()} bytes; ${processing.repeatedBytes.toLocaleString()} repeated quote bytes shared through ${processing.sharedQuotes} exact references. Planned extraction: ${value.chunks} requests, ${value.estimatedInputBytes.toLocaleString()} serialized input bytes / ${value.limits.inputBytes.toLocaleString()}-byte run budget. Retries and synthesis also use the run budget.` : "";
-      node("timeline-processing-counts").textContent = `${bodyCounts}${repeatCounts}${planCounts} Up to ${value.limits.calls} AI requests, ${value.limits.outputTokens.toLocaleString()} output tokens and ${value.limits.jobMs / 60000} minutes; no exact price estimate.`;
-      node("timeline-processing-sources").replaceChildren(...(processing?.messages || []).map(message => element("li", `${message.from?.name || message.from?.address || "Unknown sender"} · ${message.occurredAt || "Unknown mail date"} · ${message.subject || "No subject"}: ${message.bodyBytes.toLocaleString()} body bytes${processing.planned === false ? ". Processing plan unavailable." : `, ${message.processedBodyBytes.toLocaleString()} literal bytes, ${message.sharedQuotes} shared quotes, ${message.omittedRepeatBlocks || 0} exact repeats not resent.`}`)));
+      const bodyCounts = processing ? `Body text: ${processing.sourceBytes.toLocaleString()} / ${(value.limits.captureBytes ?? value.limits.sourceBytes).toLocaleString()} B scan limit.` : "";
+      const repeatCounts = processing?.omittedRepeatBlocks ? ` ${processing.omittedRepeatBlocks.toLocaleString()} exact repeated quotes (${processing.omittedRepeatBytes.toLocaleString()} B) kept local.` : "";
+      const planCounts = processing?.planned === false ? " Plan exceeds run limits — reduce selection or focus." : processing ? ` Planned: ${value.chunks} request${value.chunks === 1 ? "" : "s"}, ${value.estimatedInputBytes.toLocaleString()} / ${value.limits.inputBytes.toLocaleString()} B (${processing.processedBodyBytes.toLocaleString()} B literal, ${processing.sharedQuotes} shared quotes).` : "";
+      node("timeline-processing-counts").textContent = `${bodyCounts}${repeatCounts}${planCounts} Cap: ${value.limits.calls} calls, ${value.limits.outputTokens.toLocaleString()} output tokens, ${value.limits.jobMs / 60000} min.`;
+      node("timeline-processing-sources").replaceChildren(...(processing?.messages || []).map(message => element("li", `${message.from?.name || message.from?.address || "Unknown sender"} · ${message.occurredAt || "Unknown date"} · ${message.subject || "No subject"} (${message.bodyBytes.toLocaleString()} B${processing.planned === false ? ", over limit" : `, ${message.processedBodyBytes.toLocaleString()} B literal, ${message.sharedQuotes} shared quotes`})`)));
       node("timeline-partial-choice").hidden = !coverage.omitted_message_count;
       if (value.budget) report({ code: "timeline-budget", budget: value.budget, calls: 0 });
       else if (!value.allowed) report({ code: "ai-consent-required" });
@@ -191,7 +310,7 @@
       node("timeline-case-confirm").checked = false;
       node("timeline-partial").checked = false;
       node("timeline-processing").hidden = true;
-      node("timeline-preview").textContent = "Selection or focus changed. Review selected mail again before Generate.";
+      node("timeline-preview").textContent = "Selection changed — review selected mail before generating.";
       buttons();
     }
     function selectionSource() {
@@ -201,23 +320,24 @@
       const current = ++evidenceSerial;
       sourceTrigger = trigger;
       node("timeline-source").hidden = false;
-      node("timeline-source-content").textContent = "Reading cached evidence…";
+      node("timeline-source-content").replaceChildren(createCenterLoader("Reading cached source…"));
       try {
         const mail = await invoke("timeline:source", payload);
         if (current !== evidenceSerial || !dialog.open) return;
         node("timeline-source-content").replaceChildren(element("h4", mail.subject || "No subject"),
           element("p", `From: ${mail.from}`), element("p", `To: ${(mail.to || []).map(value => typeof value === "string" ? value : address(value)).join(", ")}`), element("p", `Cc: ${(mail.cc || []).map(value => typeof value === "string" ? value : address(value)).join(", ")}`),
           element("p", `Mail date: ${mail.date || "Unknown"} · ${mail.dateSource} · ${mail.complete ? "Downloaded" : "Incomplete or warned"}`),
-          element("pre", mail.text || "No cached body. No download was started."));
+          element("pre", mail.text || "No cached body available."));
       } catch (error) {
         if (current === evidenceSerial) node("timeline-source-content").textContent = error.code === "timeline-source-changed"
-          ? "Cached source is unavailable or changed since capture. The saved report remains historical evidence; no download was started."
-          : "Cannot read this cached source. Reopen Timeline if its source snapshot expired.";
+          ? "Cached source changed or is no longer available."
+          : "Cannot read this cached source. Reopen Timeline to refresh.";
       }
       if (current === evidenceSerial && dialog.open) node("timeline-source").focus();
     }
     function sourceButton(text, payload) {
       const button = element("button", text, "ghost timeline-source-button"); button.type = "button";
+      decorateButton(button, "ico-doc", 13);
       button.addEventListener("click", () => showSource(payload.manifestToken !== undefined ? { ...payload, manifestToken: sourceToken } : payload, button));
       return button;
     }
@@ -262,16 +382,16 @@
         searchBtn.setAttribute("aria-busy", "true");
       }
       if (candidatesNode && !candidatesNode.querySelector(".timeline-pick")) {
-        candidatesNode.replaceChildren(createCenterLoader("Searching downloaded mail in this account…"));
+        candidatesNode.replaceChildren(createCenterLoader("Searching downloaded mail…"));
       }
-      node("timeline-search-status").textContent = "Searching downloaded mail in this account…";
+      node("timeline-search-status").textContent = "Searching downloaded mail…";
       try {
         const value = await invoke("timeline:search", { manifestToken: sourceToken, query: node("timeline-search").value.trim() });
         if (current !== searchSerial || session !== serial) return;
         candidates = value.messages;
-        node("timeline-search-status").textContent = `${value.queryCapped ? "At least " : ""}${value.matched} cached matches (label copies may repeat); showing ${candidates.length}. ${value.limited ? "Query limited; refine or search variants. " : ""}Only selected messages are used. Older, undownloaded or differently worded mail may be missing.`;
+        node("timeline-search-status").textContent = `${value.queryCapped ? "At least " : ""}${value.matched} local match${value.matched === 1 ? "" : "es"} · showing ${candidates.length}.${value.limited ? " Refine query for more." : ""} Only checked messages are included.`;
         paintSelection();
-      } catch (error) { if (current === searchSerial && session === serial) { candidates = []; paintSelection(); report(error); node("timeline-search-status").textContent = "Search failed. Previous selected messages remain; no AI request was made."; } }
+      } catch (error) { if (current === searchSerial && session === serial) { candidates = []; paintSelection(); report(error); node("timeline-search-status").textContent = "Search failed. Previous selection kept; no AI request made."; } }
       finally {
         if (current === searchSerial && session === serial) {
           working = false;
@@ -292,8 +412,9 @@
       if (nextSignature !== savedListSignature) {
         savedListSignature = nextSignature;
         node("timeline-saved").replaceChildren(...rows.map(row => {
-          const button = element("button", `${new Date(row.generated_at).toLocaleString()} · ${row.id.slice(0, 8)}`, "ghost");
+          const button = element("button", `${new Date(row.generated_at).toLocaleString()} · ${row.id.slice(0, 8)}`, "ghost timeline-saved-item");
           button.type = "button";
+          decorateButton(button, "ico-clock", 14);
           button.addEventListener("click", () => load(row.id).catch(report));
           return button;
         }));
@@ -322,7 +443,7 @@
       node("timeline-search-status").textContent = "";
       node("timeline-source").hidden = true;
       node("timeline-source-content").replaceChildren();
-      node("timeline-description").textContent = "Use this message and its downloaded thread. No older mail is fetched.";
+      node("timeline-description").textContent = "Use this message and its downloaded thread.";
       node("timeline-case-title").value = "";
       node("timeline-keywords").value = "";
       node("timeline-contacts").value = "";
@@ -376,14 +497,14 @@
       renderResult(null);
       const noticePrefix = priorNotice ? `${priorNotice} ` : "";
       const withNotice = text => `${noticePrefix}${text}`;
-      working = true; buttons(); status(withNotice("Checking downloaded mail and AI permission. No AI request is made."));
+      working = true; buttons(); status(withNotice("Checking downloaded mail and AI setup…")); setBusyOverlay("Checking downloaded mail…");
       try {
         const value = await prepare(current);
         if (value) {
           origin.seedMessages = value.messages || [{ messageId: email.id, accountId: email.accountId, subject: email.subject, from: email.from, date: email.date, complete: true, phase: "main" }];
           selected = new Map(origin.seedMessages.map(mail => [mail.messageId, { ...mail, phase: "main" }]));
         }
-        if (value?.allowed && !value.budget && value.coverage.included_message_count) status(withNotice("Choose Generate to send these downloaded messages and your focus to the saved AI destination."));
+        if (value?.allowed && !value.budget && value.coverage.included_message_count) status(withNotice("Choose Generate to create a timeline with your saved AI destination."));
         else if (value && priorNotice && serial === current) status(withNotice(node("timeline-status").textContent));
       } catch (error) {
         if (serial === current) {
@@ -391,7 +512,7 @@
           if (priorNotice) status(withNotice(text));
         }
       }
-      finally { if (serial === current) { working = false; buttons(); if (dialog.open) node("timeline-keywords").focus(); } }
+      finally { if (serial === current) { working = false; setBusyOverlay(""); buttons(); if (dialog.open) node("timeline-keywords").focus(); } }
       if (serial === current) await savedList().catch(error => {
         if (serial !== current) return;
         const text = report(error);
@@ -413,8 +534,13 @@
       const events = [...documentValue.events].sort((a, b) => (a.occurred_at === null) - (b.occurred_at === null)
         || (Date.parse(a.occurred_at) - Date.parse(b.occurred_at)) || a.source_message_id.localeCompare(b.source_message_id));
       const output = node("timeline-result");
-      output.append(element("h2", documentValue.title), element("p", `${coverage.included_message_count} included / ${coverage.selected_message_count} selected / ${coverage.omitted_message_count} omitted · ${documentValue.display_timezone}`),
-        element("p", "AI-generated; verify against source mail. Displayed dates are mail timestamps, not dates of events mentioned in the text. Unknown and older cached timestamps are not reliable date evidence."));
+      const header = element("div", "", "timeline-result-head");
+      header.append(
+        element("h2", documentValue.title),
+        element("p", `${coverage.included_message_count}/${coverage.selected_message_count} included${coverage.omitted_message_count ? ` · ${coverage.omitted_message_count} omitted` : ""} · ${documentValue.display_timezone}`, "timeline-result-meta"),
+        element("p", "AI-generated from mail timestamps — verify against source messages.", "hint"),
+      );
+      output.append(header);
       const report = documentValue.case_report;
       if (report) {
         const eventIndexBySourceId = new Map();
@@ -424,10 +550,18 @@
           }
         }
         const scope = documentValue.case_scope;
-        output.append(element("p", `Downloaded mail in one account · ${scope.search_count} local searches · ${scope.limited_search_count} limited queries. Selected sources only; neither mailbox nor search is complete. To/Cc are local evidence and were not independently supplied to AI.`, "hint"));
-        for (const [key, heading] of [["current_status", "Current status · as of selected correspondence"], ["follow_ups", "Follow-ups for review"], ["gaps", "Unresolved gaps and contradictions"], ["dates", "Mentioned events and deadlines · separate from mail dates"]]) {
-          const section = element("section", "", "timeline-case-section"); section.append(element("h3", heading));
-          if (!report[key].length) section.append(element("p", "No specific item identified in selected evidence. This does not establish completeness or completion.", "hint"));
+        output.append(element("p", `Selected downloaded mail · ${scope.search_count} local search${scope.search_count === 1 ? "" : "es"}${scope.limited_search_count ? ` (${scope.limited_search_count} capped)` : ""}. Selected sources only.`, "hint timeline-case-banner"));
+        for (const [key, heading, iconFamily] of [
+          ["current_status", "Current status", "ico-info"],
+          ["follow_ups", "Follow-ups for review", "ico-check"],
+          ["gaps", "Unresolved gaps and contradictions", "ico-alert"],
+          ["dates", "Mentioned events and deadlines", "ico-calendar"],
+        ]) {
+          const section = element("section", "", "timeline-case-section");
+          const h3 = element("h3", heading, "timeline-section-heading");
+          h3.prepend(makeIcon(iconFamily, 15));
+          section.append(h3);
+          if (!report[key].length) section.append(element("p", "None identified in the selected mail.", "hint"));
           for (const item of report[key]) {
             const point = element("div", "", "timeline-case-item");
             point.append(element("p", `${item.kind ? `${item.kind === "deadline" ? "Deadline" : "Event"}: ${item.date_text} · ` : ""}${item.text}`), element("p", `Uncertainty: ${item.uncertainty}`, "hint"));
@@ -439,9 +573,11 @@
           }
           output.append(section);
         }
-        output.append(element("p", "Calls, attachments and other mailboxes may contain information absent here. Follow-ups are suggestions; nothing is automatically checked off, sent or changed.", "hint"));
+        output.append(element("p", "Suggestions only — verify against source mail and attachments.", "hint"));
       }
-      output.append(element("h3", report ? "Correspondence · Main / Background" : "Correspondence"));
+      const corrHeading = element("h3", report ? "Correspondence · Main / Background" : "Correspondence", "timeline-section-heading timeline-corr-heading");
+      corrHeading.prepend(makeIcon("ico-list", 15));
+      output.append(corrHeading);
       const sequence = element("ol", "", "timeline-sequence");
       sequence.setAttribute("aria-label", "Correspondence, oldest first; undated mail last");
       let dayFormatter = null;
@@ -449,7 +585,12 @@
       let previousDay = null;
       for (const [index, event] of events.entries()) {
         const section = element("li", "", "timeline-event");
-        if (event.phase) { section.dataset.phase = event.phase; section.append(element("p", event.phase === "main" ? "Main" : "Background", "timeline-phase")); }
+        if (event.phase) {
+          section.dataset.phase = event.phase;
+          const badge = element("p", event.phase === "main" ? "Main" : "Background", "timeline-phase");
+          badge.dataset.phase = event.phase;
+          section.append(badge);
+        }
         const occurredAt = event.occurred_at ? new Date(event.occurred_at) : null;
         if (occurredAt && !dayFormatter) {
           dayFormatter = new Intl.DateTimeFormat(undefined, { timeZone: documentValue.display_timezone, dateStyle: "long" });
@@ -499,7 +640,7 @@
         if (serial !== current) return;
         setBusyOverlay("");
         renderResult(value);
-        status("Saved local timeline. Opening it makes no AI request.");
+        status("Saved local timeline (no AI request made).");
       } finally { if (serial === current) { working = false; setBusyOverlay(""); buttons(); } }
     }
     async function cancel() {
@@ -597,11 +738,11 @@
       const current = ++serial; searchSerial++; evidenceSerial++; node("timeline-source").hidden = true;
       node("timeline-case").hidden = !caseMode();
       node("timeline-thread-scope").hidden = caseMode();
-      node("timeline-description").textContent = caseMode() ? "Build a case from selected downloaded messages across threads. Review sources before AI transmission." : "Use this message and its downloaded thread. No older mail is fetched.";
+      node("timeline-description").textContent = caseMode() ? "Build a case timeline from selected downloaded messages across threads." : "Use this message and its downloaded thread.";
       source = caseMode() ? selectionSource() : origin.source;
       invalidateCase();
       if (caseMode()) {
-        working = true; buttons();
+        working = true; buttons(); setBusyOverlay("Preparing case workspace…");
         if (!sourceToken) clearCaseSelection();
         try {
           if (!sourceToken) {
@@ -614,25 +755,25 @@
             if (serial !== current) return;
             accountScope(value.accounts);
           }
-          paintSelection(); status("Search variants and choose Main / Background sources, then review the selected mail. No AI request is made.");
+          paintSelection(); status("Search and choose Main or Background sources, then review before Generate.");
         } catch (error) { if (serial === current) { sourceToken = null; preparationFailed = true; accountScope(); clearCaseSelection(); report({ ...error, calls: 0 }); } }
-        finally { if (serial === current) { working = false; buttons(); } }
+        finally { if (serial === current) { working = false; setBusyOverlay(""); buttons(); } }
         return;
       }
-      working = true; buttons();
-      try { const value = await prepare(current); if (value?.allowed && !value.budget && value.coverage.included_message_count) status("Choose Generate to send this downloaded thread to the saved AI destination."); }
+      working = true; buttons(); setBusyOverlay("Checking downloaded thread…");
+      try { const value = await prepare(current); if (value?.allowed && !value.budget && value.coverage.included_message_count) status("Choose Generate to create a timeline for this thread."); }
       catch (error) { if (serial === current) report(error); }
-      finally { if (serial === current) { working = false; buttons(); } }
+      finally { if (serial === current) { working = false; setBusyOverlay(""); buttons(); } }
     });
     node("timeline-search-button").addEventListener("click", search);
     node("timeline-search").addEventListener("keydown", event => { if (event.key === "Enter") { event.preventDefault(); search(); } });
     node("timeline-review-case").addEventListener("click", async () => {
       if (!caseMode() || working || starting || jobId || !selected.size) return;
       const current = ++serial;
-      source = selectionSource(); working = true; node("timeline-case-confirm").checked = false; buttons();
-      try { const value = await prepare(current); if (serial === current) { paintSelection(); if (value?.allowed && !value.budget && value.coverage.included_message_count) status("Review selected sources and omissions, then confirm the case review before Generate. No AI request is made."); } }
+      source = selectionSource(); working = true; node("timeline-case-confirm").checked = false; buttons(); setBusyOverlay("Reviewing selected mail…");
+      try { const value = await prepare(current); if (serial === current) { paintSelection(); if (value?.allowed && !value.budget && value.coverage.included_message_count) status("Review selected sources below, then confirm before Generate."); } }
       catch (error) { if (serial === current) report({ ...error, calls: 0 }); }
-      finally { if (serial === current) { working = false; buttons(); } }
+      finally { if (serial === current) { working = false; setBusyOverlay(""); buttons(); } }
     });
     node("timeline-case-confirm").addEventListener("change", buttons);
     for (const id of ["timeline-keywords", "timeline-contacts", "timeline-case-title"]) node(id).addEventListener("input", () => { if (caseMode()) invalidateCase(); else { prepared = null; preparationFailed = false; node("timeline-processing").hidden = true; node("timeline-partial").checked = false; buttons(); } });

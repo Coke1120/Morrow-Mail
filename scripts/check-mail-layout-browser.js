@@ -79,7 +79,13 @@ const root=path.join(__dirname,'..'),output=process.env.MORROW_UI_OUTPUT||path.j
   await page.locator('#mail-column-menu').waitFor({state:'hidden'});
   await page.locator('[data-sort-key="date"] button').press('Alt+ArrowLeft');assert.equal(await page.evaluate(()=>mailColumnOrder()[0]),'date');
   const align=await page.evaluate(()=>({head:[...document.querySelectorAll('.mail-list-columns [role="columnheader"]')].map(n=>n.getBoundingClientRect().x),row:[...document.querySelector('.row-main').children].slice(0,5).map(n=>n.getBoundingClientRect().x)}));assert.ok(align.head.every((x,i)=>Math.abs(x-align.row[i])<2),JSON.stringify(align));
-  assert.equal(await page.locator('.all-account-inbox .count').count(),0);assert.ok(await page.locator('button.folder[data-account-id="a"] .count').count()>0);
+  assert.equal(await page.locator('.all-account-inbox .count').count(),1);
+  const expectedInboxUnread=await page.evaluate(()=>aggregateFlagCount('inbox'));
+  assert.ok(expectedInboxUnread>0);
+  assert.equal(await page.locator('.all-account-inbox .count').isVisible(),true);
+  assert.equal(Number(await page.locator('.all-account-inbox .count').textContent()),expectedInboxUnread);
+  assert.equal(await page.evaluate(()=>{const saved=state.accounts;state.accounts=[];try{const row=allAccountInboxRow();const badge=row.querySelector('.count');return Boolean(badge&&badge.hidden&&badge.textContent==='')}finally{state.accounts=saved}}),true);
+  assert.ok(await page.locator('button.folder[data-account-id="a"] .count').count()>0);
   await page.locator('.all-starred').click();await page.waitForFunction(()=>state.allInboxStarredOnly&&state.emails.every(r=>r.isStarred));
   const stars=await page.evaluate(()=>state.listTotal);await page.evaluate(()=>toggleStar(state.emails[0]));await page.waitForFunction(n=>state.listTotal===n-1,stars);
   await page.locator('.all-unread').click();await page.waitForFunction(()=>state.allInboxUnreadOnly&&state.emails.every(r=>r.unread));
