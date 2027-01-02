@@ -193,7 +193,8 @@ if (location.search === "?role=reader") {
         && pairFrames?.reader
         && pairFrames.main.width > 0
         && pairFrames.reader.width > 0
-        && pairFrames.main.x + pairFrames.main.width <= pairFrames.reader.x + 1,
+        && pairFrames.main.x + pairFrames.main.width <= pairFrames.reader.x + 1
+        && Math.abs(pairFrames.main.height - pairFrames.reader.height) <= 1,
       `Side-by-side reader frames overlapped or invalid: ${JSON.stringify(pairFrames)}`,
     );
     const readerChrome = await morrow.invoke("live:smokeWindowAction", { action: "inspectWindowChrome" });
@@ -203,8 +204,19 @@ if (location.search === "?role=reader") {
         && readerChrome?.reader?.contentMinSize?.width > 0
         && readerChrome?.reader?.contentMinSize?.width <= 520
         && readerChrome?.reader?.contentMinSize?.height > 0
-        && readerChrome?.reader?.contentMinSize?.height <= 420,
-      `Reader window appearance/minSize mismatch: ${JSON.stringify(readerChrome)}`,
+        && readerChrome?.reader?.contentMinSize?.height <= 420
+        && readerChrome?.reader?.fullSizeContentView === false
+        && readerChrome?.reader?.titlebarAppearsTransparent === false
+        && readerChrome?.reader?.titleVisibility === "visible",
+      `Reader window appearance/titlebar/minSize mismatch: ${JSON.stringify(readerChrome)}`,
+    );
+    assert(
+      document.documentElement.dataset.macosTitlebar === undefined,
+      `Auxiliary Reader must not set data-macos-titlebar, got ${JSON.stringify(document.documentElement.dataset.macosTitlebar)}`,
+    );
+    assert(
+      window.webkit?.messageHandlers?.morrowTitlebar === undefined,
+      "Auxiliary Reader must not expose morrowTitlebar script message handler",
     );
     await morrow.invoke("live:smokeWindowAction", {
       action: "saveReaderBounds",
@@ -217,6 +229,14 @@ if (location.search === "?role=reader") {
 }
 
 if (location.search === "?role=compose") {
+  assert(
+    document.documentElement.dataset.macosTitlebar === undefined,
+    `Auxiliary Compose must not set data-macos-titlebar, got ${JSON.stringify(document.documentElement.dataset.macosTitlebar)}`,
+  );
+  assert(
+    window.webkit?.messageHandlers?.morrowTitlebar === undefined,
+    "Auxiliary Compose must not expose morrowTitlebar script message handler",
+  );
   const seed = await morrow.pullComposeSeed();
   if (seed?.subject === "Reader email link") {
     await wait(() => $("compose")?.open && !state.composeInitializing, "Email-link Compose did not open", 80);
@@ -369,6 +389,14 @@ if (location.search === "?role=compose") {
 }
 
 if (location.search === "?role=translate") {
+  assert(
+    document.documentElement.dataset.macosTitlebar === undefined,
+    `Auxiliary Translate must not set data-macos-titlebar, got ${JSON.stringify(document.documentElement.dataset.macosTitlebar)}`,
+  );
+  assert(
+    window.webkit?.messageHandlers?.morrowTitlebar === undefined,
+    "Auxiliary Translate must not expose morrowTitlebar script message handler",
+  );
   const snap = await morrow.pullTranslateSeed();
   assert(snap?.reqId === "live-tr-win", "Live Translate seed mismatch");
   window.close();
@@ -448,9 +476,270 @@ assert(
     && lightChrome?.main?.contentMinSize?.width > 0
     && lightChrome?.main?.contentMinSize?.width <= 760
     && lightChrome?.main?.contentMinSize?.height > 0
-    && lightChrome?.main?.contentMinSize?.height <= 520,
-  `Initial light window appearance/minSize mismatch: ${JSON.stringify(lightChrome)}`,
+    && lightChrome?.main?.contentMinSize?.height <= 520
+    && lightChrome?.main?.fullSizeContentView === true
+    && lightChrome?.main?.titlebarAppearsTransparent === true
+    && lightChrome?.main?.titleVisibility === "hidden",
+  `Initial light window appearance/titlebar/minSize mismatch: ${JSON.stringify(lightChrome)}`,
 );
+assert(
+  document.documentElement.dataset.macosTitlebar === "inset",
+  `Main window missing data-macos-titlebar="inset": ${JSON.stringify(document.documentElement.dataset.macosTitlebar)}`,
+);
+assert(
+  window.webkit?.messageHandlers?.morrowTitlebar === undefined,
+  "Main pageWorld must not directly expose morrowTitlebar handler",
+);
+const cspViolations = [];
+const consoleErrors = [];
+const onCspViolation = (event) => {
+  cspViolations.push(`${event.violatedDirective || event.effectiveDirective}: ${event.blockedURI || ""}`);
+};
+const origConsoleError = console.error;
+document.addEventListener("securitypolicyviolation", onCspViolation);
+console.error = (...args) => {
+  consoleErrors.push(args.map((item) => String(item)).join(" "));
+  return origConsoleError.apply(console, args);
+};
+try {
+  await nextPaint();
+  const railEl = document.querySelector(".rail");
+  const railBrandEl = document.querySelector(".rail-brand");
+  const composeOpenEl = $("compose-open");
+  assert(railEl && railBrandEl && composeOpenEl, "Missing .rail / .rail-brand / #compose-open for macOS titlebar checks");
+  assert(
+    document.documentElement.dataset.nav === "collapsed",
+    `Expected collapsed rail at 1240x792 boot, got data-nav=${JSON.stringify(document.documentElement.dataset.nav)}`,
+  );
+  await wait(
+    () => Math.round(railEl.getBoundingClientRect().width) >= 78
+      && document.documentElement.style.getPropertyValue("--rail-w") === "78px",
+    () => `Expected collapsed .rail width >= 78px with --rail-w=78px, got width=${railEl.getBoundingClientRect().width} var=${document.documentElement.style.getPropertyValue("--rail-w")}`,
+    60,
+  );
+  await settleAnimations(railEl);
+  const collapsedRailRect = railEl.getBoundingClientRect();
+  assert(
+    collapsedRailRect.width >= 78,
+    `Expected collapsed .rail width >= 78px, got ${collapsedRailRect.width}`,
+  );
+  const composeOpenRect = composeOpenEl.getBoundingClientRect();
+  assert(
+    composeOpenRect.width > 0 && composeOpenRect.height > 0,
+    `#compose-open has invalid rect: ${JSON.stringify(composeOpenRect)}`,
+  );
+  const overlapsTrafficLights = composeOpenRect.left < 76
+    && composeOpenRect.right > 0
+    && composeOpenRect.top < 32
+    && composeOpenRect.bottom > 0;
+  assert(
+    !overlapsTrafficLights && composeOpenRect.left >= 76,
+    `#compose-open overlaps traffic-light zone (x<76, top<32): rect=${JSON.stringify({ left: composeOpenRect.left, top: composeOpenRect.top, right: composeOpenRect.right, bottom: composeOpenRect.bottom })}`,
+  );
+  const railBrandTop = railBrandEl.getBoundingClientRect().top;
+  assert(
+    railBrandTop >= 38,
+    `Expected .rail-brand top >= 38px below traffic lights, got ${railBrandTop}`,
+  );
+
+  // Toggling expanded nav must clear --rail-w and restore 196px; collapsing restores 78px.
+  setNavCollapsed(false, { persist: false });
+  await wait(
+    () => document.documentElement.style.getPropertyValue("--rail-w") === ""
+      && Math.round(railEl.getBoundingClientRect().width) === 196,
+    () => `Expected expanded .rail width 196px with --rail-w cleared, got width=${railEl.getBoundingClientRect().width} var=${JSON.stringify(document.documentElement.style.getPropertyValue("--rail-w"))}`,
+    60,
+  );
+  setNavCollapsed(true, { persist: false });
+  await wait(
+    () => document.documentElement.style.getPropertyValue("--rail-w") === "78px"
+      && Math.round(railEl.getBoundingClientRect().width) === 78,
+    () => `Expected re-collapsed .rail width 78px, got width=${railEl.getBoundingClientRect().width} var=${JSON.stringify(document.documentElement.style.getPropertyValue("--rail-w"))}`,
+    60,
+  );
+  await settleAnimations(railEl);
+
+  // Fullscreen notification: non-main ignored; main enter clears --rail-w (52px) & disables drag; exit restores 78px.
+  await morrow.invoke("live:smokeWindowAction", { action: "simulateFullScreenNotification", enter: true, nonMain: true });
+  await nextPaint();
+  assert(
+    document.documentElement.dataset.macosFullscreen !== "1",
+    "Non-main window fullscreen notification mutated main data-macos-fullscreen",
+  );
+  await morrow.invoke("live:smokeWindowAction", { action: "simulateFullScreenNotification", enter: true });
+  await wait(
+    () => document.documentElement.dataset.macosFullscreen === "1"
+      && document.documentElement.style.getPropertyValue("--rail-w") === ""
+      && Math.round(railEl.getBoundingClientRect().width) === 52,
+    () => `windowDidEnterFullScreen did not restore collapsed .rail to 52px (fullscreen=${document.documentElement.dataset.macosFullscreen}, var=${document.documentElement.style.getPropertyValue("--rail-w")}, width=${railEl.getBoundingClientRect().width})`,
+    60,
+  );
+  await settleAnimations(railEl);
+  const railBrandTopFullscreen = railBrandEl.getBoundingClientRect().top;
+  assert(
+    railBrandTopFullscreen < 38,
+    `Expected .rail-brand top < 38px in fullscreen mode, got ${railBrandTopFullscreen}`,
+  );
+  const dismissStartupModals = async () => {
+    for (const modal of document.querySelectorAll("dialog[open]")) {
+      if (typeof closeDialog === "function" && modal.id) closeDialog(modal.id);
+      else modal.close();
+    }
+    await wait(() => !railEl.closest("[inert]"), "Main shell remained inert after dismissing startup modals", 40);
+    await nextPaint();
+  };
+  await dismissStartupModals();
+  const dragStateInFsBefore = await morrow.invoke("live:smokeWindowAction", { action: "titlebarDragState" });
+  assert(
+    dragStateInFsBefore?.isInsetSubclass === true,
+    `Main WKWebView must use MorrowInsetTitlebarWebView subclass: ${JSON.stringify(dragStateInFsBefore)}`,
+  );
+  const fsBrandPoint = assertSmokeTargetVisible(railBrandEl, ".rail-brand (fullscreen)");
+  const fsBrandClick = await morrow.invoke("live:smokeWindowAction", {
+    action: "smokeClickPoint",
+    x: fsBrandPoint.x,
+    y: fsBrandPoint.y,
+  });
+  assert(fsBrandClick?.ok === true, `Fullscreen .rail-brand click failed: ${JSON.stringify(fsBrandClick)}`);
+  await nextPaint();
+  const dragStateInFsAfter = await morrow.invoke("live:smokeWindowAction", { action: "titlebarDragState" });
+  assert(
+    dragStateInFsAfter?.dragCount === dragStateInFsBefore.dragCount,
+    `Fullscreen click unexpectedly triggered titlebar drag: before=${JSON.stringify(dragStateInFsBefore)} after=${JSON.stringify(dragStateInFsAfter)}`,
+  );
+
+  await morrow.invoke("live:smokeWindowAction", { action: "simulateFullScreenNotification", enter: false });
+  await wait(
+    () => document.documentElement.dataset.macosFullscreen === ""
+      && document.documentElement.style.getPropertyValue("--rail-w") === "78px"
+      && Math.round(railEl.getBoundingClientRect().width) === 78,
+    () => `windowDidExitFullScreen did not restore collapsed .rail to 78px (fullscreen=${document.documentElement.dataset.macosFullscreen}, var=${document.documentElement.style.getPropertyValue("--rail-w")}, width=${railEl.getBoundingClientRect().width})`,
+    60,
+  );
+  await settleAnimations(railEl);
+  const railBrandTopRestored = railBrandEl.getBoundingClientRect().top;
+  assert(
+    railBrandTopRestored >= 38,
+    `Expected .rail-brand top >= 38px after exiting fullscreen, got ${railBrandTopRestored}`,
+  );
+
+  // Non-interactive top drag zones (y < 38 strip & .rail-brand) must trigger native drag; dblclick triggers zoom.
+  await dismissStartupModals();
+  const dragBefore = await morrow.invoke("live:smokeWindowAction", { action: "titlebarDragState" });
+  const topStripRect = railEl.getBoundingClientRect();
+  const topStripX = topStripRect.left + topStripRect.width / 2;
+  const topStripY = 30;
+  const topStripHit = document.elementFromPoint(topStripX, topStripY);
+  assert(topStripHit && railEl.contains(topStripHit), `Top drag strip obscured by ${topStripHit?.tagName}#${topStripHit?.id}`);
+  const topStripClick = await morrow.invoke("live:smokeWindowAction", {
+    action: "smokeClickPoint",
+    x: topStripX,
+    y: topStripY,
+  });
+  assert(topStripClick?.ok === true, `Top drag strip click failed: ${JSON.stringify(topStripClick)}`);
+  await wait(
+    async () => (await morrow.invoke("live:smokeWindowAction", { action: "titlebarDragState" }))?.dragCount === dragBefore.dragCount + 1,
+    `Top drag strip (y=30) did not trigger native titlebar drag handler (click=${JSON.stringify(topStripClick)})`,
+    60,
+  );
+
+  const brandPoint = assertSmokeTargetVisible(railBrandEl, ".rail-brand");
+  const brandDragClick = await morrow.invoke("live:smokeWindowAction", {
+    action: "smokeClickPoint",
+    x: brandPoint.x,
+    y: brandPoint.y,
+  });
+  assert(brandDragClick?.ok === true, `.rail-brand drag click failed: ${JSON.stringify(brandDragClick)}`);
+  await wait(
+    async () => (await morrow.invoke("live:smokeWindowAction", { action: "titlebarDragState" }))?.dragCount === dragBefore.dragCount + 2,
+    `.rail-brand did not trigger native titlebar drag handler (click=${JSON.stringify(brandDragClick)})`,
+    60,
+  );
+
+  const zoomBefore = (await morrow.invoke("live:smokeWindowAction", { action: "titlebarDragState" })).zoomCount;
+  const brandDblClick = await morrow.invoke("live:smokeWindowAction", {
+    action: "smokeClickPoint",
+    x: brandPoint.x,
+    y: brandPoint.y,
+    doubleClick: true,
+  });
+  assert(brandDblClick?.ok === true, `.rail-brand dblclick failed: ${JSON.stringify(brandDblClick)}`);
+  await wait(
+    async () => (await morrow.invoke("live:smokeWindowAction", { action: "titlebarDragState" }))?.zoomCount === zoomBefore + 1,
+    `.rail-brand dblclick did not trigger native titlebar zoom handler (click=${JSON.stringify(brandDblClick)})`,
+    60,
+  );
+
+  // Interactive controls (#compose-open, button in .list-head, input in .list-head) must NOT trigger drag.
+  await dismissStartupModals();
+  const interactiveBefore = await morrow.invoke("live:smokeWindowAction", { action: "titlebarDragState" });
+  const composeClickPoint = assertSmokeTargetVisible(composeOpenEl, "#compose-open");
+  const composeClickY = Math.min(composeClickPoint.y, 30);
+  const composeClickRes = await morrow.invoke("live:smokeWindowAction", {
+    action: "smokeClickPoint",
+    x: composeClickPoint.x,
+    y: composeClickY,
+  });
+  assert(composeClickRes?.ok === true, `#compose-open click failed: ${JSON.stringify(composeClickRes)}`);
+  await wait(async () => {
+    const st = await morrow.invoke("live:smokeWindowAction", { action: "receiptState" });
+    return Array.isArray(st?.composeTitles) && st.composeTitles.some((t) => t.includes("New Mail Menu Ready"));
+  }, "#compose-open click did not open Compose window", 100);
+  await morrow.invoke("live:smokeWindowAction", { action: "closeComposeWindows" });
+  await wait(
+    async () => ((await morrow.invoke("live:smokeWindowAction", { action: "receiptState" }))?.composeCount || 0) === 0,
+    "Compose window opened by #compose-open did not close",
+    80,
+  );
+  const afterComposeDragState = await morrow.invoke("live:smokeWindowAction", { action: "titlebarDragState" });
+  assert(
+    afterComposeDragState?.dragCount === interactiveBefore.dragCount,
+    `#compose-open click unexpectedly triggered titlebar drag: before=${JSON.stringify(interactiveBefore)} after=${JSON.stringify(afterComposeDragState)}`,
+  );
+
+  const listHeadBtn = $("mail-view-open");
+  assert(listHeadBtn, "Missing #mail-view-open button inside .list-head");
+  const listHeadBtnPoint = assertSmokeTargetVisible(listHeadBtn, "#mail-view-open");
+  const listHeadBtnClick = await morrow.invoke("live:smokeWindowAction", {
+    action: "smokeClickPoint",
+    x: listHeadBtnPoint.x,
+    y: listHeadBtnPoint.y,
+  });
+  assert(listHeadBtnClick?.ok === true, `#mail-view-open click failed: ${JSON.stringify(listHeadBtnClick)}`);
+  await nextPaint();
+  if (!$("mail-view-menu")?.hidden) {
+    listHeadBtn.click();
+    await nextPaint();
+  }
+  const afterBtnDragState = await morrow.invoke("live:smokeWindowAction", { action: "titlebarDragState" });
+  assert(
+    afterBtnDragState?.dragCount === interactiveBefore.dragCount,
+    `#mail-view-open button click inside .list-head unexpectedly triggered titlebar drag: before=${JSON.stringify(interactiveBefore)} after=${JSON.stringify(afterBtnDragState)}`,
+  );
+
+  const searchInput = $("list-filter")?.offsetParent ? $("list-filter") : $("search-query");
+  assert(searchInput, "Missing visible search input inside .list-head");
+  const searchInputPoint = assertSmokeTargetVisible(searchInput, `#${searchInput.id}`);
+  const searchInputClick = await morrow.invoke("live:smokeWindowAction", {
+    action: "smokeClickPoint",
+    x: searchInputPoint.x,
+    y: searchInputPoint.y,
+  });
+  assert(searchInputClick?.ok === true, `#${searchInput.id} click failed: ${JSON.stringify(searchInputClick)}`);
+  await nextPaint();
+  searchInput.blur();
+  const afterInputDragState = await morrow.invoke("live:smokeWindowAction", { action: "titlebarDragState" });
+  assert(
+    afterInputDragState?.dragCount === interactiveBefore.dragCount,
+    `#${searchInput.id} input click inside .list-head unexpectedly triggered titlebar drag: before=${JSON.stringify(interactiveBefore)} after=${JSON.stringify(afterInputDragState)}`,
+  );
+
+  assert(cspViolations.length === 0, `Unexpected CSP violations during macOS titlebar checks: ${JSON.stringify(cspViolations)}`);
+  assert(consoleErrors.length === 0, `Unexpected console.error calls during macOS titlebar checks: ${JSON.stringify(consoleErrors)}`);
+} finally {
+  document.removeEventListener("securitypolicyviolation", onCspViolation);
+  console.error = origConsoleError;
+}
 assert(await morrow.invoke("morrow:configGetTimeFormat") === "24h", "Initial timeFormat mismatch");
 assert(await morrow.invoke("config:setTheme", "dark") === "dark", "setTheme failed");
 const darkChrome = await morrow.invoke("live:smokeWindowAction", { action: "inspectWindowChrome" });
@@ -477,13 +766,29 @@ assert(
 );
 assert(await rejection("morrow:configSetUndoSendDelaySeconds", 99) === "Undo send delay must be 0 to 30 seconds", "Invalid undo delay admitted");
 
-// 2. Window state save + placement (desktop-runtime)
+// 2. Window state save + placement (desktop-runtime) + zero-drift NSWindowStyleMaskFullSizeContentView round-trip
 const placement = await morrow.invoke("live:smokeWindowAction", {
   action: "saveMainBounds", width: 840, height: 540,
 });
 assert(
   placement?.bounds?.width === 840 && placement?.bounds?.height === 540,
   `Saved main window bounds did not round-trip: ${JSON.stringify(placement?.bounds)}`,
+);
+const roundTrip = await morrow.invoke("live:smokeWindowAction", {
+  action: "verifyMainBoundsRoundTrip", width: 840, height: 540,
+});
+assert(
+  roundTrip?.ok === true
+    && roundTrip.heightDelta === 0
+    && roundTrip.widthDelta === 0
+    && roundTrip.placedHeightDelta === 0
+    && roundTrip.restoredFrameWidth === 840
+    && roundTrip.restoredFrameHeight === 540
+    && roundTrip.restoredContentHeight === 540
+    && roundTrip.fullSizeContentView === true
+    && roundTrip.titlebarAppearsTransparent === true
+    && roundTrip.titleVisibility === "hidden",
+  `Main window saveWindowState -> placeWindow round-trip drifted: ${JSON.stringify(roundTrip)}`,
 );
 
 // 3. SQLite/FTS synthetic mailbox list, search, openEmail, readCachedBody, error envelopes
@@ -1380,8 +1685,12 @@ await wait(async () => (await morrow.invoke("compose:smokeWindow", { id: cascade
 const composeChrome = await morrow.invoke("live:smokeWindowAction", { action: "inspectWindowChrome" });
 const c1Chrome = composeChrome?.compose?.find(w => w.id === cascade1.id);
 assert(
-  c1Chrome?.appearance === "NSAppearanceNameDarkAqua" && c1Chrome?.backgroundColorHex === "#141414",
-  `Compose window did not inherit dark appearance: ${JSON.stringify(c1Chrome)}`,
+  c1Chrome?.appearance === "NSAppearanceNameDarkAqua"
+    && c1Chrome?.backgroundColorHex === "#141414"
+    && c1Chrome?.fullSizeContentView === false
+    && c1Chrome?.titlebarAppearsTransparent === false
+    && c1Chrome?.titleVisibility === "visible",
+  `Compose window appearance/titlebar mismatch: ${JSON.stringify(c1Chrome)}`,
 );
 const cascade2 = await morrow.openComposeWindow({ title: "Cascade 2", subject: "Live Compose Assist", body: "Draft 2" });
 assert(cascade2?.ok === true && Number.isSafeInteger(cascade2.id), "Failed to open second cascade Compose window");
