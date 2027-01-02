@@ -42,11 +42,13 @@ async function run() {
         call = async (channel, payload) => {
           calendarCalls.push({ channel, payload });
           if (channel === "calendar:status") return { google: true };
+          if (channel === "mail:listProviderFolders") return { api: true, folders: [] };
           if (channel === "calendar:list") return { api: true, accountId: payload.accountId, calendars: [{ id: "primary", name: "Work" }], calendarIds: ["primary"], events: [] };
           if (channel === "calendar:createEvent") return { id: "synthetic" };
           throw Error("Unexpected IPC " + channel);
         };
         wire();
+        await ensureProviderFolders("box");
         await loadCalendar();
         calendarCalls.length = 0;
         globalThis.prepareMenu = text => {
@@ -124,6 +126,7 @@ async function run() {
         assert.equal(await page.locator("#calendar-start").inputValue(), "2027-01-13T09:00");
         await dialog.getByRole("button", { name: "Cancel" }).click();
         await page.evaluate(() => showFeatures());
+        await page.locator("#features-expand-all").click();
         assert.match(await page.locator("#features-catalog").innerText(), /Prepare a calendar event from selected mail/);
       }
       await page.close();

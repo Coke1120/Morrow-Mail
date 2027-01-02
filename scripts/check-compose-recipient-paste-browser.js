@@ -287,6 +287,7 @@ async function run() {
       closeDialog("compose");
       showFeatures();
     });
+    await page.locator("#features-expand-all").click();
     const featuresText = await page.locator("#features-catalog").innerText();
     assert.match(featuresText, /Paste recipients with auto-chips and batch review/);
     assert.match(featuresText, /Move recipient chips between fields/);

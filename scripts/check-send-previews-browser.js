@@ -111,6 +111,7 @@ async function run() {
     checks.push("local attachment advisory focuses the finding, excludes quotes and keeps confirmation available");
     if (process.argv.includes("--attachment-review-only")) {
       await page.evaluate(() => { showFeatures(); });
+      await page.locator("#features-expand-all").click();
       assert.match(await page.locator("#features-catalog").innerText(), /Check for missing attachments before sending/);
       assert.deepEqual(await page.evaluate(() => ipcCalls), []);
       assert.deepEqual(external, []);
@@ -213,6 +214,7 @@ async function run() {
     checks.push("Outbox saved content, queue-only read, account/status change and inert file metadata");
     await page.evaluate(() => { showFeatures(); });
     assert.equal(await page.getByRole("tab", {name:"Features",exact:true}).getAttribute("aria-selected"), "true");
+    await page.locator("#features-expand-all").click();
     assert.match(await page.locator("#features-catalog").innerText(), /Preview Send and scheduled previews show safe HTML/);
     assert.match(await page.locator("#features-catalog").innerText(), /Attachment downloads are unavailable in Outbox/);
     assert.match(await page.locator("#features-catalog").innerText(), /Check for missing attachments before sending/);
@@ -420,9 +422,18 @@ async function checkReadOnlyBodies(page) {
           body.querySelector("tr")?.cells.length, body.querySelectorAll("img").length];
       });
     }, theme);
-    assert.deepEqual(styles, Array.from({ length: 8 }, () => [
-      "rgb(255, 255, 255)", "rgb(28, 28, 28)", "normal", "content-box", 2, 0,
-    ]), theme);
+    const expected = theme === "dark"
+      ? [
+          ["rgb(31, 31, 31)", "rgb(255, 255, 255)", "normal", "content-box", 2, 0],
+          ["rgb(31, 31, 31)", "rgb(255, 255, 255)", "normal", "content-box", 2, 0],
+          ...Array.from({ length: 6 }, () => [
+            "rgb(255, 255, 255)", "rgb(28, 28, 28)", "normal", "content-box", 2, 0,
+          ]),
+        ]
+      : Array.from({ length: 8 }, () => [
+          "rgb(255, 255, 255)", "rgb(28, 28, 28)", "normal", "content-box", 2, 0,
+        ]);
+    assert.deepEqual(styles, expected, theme);
   }
 }
 run().catch(error => { console.error(error); process.exitCode = 1; });

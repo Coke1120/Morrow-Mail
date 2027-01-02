@@ -181,6 +181,7 @@ async function run() {
     assert.equal(await results.isVisible(), false);
 
     await page.evaluate(() => showFeatures());
+    await page.locator("#features-expand-all").click();
     assert.match(await page.locator("#features-catalog").innerText(), /Search loaded month in Calendar/);
 
     assert.deepEqual(errors, []);
