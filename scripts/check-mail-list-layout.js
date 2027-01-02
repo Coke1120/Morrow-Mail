@@ -964,3 +964,48 @@ test('applyMailColumnWidths updates aria-valuetext when toggling between automat
   f.ui.run("state.mailColumnWidths = {}; applyMailColumnWidths($('message-list'));");
   assert.equal(dateHandle.getAttribute('aria-valuetext'), '100 pixels, automatic width');
 });
+
+test('V25-W2-A default 2-line Inbox Cards, compactList=false, folder recipient gating, and 1-click Table columns toggle', async t => {
+  const f = uiFixture(t);
+  assert.equal(f.ui.run('state.prefs.compactList'), false);
+  assert.equal(f.get('pref-compact-list').checked, false);
+  assert.equal(f.ui.run('mailViewPref(state.prefs.mailView).listStyle'), 'cards');
+  f.ui.run(`
+    state.accounts = [{ id: 'a', email: 'me@fixture.invalid', folders: { primary: [
+      { id: 'INBOX', name: 'Inbox', wellKnownName: 'inbox' },
+      { id: 'SENT', name: 'Sent', wellKnownName: 'sentitems' },
+      { id: 'DRAFTS', name: 'Drafts', wellKnownName: 'drafts' },
+    ], more: [] } }];
+    state.accountId = 'a'; state.folderId = 'INBOX';
+    wireMailView();
+    applyMailView();
+  `);
+  assert.equal(f.get('messages').dataset.listStyle, 'cards');
+  assert.equal(f.get('messages').dataset.showRecipientCard, 'false');
+  assert.equal(f.get('mail-view-style-cards').getAttribute('aria-checked'), 'true');
+  assert.equal(f.get('mail-view-style-table').getAttribute('aria-checked'), 'false');
+
+  // Sent, Drafts, and Outbox enable recipient display in Cards mode
+  f.ui.run("state.folderId = 'SENT'; applyMailView();");
+  assert.equal(f.get('messages').dataset.showRecipientCard, 'true');
+  f.ui.run("state.folderId = 'DRAFTS'; applyMailView();");
+  assert.equal(f.get('messages').dataset.showRecipientCard, 'true');
+  f.ui.run("state.folderId = 'INBOX'; state.outbox = true; applyMailView();");
+  assert.equal(f.get('messages').dataset.showRecipientCard, 'true');
+  f.ui.run("state.outbox = false; applyMailView();");
+  assert.equal(f.get('messages').dataset.showRecipientCard, 'false');
+
+  // 1-click toggle to Table columns and back to Cards
+  f.get('mail-view-open').click();
+  assert.equal(f.get('mail-view-menu').hidden, false);
+  f.get('mail-view-style-table').click();
+  await settle();
+  assert.equal(f.get('messages').dataset.listStyle, 'table');
+  assert.equal(f.get('mail-view-style-table').getAttribute('aria-checked'), 'true');
+  assert.equal(f.window.localStorage.getItem('morrow.mailListStyle'), 'table');
+  f.get('mail-view-open').click();
+  f.get('mail-view-style-cards').click();
+  await settle();
+  assert.equal(f.get('messages').dataset.listStyle, 'cards');
+  assert.equal(f.window.localStorage.getItem('morrow.mailListStyle'), 'cards');
+});

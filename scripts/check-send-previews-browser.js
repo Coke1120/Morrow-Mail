@@ -222,6 +222,94 @@ async function run() {
     checks.push("provider-reordered Compose draft, light and dark preview, and stable send and schedule body");
     await checkReadOnlyBodies(page);
     checks.push("all eight read-only bodies use white HTML paper in both themes and block remote content");
+    // V25-W2-A: Verify 1-click Send + Undo toast vs risk-triggered Preview send + pasted table outgoing borders
+    const v25SendCheck = await page.evaluate(async () => {
+      const scheduledCalls = [];
+      const origSend = sendMail;
+      const origCall = call;
+      call = async (channel, params) => {
+        if (channel === "mail:scheduleSend") {
+          scheduledCalls.push(params);
+          return { id: "outbox-v25-1", ...params, status: "pending", outbox: true };
+        }
+        if (channel === "mail:listScheduled") return scheduledCalls.map((row, idx) => ({ id: "outbox-v25-" + (idx + 1), ...row, status: "pending", outbox: true }));
+        return origCall(channel, params);
+      };
+      sendMail = async payload => {
+        const res = await call("mail:scheduleSend", { ...payload, sendAt: new Date(Date.now() + 30000).toISOString(), outbox: true });
+        syncOutboxUndoBanner([res]);
+        showStatus("Queued in Outbox. You can undo until it sends.");
+      };
+      $("compose-to").value = "recipient@fixture.invalid";
+      $("compose-cc").value = "";
+      $("compose-bcc").value = "";
+      $("compose-subject").value = "Quick note";
+      state.composeAttachments = [];
+      state.composeQuote = null;
+      state.botDraftReview = null;
+      setAlwaysPreviewSend(false);
+      writeComposeBody("", '<p>Quick clean note.</p><table class="compose-pasted-table" cellspacing="0" cellpadding="6"><thead><tr><th>Col</th><th>Val</th></tr></thead><tbody><tr><td>A</td><td>1</td></tr></tbody></table>');
+      syncComposePlainFromEditor();
+      const editorHasStyle = $("compose-editor").querySelector("table")?.hasAttribute("style") ?? false;
+      const outgoingHtml = composePayload(composeAccount()).body;
+      openDialog("compose");
+      await requestSendPreview();
+      const cleanPreviewOpen = $("compose-preview").open;
+      const undoHiddenAfterClean = $("undo-send").hidden;
+      const undoTextAfterClean = $("undo-send").textContent;
+      const queuedCount = scheduledCalls.length;
+
+      // Missing attachment phrase triggers Preview send
+      writeComposeBody("", "<p>Please see attached summary.</p>");
+      syncComposePlainFromEditor();
+      await requestSendPreview();
+      const missingAttachPreviewOpen = $("compose-preview").open;
+      await cancelComposePreview();
+
+      // External recipient triggers Preview send
+      writeComposeBody("", "<p>External hello.</p>");
+      syncComposePlainFromEditor();
+      $("compose-to").value = "outside@external.invalid";
+      await requestSendPreview();
+      const externalPreviewOpen = $("compose-preview").open;
+      await cancelComposePreview();
+
+      // Bot draft review ALWAYS triggers Preview send
+      $("compose-to").value = "recipient@fixture.invalid";
+      state.botDraftReview = { id: "bot-v25" };
+      await requestSendPreview();
+      const botPreviewOpen = $("compose-preview").open;
+      await cancelComposePreview();
+      state.botDraftReview = null;
+
+      await closeDialog("compose");
+      hideOutboxUndoBanner();
+      sendMail = origSend;
+      call = origCall;
+      return {
+        editorHasStyle,
+        outgoingHasBorderCollapse: /border-collapse:\s*collapse/i.test(outgoingHtml),
+        outgoingHasCellBorder: /border:\s*1px solid #d5ddd8/i.test(outgoingHtml),
+        cleanPreviewOpen,
+        undoHiddenAfterClean,
+        undoTextAfterClean,
+        queuedCount,
+        missingAttachPreviewOpen,
+        externalPreviewOpen,
+        botPreviewOpen,
+      };
+    });
+    assert.equal(v25SendCheck.editorHasStyle, false, "editor DOM table has zero inline style");
+    assert.equal(v25SendCheck.outgoingHasBorderCollapse, true, "outgoing table includes border-collapse");
+    assert.equal(v25SendCheck.outgoingHasCellBorder, true, "outgoing cells include 1px solid border");
+    assert.equal(v25SendCheck.cleanPreviewOpen, false, "clean 1-click send skips Preview send");
+    assert.equal(v25SendCheck.queuedCount, 1, "clean 1-click send queues Outbox directly");
+    assert.equal(v25SendCheck.undoHiddenAfterClean, false, "Undo send toast is immediately visible");
+    assert.match(v25SendCheck.undoTextAfterClean, /Undo send/);
+    assert.equal(v25SendCheck.missingAttachPreviewOpen, true, "missing attachment triggers Preview send");
+    assert.equal(v25SendCheck.externalPreviewOpen, true, "external recipient triggers Preview send");
+    assert.equal(v25SendCheck.botPreviewOpen, true, "bot draft always triggers Preview send");
+    checks.push("v2.5 1-click Send + Undo toast, risk-only Preview send, and outgoing pasted table borders");
     await page.waitForTimeout(100);
     assert.deepEqual(await page.evaluate(() => ipcCalls.map(row => row.channel)), ["mail:listScheduled"]);
     assert.equal(await page.evaluate(() => window.attack || 0), 0);

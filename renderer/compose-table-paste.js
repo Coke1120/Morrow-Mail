@@ -442,5 +442,79 @@
     });
   }
 
-  window.morrowComposeTablePaste = Object.freeze({ mount });
+  function mergeInlineStyleAttr(attrs, defaults) {
+    const stylePattern = /\bstyle\s*=\s*"([^"]*)"/i;
+    const match = stylePattern.exec(attrs);
+    const existingText = match ? match[1].trim() : "";
+    const existingProps = new Set();
+    const parts = [];
+    if (existingText) {
+      for (const rawDecl of existingText.split(";")) {
+        const decl = rawDecl.trim();
+        if (!decl) continue;
+        const colon = decl.indexOf(":");
+        if (colon > 0) {
+          existingProps.add(decl.slice(0, colon).trim().toLowerCase());
+        }
+        parts.push(decl);
+      }
+    }
+    const additions = [];
+    for (const [prop, val] of defaults) {
+      if (!existingProps.has(prop)) additions.push(`${prop}: ${val}`);
+    }
+    if (!additions.length) return attrs;
+    const merged = [...parts, ...additions].join("; ") + ";";
+    if (match) {
+      return attrs.slice(0, match.index)
+        + `style="${merged}"`
+        + attrs.slice(match.index + match[0].length);
+    }
+    return `${attrs} style="${merged}"`;
+  }
+
+  function hasPastedTableClass(attrs) {
+    const match = /\bclass\s*=\s*"([^"]*)"/i.exec(attrs);
+    if (!match) return false;
+    return match[1].split(/\s+/).some(token => token === "compose-pasted-table" || token === "mmail-compose-pasted-table");
+  }
+
+  const OUTGOING_TABLE_DEFAULTS = [
+    ["border-collapse", "collapse"],
+    ["border-spacing", "0"],
+  ];
+  const OUTGOING_TD_DEFAULTS = [
+    ["border", "1px solid #d5ddd8"],
+    ["padding", "6px 10px"],
+    ["text-align", "left"],
+    ["vertical-align", "top"],
+  ];
+  const OUTGOING_TH_DEFAULTS = [
+    ...OUTGOING_TD_DEFAULTS,
+    ["background-color", "#f2f6f3"],
+    ["font-weight", "600"],
+  ];
+
+  function inlineOutgoingTableStyles(html) {
+    if (typeof html !== "string" || !/(?:mmail-)?compose-pasted-table/i.test(html)) return html;
+    const tableStack = [];
+    return html.replace(/<(\/?)(table|th|td)\b([^>]*)>/gi, (full, slash, rawTag, attrs) => {
+      const tag = rawTag.toLowerCase();
+      if (tag === "table") {
+        if (slash) {
+          tableStack.pop();
+          return full;
+        }
+        const isPasted = hasPastedTableClass(attrs);
+        tableStack.push(isPasted);
+        if (!isPasted) return full;
+        return `<${rawTag}${mergeInlineStyleAttr(attrs, OUTGOING_TABLE_DEFAULTS)}>`;
+      }
+      if (slash || !tableStack.length || !tableStack[tableStack.length - 1]) return full;
+      const defaults = tag === "th" ? OUTGOING_TH_DEFAULTS : OUTGOING_TD_DEFAULTS;
+      return `<${rawTag}${mergeInlineStyleAttr(attrs, defaults)}>`;
+    });
+  }
+
+  window.morrowComposeTablePaste = Object.freeze({ mount, inlineOutgoingTableStyles });
 })();

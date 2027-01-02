@@ -468,14 +468,15 @@ const state = {
     snooze: false,
     quoteWidth: 420,
     syncHorizon: 0,
-    compactList: true,
+    compactList: false,
     dateSeparators: readMailDateSeparators(),
+    alwaysPreviewSend: readAlwaysPreviewSend(),
     mailNotifications: true,
     mailNotificationPreview: "hidden",
     collapsedFolders: {},
     scheduleDelay: 0,
     layout: { folders: 260, list: 360, reading: 0 },
-    mailView: { layout: "right", listHeight: 320 },
+    mailView: { layout: "right", listHeight: 320, listStyle: readSavedMailListStyle() || "cards" },
     timeFormat: "system",
     dateFormat: "system",
   },
@@ -3348,6 +3349,10 @@ function paintMailListColumns(list) {
     header.addEventListener("contextmenu", event => openMailColumnMenu(event, event.target.closest("button") || header.querySelector("button:not(:disabled)")));
     list.prepend(header);
   }
+  const cardsMode = isCardsListStyle();
+  header.inert = cardsMode;
+  if (cardsMode) header.setAttribute("aria-hidden", "true");
+  else header.removeAttribute("aria-hidden");
   const visible = visibleMailColumns();
   const headerRow = header.querySelector('[role="row"]');
   if (!visible.includes("location")) headerRow.querySelector('[data-sort-key="location"]')?.remove();
@@ -6003,12 +6008,47 @@ let mailViewSave = Promise.resolve();
 let mailViewScrollScope = "";
 const mailViewScroll = new Map();
 const mailViewLabels = { right: "Right preview", bottom: "Bottom preview", window: "Separate window" };
+const mailListStyleKey = "morrow.mailListStyle";
+const mailListStyleLabels = { cards: "Cards (2-line)", table: "Table columns" };
+
+function readSavedMailListStyle() {
+  try {
+    const raw = typeof localStorage !== "undefined" ? localStorage.getItem("morrow.mailListStyle") : null;
+    if (raw === "cards" || raw === "table") return raw;
+  } catch {}
+  return null;
+}
+
+function writeSavedMailListStyle(style) {
+  try {
+    if (typeof localStorage !== "undefined" && (style === "cards" || style === "table")) {
+      localStorage.setItem("morrow.mailListStyle", style);
+    }
+  } catch {}
+}
 
 function mailViewPref(value) {
+  const explicitStyle = value && (value.listStyle === "cards" || value.listStyle === "table") ? value.listStyle : null;
+  const listStyle = explicitStyle || readSavedMailListStyle() || "cards";
   return {
     layout: value && Object.hasOwn(mailViewLabels, value.layout) ? value.layout : "right",
     listHeight: value && Number.isInteger(value.listHeight) && value.listHeight >= 200 && value.listHeight <= 1600 ? value.listHeight : 320,
+    listStyle,
   };
+}
+
+function isCardsListStyle() {
+  return mailViewPref(state.prefs.mailView).listStyle !== "table";
+}
+
+function isRecipientFocusedFolder() {
+  if (state.outbox) return true;
+  if (state.allInbox && (state.allInboxFolder === "sent" || state.allInboxFolder === "drafts")) return true;
+  const folder = typeof selectedFolderNode === "function" ? selectedFolderNode() : null;
+  const role = typeof canonicalFolderRole === "function"
+    ? canonicalFolderRole(folder?.wellKnownName || folder?.wellKnown || folder?.name || "")
+    : "";
+  return role === "sentitems" || role === "drafts";
 }
 
 function effectiveMailViewLayout() {
@@ -6078,9 +6118,30 @@ function applyMailView() {
   }
   if (previous !== layout) syncMailSplitterValues();
   const opener = $("mail-view-open");
-  if (opener) opener.title = "Reading layout: " + mailViewLabels[pref.layout];
-  for (const button of shell.ownerDocument.querySelectorAll("[data-mail-view]")) {
+  if (opener) opener.title = "Reading layout: " + mailViewLabels[pref.layout] + " · " + mailListStyleLabels[pref.listStyle];
+  const messagesEl = $("messages");
+  const previousStyle = messagesEl?.dataset?.listStyle;
+  if (messagesEl && messagesEl.dataset) {
+    messagesEl.dataset.listStyle = pref.listStyle;
+    messagesEl.dataset.showRecipientCard = isRecipientFocusedFolder() ? "true" : "false";
+  }
+  const colHeader = list?.querySelector?.(".mail-list-columns");
+  if (colHeader) {
+    const cardsMode = pref.listStyle !== "table";
+    colHeader.inert = cardsMode;
+    if (cardsMode) colHeader.setAttribute("aria-hidden", "true");
+    else colHeader.removeAttribute("aria-hidden");
+  }
+  if (previousStyle && previousStyle !== pref.listStyle && list) {
+    cancelMailColumnResize();
+    if (pref.listStyle === "table") applyMailColumnWidths(list, false, true);
+  }
+  const viewMenu = $("mail-view-menu") || shell.ownerDocument;
+  for (const button of viewMenu.querySelectorAll("[data-mail-view]")) {
     button.setAttribute("aria-checked", String(button.dataset.mailView === pref.layout));
+  }
+  for (const button of viewMenu.querySelectorAll("[data-mail-list-style]")) {
+    button.setAttribute("aria-checked", String(button.dataset.mailListStyle === pref.listStyle));
   }
   paintMailDateSeparatorsControl();
 }
@@ -6097,8 +6158,10 @@ async function loadMailView() {
 
 function saveMailView(pref) {
   const revision = ++mailViewRevision;
-  state.prefs.mailView = mailViewPref(pref);
-  const saved = { ...state.prefs.mailView };
+  const normalized = mailViewPref(pref);
+  state.prefs.mailView = normalized;
+  writeSavedMailListStyle(normalized.listStyle);
+  const saved = { layout: normalized.layout, listHeight: normalized.listHeight };
   applyMailView();
   mailViewSave = mailViewSave.catch(() => {}).then(() => api.invoke("morrow:configSetMailView", saved));
   mailViewSave.catch(() => {
@@ -6234,7 +6297,7 @@ function wireMailView() {
   if (!control || control.dataset.wired) return;
   control.dataset.wired = "1";
   wireSyncDropdown();
-  const items = [...menu.querySelectorAll("[data-mail-view], [data-mail-date-separators], [data-mail-folder-sort]")];
+  const items = [...menu.querySelectorAll("[data-mail-list-style], [data-mail-view], [data-mail-date-separators], [data-mail-folder-sort]")];
   const visibleItems = () => items.filter(item => !item.hidden && !item.disabled);
   const open = (last = false) => {
     paintFolderSortControls();
@@ -6285,6 +6348,11 @@ function wireMailView() {
     event.preventDefault(); event.stopPropagation(); active[next].focus();
   });
   for (const item of items) item.addEventListener("click", () => {
+    if (item.dataset.mailListStyle) {
+      saveMailView({ ...mailViewPref(state.prefs.mailView), listStyle: item.dataset.mailListStyle }).catch(() => {});
+      closeMailViewMenu(true);
+      return;
+    }
     if (item.dataset.mailDateSeparators) {
       setMailDateSeparators(!state.prefs.dateSeparators);
       closeMailViewMenu(true);
@@ -12141,6 +12209,24 @@ function mailListDateText(date, now = new Date()) {
   return displayStamp(date, date.toDateString() === now.toDateString() ? "time" : "date");
 }
 
+function readAlwaysPreviewSend() {
+  try { return localStorage.getItem("morrow.alwaysPreviewSend") === "true"; }
+  catch { return false; }
+}
+
+function paintAlwaysPreviewSendControl() {
+  const enabled = state.prefs.alwaysPreviewSend === true;
+  const checkbox = $("pref-always-preview-send");
+  if (checkbox) checkbox.checked = enabled;
+}
+
+function setAlwaysPreviewSend(enabled) {
+  const next = enabled === true;
+  state.prefs.alwaysPreviewSend = next;
+  try { localStorage.setItem("morrow.alwaysPreviewSend", next ? "true" : "false"); } catch { /* Keep window choice. */ }
+  paintAlwaysPreviewSendControl();
+}
+
 function readMailDateSeparators() {
   try { return localStorage.getItem("morrow.mailDateSeparators") === "true"; }
   catch { return false; }
@@ -13341,7 +13427,12 @@ function renderList(patchHint = null) {
   const list = $("message-list");
   const delegation = ensureMailListDelegation(list);
   const columnHeader = paintMailListColumns(list);
-  $("messages").classList.toggle("compact-list", state.prefs.compactList === true);
+  const messagesEl = $("messages");
+  messagesEl.classList.toggle("compact-list", state.prefs.compactList === true);
+  if (messagesEl.dataset) {
+    messagesEl.dataset.listStyle = mailViewPref(state.prefs.mailView).listStyle;
+    messagesEl.dataset.showRecipientCard = isRecipientFocusedFolder() ? "true" : "false";
+  }
   const account = selectedAccount();
   const folder = foldersOf(account).find((item) => item.id === state.folderId);
   const title = $("list-title");
@@ -24973,12 +25064,15 @@ function composePayload(account) {
   const plain = $("compose-body").value;
   const quote = state.composeQuote && !state.composeQuote.inEditor && state.composeQuote.text;
   const rich = readComposeEditorHtml();
+  const outgoingRich = rich && window.morrowComposeTablePaste?.inlineOutgoingTableStyles
+    ? window.morrowComposeTablePaste.inlineOutgoingTableStyles(rich)
+    : rich;
   const payload = {
     accountId: account.id,
     to: $("compose-to").value.trim(),
     subject: $("compose-subject").value,
-    body: rich
-      ? window.morrowComposeFormat.serialize(rich, outgoingBody("", quote))
+    body: outgoingRich
+      ? window.morrowComposeFormat.serialize(outgoingRich, outgoingBody("", quote))
       : toHtml(outgoingBody(plain, quote)),
     fromAddress: meta.fromAddress || account.preferredFromAddress || account.email,
     fromDisplayName: meta.fromDisplayName,
@@ -25032,7 +25126,10 @@ function syncComposeActions() {
   const account = composeAccount();
   const live = isLive(account);
   const locked = composeActionsLocked();
-  for (const id of ["compose-save", "compose-send", "compose-schedule"]) $(id).disabled = !live || locked || !!state.composeIdentityError;
+  for (const id of ["compose-save", "compose-send", "compose-schedule", "compose-preview-open"]) {
+    const btn = $(id);
+    if (btn) btn.disabled = !live || locked || !!state.composeIdentityError;
+  }
   $("compose-schedule").disabled = !live || locked || !!state.composeIdentityError || !!state.botDraftReview;
   const sendButton = $("compose-send");
   if (sendButton) {
@@ -25188,6 +25285,7 @@ function applyComposeReplyScope() {
   state.composeIdentity.seeds.cc = { base: parties.cc, locked: false };
   state.composeShowCc = !!cc.trim();
   const { session, accountId, accountEpoch, sourceMessageId } = preview;
+  state.composeReplyBaseline = { session, accountId, accountEpoch, sourceMessageId, to: parties.to, cc };
   window.morrowComposeRecipientReview.reanchorReply({ session, accountId, accountEpoch, sourceMessageId }, parties, context, bcc);
   syncComposeRecipientRows();
   if (!cleanComposeSubjectTitle($("compose-subject").value)) syncComposeWindowTitle();
@@ -27648,6 +27746,8 @@ async function initializeComposeIdentity(fields) {
     if (source.id && source.id === fields.sourceMessageId && source.id === state.composeMeta.sourceMessageId
         && source.accountId === account.id && fields.accountId === account.id && current?.id === account.id
         && (current.bodyEpoch ?? 0) === accountEpoch && (source.bodyEpoch == null || source.bodyEpoch === accountEpoch)) {
+      const seededBaselineCc = window.morrowComposePolicy.seedRecipients(parties.cc, context.defaultCc, [parties.to, fields.bcc], context.selfAddresses);
+      state.composeReplyBaseline = { session, accountId: account.id, accountEpoch, sourceMessageId: source.id, to: parties.to, cc: seededBaselineCc };
       window.morrowComposeRecipientReview?.captureReply({ session, accountId: account.id, accountEpoch, sourceMessageId: source.id },
         parties, context, fields.bcc);
     }
@@ -27802,6 +27902,7 @@ async function switchComposeMailbox(accountId, fromAddress) {
     paintComposeIdentity();
     paintComposeNote();
     switched = true;
+    state.composeReplyBaseline = null;
     window.morrowComposeRecipientReview?.reset();
     state.composeDraftPdf = null;
     state.composeInboxDraft = null;
@@ -28309,6 +28410,7 @@ async function openCompose(seed) {
   state.composeSession = (state.composeSession || 0) + 1;
   closeComposeReplyScopePreview();
   resetComposeDrop();
+  state.composeReplyBaseline = null;
   window.morrowComposeRecipientReview?.reset();
   composeCalendarCaret = null;
   state.composePdfBytes?.clear();
@@ -29656,13 +29758,202 @@ function openComposePreview(when, scheduleDescription) {
   return true;
 }
 
+const COMPOSE_CONSUMER_MAIL_DOMAINS = new Set([
+  "gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com", "msn.com",
+  "icloud.com", "me.com", "mac.com", "yahoo.com", "ymail.com", "proton.me", "protonmail.com",
+  "fastmail.com", "aol.com", "qq.com", "163.com", "126.com",
+]);
+const COMPOSE_LARGE_BCC_THRESHOLD = 5;
+const COMPOSE_NEWER_REPLY_FAST_TIMEOUT_MS = 150;
+
+function parseComposeRecipientEntriesForRisk(rawText) {
+  const text = String(rawText || "");
+  if (!text.trim()) return { addresses: [], unreadable: 0 };
+  const policy = window.morrowComposePolicy;
+  const ranges = typeof window.morrowRecipientSuggest?.recipientRanges === "function"
+    ? window.morrowRecipientSuggest.recipientRanges(text, { trailingComments: true })
+    : null;
+  const tokens = ranges
+    ? ranges.map(({ start, end, mailboxEnd }) => ({
+      raw: text.slice(start, end).trim(),
+      prefix: (mailboxEnd === undefined ? text.slice(start, end) : text.slice(start, mailboxEnd)).trim(),
+    })).filter(entry => entry.raw)
+    : text.split(/[,;]/).map(item => ({ raw: item.trim(), prefix: item.trim() })).filter(entry => entry.raw);
+  const addresses = [];
+  let unreadable = 0;
+  for (const { raw, prefix } of tokens) {
+    if (/[\p{Cc}\p{Cf}]/u.test(raw)) { unreadable += 1; continue; }
+    let malformed = false;
+    const masked = prefix.replace(/"(?:[^"\\]|\\.)*"|\((?:[^()\\]|\\.)*\)|["()\\]/g, part => {
+      if (part.length === 1) malformed = true;
+      return part.startsWith("(") ? " ".repeat(part.length) : part;
+    }).trim();
+    if (malformed) { unreadable += 1; continue; }
+    const named = /^((?:[^"<>]|"(?:[^"\\]|\\.)*")*)<([^<>]+)>$/.exec(masked);
+    let candidate = "";
+    if (named) {
+      const unquoted = named[1].replace(/"(?:[^"\\]|\\.)*"/g, " ");
+      if (!/(?:^|\s)\S+@\S+\.\S+(?:\s|$)/.test(unquoted) && (!policy || policy.addresses(unquoted).length === 0)) {
+        candidate = named[2].trim();
+      }
+    } else {
+      candidate = masked;
+    }
+    const at = candidate.lastIndexOf("@");
+    if (!candidate || /[<>\p{Cc}\p{Cf}]/u.test(candidate) || at <= 0) {
+      unreadable += 1;
+      continue;
+    }
+    const rawDomain = candidate.slice(at + 1).trim();
+    let domain = "";
+    if (/[^\x00-\x7f]/.test(rawDomain)) {
+      if (/^[a-z0-9.\-\u0080-\u{10ffff}]+$/iu.test(rawDomain) && typeof URL === "function") {
+        try { domain = policy ? policy.domain(new URL("https://" + rawDomain).hostname) : new URL("https://" + rawDomain).hostname.toLowerCase(); }
+        catch { domain = ""; }
+      }
+    } else {
+      domain = policy ? policy.domain(rawDomain) : rawDomain.toLowerCase();
+    }
+    const normalized = domain
+      ? (policy ? policy.address(candidate.slice(0, at + 1) + domain) : candidate.slice(0, at + 1) + domain)
+      : "";
+    if (normalized) addresses.push({ address: normalized, domain });
+    else unreadable += 1;
+  }
+  if (!addresses.length && !unreadable && text.trim()) unreadable += 1;
+  return { addresses, unreadable };
+}
+
+function assessComposeSendRisks(payload, account) {
+  const reasons = [];
+  if (state.botDraftReview != null) reasons.push("bot-draft-review");
+  if (state.prefs.alwaysPreviewSend === true) reasons.push("always-preview-pref");
+  const attachmentReview = window.morrowComposeAttachmentReview?.missing(composeAttachmentReviewText(), payload.attachments) || [];
+  if (attachmentReview.length > 0) reasons.push("missing-attachment");
+  if ($("compose-preview-recipient-domains-input")?.value?.trim()) reasons.push("expected-domains-filter");
+  if ($("compose-preview-bcc-roster-input")?.value?.trim()) reasons.push("bcc-roster-check");
+
+  const toParsed = parseComposeRecipientEntriesForRisk(payload.to);
+  const ccParsed = parseComposeRecipientEntriesForRisk(payload.cc);
+  const bccParsed = parseComposeRecipientEntriesForRisk(payload.bcc);
+  if (toParsed.unreadable + ccParsed.unreadable + bccParsed.unreadable > 0) {
+    reasons.push("unreadable-recipient");
+  }
+  const bccSet = new Set(bccParsed.addresses.map(item => item.address));
+  if (bccSet.size >= COMPOSE_LARGE_BCC_THRESHOLD) reasons.push("large-bcc");
+
+  const baseline = state.composeReplyBaseline;
+  if (baseline && baseline.session === state.composeSession && baseline.accountId === payload.accountId
+      && baseline.sourceMessageId === payload.sourceMessageId
+      && baseline.accountEpoch === (account?.bodyEpoch ?? 0)
+      && typeof window.morrowComposeRecipientReview?.diffRecipients === "function") {
+    const changes = window.morrowComposeRecipientReview.diffRecipients(
+      { to: baseline.to, cc: baseline.cc },
+      { to: payload.to || "", cc: payload.cc || "" },
+    );
+    if (changes.length > 0) reasons.push("reply-recipient-changed");
+  }
+
+  const policy = window.morrowComposePolicy;
+  const domainOf = addr => {
+    const raw = String(addr || "").trim();
+    const at = raw.lastIndexOf("@");
+    if (at <= 0) return "";
+    const host = raw.slice(at + 1);
+    return policy ? policy.domain(host) : host.toLowerCase();
+  };
+  const senderDomain = domainOf(payload.fromAddress || account?.email);
+  const ownDomains = new Set();
+  if (senderDomain) ownDomains.add(senderDomain);
+  for (const acct of state.accounts || []) {
+    const d = domainOf(acct?.email);
+    if (d) ownDomains.add(d);
+  }
+  const allRecipients = [...toParsed.addresses, ...ccParsed.addresses, ...bccParsed.addresses];
+  const externalDomains = new Set();
+  const nonConsumerExternalDomains = new Set();
+  for (const item of allRecipients) {
+    if (!item.domain || ownDomains.has(item.domain)) continue;
+    externalDomains.add(item.domain);
+    if (!COMPOSE_CONSUMER_MAIL_DOMAINS.has(item.domain)) nonConsumerExternalDomains.add(item.domain);
+  }
+  if (senderDomain && !COMPOSE_CONSUMER_MAIL_DOMAINS.has(senderDomain) && externalDomains.size > 0) {
+    reasons.push("external-recipient");
+  } else if (nonConsumerExternalDomains.size >= 2) {
+    reasons.push("mixed-external-domains");
+  }
+  return { reasons, attachmentReview };
+}
+
+async function checkComposeNewerReplyFast(payload, account, timeoutMs = COMPOSE_NEWER_REPLY_FAST_TIMEOUT_MS) {
+  if (!["reply", "all"].includes(payload.kind)) return false;
+  const { accountId, sourceMessageId, threadId, fromAddress } = payload;
+  if (!sourceMessageId || !threadId || !isLive(account) || state.composeIdentityError) return false;
+  const selfAddresses = new Set(window.morrowComposePolicy.addresses([account.email, fromAddress, state.composeIdentity?.selfAddresses]));
+  if (!selfAddresses.size) return false;
+
+  const localCandidates = [];
+  if (Array.isArray(state.thread) && state.thread.length) localCandidates.push(...state.thread);
+  if (Array.isArray(state.emails) && state.emails.length) {
+    for (const row of state.emails) {
+      if (row && row.accountId === accountId && row.threadId === threadId) localCandidates.push(row);
+    }
+  }
+  if (localCandidates.length && findComposePreviewNewerReply(localCandidates, payload, selfAddresses).status === "newer") {
+    return true;
+  }
+
+  let timer = null;
+  try {
+    const members = await Promise.race([
+      Promise.resolve().then(() => call("mail:listThreadMessages", {
+        accountId,
+        threadId,
+        emailId: sourceMessageId,
+        headersOnly: true,
+      })).catch(() => null),
+      new Promise(resolve => {
+        timer = setTimeout(() => resolve(null), timeoutMs);
+        if (timer && typeof timer.unref === "function") timer.unref();
+      }),
+    ]);
+    if (!Array.isArray(members)) return false;
+    return findComposePreviewNewerReply(members, payload, selfAddresses).status === "newer";
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function submitComposeSend(when) {
+  flushComposeEditorPending();
+  if (!composeReady()) return false;
+  const account = composeAccount();
+  const session = state.composeSession;
+  const snapshot = composeSnapshot();
+  const payload = JSON.parse(JSON.stringify(composePayload(account)));
+  const { reasons } = assessComposeSendRisks(payload, account);
+  if (reasons.length > 0) return openComposePreview(when);
+
+  if (["reply", "all"].includes(payload.kind) && payload.sourceMessageId && payload.threadId) {
+    const hasNewerReply = await checkComposeNewerReplyFast(payload, account, COMPOSE_NEWER_REPLY_FAST_TIMEOUT_MS);
+    if (session !== state.composeSession || snapshot !== composeSnapshot() || !composeReady()) return false;
+    if (hasNewerReply) return openComposePreview(when);
+  }
+
+  if (when instanceof Date && !Number.isNaN(when.getTime())) {
+    return scheduleMail(when, payload);
+  }
+  await sendMail(payload);
+  return true;
+}
+
 function requestSendPreview() {
-  return openComposePreview(pendingScheduleWhen());
+  return submitComposeSend(pendingScheduleWhen());
 }
 
 function requestSendNowPreview() {
   if (state.botDraftReview) return false;
-  return openComposePreview(null);
+  return submitComposeSend(null);
 }
 
 function requestSchedulePreview() {
@@ -29987,8 +30278,10 @@ async function sendMail(reviewedPayload) {
   state.composePending = true;
   syncCompose();
   let queued = false;
+  let scheduledRow = null;
+  const sendAt = new Date(Date.now() + delay).toISOString();
   try {
-    await call("mail:scheduleSend", { ...payload, sendAt: new Date(Date.now() + delay).toISOString(), outbox: true });
+    scheduledRow = await call("mail:scheduleSend", { ...payload, sendAt, outbox: true });
     queued = true;
     state.agentReplyTodo = null;
     state.agentReplySource = null;
@@ -30006,6 +30299,10 @@ async function sendMail(reviewedPayload) {
     syncCompose();
   }
   if (!queued) return;
+  const undoId = scheduledRow?.id || scheduledRow?.scheduledId;
+  if (undoId) {
+    syncOutboxUndoBanner([{ ...payload, ...scheduledRow, id: undoId, outbox: true, status: "pending", sendAt }]);
+  }
   showStatus("Queued in Outbox. You can undo until it sends.");
   if (isComposeWindow() && api && typeof api.allowComposeClose === "function") {
     api.allowComposeClose();
@@ -31872,6 +32169,7 @@ async function loadShellPrefs(selectedChannels = null) {
   }
   next.mailView = state.prefs.mailView;
   next.dateSeparators = state.prefs.dateSeparators;
+  next.alwaysPreviewSend = state.prefs.alwaysPreviewSend;
   state.prefs = next;
   if (has("config:getTheme") || has("morrow:configGetAccent")) applyLook(next);
   if (has("morrow:configGetLayoutPanes")) applyLayoutPanes(next.layout);
@@ -45323,6 +45621,10 @@ function wire() {
   $("pref-date-separators")?.addEventListener("change", event => {
     setMailDateSeparators(event.currentTarget.checked);
   });
+  paintAlwaysPreviewSendControl();
+  $("pref-always-preview-send")?.addEventListener("change", event => {
+    setAlwaysPreviewSend(event.currentTarget.checked);
+  });
   for (const row of prefRows()) {
     $(row[0]).addEventListener("change", () => {
       savePref(row);
@@ -45608,6 +45910,7 @@ function wire() {
   $("compose-save").addEventListener("click", () => guard(saveDraft));
   $("compose-schedule").addEventListener("click", () => guard(requestSchedulePreview));
   $("compose-send-now").addEventListener("click", () => guard(requestSendNowPreview));
+  $("compose-preview-open")?.addEventListener("click", () => guard(() => openComposePreview(pendingScheduleWhen())));
   $("compose-form").addEventListener("submit", (event) => {
     event.preventDefault();
     guard(requestSendPreview);
