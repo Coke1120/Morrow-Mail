@@ -1,12 +1,18 @@
 #reader .reader-width,
-#reader .reader-contrast {
+#reader .reader-contrast,
+#reader .reader-paper-theme {
   display: inline-flex;
   align-items: center;
   gap: 0.35rem;
 }
 
+#reader .reader-paper-theme[hidden] {
+  display: none;
+}
+
 #reader .reader-width svg.ico,
-#reader .reader-contrast svg.ico {
+#reader .reader-contrast svg.ico,
+#reader .reader-paper-theme svg.ico {
   flex: none;
 }
 
@@ -35,6 +41,37 @@
 .reader-comfortable-width :is(pre, .reader-command) {
   white-space: pre !important;
   overflow-wrap: normal !important;
+}
+
+:root[data-theme="dark"] #reader .body.is-html[data-mail-surface="plain-html"]:not([data-mail-paper-override="light"]),
+:root[data-theme="dark"] #reader .body.is-html[data-mail-paper-override="dark"] {
+  background: var(--paper);
+  color: var(--ink);
+  color-scheme: dark;
+}
+
+:root[data-theme="dark"] #reader .body.is-html[data-mail-surface="plain-html"]:not([data-mail-paper-override="light"]) a,
+:root[data-theme="dark"] #reader .body.is-html[data-mail-paper-override="dark"] a {
+  color: #93c5fd;
+}
+
+:root[data-theme="dark"] #reader .body.is-html[data-mail-surface="plain-html"]:not([data-mail-paper-override="light"]) blockquote,
+:root[data-theme="dark"] #reader .body.is-html[data-mail-paper-override="dark"] blockquote,
+:root[data-theme="dark"] #reader .body.is-html[data-mail-surface="plain-html"]:not([data-mail-paper-override="light"]) hr,
+:root[data-theme="dark"] #reader .body.is-html[data-mail-paper-override="dark"] hr {
+  border-color: var(--line);
+}
+
+:root[data-theme="dark"] #reader .body.is-html[data-mail-surface="plain-html"]:not([data-mail-paper-override="light"]) .mail-image-hold,
+:root[data-theme="dark"] #reader .body.is-html[data-mail-paper-override="dark"] .mail-image-hold {
+  background: rgba(255, 255, 255, 0.08) !important;
+  outline: 1px solid var(--line);
+}
+
+:root[data-theme="dark"] #reader .body.is-html[data-mail-paper-override="light"] {
+  background: var(--mail-paper, #fff);
+  color: var(--mail-paper-ink, #1c1c1c);
+  color-scheme: light;
 }
 
 #reader .reader-high-contrast {
@@ -73,19 +110,22 @@
   outline-offset: -2px;
 }
 
-#reader .reader-contrast[aria-pressed="true"] {
+#reader .reader-contrast[aria-pressed="true"],
+#reader .reader-paper-theme[aria-pressed="true"] {
   background: var(--selected);
   color: var(--accent-ink);
 }
 
 @media (prefers-reduced-motion: reduce) {
   #reader .reader-width,
-  #reader .reader-contrast {
+  #reader .reader-contrast,
+  #reader .reader-paper-theme {
     transition: none !important;
   }
 }
 
 :root[data-reduced-motion="1"] #reader .reader-width,
-:root[data-reduced-motion="1"] #reader .reader-contrast {
+:root[data-reduced-motion="1"] #reader .reader-contrast,
+:root[data-reduced-motion="1"] #reader .reader-paper-theme {
   transition: none !important;
 }
