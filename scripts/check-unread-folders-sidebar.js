@@ -548,6 +548,11 @@ check("DOM flow: keyboard toggle, unknown count badge, active 0-unread retention
     canonicalFolderRole: (v) => String(v || "").toLowerCase(),
     folderCanNest: () => ({ ok: false, reason: "" }),
     folderIcon: () => "F",
+    folderIconSvg: () => {
+      const s = doc.createElement("span");
+      s.className = "ico";
+      return s;
+    },
     folderCollapse: () => folderCollapse,
     folderProvider: () => "imap",
     accountFoldersExpanded: () => true,

@@ -2434,7 +2434,7 @@ function sidebarAccountIdentity(account) {
   const name = String(account.label || account.name || "").trim();
   const profile = String(account.imapSmtpProfile || account.profile || account.platform || "").toLowerCase();
   const provider = account.isLocal ? "On this computer"
-    : ({ gmail: "Gmail", outlook: "Outlook", yahoo: "Yahoo" }[profile] || "IMAP");
+    : ({ gmail: "Gmail", outlook: "Outlook", microsoft: "Outlook", ms365: "Outlook", yahoo: "Yahoo" }[profile] || "IMAP");
   const detail = !account.isLocal && name && name !== email ? name + " · " + provider : provider;
   const identity = document.createElement("span");
   identity.className = "account-identity";
@@ -5631,7 +5631,36 @@ function applyShellTheme(root, theme, accent) {
   const color = typeof accent === "string" ? accent.trim() : "";
   if (/^#[0-9A-Fa-f]{6}$/.test(color) && color.toUpperCase() !== "#193C34") {
     root.style.setProperty("--accent", color);
-    root.style.setProperty("--accent-ink", color);
+    let ink = color;
+    if (mode === "dark") {
+      const r0 = parseInt(color.slice(1, 3), 16);
+      const g0 = parseInt(color.slice(3, 5), 16);
+      const b0 = parseInt(color.slice(5, 7), 16);
+      const lin = (c) => {
+        const s = c / 255;
+        return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+      };
+      const lum = (r, g, b) => 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+      const bgLum = 0.014443844; // #1f1f1f dark surface (higher than #141414)
+      const ratio = (r, g, b) => (Math.max(lum(r, g, b), bgLum) + 0.05) / (Math.min(lum(r, g, b), bgLum) + 0.05);
+      if (ratio(r0, g0, b0) < 5.8) {
+        let lo = 0;
+        let hi = 1;
+        for (let i = 0; i < 16; i += 1) {
+          const mid = (lo + hi) / 2;
+          const r = Math.round(r0 + (255 - r0) * mid);
+          const g = Math.round(g0 + (255 - g0) * mid);
+          const b = Math.round(b0 + (255 - b0) * mid);
+          if (ratio(r, g, b) >= 6.0) hi = mid;
+          else lo = mid;
+        }
+        const r = Math.round(r0 + (255 - r0) * hi);
+        const g = Math.round(g0 + (255 - g0) * hi);
+        const b = Math.round(b0 + (255 - b0) * hi);
+        ink = "#" + [r, g, b].map((v) => v.toString(16).padStart(2, "0")).join("");
+      }
+    }
+    root.style.setProperty("--accent-ink", ink);
   } else {
     root.style.removeProperty("--accent");
     root.style.removeProperty("--accent-ink");
@@ -5745,6 +5774,88 @@ function folderIcon(wellKnownName) {
   }
 }
 
+function folderIconSvg(wellKnownName) {
+  if (wellKnownName === "outbox") {
+    return strokeIcon([
+      "M22 12h-6l-2 3h-4l-2-3H2",
+      "M12 2v8",
+      "m8 6 4-4 4 4",
+      "M4 12v6a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-6",
+    ], 16, { icon: "send", parts: ["ico-box", "ico-plane", "ico-plane", "ico-box"] });
+  }
+  if (wellKnownName === "unavailable") {
+    return strokeIcon([
+      "M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z",
+      "M12 9v4",
+      "M12 17h.01",
+    ], 16, { icon: "alert", parts: ["ico-ring", "ico-stem", "ico-dot"] });
+  }
+  switch (canonicalFolderRole(wellKnownName)) {
+    case "all":
+      return strokeIcon([
+        "M4 5h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2z",
+        "m2 7 10 6 10-6",
+      ], 16, { icon: "mail", parts: ["ico-body", "ico-flap"] });
+    case "inbox":
+      return strokeIcon([
+        "M22 12h-6l-2 3h-4l-2-3H2",
+        "M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z",
+      ], 16, { icon: "folder", parts: ["ico-tab", "ico-tab"] });
+    case "starred":
+      return strokeIcon([
+        "M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z",
+      ], 16, { icon: "star", parts: ["ico-star-shape"] });
+    case "unread":
+      return strokeIcon([
+        "M4 5h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2z",
+        "m2 7 10 6 10-6",
+      ], 16, { icon: "mail", parts: ["ico-body", "ico-flap"] });
+    case "sentitems":
+      return strokeIcon([
+        "M22 2 11 13",
+        "M22 2 15 22l-4-9-9-4 20-7z",
+      ], 16, { icon: "send", parts: ["ico-plane", "ico-plane"] });
+    case "drafts":
+      return strokeIcon([
+        "M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z",
+        "m15 5 4 4",
+      ], 16, { icon: "pen", parts: ["ico-nib", "ico-line"] });
+    case "archive":
+      return strokeIcon([
+        "M3 4h18v4H3z",
+        "M5 8v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8",
+        "M10 12h4",
+      ], 16, { icon: "archive", parts: ["ico-lid", "ico-box", "ico-box"] });
+    case "deleteditems":
+      return strokeIcon([
+        "M3 6h18",
+        "M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2",
+        "M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6",
+      ], 16, { icon: "trash", parts: ["ico-lid", "ico-lid", "ico-bin"] });
+    case "junkemail":
+      return strokeIcon([
+        "M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20z",
+        "m4.93 4.93 14.14 14.14",
+      ], 16, { icon: "ban", parts: ["ico-ring", "ico-slash"] });
+    case "important":
+      return strokeIcon([
+        "M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20z",
+        "M12 8v4",
+        "M12 16h.01",
+      ], 16, { icon: "alert", parts: ["ico-ring", "ico-stem", "ico-dot"] });
+    case "snoozed":
+      return strokeIcon([
+        "M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20z",
+        "M12 6v6",
+        "M12 12l4 2",
+      ], 16, { icon: "clock", parts: ["ico-dial", "ico-hand-min", "ico-hand-hr"] });
+    default:
+      return strokeIcon([
+        "M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z",
+      ], 16, { icon: "folder", parts: ["ico-tab"] });
+  }
+}
+
 // shortcut: tonight is 18:00, else 22:00, else the next 18:00, upgrade if a named late-night preset is needed.
 function snoozeUntil(preset, now) {
   const start = now instanceof Date ? new Date(now.getTime()) : new Date(now);
@@ -5853,6 +5964,7 @@ function responsiveDesktopListWidth(panes) {
   if (!panes || panes.list !== 360 || panes.reading !== 0) return panes ? panes.list : 360;
   const width = typeof window !== "undefined" ? Number(window.innerWidth) || 0 : 0;
   if (width < 1080) return panes.list;
+  if (width < 1360) return Math.min(392, Math.max(320, Math.round(width * 0.30)));
   return Math.min(540, Math.max(504, Math.round(width * 0.36)));
 }
 
@@ -7619,11 +7731,41 @@ function applyNestDrag(node, kind, folder, accountId, baseTitle, baseLabel, bloc
 }
 
 function aggregateFlagCount(kind) {
+  if (kind === "inbox") {
+    const helperUnread = allInboxUnread(state.accounts);
+    const inboxSum = state.accounts.reduce((sum, account) => {
+      if (account && account.isLocal) return sum;
+      const inboxFolders = foldersOf(account).filter((row) => !isVirtualMailbox(row)
+        && canonicalFolderRole(row.wellKnownName || row.wellKnown) === "inbox");
+      return sum + inboxFolders.reduce((total, folder) => {
+        const count = Number(folder.unreadCount);
+        return total + (Number.isFinite(count) && count > 0 ? Math.floor(count) : 0);
+      }, 0);
+    }, 0);
+    return Math.max(helperUnread > 0 ? Math.floor(helperUnread) : 0, inboxSum);
+  }
   return state.accounts.reduce((sum, account) => {
     const folders = foldersOf(account);
+    if (kind === "unread") {
+      const virtualUnread = folders
+        .filter((row) => row.type === "virtual" && row.view?.unread === true)
+        .reduce((total, folder) => {
+          const count = Number(folder.totalCount ?? folder.unreadCount);
+          return total + (Number.isFinite(count) && count > 0 ? Math.floor(count) : 0);
+        }, 0);
+      if (account && account.isLocal) return sum + virtualUnread;
+      const primaryUnread = allInboxUnread([account]);
+      const inboxUnread = folders
+        .filter((row) => !isVirtualMailbox(row) && canonicalFolderRole(row.wellKnownName || row.wellKnown) === "inbox")
+        .reduce((total, folder) => {
+          const count = Number(folder.unreadCount);
+          return total + (Number.isFinite(count) && count > 0 ? Math.floor(count) : 0);
+        }, 0);
+      return sum + Math.max(virtualUnread, primaryUnread > 0 ? Math.floor(primaryUnread) : 0, inboxUnread);
+    }
     const matching = kind === "sent" || kind === "drafts"
       ? folders.filter(row => canonicalFolderRole(row.wellKnownName || row.wellKnown) === (kind === "sent" ? "sentitems" : "drafts"))
-      : folders.filter(row => row.type === "virtual" && (kind === "starred" ? row.view?.flagged === true : row.view?.unread === true));
+      : folders.filter(row => row.type === "virtual" && row.view?.flagged === true);
     return sum + matching.reduce((total, folder) => {
       const count = Number(folder.totalCount);
       return total + (Number.isFinite(count) && count > 0 ? Math.floor(count) : 0);
@@ -7638,7 +7780,11 @@ function applyAllAccountMailChrome(root) {
     const current = state.allInbox && !state.query && kind === aggregateMailView();
     if (current) button.setAttribute("aria-current", "true"); else button.removeAttribute("aria-current");
     const count = button.querySelector(".count");
-    if (count) count.textContent = String(aggregateFlagCount(kind));
+    if (count) {
+      const value = aggregateFlagCount(kind);
+      count.textContent = value > 0 ? String(value) : "";
+      count.hidden = value <= 0;
+    }
   }
 }
 function allAccountFlagRow(kind) {
@@ -7647,10 +7793,12 @@ function allAccountFlagRow(kind) {
   const button = document.createElement("button"); button.type = "button"; button.className = "folder all-" + kind;
   button.setAttribute("data-testid", "all-account-" + kind);
   const label = document.createElement("span"); label.className = "folder-label";
-  const icon = document.createElement("span"); icon.className = "folder-icon"; icon.setAttribute("aria-hidden", "true"); icon.textContent = folderIcon(kind);
+  const icon = document.createElement("span"); icon.className = "folder-icon"; icon.setAttribute("aria-hidden", "true"); icon.appendChild(folderIconSvg(kind === "sent" ? "sentitems" : kind));
   const name = document.createElement("span"); name.className = "name"; name.textContent = kind[0].toUpperCase() + kind.slice(1);
   label.append(icon, name);
   const count = document.createElement("span"); count.className = "count";
+  if (kind === "sent") count.classList.add("count-muted");
+  count.hidden = true;
   button.append(label, count);
   button.title = kind === "unread" ? "Unread downloaded mail across accounts, excluding Sent, Drafts, Trash, Spam and snoozed messages." : name.textContent + " downloaded mail across accounts.";
   markFolderNav(button, { key: "all-" + kind, kind: "aggregate", parent: "all" });
@@ -7710,12 +7858,15 @@ function allAccountInboxRow() {
   const icon = document.createElement("span");
   icon.className = "folder-icon";
   icon.setAttribute("aria-hidden", "true");
-  icon.textContent = folderIcon("inbox");
+  icon.appendChild(folderIconSvg("inbox"));
   const name = document.createElement("span");
   name.className = "name";
   name.textContent = "Inbox";
   label.append(icon, name);
-  button.appendChild(label);
+  const count = document.createElement("span");
+  count.className = "count";
+  count.hidden = true;
+  button.append(label, count);
   markFolderNav(button, { key: "inbox", kind: "inbox", parent: "all" });
   button.addEventListener("click", () => {
     folderNavKey = "inbox";
@@ -7759,7 +7910,7 @@ function outboxMailRow() {
   const icon = document.createElement("span");
   icon.className = "folder-icon";
   icon.setAttribute("aria-hidden", "true");
-  icon.textContent = "📬";
+  icon.appendChild(folderIconSvg("outbox"));
   const name = document.createElement("span");
   name.className = "name";
   name.textContent = "Outbox";
@@ -8319,7 +8470,7 @@ function sidebarFolderRowElement(entry, folder, liveFolder) {
     const icon = document.createElement("span");
     icon.className = "folder-icon";
     icon.setAttribute("aria-hidden", "true");
-    icon.textContent = folderIcon(folder.wellKnownName || folder.wellKnown);
+    icon.appendChild(folderIconSvg(folder.wellKnownName || folder.wellKnown));
     const name = document.createElement("span");
     name.className = "name";
     name.textContent = labelText;
@@ -8692,7 +8843,7 @@ function favoriteFolderRowElement(fav, totalCount, filtering) {
   const icon = document.createElement("span");
   icon.className = "folder-icon";
   icon.setAttribute("aria-hidden", "true");
-  icon.textContent = fav.available ? folderIcon(fav.wellKnownName) : "⚠️";
+  icon.appendChild(folderIconSvg(fav.available ? fav.wellKnownName : "unavailable"));
   const name = document.createElement("span");
   name.className = "name";
   name.textContent = fav.label;
@@ -9058,15 +9209,29 @@ function paintSidebarFolderTree(createConnectButton = connectButton) {
       domNodes.push(entry.localHeadingRow);
     } else domNodes.push(heading);
     if (account.needsReauth && account.reauthReason) {
+      const card = document.createElement("div");
+      card.className = "reauth-card";
       const note = document.createElement("p");
       note.className = "reauth";
       note.textContent = account.reauthReason;
+      note.title = account.reauthReason;
       const reconnect = document.createElement("button");
-      reconnect.type = "button"; reconnect.className = "ghost";
-      reconnect.textContent = "Reconnect " + account.email;
-      reconnect.title = reconnect.textContent;
+      reconnect.type = "button";
+      reconnect.className = "reauth-pill";
+      reconnect.setAttribute("aria-label", "Reconnect " + account.email);
+      reconnect.title = "Reconnect " + account.email + " — " + account.reauthReason;
+      reconnect.appendChild(strokeIcon([
+        "M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z",
+        "M12 9v4",
+        "M12 17h.01",
+      ], 12, { icon: "alert", parts: ["ico-ring", "ico-stem", "ico-dot"] }));
+      const label = document.createElement("span");
+      label.className = "reauth-pill-label";
+      label.textContent = "Reconnect";
+      reconnect.appendChild(label);
       reconnect.onclick = () => openConnectFor(account);
-      domNodes.push(note, reconnect);
+      card.append(note, reconnect);
+      domNodes.push(card);
     }
     if (expanded) {
       if (!account.isLocal) {
@@ -12049,8 +12214,9 @@ function messageRow(email, mailbox = null, columns = visibleMailColumns(), locat
   if (hasSenderColumn) {
     from = document.createElement("span");
     from.className = "from";
-    from.append(email.from || "(no sender)");
-    from.title = email.from || "(no sender)";
+    const rawFrom = email.from || "";
+    from.append(rawFrom ? senderName(rawFrom) : "(no sender)");
+    from.title = rawFrom || "(no sender)";
   }
   const subjectLine = document.createElement("span");
   subjectLine.className = "subject-line";
@@ -12948,7 +13114,6 @@ function buildMailListEmptyState({ listQuery, folder, account }) {
   const actions = [];
   if (!state.accounts.length && !selectedAccount()?.isLocal && !state.query) {
     text = "Connect a mailbox to download messages here.";
-    actions.push({ label: "Connect mailbox", onClick: () => openConnectFor(null) });
   } else if (state.query && state.listLoading) {
     text = "Searching downloaded mail…";
   } else if (state.query && state.listSearchError) {

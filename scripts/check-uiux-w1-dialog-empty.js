@@ -468,14 +468,11 @@ function testMailListEmptyStateActions() {
 
   const { clearMailListFilters, buildMailListEmptyState } = vm.runInContext(snippet, context);
 
-  // Case 1: No accounts -> Connect mailbox
+  // Case 1: No accounts -> plain empty copy (Connect hero CTA lives once in #reader)
   let el = buildMailListEmptyState({ listQuery: "", folder: null, account: null });
   assert.match(el.textContent, /Connect a mailbox/);
   let buttons = el.querySelectorAll("button");
-  assert.equal(buttons.length, 1);
-  assert.equal(buttons[0].textContent, "Connect mailbox");
-  buttons[0].click();
-  assert.deepEqual(calls.pop(), ["openConnectFor", null]);
+  assert.equal(buttons.length, 0);
 
   // Case 2: Search loading -> plain <p class="empty"> with exact text and 0 buttons
   state.accounts = [{ id: "acc-1" }];

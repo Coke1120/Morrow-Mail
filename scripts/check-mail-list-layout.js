@@ -66,15 +66,40 @@ test('drag cancellation, foreign drops and Escape do not save or sort; successfu
 test('sidebar flag rows replace Inbox chip; counts, selection and invalidation use aggregate scope',async t=>{
   const f=uiFixture(t);
   f.ui.run(`state.accounts=[{id:'a',folders:{primary:[{id:'__morrow_unread__',type:'virtual',view:{unread:true},totalCount:3},{id:'__morrow_starred__',type:'virtual',view:{flagged:true},totalCount:2}],more:[]}},{id:'b',folders:{primary:[{id:'__morrow_unread__',type:'virtual',view:{unread:true},totalCount:4},{id:'__morrow_starred__',type:'virtual',view:{flagged:true},totalCount:5}],more:[]}}];
-    globalThis.nav=document.createElement('div');nav.append(allAccountInboxRow(),allAccountFlagRow('starred'),allAccountFlagRow('unread'));document.body.append(nav);
+    globalThis.nav=document.createElement('div');nav.append(allAccountInboxRow(),allAccountFlagRow('starred'),allAccountFlagRow('unread'),allAccountFlagRow('sent'));document.body.append(nav);
     globalThis.selected=null;selectAllInbox=async (unread,starred)=>{selected={unread,starred}};globalThis.reloads=0;scheduleReload=()=>{reloads++};`);
-  assert.equal(f.document.querySelector('.all-account-inbox .count'),null);
+  assert.equal(f.document.querySelector('.all-account-inbox .count').hidden,true);
+  assert.equal(f.document.querySelector('.all-account-inbox .count').textContent,'');
   assert.equal(f.document.querySelector('.all-unread .count').textContent,'7');assert.equal(f.document.querySelector('.all-starred .count').textContent,'7');
+  assert.equal(f.document.querySelector('.all-sent .count').hidden,true);
+  assert.equal(f.document.querySelector('.all-sent .count').classList.contains('count-muted'),true);
+  f.ui.run("state.accounts[0].folders.primary.push({id:'INBOX',wellKnownName:'inbox',unreadCount:5});state.accounts[1].folders.primary.push({id:'INBOX',wellKnownName:'inbox',unreadCount:4});applyAllAccountMailChrome(nav)");
+  assert.equal(f.document.querySelector('.all-account-inbox .count').hidden,false);
+  assert.equal(f.document.querySelector('.all-account-inbox .count').textContent,'9');
+  assert.equal(f.document.querySelector('.all-unread .count').textContent,'9');
+  f.ui.run("state.accounts[0].folders.more.push({id:'Projects',name:'Projects',unreadCount:5});applyAllAccountMailChrome(nav)");
+  assert.equal(f.document.querySelector('.all-unread .count').textContent,'9');
   f.document.querySelector('.all-starred').click();assert.equal(f.ui.run('selected.starred'),true);
   f.ui.run("state.allInbox=true;state.allInboxStarredOnly=true;state.view='mail';onEmailsUpdated({accountId:'b',folderId:'Archive'})");assert.equal(f.ui.run('reloads'),1);
   f.ui.run("state.accounts[1].folders.primary[1].totalCount=0;applyAllAccountMailChrome(nav)");assert.equal(f.document.querySelector('.all-starred .count').textContent,'2');
+  f.ui.run("state.accounts[0].folders.primary[1].totalCount=0;applyAllAccountMailChrome(nav)");
+  assert.equal(f.document.querySelector('.all-starred .count').hidden,true);assert.equal(f.document.querySelector('.all-starred .count').textContent,'');
   f.ui.run("state.emails=[{id:'a1',accountId:'a',isStarred:true},{id:'b1',accountId:'b',isStarred:false}]");assert.deepEqual(Array.from(f.ui.run('shownEmails().map(row=>row.id)')),['a1']);
   f.ui.run("state.emails[0].isStarred=false");assert.equal(f.ui.run('shownEmails().length'),0);
+});
+test('sidebar provider identity maps microsoft/ms365 to Outlook and Sender cell strips email when display name exists', t => {
+  const f = uiFixture(t);
+  assert.match(f.ui.run("sidebarAccountIdentity({id:'m1',email:'alex@outlook.com',platform:'microsoft'}).textContent"), /Outlook/);
+  assert.match(f.ui.run("sidebarAccountIdentity({id:'m2',email:'alex@corp.com',profile:'ms365'}).textContent"), /Outlook/);
+  const row = f.ui.run("messageRow({id:'sender-1',subject:'Deck',from:'Sarah Lin <sarah.lin@northstar.vc>',to:['alex@corp.com']})");
+  const senderCell = row.querySelector('[data-mail-column="sender"]');
+  assert.equal(senderCell.textContent, 'Sarah Lin');
+  assert.equal(senderCell.title, 'Sarah Lin <sarah.lin@northstar.vc>');
+  const bareRow = f.ui.run("messageRow({id:'sender-2',subject:'Plain',from:'ops@northstar.vc',to:['alex@corp.com']})");
+  assert.equal(bareRow.querySelector('[data-mail-column="sender"]').textContent, 'ops@northstar.vc');
+  for (const icon of f.ui.run("[allAccountInboxRow(), allAccountFlagRow('unread'), allAccountFlagRow('sent')].map(el => el.querySelector('.folder-icon svg'))")) {
+    assert.ok(icon && icon.getAttribute('class').includes('ico'), 'sidebar folder icon must be an .ico SVG');
+  }
 });
 test('Sent and Drafts invalidations resolve paths in the changed account', t => {
   const f = uiFixture(t);
