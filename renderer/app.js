@@ -4686,12 +4686,34 @@ function formatEventWhen(event) {
 function formatEventDetailWhen(event) {
   if (!event || !event.start) return "";
   if (event.allDay) {
-    const start = shownDayKey(String(event.start).slice(0, 10));
-    const end = shownDayKey(String(event.end || "").slice(0, 10));
-    if (String(event.end || "").slice(0, 10) > String(event.start || "").slice(0, 10) && /^\d{4}-\d{2}-\d{2}$/.test(String(event.end || "").slice(0, 10))) {
-      return start + " – " + end + " (end date is exclusive)";
+    const startRaw = String(event.start || "").slice(0, 10);
+    const endRaw = String(event.end || "").slice(0, 10);
+    const systemDate = !state?.prefs?.dateFormat || state.prefs.dateFormat === "system";
+    const parseLocalDay = (raw) => {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(raw)) return null;
+      const parts = raw.split("-");
+      const date = new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]));
+      return Number.isNaN(date.getTime()) ? null : date;
+    };
+    const formatAllDay = (raw, withYear = true) => {
+      if (!systemDate) return shownDayKey(raw);
+      const date = parseLocalDay(raw);
+      if (!date) return shownDayKey(raw);
+      return date.toLocaleDateString(
+        undefined,
+        withYear ? { month: "short", day: "numeric", year: "numeric" } : { month: "short", day: "numeric" },
+      ) || shownDayKey(raw);
+    };
+    if (/^\d{4}-\d{2}-\d{2}$/.test(startRaw) && /^\d{4}-\d{2}-\d{2}$/.test(endRaw) && endRaw > startRaw) {
+      const inclusiveEndRaw = plusDays(endRaw, -1);
+      if (inclusiveEndRaw && inclusiveEndRaw > startRaw) {
+        const sameYear = startRaw.slice(0, 4) === inclusiveEndRaw.slice(0, 4);
+        const startLabel = formatAllDay(startRaw, !sameYear);
+        const endLabel = formatAllDay(inclusiveEndRaw, true);
+        return startLabel + " – " + endLabel + " · All day";
+      }
     }
-    return "All day · " + start;
+    return formatAllDay(startRaw, true) + " · All day";
   }
   const startMs = Date.parse(event.start);
   if (!Number.isFinite(startMs)) return formatEventWhen(event);
@@ -30423,7 +30445,33 @@ function onMailShortcut(event) {
 
 function onMenuAction(payload) {
   const action = payload && payload.action;
-  if (action === "new-mail" || action === "settings") runMailShortcut(action);
+  if (action === "new-mail" || action === "settings") {
+    runMailShortcut(action);
+    return;
+  }
+  if (action === "about") {
+    if (isComposeWindow() || isTranslateWindow()) return;
+    openAbout();
+    return;
+  }
+  if (action === "find") {
+    if (isComposeWindow() || isTranslateWindow()) return;
+    if (document.querySelector("dialog[open]")) return;
+    const reader = $("reader");
+    const readerVisible = Boolean(
+      (state.view === "mail" || isReaderWindow())
+      && state.email
+      && reader
+      && typeof reader.getClientRects === "function"
+      && reader.getClientRects().length > 0
+    );
+    const findTrigger = readerVisible ? reader.querySelector(".reader-find-trigger") : null;
+    if (findTrigger && !findTrigger.disabled && typeof findTrigger.click === "function") {
+      findTrigger.click();
+      return;
+    }
+    if (!isReaderWindow()) focusMailSearch();
+  }
 }
 
 let notificationShellReady = false;
@@ -32866,6 +32914,7 @@ function showAgentTab(name) {
   if (triageBtn) triageBtn.hidden = name === "tools";
   const actionSurface = $("agent-actions-surface");
   if (actionSurface) actionSurface.hidden = name !== "home";
+  if (agentNeedsKeyMode) syncAgentNeedsKeyState(agentPaintPayload, "");
   // Switching sections should never scroll two competing containers.
   if (!changed) return;
   if (name === "conversation") {
@@ -35712,6 +35761,13 @@ async function refreshAiSetupState() {
   for (const space of ["agent", "brain"]) {
     const box = $(space + "-setup");
     if (!box) continue;
+    if (space === "agent" && agentNeedsKeyMode) {
+      box.hidden = false;
+      $(space + "-setup-copy").textContent = "Set up AI to see suggested todos, ask about your mail, and run skills.";
+      $(space + "-setup-ai").hidden = false;
+      $(space + "-setup-connect").hidden = state.accounts.length > 0;
+      continue;
+    }
     box.hidden = configured === true && state.accounts.length > 0;
     $(space + "-setup-copy").textContent = !state.accounts.length ? "Connect a mailbox to use mail context. Cached profile and preferences remain available." : configured === false ? "Set up AI to ask questions and run skills. Cached content and local editing remain available." : "AI connection status is unknown. Open Settings → AI to check configuration.";
     $(space + "-setup-ai").hidden = configured === true;
@@ -38114,6 +38170,59 @@ function paintThread() {
   if (followEnd && agentTab === "conversation") root.scrollTop = root.scrollHeight;
 }
 
+let agentNeedsKeyMode = false;
+
+function syncAgentNeedsKeyState(payload, errorText) {
+  const panel = $("agent-panel");
+  if (!panel) return;
+  const needsKey = Boolean(payload && payload.reason === "needs_key" && !errorText);
+  const wasNeedsKey = agentNeedsKeyMode;
+  agentNeedsKeyMode = needsKey;
+  if (panel.dataset) {
+    if (needsKey) panel.dataset.agentNeedsKey = "1";
+    else delete panel.dataset.agentNeedsKey;
+  }
+  const actions = typeof panel.querySelector === "function" ? panel.querySelector(".space-actions") : null;
+  if (actions) actions.hidden = needsKey;
+  const strip = $("agent-status-strip");
+  if (strip) strip.hidden = needsKey;
+  const drawer = $("agent-instructions-drawer");
+  if (drawer && needsKey) drawer.hidden = true;
+  const nav = $("agent-nav");
+  if (nav) nav.hidden = needsKey;
+  const meta = typeof panel.querySelector === "function" ? panel.querySelector(".agent-meta") : null;
+  if (meta) meta.hidden = needsKey;
+  const chips = $("agent-skill-chips");
+  const safety = $("agent-safety-review");
+  const surface = $("agent-actions-surface");
+  const conv = $("agent-conversation");
+  const tools = $("agent-tools");
+  const setup = $("agent-setup");
+  if (needsKey) {
+    if (chips) chips.hidden = true;
+    if (safety) safety.hidden = true;
+    if (surface) surface.hidden = true;
+    if (conv) conv.hidden = true;
+    if (tools) tools.hidden = true;
+    if (setup) {
+      setup.hidden = false;
+      const copy = $("agent-setup-copy");
+      if (copy) copy.textContent = "Set up AI to see suggested todos, ask about your mail, and run skills.";
+      const aiBtn = $("agent-setup-ai");
+      if (aiBtn) aiBtn.hidden = false;
+      const connectBtn = $("agent-setup-connect");
+      if (connectBtn) connectBtn.hidden = state.accounts.length > 0;
+    }
+  } else if (wasNeedsKey) {
+    if (setup && agentStripAiState.configured !== false && state.accounts.length > 0) setup.hidden = true;
+    if (chips) chips.hidden = agentTab !== "home";
+    if (safety) safety.hidden = agentTab !== "home";
+    if (surface) surface.hidden = agentTab !== "home";
+    if (conv) conv.hidden = agentTab !== "conversation";
+    if (tools) tools.hidden = agentTab !== "tools";
+  }
+}
+
 function paintAgent(payload, errorText) {
   window.morrowAgentSafetyReview?.paint($("agent-safety-review"), payload, state.accounts);
   if (payload && typeof payload === "object") agentPaintPayload = payload;
@@ -38136,6 +38245,7 @@ function paintAgent(payload, errorText) {
   paintAgentHome(payload);
   paintThread();
   syncAgentStatusStrip(payload);
+  syncAgentNeedsKeyState(payload, errorText);
 }
 
 const agentHomeCards = new Map();
@@ -39718,10 +39828,24 @@ function recordCalendarAuthFailure(accountId, error) {
   calendarAuthFailures.add(accountId);
   if (calendarAccount()?.id === accountId) {
     const grant = $("calendar-grant");
-    if (grant) grant.textContent = "Reauthorize calendar";
+    if (grant) {
+      grant.hidden = false;
+      grant.disabled = false;
+      grant.textContent = "Reauthorize calendar";
+    }
     paintCalendarSearch();
   }
   return true;
+}
+
+function syncCalendarGrantButton(connection, showGrid, accountId) {
+  const grant = $("calendar-grant");
+  if (!grant) return;
+  const reauth = !!(accountId && calendarAuthFailures.has(accountId));
+  grant.hidden = Boolean(showGrid && !reauth);
+  grant.disabled = !connection.canGrant;
+  grant.textContent = connection.label;
+  grant.title = connection.canGrant ? "" : connection.reason;
 }
 let calendarEditorGeneration = 0;
 let calendarWritePending = false;
@@ -39740,6 +39864,25 @@ function calendarDetailLine(paths, label, value, empty) {
   return line;
 }
 
+function closeCalendarDetail({ restoreFocus = false } = {}) {
+  const root = $("calendar-detail");
+  if (!state.calendarEventId && (!root || root.hidden)) return false;
+  const prevKey = state.calendarEventId;
+  const focusWasInside = !!(root && typeof root.contains === "function" && document.activeElement && root.contains(document.activeElement));
+  state.calendarEventId = "";
+  if (state.calendarPayload) paintCalendarSelection(state.calendarPayload);
+  else paintCalendarDetail(null, "");
+  paintCalendarSearch();
+  if (restoreFocus && focusWasInside && prevKey) {
+    const esc = typeof globalThis.CSS?.escape === "function"
+      ? globalThis.CSS.escape
+      : (v) => String(v).replace(/["\\]/g, "\\$&");
+    const target = $("calendar-layout")?.querySelector?.(`[data-event-key="${esc(prevKey)}"]`);
+    if (target && typeof target.focus === "function") target.focus();
+  }
+  return true;
+}
+
 function paintCalendarDetail(event, calendarName) {
   const root = $("calendar-detail");
   if (!root) return;
@@ -39753,9 +39896,19 @@ function paintCalendarDetail(event, calendarName) {
     return;
   }
   root.hidden = false;
+  const head = document.createElement("div");
+  head.className = "calendar-detail-head";
   const title = document.createElement("h3");
   title.textContent = event.title || "(no title)";
-  root.appendChild(title);
+  const closeBtn = document.createElement("button");
+  closeBtn.type = "button";
+  closeBtn.className = "ghost icon-btn calendar-detail-close";
+  closeBtn.setAttribute("aria-label", "Close event details");
+  closeBtn.title = "Close";
+  closeBtn.appendChild(strokeIcon(["M18 6 6 18", "M6 6l12 12"], 16, { icon: "close", parts: ["ico-cross", "ico-cross"] }));
+  closeBtn.addEventListener("click", () => closeCalendarDetail({ restoreFocus: true }));
+  head.append(title, closeBtn);
+  root.appendChild(head);
   root.appendChild(calendarDetailLine(
     ["M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20z", "M12 6v6l4 2"],
     "When",
@@ -40174,10 +40327,7 @@ function paintCalendar(payload) {
     add.disabled = !view.showForm;
     add.title = view.showForm ? "Create an event" : "Shown when this month has a calendar.";
   }
-  const grant = $("calendar-grant");
-  grant.disabled = !connection.canGrant;
-  grant.textContent = connection.label;
-  grant.title = connection.canGrant ? "" : connection.reason;
+  syncCalendarGrantButton(connection, view.showGrid, account?.id);
   const layout = $("calendar-layout");
   if (layout) layout.hidden = !view.showGrid;
   const body = $("calendar-body");
@@ -40744,7 +40894,7 @@ function openCalendarEditorFromIcsEvent(email, file, icsEvent, eventIndex, paylo
     timingNote = "Warning: This invite is marked Cancelled in the .ics file. Review carefully before adding it to your calendar. ";
   }
   if (prefilled && isAllDay) {
-    timingNote += "Review the all-day dates (end date is exclusive) before adding the event.";
+    timingNote += "Review the all-day dates before adding the event.";
   } else if (prefilled) {
     const tzName = Intl.DateTimeFormat().resolvedOptions().timeZone || "local time";
     timingNote += inferredEnd
@@ -41172,9 +41322,9 @@ async function loadCalendar({ preferCache = false, fresh = false } = {}) {
     if (gen !== calendarGen || calendarAccount()?.id !== account.id) return;
     state.calendarStatus = status;
     const connection = calendarConnection(status, calendarAccount(), state.calendarPayload, calendarAuthFailures.has(account.id));
-    $("calendar-grant").disabled = !connection.canGrant;
-    $("calendar-grant").textContent = connection.label;
-    $("calendar-grant").title = connection.reason;
+    const cursor = state.calendarCursor || new Date();
+    const view = calendarView(state.calendarPayload, cursor.getFullYear(), cursor.getMonth());
+    syncCalendarGrantButton(connection, view.showGrid, account.id);
   }).catch(() => {});
   try {
     if (fresh || !calendarPending.has(key)) {
@@ -44080,6 +44230,16 @@ function wire() {
   $("calendar-today").addEventListener("click", showCalendarToday);
   wireCalendarDate();
   wireCalendarSearch();
+  document.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape" || event.defaultPrevented || isImeComposing(event)) return;
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    if (state.view !== "calendar") return;
+    const detail = $("calendar-detail");
+    if (!detail || detail.hidden) return;
+    if (document.querySelector("dialog[open]")) return;
+    event.preventDefault();
+    closeCalendarDetail({ restoreFocus: true });
+  });
   $("calendar-grant").addEventListener("click", () => guard(grantCalendar));
   $("calendar-add").addEventListener("click", () => openCalendarEditor(null, state.calendarFocusDay));
   $("calendar-create").addEventListener("submit", submitCalendarForm);

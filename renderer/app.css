@@ -421,6 +421,21 @@ header button.ghost:focus-visible { background: var(--sidebar-pill-hover); }
 
 button:disabled { opacity: 0.55; cursor: default; }
 
+:root[data-theme="dark"] button.primary:disabled,
+:root[data-theme="dark"] .btn.primary:disabled {
+  opacity: 1;
+  background: #2b3431;
+  color: #c2d1cb;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+}
+
+:root[data-theme="dark"] button.ghost:disabled {
+  opacity: 1;
+  background: #242726;
+  color: #b4bebb;
+  border-color: rgba(255, 255, 255, 0.16);
+}
+
 button:focus-visible,
 input:focus-visible,
 select:focus-visible,
@@ -2695,7 +2710,62 @@ button.signature-pick .hint { display: block; font-weight: 400; }
 
 #agent-input { flex: 1 1 auto; }
 
-#agent-send { height: 36px; padding: 0 12px; }
+#agent-send { flex: none; white-space: nowrap; height: 36px; padding: 0 14px; }
+
+#agent-panel[data-agent-needs-key="1"] #agent-setup {
+  max-width: 520px;
+  margin: 20px 0 0;
+  padding: 20px 22px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--paper);
+}
+
+#agent-panel[data-agent-needs-key="1"] #agent-setup-copy {
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.5;
+  color: var(--ink);
+}
+
+#agent-panel[data-agent-needs-key="1"] #agent-setup .row {
+  margin-top: 14px;
+}
+
+#agent-panel[data-agent-needs-key="1"] #agent-setup-ai {
+  border: 0;
+  background: var(--accent);
+  color: #fff;
+  font-weight: 600;
+}
+
+details.cursor-companion-prompt {
+  display: block;
+  padding: 8px 12px;
+}
+
+details.cursor-companion-prompt > summary {
+  cursor: pointer;
+  list-style: disclosure-closed inside;
+  user-select: none;
+}
+
+details.cursor-companion-prompt[open] > summary {
+  list-style: disclosure-open inside;
+  margin-bottom: 8px;
+}
+
+details.cursor-companion-prompt > summary:focus-visible {
+  outline: 2px solid var(--accent-ink);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+.cursor-companion-prompt-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
 
 #agent-status:empty,
 #agent-memory-status:empty { display: none; }
@@ -3748,8 +3818,9 @@ button.agenda-item {
 #calendar-detail {
   position: absolute;
   z-index: 5;
-  top: 64px;
-  right: 24px;
+  top: auto;
+  bottom: 16px;
+  right: 20px;
   width: min(360px, calc(100% - 40px));
   max-height: calc(100% - 76px);
   overflow-y: auto;
@@ -3762,7 +3833,26 @@ button.agenda-item {
   box-shadow: var(--shadow-pop);
 }
 
-#calendar-detail h3 { margin: 0 0 8px; font-size: 20px; font-weight: 500; }
+.calendar-detail-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 0 0 8px;
+}
+
+#calendar-detail h3 { margin: 0; font-size: 20px; font-weight: 500; min-width: 0; overflow-wrap: anywhere; }
+
+.calendar-detail-close {
+  flex: none;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 8px;
+}
 
 .calendar-detail-line {
   display: flex;
@@ -3790,6 +3880,26 @@ button.agenda-item {
 .calendar-detail-line .is-empty { color: var(--muted); }
 
 #calendar-event-dialog { width: min(480px, calc(100vw - 24px)); }
+#calendar-event-dialog > form {
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100vh - 36px);
+  overflow-y: auto;
+  padding: 18px 20px 0;
+}
+#calendar-event-dialog #calendar-create h2 { margin: 0 0 6px; }
+#calendar-event-dialog #calendar-create label:not(.calendar-all-day-label) { margin: 8px 0 3px; }
+#calendar-save-note { margin: 6px 0 0; font-size: 12px; line-height: 1.35; }
+#calendar-event-dialog #calendar-create > .row {
+  position: sticky;
+  bottom: 0;
+  flex: none;
+  margin-top: 12px;
+  padding: 10px 0 16px;
+  background: var(--paper);
+  border-top: 1px solid var(--line);
+  z-index: 2;
+}
 #calendar-reader-source {
   border: 1px solid var(--line);
   border-radius: 8px;
@@ -3808,7 +3918,7 @@ button.agenda-item {
   max-width: none;
 }
 
-#calendar-description { min-height: 88px; resize: vertical; }
+#calendar-description { min-height: 68px; resize: vertical; }
 
 .calendar-all-day-label {
   display: flex;
@@ -3830,11 +3940,35 @@ button.agenda-item {
 
 #calendar-delete { color: var(--danger); }
 
+@media (max-width: 1100px) {
+  #calendar-layout {
+    grid-template-columns: 1fr;
+    align-content: start;
+    overflow-y: auto;
+    overflow-x: hidden;
+    gap: 12px;
+  }
+  #calendar-main { order: 1; }
+  #calendar-side {
+    order: 2;
+    max-height: 220px;
+    display: grid;
+    grid-template-columns: minmax(190px, 220px) minmax(0, 1fr);
+    gap: 0 16px;
+    padding-right: 0;
+    padding-top: 8px;
+    border-top: 1px solid var(--line);
+  }
+  #calendar-mini { grid-row: span 4; }
+  #calendar-side h3:first-of-type { margin-top: 0; }
+}
+
 @media (max-width: 860px) {
   #calendar-layout { grid-template-columns: 1fr; }
-  #calendar-side { max-height: 240px; }
+  #calendar-side { display: block; max-height: 240px; }
   #calendar-detail {
-    top: 56px;
+    top: auto;
+    bottom: 12px;
     right: 12px;
     max-height: calc(100% - 68px);
   }
@@ -7609,6 +7743,7 @@ textarea { min-height: 140px; resize: vertical; }
 .compose-ai-actions button { height: 32px; padding: 0 16px; flex: none; }
 
 .row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
+.row.between { justify-content: space-between; align-items: center; }
 
 #compose .row {
   position: sticky;
