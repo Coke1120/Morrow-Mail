@@ -699,7 +699,6 @@ textarea:focus-visible {
 
 #prefs label.check { margin: 4px 0; }
 #prefs .checks h4,
-#prefs #agent-learned-help,
 #prefs #agent-learned-list { grid-column: 1 / -1; }
 
 .agent-learned {
@@ -1902,6 +1901,10 @@ button.is-syncing svg { animation: sync-spin 0.9s linear infinite; }
   height: 16px;
   display: block;
   flex: none;
+}
+
+#brain-identity[open] > summary svg.ico-chev-d .ico-head {
+  transform: rotate(180deg);
 }
 
 #brain-identity-list { margin-top: 6px; }
@@ -4601,6 +4604,7 @@ button.chip[aria-pressed="true"] {
 .list-filter-note {
   margin: 2px 0 0;
   font-size: 11px;
+  line-height: 1.4;
   color: var(--muted);
 }
 
@@ -6703,6 +6707,7 @@ dialog h2 {
   position: absolute;
   left: 10px;
   top: 9px;
+  display: block;
   color: var(--muted);
   pointer-events: none;
 }

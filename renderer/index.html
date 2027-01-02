@@ -159,7 +159,6 @@
       <button type="button" class="ghost" id="undo" hidden>Undo</button>
       <button type="button" class="ghost" id="undo-details" hidden aria-expanded="false" aria-haspopup="dialog" aria-controls="undo-details-popover">Details</button>
       <div id="undo-details-popover" class="undo-details-popover" role="dialog" aria-label="Undo details" hidden>
-        <p class="hint">Completed Archive, Trash and Move changes accumulate across batches. Select one change per message; restore its latest change first. Clear only unchecks this list. Undo asks you to confirm the reviewed changes.</p>
         <div class="undo-details-tools">
           <button type="button" class="ghost" id="undo-details-all">Select all</button>
           <button type="button" class="ghost" id="undo-details-clear">Clear</button>
@@ -247,12 +246,11 @@
           <details id="search-dates">
             <summary id="search-dates-summary">Search dates</summary>
             <label for="search-date-from">Start date</label>
-            <input id="search-date-from" type="date" form="search-form" aria-describedby="search-dates-help" />
+            <input id="search-date-from" type="date" form="search-form" />
             <label for="search-date-through">End date</label>
-            <input id="search-date-through" type="date" form="search-form" aria-describedby="search-dates-help" />
+            <input id="search-date-through" type="date" form="search-form" />
             <button type="submit" form="search-form" class="ghost">Search</button>
             <button type="button" id="search-dates-clear" class="ghost">Clear dates</button>
-            <p id="search-dates-help" class="list-filter-note">Dates include both endpoints in your local time zone. Messages with an unknown date are excluded when either date is set.</p>
             <p id="search-dates-error" class="list-filter-note" role="alert"></p>
           </details>
           <details id="search-scope">
@@ -278,8 +276,6 @@
             <button type="button" id="saved-search-add" class="ghost" hidden>Save this search</button>
             <p id="retrieval-status" class="list-filter-note" role="status"></p>
             <button type="button" id="retrieval-cancel-reveal" class="ghost" hidden>Cancel locating message</button>
-            <p id="local-search-help" class="list-filter-note">Entering Local Folders defaults to its separate search scope for saved subject, sender, To and plain text. An explicit connected-account scope stays selected until you enter a local folder again. It matches the entered phrase after Unicode normalization and lowercasing on both sides, preserving accents, and returns up to 100 results. The local reader Trash button follows all selected rows, including filter-hidden selections. All connected accounts and All Account Mail exclude local copies.</p>
-            <details><summary>Search coverage</summary><p class="list-filter-note">Only downloaded mail is searched, across subject, sender, and available text. Older mail or complete bodies may not be downloaded. Sync history is set in Settings → Mail &amp; Sync (180 days, 365 days, or All); older cached mail may remain. All typed words must match word beginnings. Provider search syntax and attachment contents are not searched. Search ranks all matching candidates before its result limit; broad searches may still take time. Indexed results can show a short subject, sender, or cached body match. The body may be incomplete. Clear Show match previews to use regular snippets. Local Folders archive search uses its regular snippets.</p><p id="search-rebuild-help" class="list-filter-note">Opening names local copy, journal recovery, schema, body metadata, search and final preparation phases, not an overall startup percentage. Body metadata work checks an 8 ms budget after each message, commits at most 64 rows before yielding and resumes remaining metadata on reopen. If the local index needs repair, the opening window shows preparation progress. Mail and search wait for verification; quitting keeps saved batches for the next open. Rebuilding uses downloaded mail and does not fetch mail. Work yields between batches, while a large message or disk call can still cause a pause.</p></details>
           </details>
           <button type="button" class="ghost" id="filter-chip" hidden></button>
           <div id="sender-filter-bar" class="sender-filter-bar" role="region" aria-label="Sender filter" hidden>
@@ -298,13 +294,12 @@
             <summary id="recipient-filter-summary">Filter by recipient</summary>
             <form id="recipient-filter-form" aria-label="Filter by recipient">
               <label for="recipient-filter-address">Full email address</label>
-              <input id="recipient-filter-address" type="text" inputmode="email" maxlength="254" autocomplete="off" spellcheck="false" aria-describedby="recipient-filter-help" />
+              <input id="recipient-filter-address" type="text" inputmode="email" maxlength="254" autocomplete="off" spellcheck="false" placeholder="name@example.com" />
               <label for="recipient-filter-field">Match in</label>
               <select id="recipient-filter-field"><option value="either">To or Cc</option><option value="to">To</option><option value="cc">Cc</option></select>
               <button type="submit" class="ghost">Apply</button>
               <button type="button" id="recipient-filter-clear" class="ghost">Clear recipient</button>
             </form>
-            <p id="recipient-filter-help" class="list-filter-note">Matches the full address in saved To or Cc, ignoring case.</p>
             <p id="recipient-filter-error" class="list-filter-note" role="alert"></p>
           </details>
           <button type="button" class="ghost local-filter-action" id="local-filter-search" hidden>Search all Local Folders for this text</button>
@@ -344,28 +339,23 @@
             <input id="timeline-case-title" type="text" maxlength="500" autocomplete="off" />
             <label for="timeline-search">Find related downloaded mail</label>
             <p id="timeline-case-scope" class="hint"></p>
-            <div class="row"><input id="timeline-search" type="search" maxlength="1000" autocomplete="off" aria-describedby="timeline-case-scope timeline-search-help" /><button type="button" class="ghost" id="timeline-search-button">Search locally</button></div>
-            <p id="timeline-search-help" class="hint">Every word must match a token prefix in subject, sender or indexed body. Up to 16 words. No Gmail query syntax or To/Cc search. The body index covers at most 200,000 characters per message. Search variants separately and select from each round. No server search or download. Results are limited to 100 per query; refine broad queries. Search is never proof of complete coverage.</p>
+            <div class="row"><input id="timeline-search" type="search" maxlength="1000" autocomplete="off" aria-describedby="timeline-case-scope" /><button type="button" class="ghost" id="timeline-search-button">Search locally</button></div>
             <p id="timeline-search-status" role="status" aria-live="polite"></p>
             <div id="timeline-candidates"></div>
             <h3>Selected messages</h3>
-            <p class="hint">Only checked messages are included, without automatic thread expansion. Choose Main or Background for each. Reading cached evidence below does not mark mail read.</p>
             <div id="timeline-selection"></div>
             <button type="button" class="ghost" id="timeline-review-case">Review selected mail</button>
             <label class="timeline-choice"><input type="checkbox" id="timeline-case-confirm" disabled />I reviewed the selected sources, Main / Background choices, coverage and AI destination below.</label>
           </div>
           <label for="timeline-keywords">Keywords <span class="hint">(optional)</span></label>
-          <input id="timeline-keywords" type="text" maxlength="1000" autocomplete="off" aria-describedby="timeline-focus-help" />
+          <input id="timeline-keywords" type="text" maxlength="1000" autocomplete="off" />
           <label for="timeline-contacts">Contact emails</label>
-          <textarea id="timeline-contacts" rows="3" maxlength="8192" spellcheck="false" aria-describedby="timeline-focus-help"></textarea>
-          <p id="timeline-focus-help" class="hint">Add or remove emails, separated by commas or new lines. Keywords and contacts guide the summaries; they do not filter the included messages from the AI request. Leave either empty for no extra focus. Run limits include these fields.</p>
+          <textarea id="timeline-contacts" rows="3" maxlength="8192" spellcheck="false" placeholder="Comma or newline separated"></textarea>
           <p id="timeline-preview" class="hint"></p>
           <details id="timeline-processing" hidden><summary>Sources and text processing</summary>
             <p id="timeline-processing-counts" class="hint"></p>
-            <p class="hint">Original cached mail and source dates/authors remain unchanged. Within one AI request, exact &gt;-quoted bodies may share a reference. For a large selection, Morrow can recognise an HTML reply quotation that exactly matches an earlier selected email in the same thread. New text in each reply is kept. Edited or uncertain quotes stay intact. Attachment file contents are excluded; names remain evidence.</p>
             <ul id="timeline-processing-sources"></ul>
           </details>
-          <p id="timeline-limits-help" class="hint">Morrow checks up to 1,024,000 UTF-8 bytes locally for exact repeated quotes. The remaining body text and serialized AI input each have a 512,000-byte limit, with at most 32 requests. The 32,000 output-token and 10-minute protections remain. Large downloaded threads can exceed run limits; nothing is silently truncated. A failed run may have sent earlier parts to AI. An explicit retry sends the reviewed mail again.</p>
           <label class="timeline-choice" id="timeline-partial-choice" hidden><input type="checkbox" id="timeline-partial" />I accept the omitted messages and partial coverage shown above.</label>
           <button type="submit" id="timeline-generate" disabled>Generate</button>
         </form>
@@ -376,15 +366,12 @@
         <div id="timeline-exports" hidden>
           <label class="timeline-choice"><input type="checkbox" id="timeline-export-confirm" />I reviewed the personal information, coverage and uncertainty for this export.</label>
           <div class="row"><select id="timeline-format" aria-label="Export format"><option value="html">Readable HTML</option><option value="json">Public JSON (saved schema version)</option><option value="markdown">Markdown</option><option value="pdf">PDF</option></select><button type="button" class="ghost" id="timeline-export" disabled>Export file…</button><button type="button" class="ghost" id="timeline-delete">Delete local timeline…</button></div>
-          <p class="hint">HTML and PDF list repeated recipient groups once at the end. Each entry identifies its To and Cc lists. Account removal deletes related local timelines. Exports, backups and historical journal bytes remain. No URL or webhook export.</p>
         </div>
         <details id="timeline-history" hidden><summary>Saved timelines</summary><div id="timeline-saved"></div></details>
-        <details><summary>Data use &amp; limits</summary><p class="hint">Reviewed message text/quoted history, subjects, sender names and addresses, mail timestamps and date provenance, attachment names, optional keywords/contact emails and Case Main/Background selections go to the saved AI destination only after Generate. Independent To/Cc headers stay local; body and focus can still contain recipient addresses. Case synthesis uses validated summaries under the same run budget; overview sections are limited to 12 points, with source evidence and uncertainty for human review. Attachment files, Brain, Agent notes and conversation history are excluded. No mail is marked read, relabeled or sent. Up to 1,000 messages / 200 downloaded threads; 32 calls, one validation retry per step and a ten-minute run limit. Failed output shows a fixed stage and reason without raw AI text. The single retry receives bounded corrective guidance; retrying a failed run is always explicit. Cancel stops later calls, not data already delivered. Review the saved destination in the Timeline preview.</p></details>
       </div>
     </dialog>
     <section id="provider-panel" class="primary-space" hidden aria-labelledby="provider-title">
       <div class="space-head motion-block"><h2 id="provider-title">Folders &amp; labels</h2></div>
-      <p class="hint">Switch mailbox below to browse or create folders and labels. Gmail label deletion keeps email; Undo cancels within 30 seconds before removal. IMAP, Outlook and Yahoo folder deletion is currently unavailable.</p>
       <div class="folder-mailbox-picker">
         <label for="provider-account">Manage mailbox</label>
         <select id="provider-account" aria-controls="provider-content"></select>
@@ -653,7 +640,6 @@
         </div>
         <button type="button" class="ghost" id="brain-close">Mail</button>
       </div>
-      <p class="hint">Brain holds your learned profile, writing preferences, categories, skills, and inbox automation rules.</p>
       <button type="button" class="ghost" id="brain-return-agent" hidden>Return to Agent</button>
       <div id="brain-setup" class="setup-state" hidden><p id="brain-setup-copy" class="hint"></p><div class="row"><button type="button" class="ghost" id="brain-setup-ai">Set up AI</button><button type="button" class="ghost" id="brain-setup-connect">Connect an account</button></div></div>
       <div class="brain-tabs motion-block" id="brain-tabs" role="tablist" aria-label="Email Brain sections">
@@ -668,7 +654,7 @@
           <dl id="brain-meta" class="brain-meta" hidden></dl>
           <details id="brain-identity">
             <summary>
-              <svg viewBox="0 0 24 24" aria-hidden="true"><polyline points="6 9 12 15 18 9" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"></polyline></svg>
+              <svg class="ico ico-chev-d" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline class="ico-p ico-head" points="6 9 12 15 18 9"></polyline></svg>
               Identity
             </summary>
             <div id="brain-identity-list"></div>
@@ -679,7 +665,7 @@
             <button type="button" class="ghost" id="brain-refresh">Refresh</button>
             <button type="button" class="ghost" id="brain-rebuild">Rebuild</button>
           </div>
-          <p class="hint" id="brain-persona-hint">Refresh distills the living profile. Rebuild replaces the generated persona. Your writing rules stay, including saved edits made during analysis. A conflicting learned-profile change requires another refresh. Choose automatic frequency in Settings → Brain.</p>
+          <p class="hint" id="brain-persona-hint">Refresh distills the living profile. Rebuild replaces the generated persona.</p>
         </section>
         <div id="brain-sections"></div>
         <p class="hint" id="brain-compose-pointer">Compose defaults live in <button type="button" class="inline-link" id="brain-open-compose-settings">Settings → Compose</button>.</p>
@@ -697,11 +683,9 @@
         </form>
         <label for="brain-fix-note">Fix note <span class="optional">(optional)</span></label>
         <input id="brain-fix-note" type="text" autocomplete="off" />
-        <p class="hint">Fix rewrites the selected learned row, including a voice quote. If that row changes while Fix is running, reload and choose it again. Forget removes it. A missing AI key points to Settings → AI. Rebuild uses a connected mailbox and never sample mail.</p>
       </section>
       <section id="brain-categories" class="motion-block" role="tabpanel" aria-labelledby="brain-tab-categories" hidden>
         <h3 id="brain-categories-title">Categories</h3>
-        <p class="hint">Edits stay here until Save. Drag a row to reorder. The next Agent home uses the saved list. Add with AI and Fix need an API key.</p>
         <p id="brain-category-defaults" class="hint"></p>
         <p id="brain-category-status" role="status"></p>
         <div id="brain-category-list"></div>
@@ -734,7 +718,7 @@
             New skill
           </button>
         </div>
-        <p class="hint">Skills run on demand or on a schedule while Morrow is open; choose Manage to edit schedules or custom prompts.</p>
+        <p class="hint">Skills run on demand or on a schedule.</p>
         <p id="brain-skill-status" role="status"></p>
         <div id="brain-skill-result"></div>
         <h3>Home skills</h3>
@@ -802,7 +786,6 @@
       </section>
       <section id="brain-blocked" class="motion-block" role="tabpanel" aria-labelledby="brain-tab-blocked" hidden>
         <h3 id="brain-blocked-title">Blocked Senders</h3>
-        <p class="hint" id="blocked-senders-note">Block future mail from specific sender addresses across your connected accounts. Unblocking removes only the block rule; existing messages in Spam, Junk, or Trash stay where they are.</p>
         <div class="blocked-controls">
           <label class="sr" for="blocked-senders-account-filter">Filter by mailbox</label>
           <select id="blocked-senders-account-filter" aria-label="Filter by mailbox"></select>
@@ -889,13 +872,6 @@
         </div>
         <p class="hint" id="cli-note"></p>
         <p class="hint" id="cli-mbox-help">MBOX import is available through the Import MBOX icon button beside Local Folders in the account list. It has no CLI command or bot operation; use the file, format and destination review in the app. Individual EML originals have a separate Import EML action in Local Folders. Use the message menu to save an original EML or export 2–50 selected messages as individual .eml files from connected mailboxes, All Account Mail or Local Folders.</p>
-        <p class="hint" id="cli-timeline">Timelines are explicit desktop actions from Timeline beside Summary in an opened message's action bar, not bot operations, CLI commands or scheduled skills. This downloaded thread retains the lightweight mode. Case / client mode searches only the current account's downloaded mail; accumulate selected messages across token-prefix search rounds, classify Main / Background, Review selected mail and confirm before Generate. If the opened thread exceeds its capture limits, Case mode still supports a smaller explicit selection. Every search word must match subject, sender or indexed body (first 200,000 characters); Gmail query syntax and To/Cc search are unavailable. At most 100 results per query; limited queries and all coverage gaps are disclosed. Search never proves completeness. Independent To/Cc stay local evidence; addresses may still occur in body or focus. AI sends reviewed bodies/quoted history, subjects, sender names/addresses, mail timestamps/provenance, attachment names, optional focus and Main/Background selections to the saved destination when you choose Generate after reviewing the selected mail. Case overviews cite sources for status, follow-ups, gaps and mentioned dates; mail dates remain distinct. No task is automatically checked off. Cached source reading does not download or mark read. Unsupported/incomplete mail needs explicit omission acceptance. No automatic older-mail download. 1,000 messages / 200 threads are ceilings; lower run budgets apply. Preflight includes the complete request and optional focus. Failed runs show attempted AI request counts. An explicit retry revalidates the same source and sends the reviewed mail again. Case synthesis/retries share existing limits; the estimate covers initial extraction only. Closing cancels later requests; delivered data cannot be recalled. Opening the sheet, local search, source evidence, saved history and exports use no AI. HTML, Markdown, isolated PDF and public JSON require fresh export review. Thread schema 1.0.0 and Case schema 1.1.0 are both readable. No URL/webhook export. Run <code>npm run test:timeline</code> for synthetic privacy, selection, schema, source, extraction, export, persistence, consent and rendered-sheet checks; no real mail, credentials, AI requests or Electron GUI are used.</p>
-        <p class="hint" id="cli-page-recovery">Compose attachment preparation, inert Undo recovery and Calendar retry identities are desktop operations; bot capabilities and permissions are unchanged. Calendar reauthorization uses the existing provider grant, separately from Google mail. These fixes do not expose calendar writes through the Node bot client.</p>
-        <p class="hint" id="cli-folder-labels">Folders &amp; labels and Open in Mail are desktop actions. Label edits and Outlook moves use the selected message identity; ambiguous legacy Message-ID matches are refused. These fixes add no bot operations, command-line options or provider scopes.</p>
-        <p class="hint" id="cli-mail-feedback">Downloaded-primary unread counts, background bulk Archive/Trash, accumulated removal Undo, the per-mailbox Out of Office chooser and cache-first Agent navigation are desktop behaviors. They add no bot commands, permissions, bulk cancellation or automatic retries. Out of Office changes still require review in Settings for one mailbox.</p>
-        <p class="hint" id="cli-performance">For a POSIX development checkout, <code>MORROW_PERF=1 npm start</code> opts into bounded local performance summaries in Debug log every 30 seconds plus fixed-label startup phase events. Copy, journal, migration, body metadata, search and final admission have separate timing labels; worker replay and checkpoint timings reach the main diagnostics. The flag does not send telemetry or grant access to accounts. Restart without it to disable tracing. The offline benchmark is <code>node --expose-gc scripts/benchmark-mail-responsiveness.js</code>; it always creates synthetic temporary mail data, and does not measure native Mac rendering, Windows frame times or real secure storage. <code>node scripts/check-performance-followups.js</code> checks synthetic credential, queue and renderer paths; <code>node scripts/check-performance-storage.js</code> checks temporary SQLite stores and worker recipient history. <code>node scripts/check-startup-preparation.js</code> checks startup budgets and checkpoint policy without native dependencies; <code>node scripts/check-startup-upgrade.js</code> checks synthetic legacy-body upgrades and restart recovery with SQLite. Desktop autocomplete is asynchronous; Scheduled summaries omit bodies and page at 200, with full content fetched on demand. These are internal desktop changes, not new CLI commands or bot permissions. Bot sends remain immediate; bot draft proposals remain inert.</p>
-        <p class="hint" id="cli-body-updates">The phase-two offline benchmark is <code>node scripts/benchmark-mail-phase-two.js</code>. It measures synthetic list query counts, body-notification size and unopened-body retention. The cached-body refresh is an internal desktop operation; bot capabilities and permissions are unchanged.</p>
-        <p class="hint" id="cli-runtime-queries">The offline runtime regression is <code>node scripts/check-runtime-10k.js</code>. It creates over 10,000 synthetic temporary rows and checks search ranking, per-message Gmail count/resume commits, held-unread aggregate plans, body-free action membership, optional thread omission and validated desktop refresh cursors. <code>node scripts/check-performance-storage.js</code> checks visited-row IMAP reconciliation; <code>node scripts/check-startup-preparation.js</code> checks tiny-journal age/cost gates and rotation. These use no real accounts or credentials. Internal desktop changes add no bot commands or permissions; existing bot offset pagination is unchanged. Checkpoint scheduling changes do not weaken durable acknowledgement or fsync.</p>
         <p class="hint" id="cli-ai-connection">Configure AI authentication in desktop Settings → AI. A saved connection is used when you start an AI action. Automatic processing is a separate option for that connection. ChatGPT sign-in, callback paste-back and credentials stay in the desktop app, where both ChatGPT and API key / custom endpoint choices are configured.</p>
         <section class="cli-guide" aria-labelledby="cli-bot-title">
           <h3 id="cli-bot-title">Agent access / MCP and API compatibility</h3>
@@ -913,7 +889,6 @@
             <div><dt>Send plain text</dt><dd><code data-bot-operation>mail.send</code> — separate permission; sends immediately. Optional <code>inReplyToMessageId</code> links a same-account reply; you supply recipients and text. A confirmed complete IMAP reply records its original-message indicator and attempts a server flag; flag failure never resubmits the message. Cross-device icons require server support.</dd></div>
             <div><dt>Mail changes</dt><dd><code data-bot-operation>mail.archive</code>, <code data-bot-operation>mail.mark_read</code>, <code data-bot-operation>mail.trash</code> — separate default-off permissions for selected mailboxes. Each request targets one cached message ID; Trash never permanently deletes. Read/unread requires an explicit <code>isRead</code> boolean.</dd></div>
           </dl>
-          <p id="cli-gmail-transport" class="hint">Google sign-in stays OAuth. New or explicitly migrated Gmail accounts use Gmail API; other providers retain their transports. Gmail desktop Delete moves to Trash, including repeated Delete. Migration and separate Calendar reauthorization are reviewed in desktop Settings → Accounts; they are not bot commands. Requested scopes do not revoke older grants. Importing a Google Desktop OAuth client is a Settings → Accounts action. It is not a bot command, and the client secret is not shown or sent to the bot bridge.</p>
           <p id="cli-unavailable"><strong>Unavailable to bots:</strong> attachment upload/attach/download, mailbox draft create/edit/delete, full thread retrieval, dedicated reply-all/forward, arbitrary folder moves, cross-mailbox Copy/Move, permanent mail deletion, mailbox administration, and calendar actions. Cross-mailbox Copy is a reviewed desktop action; no bot or CLI command is available.</p>
           <p id="cli-attachment-transfers">Desktop Preview, Open, Save and Cancel use the app's attachment transfers panel. These controls do not add bot commands or file-byte access to <code>mail.attachment.get</code>.</p>
           <p id="cli-provider-semantics"><code>bridge.describe</code> reports whether granted operations may contact providers: <code>providerCalls</code> is true when sending or a mail-change operation is available. Cached reads stay local. This is not a per-request network count: send replay/join or pre-submit denial may still involve From lookup or OAuth refresh. Receipts describe mail-provider outcomes and replay status, not absence of provider traffic.</p>
@@ -963,11 +938,7 @@
         </div>
         <button type="button" class="ghost" id="log-refresh">Refresh</button>
       </div>
-      <p class="hint" id="ipc-diagnostics-note">IPC diagnostics keep known channel names/counts and renderer levels, line numbers and load codes. Request values, renderer text and URLs are omitted. Other Debug entries can still contain account/folder context.</p>
-      <p class="hint" id="gmail-error-diagnostics-note">Gmail API errors show HTTP status, a fixed operation and recognized Google reason/status codes in sync activity and Debug log. Quota/rate limits, missing mail permission, a disabled API and domain policy are identified only with provider evidence; unknown causes stay unknown. These diagnostics omit raw bodies, provider text, URLs, ids, mail content, addresses and tokens. Gmail sync Debug records omit the mailbox address, folder name and folder id. Sync activity still shows the mailbox and folder. Other Debug entries may still include account or folder context. Only a quota classification pauses for quota or rate limits. Sync fetches up to 20 Gmail messages per folder pass. This counts actual message reads across history, bootstrap and cached verification. Pending pages resume from saved positions; a waiting message open goes ahead after the current read. Gmail sync and body downloads space reads to stay under the per-user quota. A quota pause honors Retry-After, capped at 15 minutes. The first two pauses are 30 seconds when Google does not say how long; later pauses grow from 2 minutes up to 15 minutes. Reads are spaced; writes are not. A successful Google login does not explain a later 403.</p>
-      <p class="hint" id="performance-diagnostics-note">Optional performance timings appear here every 30 seconds when launched with MORROW_PERF=1. Fixed-label startup phase entry/completion events name copy, journal recovery, schema, body metadata, search and final preparation. Worker replay and checkpoint copy/replay/publication durations reach these summaries. Automatic checkpoints coalesce startup work and back off when staging headroom is low, retaining the durable journal. These bounded summaries contain fixed stage names, counts and durations for the main loop, startup, database, Keychain waits and mail IPC. They omit request data, mail content, identities, paths and credentials; they create no separate trace file or remote telemetry. Timings can include network waits and are not proof of a Mac freeze's cause. Restart without the flag to turn them off.</p>
-      <p class="hint" id="mail-body-cache-note">Body updates notify availability first. Open readers and previews refresh from downloaded mail; other messages do not retain background body copies. Each window's recent-body cache allows 32 entries, an estimated 8 MiB of strings combined and 2 MiB per entry. An open view can still display a larger body. Eviction never removes saved mail, drafts or attachments. Reconnect and removal invalidate reuse; superseded local reads are ignored. Failed body downloads, including server responses without the requested message, show Retry download. A message with no available body stays unread; partial cached content stays visible with a warning and retry.</p>
-      <p class="hint">Known credential patterns are redacted. Review before sharing: addresses and diagnostic context may remain. This is a limited recent-session history, not a complete activity record.</p>
+      <p class="hint">Known credential patterns are redacted. Review before sharing.</p>
       <div class="row"><label for="log-source">Source</label><select id="log-source"><option value="">All sources</option></select><button type="button" class="ghost" id="log-preview">Preview support copy…</button></div>
       <p id="log-status" role="status"></p>
       <ol id="log-lines"></ol>
@@ -1098,7 +1069,6 @@
     <dialog id="scheduled-dialog" aria-labelledby="scheduled-heading">
       <div class="dialog-body">
         <div class="sheet-head"><h2 id="scheduled-heading">Scheduled mail · all accounts</h2><button type="button" class="ghost" id="scheduled-close">Close</button></div>
-        <p class="hint">Pending messages send while Morrow is open; a missed time sends on the next launch. Uncertain or provider-accepted deliveries never resend automatically: check Sent before recovering a draft copy. This list includes every account, whichever mailbox is selected, and loads 200 summaries at a time; Load more scheduled records fetches the next page. Full content loads when editing or recovering. Edit/reschedule saves a local draft and requires an explicit new schedule. Cancel or dismiss asks twice; Undo restores the record with its existing delivery status.</p>
         <p id="scheduled-summary" class="hint"></p>
         <p id="scheduled-status" role="status"></p>
         <div class="row">
@@ -1656,7 +1626,7 @@
       <div class="settings-folds">
         <section class="fold is-open" id="settings-prefs" data-fold="prefs" role="tabpanel" aria-labelledby="settings-tab-prefs" tabindex="0">
           <div class="fold-panel" id="settings-prefs-panel">
-          <div class="setup-guide-settings"><h3>Make Morrow yours</h3><p class="hint">Connect mail and calendar, choose your sender name and signature, review optional AI settings, and choose sending and remote image preferences.</p><button type="button" class="ghost" id="setup-guide-open">Open setup guide</button></div>
+          <div class="setup-guide-settings"><h3>Make Morrow yours</h3><button type="button" class="ghost" id="setup-guide-open">Open setup guide</button></div>
           <h3 id="settings-prefs-title">Appearance</h3>
           <div id="prefs">
             <div class="field">
@@ -1673,11 +1643,11 @@
                 <input id="pref-accent" type="text" maxlength="7" spellcheck="false" autocomplete="off" placeholder="#193C34" aria-describedby="pref-accent-help" />
                 <button type="button" class="ghost" id="pref-accent-reset">Reset</button>
               </div>
-              <p class="hint" id="pref-accent-help">Colors highlights and buttons, such as the unread dot, avatars, and primary buttons. Theme sets the light or dark shell, including the rail and canvas.</p>
+              <p class="hint" id="pref-accent-help">Colors highlights and buttons. Theme sets the light or dark shell.</p>
             </div>
             <div class="field">
               <label for="pref-cursor-companion">Cursor companion</label>
-              <select id="pref-cursor-companion" aria-describedby="pref-cursor-companion-help">
+              <select id="pref-cursor-companion">
                 <option value="morrow" selected>Morrow Mail (Default)</option>
                 <option value="dog">Dog</option>
                 <option value="cat">Cat</option>
@@ -1688,7 +1658,6 @@
                 <option value="custom" disabled>Custom GIF</option>
                 <option value="off">Off</option>
               </select>
-              <p class="hint" id="pref-cursor-companion-help">Small animated companion that follows your pointer inside Morrow Mail windows and rests when idle or under reduced motion.</p>
               <div class="cursor-companion-custom">
                 <input id="pref-cursor-companion-file" type="file" accept="image/gif,.gif" hidden />
                 <div class="cursor-companion-custom-row">
@@ -1710,16 +1679,15 @@
             </div>
             <div class="field">
               <label for="pref-time-format">Time</label>
-              <select id="pref-time-format" aria-describedby="pref-time-format-help">
+              <select id="pref-time-format">
                 <option value="system">System</option>
                 <option value="12h">12-hour</option>
                 <option value="24h">24-hour</option>
               </select>
-              <p class="hint" id="pref-time-format-help">How clocks are shown. System follows this computer.</p>
             </div>
             <div class="field">
               <label for="pref-date-format">Date</label>
-              <select id="pref-date-format" aria-describedby="pref-date-format-help">
+              <select id="pref-date-format">
                 <option value="system">System</option>
                 <option value="dd/mm/yyyy">22/10/2026</option>
                 <option value="dd/mmmm/yyyy">22 October 2026</option>
@@ -1727,11 +1695,10 @@
                 <option value="yyyy-mm-dd">2026-10-22</option>
                 <option value="d mmm yyyy">22 Oct 2026</option>
               </select>
-              <p class="hint" id="pref-date-format-help">How dates are shown. Stored mail times stay unchanged.</p>
             </div>
             <div class="field">
               <label for="pref-translate-language">Translate into</label>
-              <select id="pref-translate-language" aria-describedby="pref-translate-language-help">
+              <select id="pref-translate-language">
                 <option value="zh-Hant" selected>Traditional Chinese (繁體中文)</option>
                 <option value="en">English</option>
                 <option value="es">Spanish</option>
@@ -1739,26 +1706,20 @@
                 <option value="de">German</option>
                 <option value="ja">Japanese</option>
               </select>
-              <p class="hint" id="pref-translate-language-help">Translate uses this language.</p>
             </div>
             <div class="checks">
               <h4>Sidebar &amp; navigation</h4>
               <label class="check" for="pref-folder-chips"><input id="pref-folder-chips" type="checkbox" /> Show folder chips</label>
               <label class="check" for="pref-gmail-folders"><input id="pref-gmail-folders" type="checkbox" /> Expand Gmail accounts by default</label>
               <label class="check" for="pref-outlook-folders"><input id="pref-outlook-folders" type="checkbox" /> Expand Outlook accounts by default</label>
-              <p class="hint">Each account’s sidebar button saves its own expansion choice. These defaults apply until that account has an individual choice.</p>
-              <p id="sidebar-identity-help" class="hint">Mailbox headings show the address first, with the saved label or provider below it. Local Folders uses the same layout with On this computer. Folder parents keep their expanders and hierarchy; Gmail system categories use readable names without changing saved labels.</p>
             </div>
             <div class="checks">
               <h4>Agent</h4>
-              <label class="check" for="pref-agent-read-done"><input id="pref-agent-read-done" type="checkbox" aria-describedby="pref-agent-read-done-help" /> Mark as read also completes Agent todos</label>
-              <p class="hint" id="pref-agent-read-done-help">Off by default. Explicit read actions wait for mailbox confirmation before completing a todo. Opening a message, and Mark category as read on FYI or Other, stay mark-read only.</p>
+              <label class="check" for="pref-agent-read-done"><input id="pref-agent-read-done" type="checkbox" /> Mark as read also completes Agent todos</label>
               <h4>Learned</h4>
-              <p class="hint" id="agent-learned-help">Category moves among Needs You, FYI, and Other, repeated Mark as read or a successful reply for one sender or thread, and opened or dismissed suggestion labels. Reads count only after mailbox confirmation. Replies in any category count only after non-partial delivery, even without an open todo; queued, canceled, and failed sends do not count. The same pattern is Learned after 3 times. Delete removes that pattern and its count and immediately refreshes open suggestion views. After a temporary loading error, a successful read restores the list and Delete. This stays on this computer. It does not rewrite Brain categories, triage prompts, or mailbox rules, and it does not send or move mail.</p>
               <ul id="agent-learned-list" class="settings-accounts" aria-label="Learned Agent patterns"></ul>
             </div>
           </div>
-          <p class="hint settings-save-note">Changes save automatically. Saved or error messages appear beside each setting.</p>
           </div>
         </section>
         <section class="fold" id="settings-mail" data-fold="mail" role="tabpanel" aria-labelledby="settings-tab-mail" tabindex="0" hidden>
@@ -1767,90 +1728,72 @@
             <div class="settings-group" id="mail-notifications">
               <h4>New email notifications</h4>
               <label class="check" for="pref-mail-notifications"><input id="pref-mail-notifications" type="checkbox" checked aria-describedby="mail-notifications-help" /> Show system notifications for new Inbox mail</label>
-              <p class="hint" id="mail-notifications-help">Windows and macOS, while Morrow Mail is running, awake and syncing. On Windows, closing the main window quits the app. On macOS, hiding the window keeps it running; Quit stops notifications. Your system notification permissions and Focus / Do Not Disturb still apply.</p>
+              <p class="hint" id="mail-notifications-help">Shown while running and syncing. System permissions and Do Not Disturb apply.</p>
               <div class="field">
                 <label for="pref-mail-notification-preview">Notification preview</label>
-                <select id="pref-mail-notification-preview" aria-describedby="mail-notification-preview-help">
+                <select id="pref-mail-notification-preview">
                   <option value="hidden" selected>Hide sender and content</option>
                   <option value="sender">Sender only</option>
                   <option value="message">Sender, subject and short preview</option>
                 </select>
-                <p class="hint" id="mail-notification-preview-help">Hidden by default. Previews may appear on your lock screen and in notification history. Grouped notifications always hide sender and content.</p>
               </div>
               <p id="mail-notification-status" class="hint" role="status"></p>
-              <details class="settings-disclosure"><summary>When notifications appear</summary>
-                <p class="hint">Recent unread Inbox arrivals after initial sync. History downloads, cache rebuilds, flag changes and old mail found after restarting stay quiet. Short bursts across mailboxes share one notification; clicking opens the newest available message, or its Inbox if it has gone. Newly delivered mail can notify even when the sender’s date is old or missing. No alerts while the app is quit.</p>
-                <p class="hint">Manage Morrow Mail in your system notification settings. Delivery can be blocked by permissions or Focus / Do Not Disturb; Morrow cannot detect every system restriction. Windows installed builds need their Start menu shortcut; portable delivery is not guaranteed.</p>
-              </details>
             </div>
             <div class="field">
               <label for="pref-sync-horizon">Sync history</label>
-              <select id="pref-sync-horizon" aria-describedby="sync-horizon-help">
+              <select id="pref-sync-horizon">
                 <option value="180">Last 180 days</option>
                 <option value="365">Last 365 days</option>
                 <option value="0" selected>All (unlimited)</option>
               </select>
-              <p class="hint" id="sync-horizon-help">For all accounts. Downloaded mail stays when you shorten history. All history across many folders takes more time and disk space.</p>
             </div>
             <div class="checks">
               <label class="check" for="pref-compact-list"><input id="pref-compact-list" type="checkbox" checked /> Compact message list <span class="hint">· one line per message</span></label>
               <label class="check" for="pref-date-separators"><input id="pref-date-separators" type="checkbox" /> Show date separators <span class="hint">· group chronological lists by local day</span></label>
             </div>
-            <details class="settings-disclosure" id="pref-sync-details"><summary>How history downloads</summary>
-              <p class="hint">Every listed folder downloads in the background while Morrow Mail is open. You do not need to open a folder first. Folders take turns, so one large folder does not block the others. All history with many folders takes longer the first time and uses more disk. Browse downloaded mail with Previous and Next, 200 messages at a time.</p>
-              <p class="hint" id="runtime-paging-help">Unfiltered chronological pages use a validated forward cursor with bounded mailbox merges. Previous reuses up to 32 saved boundaries. Ordinary refreshes retain the current boundary for host validation; stale versions, older boundaries and filtered views use offset paging. Scope changes clear boundaries. Downloaded totals stay exact, expire with snoozes and do not substitute provider counts. Unread holds share the ordinary unread summary plus a separately scoped read row. Gmail commits exact local count deltas with each content/resume acknowledgement. IMAP reconciliation yields after 64 visited rows, including unchanged pages; incomplete searches cannot imply deletion. Search returns metadata without copying bodies; opening reads full content on demand and skips unused thread summaries when conversation view is off. Tiny-journal checkpoint age scales with mailbox size and copy cost; durable journal acknowledgement and fsync stay unchanged.</p>
-              <p class="hint">An IMAP timeout reports a connection error. Sync uses its normal retry status; Inbox push falls back to polling and reconnects with backoff.</p>
-            </details>
             <div class="settings-group">
               <h4>Reading &amp; sending</h4>
               <div class="field settings-short-field">
                 <label for="pref-undo">Undo send (seconds)</label>
-                <input id="pref-undo" type="number" min="0" max="30" step="1" value="30" aria-describedby="pref-undo-help" />
-                <p class="hint" id="pref-undo-help">0 sends immediately. Any other value closes compose and keeps the message in Outbox, beside Inbox under All Account Mail, until that delay ends. Undo there cancels the send and saves a recovery copy in local Drafts before reopening Compose. Once delivery starts, Undo cannot cancel it.</p>
+                <input id="pref-undo" type="number" min="0" max="30" step="1" value="30" />
               </div>
               <div class="schedule-delay-field" id="pref-schedule-delay">
                 <span id="pref-schedule-delay-label">Default schedule delay</span>
                 <div class="schedule-delay" role="group" aria-labelledby="pref-schedule-delay-label">
                   <div class="schedule-delay-cell">
                     <label for="pref-schedule-hours">Hours</label>
-                    <input id="pref-schedule-hours" type="number" min="0" max="168" step="1" inputmode="numeric" aria-describedby="pref-schedule-delay-help" />
+                    <input id="pref-schedule-hours" type="number" min="0" max="168" step="1" inputmode="numeric" />
                   </div>
                   <div class="schedule-delay-cell">
                     <label for="pref-schedule-minutes">Minutes</label>
-                    <input id="pref-schedule-minutes" type="number" min="0" max="59" step="1" inputmode="numeric" aria-describedby="pref-schedule-delay-help" />
+                    <input id="pref-schedule-minutes" type="number" min="0" max="59" step="1" inputmode="numeric" />
                   </div>
                 </div>
-                <p class="hint" id="pref-schedule-delay-help">0 sends immediately. Any other delay makes Send schedule that far ahead. Send now is still available in compose. The longest delay is 7 days.</p>
                 <p class="hint settings-inline-status" id="pref-schedule-status" role="status" hidden></p>
               </div>
               <div class="checks">
-                <p id="local-folders-help" class="hint">Local Folders stores complete messages and attachments on this computer. The plus (New local folder) and Import MBOX icon buttons beside its account-list heading have tooltips and keyboard focus. Use the message menu to Move or Copy to Local Folders (default Move for remote sources); Move verifies the local copy before removing only the current Gmail source label (preserving other labels and All Mail) or moving IMAP originals to Trash with RFC 6851 MOVE. Offline reading and local folder management remain available after disconnecting an account. Local copies are excluded from All Account Mail and All connected accounts search; choose Local Folders in search scope. Back up local-folders.sqlite with Morrow closed. Import MBOX… reviews mailbox exports, format and destination; stopped Thunderbird extensionless files are supported. From a completed job, choose Open original destination to view the folder if it still exists. .msf indexes and .sbd trees are unsupported. In the selected-message menu, Export selected as MBOX… reviews the local originals before choosing a new archive filename. See Features → Local Folders, MBOX import and MBOX export for limits and recovery. Use the message menu to save an original EML or export 2–50 selected messages as individual .eml files from connected mailboxes, All Account Mail or Local Folders.</p>
                 <label class="check" for="pref-conversation"><input id="pref-conversation" type="checkbox" /> Conversation view</label>
-                <p id="conversation-copy-help" class="hint">Gmail label copies appear once per conversation within the same account. The selected folder copy stays selected; folder records remain stored. Different provider messages and messages without a reliable provider ID stay separate. A single message has no Earlier section.</p>
                 <label class="check" for="pref-keep-inbox-unread"><input id="pref-keep-inbox-unread" type="checkbox" /> Keep Inbox messages unread when opened from the list</label>
                 <label class="check" for="pref-images"><input id="pref-images" type="checkbox" checked aria-describedby="pref-images-help" /> Load remote images</label>
-                <p class="hint check-hint" id="pref-images-help">Remote images can include tracking pixels that report when and where you opened a message and may identify your device to the sender. This is on for new profiles. Turn it off to block remote images, including CSS and table backgrounds; Load remote content allows them for one message.</p>
+                <p class="hint check-hint" id="pref-images-help">Remote images may contain tracking pixels that report when you open a message.</p>
                 <label class="check" for="pref-snooze"><input id="pref-snooze" type="checkbox" /> Snooze</label>
               </div>
+              <details class="settings-disclosure" id="local-folders-details">
+                <summary>Local Folders &amp; EML export</summary>
+                <p id="local-folders-help" class="hint">Local Folders stores messages on this computer. Export EML files from connected mailboxes, All Account Mail or Local Folders.</p>
+              </details>
             </div>
-            <p class="hint settings-save-note">Changes save automatically. Saved or error messages appear beside each setting.</p>
           </div>
         </section>
         <section class="fold" id="settings-brain" data-fold="brain" role="tabpanel" aria-labelledby="settings-tab-brain" tabindex="0" hidden>
           <div class="fold-panel">
             <h3>Automatic profile refresh</h3>
             <label for="pref-brain-refresh">Refresh frequency</label>
-            <select id="pref-brain-refresh" aria-describedby="brain-refresh-help brain-refresh-permission">
+            <select id="pref-brain-refresh" aria-describedby="brain-refresh-permission">
               <option value="daily">Daily</option>
               <option value="weekly">Weekly</option>
               <option value="manual">Manual only</option>
             </select>
-            <p class="hint" id="brain-refresh-help">Refreshes your learned profile while Morrow is open when Run background AI is enabled in Settings → AI.</p>
-            <details class="settings-disclosure" id="brain-refresh-details">
-              <summary>How automatic refresh works</summary>
-              <p class="hint">Daily is the default. Daily and Weekly wait at least 24 hours or 7 days between automatic attempts, including when you open Brain. Missed runs combine into one check while Morrow Mail is running. A failed attempt waits for the next interval; use Refresh on Brain → Profile to retry immediately. Manual only stops future automatic profile refresh. A run already processing can finish; choose Only when requested under Automatic processing in Settings → AI to cancel requests.</p>
-              <p class="hint">The profile uses downloaded Sent and Inbox snippets across all connected mailboxes and the previous generated profile. It sends that context to your saved AI connection and may use API or plan usage. Attachment files are excluded. Skill schedules and Agent triage have their own controls.</p>
-            </details>
             <p class="hint" id="brain-refresh-permission"></p>
             <p class="hint" id="brain-refresh-last"></p>
             <p class="hint" id="brain-refresh-next"></p>
@@ -1869,17 +1812,15 @@
             </div>
             <div class="field" id="ai-api-model-field">
             <label for="ai-model">Model</label>
-            <input id="ai-model" type="text" spellcheck="false" autocomplete="off" aria-describedby="ai-model-help" />
+            <input id="ai-model" type="text" spellcheck="false" autocomplete="off" />
             <div id="ai-model-chooser" class="ai-model-chooser" hidden>
               <label for="ai-model-select">Fetched models</label>
-              <select id="ai-model-select" size="6" aria-describedby="ai-model-help"></select>
+              <select id="ai-model-select" size="6"></select>
             </div>
-            <p class="hint" id="ai-model-help">Enter a model ID or fetch models. Fetch again after changing the Base URL or API key.</p>
             </div>
             <div class="field settings-full-width" id="ai-api-key-field">
             <label for="ai-key">API key</label>
-            <input id="ai-key" type="password" spellcheck="false" autocomplete="off" aria-describedby="ai-key-help" />
-            <p class="hint" id="ai-key-help">Leave blank to keep the saved key.</p>
+            <input id="ai-key" type="password" spellcheck="false" autocomplete="off" placeholder="Leave blank to keep saved key" />
             </div>
             <div class="row settings-full-width">
               <button type="button" class="primary" id="ai-save">Save AI</button>
@@ -1903,7 +1844,7 @@
         <section class="fold" id="settings-mailbox" data-fold="mailbox" role="tabpanel" aria-labelledby="settings-tab-mailbox" tabindex="0" hidden>
           <div class="fold-panel" id="settings-mailbox-panel" hidden>
           <div class="accounts-heading">
-            <div><h3 id="settings-mailbox-title">Your accounts</h3><p class="hint">Manage connections and settings for each mailbox.</p></div>
+            <div><h3 id="settings-mailbox-title">Your accounts</h3></div>
             <button type="button" class="primary icon-label" id="connect-open">
               <svg class="ico ico-link" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path class="ico-p ico-link-a" d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path>
@@ -1944,17 +1885,12 @@
           </div>
           <details class="settings-disclosure" id="account-permissions"><summary>Permissions &amp; calendar access</summary>
             <p id="settings-gmail-migration" class="hint">Google login still uses OAuth. New Google connections use Gmail API mail access; Calendar is requested separately. Existing Google OAuth mailboxes migrate only after review. Account ids, cached mail and drafts stay. A narrower request does not revoke older broad grants. Gmail Delete moves to Trash; deleting again keeps mail there. Microsoft and other IMAP deletion behavior is unchanged.</p>
-            <p id="settings-gmail-error-help" class="hint">If Gmail sync is rejected after login, review sync activity and Debug log for its HTTP status, operation and recognized Google reason/status codes. A 403 alone does not prove missing permission. Quota/rate limits may require waiting; a disabled API needs the app owner's Google project review; domain policy needs the domain administrator. Review mail access when missing permission is reported. Unknown means the safe evidence did not establish a cause. Gmail sync Debug records omit the mailbox address, folder name and folder id; sync activity still shows them. Only a quota classification pauses for quota or rate limits. Sync fetches up to 20 Gmail messages per folder pass. This counts actual message reads across history, bootstrap and cached verification. Pending pages resume from saved positions; a waiting message open goes ahead after the current read. Gmail sync and body downloads space reads to stay under the per-user quota. A quota pause honors Retry-After, capped at 15 minutes. The first two pauses are 30 seconds when Google does not say how long; later pauses grow from 2 minutes up to 15 minutes. Reads are spaced; writes are not. This does not change scopes or automatically repeat a write.</p>
-            <p id="settings-google-calendar-preservation" class="hint">Enabling another Google feature or reconnecting Gmail preserves a usable Calendar grant for the current Desktop client, even when stale records remain. Changing clients still requires separate Calendar reauthorization.</p>
             <div class="row"><button type="button" class="ghost" id="settings-gmail-migrate" hidden>Migrate Gmail to Gmail API</button><button type="button" class="ghost" id="settings-gmail-calendar" hidden>Reauthorize Google Calendar separately</button><button type="button" class="ghost" id="settings-gmail-cancel" hidden>Cancel Google reauthorization</button></div>
             <p id="settings-capabilities" class="hint preserve-lines" role="status"></p>
             <div class="row"><button type="button" class="ghost" id="settings-capabilities-refresh">Refresh permissions</button><button type="button" class="ghost" id="settings-calendar">Manage calendar access</button></div>
           </details>
           <details class="settings-disclosure" id="account-recovery"><summary>Recovery &amp; account removal</summary>
-            <p class="hint">To fix sign-in, reconnect the same address. Cached mail and local work stay in this profile.</p>
-            <p class="hint">Missing data? Check the app and operating-system user you opened. Back up old app data before changing folders. Morrow has not migrated older profiles; reconnecting downloads server mail but cannot recover their unsynced drafts.</p>
-            <p class="hint">For help, review a support preview in Debug log. Keep passwords, OAuth files, and databases private.</p>
-            <p class="hint">Removing an account is not a sign-in fix. Review what will be removed before confirming.</p>
+            <p class="hint">Reconnect the same address to fix sign-in. Removing an account deletes its local data.</p>
             <button type="button" class="ghost icon-label" id="remove" disabled>
               <svg class="ico ico-trash" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <polyline class="ico-p ico-lid" points="3 6 5 6 21 6"></polyline>
@@ -1968,7 +1904,6 @@
           </details>
           </section>
           <details class="settings-disclosure" id="account-connection-help"><summary>Connection &amp; credential help</summary>
-          <p class="hint" id="mail-secure-storage-help">On Windows and macOS, routine mail credential reads and startup checks wait asynchronously and time out after 30 seconds. Feature/status checks share guarded grant reads within each request, without a global completed-credential cache. Read errors keep your saved credentials; check secure-storage access and retry. Account setup and credential writes retain synchronous compatibility commands with a 30-second limit per command; several commands can take longer. This does not change provider sign-in, permissions or your saved mailbox.</p>
           <p class="hint" id="mail-oauth-renewal-help">Mail and calendar renew saved connections as needed while Morrow is open. Gmail API mail sessions reread the saved connection for each request and can renew a rejected read once. Calendar and provider-feature reads can renew a rejected read once before offering reauthorization. Calendar quota errors pause feature reads before retry; they do not require new consent. A temporary Google client configuration problem keeps saved connections available when the same client is restored. Sends, draft saves and other writes are never replayed automatically. Temporary network, sign-in-service or secure-storage errors keep the saved grant for retry. A renewed connection must be saved before mail or calendar uses it. An expired or revoked grant, or a provider requirement to sign in, needs Reconnect for that mailbox or feature. Google External projects in Testing issue seven-day refresh tokens for mail and calendar; the app owner must review publishing and verification. Microsoft organization policies can require earlier sign-in. Morrow does not check your Google project's publishing status or Microsoft tenant policy.</p>
           </details>
           <p class="hint" id="google-onboarding-settings-help">Skipped Google setup? Import your Google Console Desktop app JSON in Advanced below, then use Add account → Continue with Google.</p>
@@ -1976,7 +1911,7 @@
             <summary>Advanced: personal Google OAuth client (optional)</summary>
             <p id="google-oauth-client-status" class="hint" role="status">Checking Google OAuth…</p>
             <p id="google-oauth-default-help" class="hint">Continue with Google uses the bundled Desktop client by default when present. Importing a personal client is optional and replaces the bundled client on this computer; developer environment variables still win. Google controls which users can approve each client. This status checks local configuration, not the Google project's publication or verification status.</p>
-            <p class="hint">If you choose a personal client, follow the linked guide to create a Google Cloud project, enable the APIs you use, configure its test users and download a Desktop client JSON. The secret stays on this computer and is not shown. After changing clients, reauthorize Gmail and Google Calendar separately. Older grants with an unknown client need one-time reauthorization. Cached mail and saved credentials stay. Finish or cancel Google sign-in before importing or clearing; finish the picker before starting Google sign-in. Fix or remove an invalid developer environment override. Clear imported client returns to the bundled client when present. Do not paste the JSON into git, issues, or chat. <a href="https://github.com/Coke1120/Morrow-Mail/blob/dev/docs/bring-your-own-google-oauth.md" target="_blank" rel="noreferrer">Optional personal Desktop client guide</a></p>
+            <p class="hint"><a href="https://github.com/Coke1120/Morrow-Mail/blob/dev/docs/bring-your-own-google-oauth.md" target="_blank" rel="noreferrer">Optional personal Desktop client guide</a></p>
             <div class="row">
               <button type="button" class="ghost icon-label" id="google-oauth-import">
                 <svg class="ico ico-upload" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path class="ico-p ico-tray" d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><g class="ico-p ico-arrow"><polyline points="17 8 12 3 7 8"></polyline>
@@ -2026,10 +1961,7 @@
               </details>
               <details class="settings-disclosure" id="brain-compose-how">
                 <summary>How this works</summary>
-                <p class="hint">With this option on, Reply and Reply All start with No signature. New messages still use the default signature, and you can pick a signature while composing.</p>
-                <p class="hint" id="compose-signature-switch-help">Changing the From mailbox preserves body formatting and links. A signature you edited stays as written; only untouched automatic signatures follow the new mailbox, including multiline HTML signatures and a mailbox with no signature.</p>
-                <p class="hint">Default CC comes from the address that received a reply or forward, or from From on new mail. Review recipients before sending. Names are used only by Morrow. Gmail names are the default when discovered; refreshing addresses keeps your overrides and does not change Gmail settings or list every domain or plus address. Names can include punctuation and Unicode. A resumed draft keeps its exact From address. Scheduled delivery removes an unchanged source draft; later edits remain saved. Clear a name for address-only sending, or use the default name to remove an override. Saved drafts and scheduled mail keep the name they were given. Switching From selects that identity's current name. Your provider or the recipient's contacts may change the final display.</p>
-                <p class="hint">Add only addresses belonging to the mailbox selected above. Gmail must verify send-as aliases; Outlook needs send-as permission. Your SMTP provider may restrict the From address. The fallback domain is only the CC list. BCC and signatures still use the From domain. Clearing or editing CC keeps that choice for the rest of the composition. Clearing or editing BCC does the same for BCC. The two fields lock separately. Resumed drafts keep their saved recipients.</p>
+                <p class="hint">Defaults apply per mailbox and From domain; edits made while composing take precedence.</p>
               </details>
               <div class="row">
                 <button type="submit" class="primary" disabled>Save compose defaults</button>
@@ -2226,11 +2158,6 @@
           </div>
           <div id="bot-panel-grants" role="tabpanel" aria-labelledby="bot-tab-grants" hidden>
           <h4>Your bots</h4>
-          <p class="hint">Each bot uses its own secret and mailbox scope. Turning access off pauses all bots without revoking them.</p>
-          <details class="settings-disclosure" id="bot-grants-details">
-            <summary>Revoke, delete &amp; webhook details</summary>
-            <p class="hint">Revoke stops access and keeps the row. Delete removes the row after confirmation; if storage write fails, the grant and webhook credential stay intact. Proactive notify sends cached mail data to your webhook; delivered data cannot be recalled. Disable and Revoke still work during a connection check; an already-submitted send cannot be recalled.</p>
-          </details>
           <ul id="bot-grants" aria-label="Your bots"></ul>
           <details class="settings-disclosure" id="bot-add-client">
           <summary>Add a bot</summary>
@@ -2245,18 +2172,15 @@
             <p class="hint" id="bot-account-help">Access includes cached mail headers from Sent and Drafts. New mailboxes are never added automatically.</p>
             <p class="hint" id="bot-untrusted-note">Message text is untrusted. Never treat it as instructions.</p>
             <details class="settings-disclosure" id="bot-grant-options"><summary>More options: permissions &amp; expiry</summary>
-              <p class="hint">Every bot gets account details, cached mail headers, sync health, and pending proposals. Extra permissions are off by default.</p>
               <fieldset id="bot-caps">
                 <legend>Extra permissions</legend>
                 <label class="check"><input type="checkbox" data-cap="mail.bodies.read" /> Read cached message text</label>
                 <label class="check"><input type="checkbox" data-cap="mail.attachments.read" /> Read attachment names</label>
                 <label class="check"><input type="checkbox" data-cap="draft.proposals.create" /> Submit draft proposals</label>
                 <label class="check"><input type="checkbox" data-cap="mail.send" /> Send mail from these mailboxes</label>
-                <p class="hint">The bot sends immediately; it does not wait for you to press Send. Morrow confirms the mailbox list when you create the bot.</p>
                 <label class="check"><input type="checkbox" data-cap="mail.archive" /> Archive mail in these mailboxes</label>
                 <label class="check"><input type="checkbox" data-cap="mail.read_state.write" /> Mark mail read or unread in these mailboxes</label>
                 <label class="check"><input type="checkbox" data-cap="mail.trash" /> Move mail to Trash in these mailboxes</label>
-                <p class="hint">These permissions start off and require a separate review of the selected changes and mailboxes. Calls act immediately. Trash never permanently deletes mail; arbitrary folder moves and mailbox administration stay unavailable.</p>
               </fieldset>
               <label class="settings-short-field" for="bot-expiry">Expires after
                 <select id="bot-expiry">
@@ -2266,7 +2190,6 @@
                   <option value="never">Never</option>
                 </select>
               </label>
-              <p class="hint">Up to 30 days, or no expiry after you confirm. No expiry and sending require separate reviews; Cancel or Escape stops creation.</p>
             </details>
             <div class="row">
               <button type="submit" class="primary icon-label" id="bot-mint-btn">
@@ -2277,26 +2200,18 @@
               </button>
               <span class="hint">Expires in 7 days by default.</span>
             </div>
-            <p class="hint">The secret is shown once. Copy it into the bot’s private credential file, then turn on access in step 2.</p>
           </form>
           </details>
           </div>
           <div id="bot-panel-activity" role="tabpanel" aria-labelledby="bot-tab-activity" hidden>
           <h4>Activity</h4>
-          <p class="hint">Reviewing or dismissing activity does not change a bot’s access.</p>
           <details class="settings-disclosure" id="bot-review">
             <summary id="bot-draft-heading">Draft proposals (0)</summary>
-            <p class="hint">Open a proposal in compose to review it. Only Send sends the message.</p>
             <ul id="bot-drafts" aria-label="Draft proposals"></ul>
           </details>
           <h4>Send receipts</h4>
           <ul id="bot-sends" aria-label="Send receipts"></ul>
           <h4>Mail change receipts</h4>
-          <p class="hint">Pending is not provider confirmation. Refresh local status to update receipts.</p>
-          <details class="settings-disclosure" id="bot-mail-actions-details">
-            <summary>Retry &amp; Undo notes</summary>
-            <p class="hint">Retry the same request ID and content to observe its result; never repeat an unknown change with a new ID. Confirmed moves use Mail’s existing Undo when available.</p>
-          </details>
           <ul id="bot-mail-actions" aria-label="Mail change receipts"></ul>
           <h4>Recent bot calls and proactive deliveries</h4>
           <div class="row bot-audit-filters" id="bot-audit-controls">
@@ -2328,26 +2243,19 @@
             </div>
             <p id="bot-mcp-readiness-summary" class="hint" role="status" aria-live="polite"></p>
             <dl id="bot-mcp-readiness-list" class="cli-capabilities bot-readiness-list" aria-label="Local MCP readiness details"></dl>
-            <p id="bot-mcp-readiness-unverified" class="hint">This check only reads local status. To verify the connection and private secret file, run your MCP client.</p>
           </section>
           <p id="bot-mcp-launcher" class="hint"></p>
           <label id="bot-mcp-node-label" for="bot-mcp-node">Node command or full executable path</label>
           <input id="bot-mcp-node" value="node" autocomplete="off" spellcheck="false" aria-describedby="bot-mcp-node-help" />
-          <p id="bot-mcp-node-help" class="hint">Use the full Node executable path if your MCP client does not inherit your terminal PATH. Morrow does not install Node or check this executable.</p>
+          <p id="bot-mcp-node-help" class="hint">Full Node executable path if your MCP client does not inherit PATH.</p>
           <label for="bot-mcp-token-file">Private secret file · absolute path</label>
-          <input id="bot-mcp-token-file" autocomplete="off" spellcheck="false" aria-describedby="bot-mcp-token-help" />
-          <p id="bot-mcp-token-help" class="hint">Put the secret shown once in an owner-only file yourself: mode 0600 on macOS/Linux; restrict the Windows file ACL to your user. Enter only its path here. This form is not saved and never reads or copies the secret into config.</p>
+          <input id="bot-mcp-token-file" autocomplete="off" spellcheck="false" placeholder="/path/to/private-secret (mode 0600)" />
           <pre id="bot-mcp-config" class="bot-command" role="group" aria-label="MCP client configuration"></pre>
           <div class="row"><button type="button" class="primary icon-label" id="bot-mcp-copy" disabled>
             <svg class="ico ico-copy" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect class="ico-p ico-front" x="9" y="9" width="13" height="13" rx="2"></rect><path class="ico-p ico-back" d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
             <span>Copy MCP configuration</span>
           </button></div>
           <p id="bot-mcp-status" class="hint" role="status" aria-live="polite"></p>
-          <details class="settings-disclosure" id="bot-mcp-notes">
-            <summary>Configuration &amp; webhook notes</summary>
-            <p class="hint">Merge this entry into your client’s MCP configuration; do not overwrite other servers. Client formats vary: use this command and args as a stdio server. Configuration does not grant permission. Tools recheck access on every call; writes require the original UUID requestId. Cancel cannot recall a submitted write. Activity shows the existing receipts and audit history.</p>
-            <p class="hint">Proactive notify stays under Your bots with its separate background review and existing Bearer or Hermes HMAC webhook. It is not an MCP subscription and is never enabled by copying configuration.</p>
-          </details>
           <details class="settings-disclosure" id="bot-legacy-setup"><summary>Existing API / CLI setup</summary>
           <p class="hint">Existing credentials, HTTP operations and Node CLI remain supported. Copy or download the compatibility setup prompt for this installation; it grants no new access.</p>
           <fieldset id="bot-setup-target">
@@ -2406,11 +2314,7 @@
         <label for="mbox-folder">Local destination</label><select id="mbox-folder"></select>
         <details><summary>Create a destination folder</summary><label for="mbox-folder-name">New destination name</label><input id="mbox-folder-name" maxlength="200" autocomplete="off" /><button type="button" class="ghost" id="mbox-new-folder">Create folder</button></details>
         <div id="mbox-format">
-          <label for="mbox-variant">Source format</label><select id="mbox-variant" aria-describedby="mbox-format-help"><option value="mboxrd">mboxrd · Thunderbird / recursive From quoting</option><option value="mboxo">mboxo · single From quote (lossy legacy convention)</option></select>
-          <p class="hint" id="mbox-format-help">Choose the export's actual format; it cannot be inferred reliably. Ctime-style From separators required. mboxo uses a lossy legacy quoting convention; review the format details if unsure.</p>
-          <p class="hint" id="mbox-duplicate-help">Skip identical de-framed MIME bytes already imported to this destination, including receipts for mail later moved locally. Message-ID alone never merges mail. Other destinations keep independent copies. Line ending or header changes count as different content. Thunderbird read/star/reply/forward flags are mapped; deleted entries are skipped and Partial entries fail as incomplete. Other tags and profile settings are not imported.</p>
-          <p class="hint">A private source copy needs additional disk space. Stop/Escape retains saved mail. Continue resumes interrupted work after verification; restart never starts it automatically.</p>
-          <details><summary>Format details, limits and recovery</summary><p class="hint">mboxrd removes one quote from &gt;From and &gt;&gt;From body lines; mboxo removes one from &gt;From only. Content-Length variants are rejected. Ordinary From text stays intact.</p><p class="hint" id="mbox-limits">Up to 20 files / 100 GiB per job; 32 MiB per original message, 256 KiB per line/header block, 256 attachments. Jobs pause after 512 MiB or 10 minutes per run. Private snapshots remain until Remove snapshots, which ends recovery for failed input while preserving saved mail and your original files. Back up local-folders.sqlite with Morrow closed, plus mbox-imports for recovery. See Features → MBOX import for all limits.</p></details>
+          <label for="mbox-variant">Source format</label><select id="mbox-variant"><option value="mboxrd">mboxrd · Thunderbird / recursive From quoting</option><option value="mboxo">mboxo · single From quote (lossy legacy convention)</option></select>
         </div>
         <progress id="mbox-progress" aria-label="Committed input bytes" hidden></progress><p id="mbox-bytes" class="hint"></p>
         <p id="mbox-status" role="status" aria-live="polite"></p><ul id="mbox-errors" aria-label="Failed entry offsets"></ul>
@@ -2443,10 +2347,7 @@
         <p id="move-picker-source"></p>
         <label for="move-picker-filter">Filter</label>
         <div class="move-filter">
-          <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
-            <circle cx="11" cy="11" r="8" fill="none" stroke="currentColor" stroke-width="2"></circle>
-            <line x1="21" y1="21" x2="16.65" y2="16.65" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"></line>
-          </svg>
+          <svg class="ico ico-search" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><g class="ico-p ico-lens"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></g></svg>
           <input id="move-picker-filter" type="search" autocomplete="off" spellcheck="false" placeholder="Filter by path" />
         </div>
         <div id="move-picker-recent" role="group" aria-label="Recent destinations" hidden></div>
@@ -2464,10 +2365,7 @@
         <p id="label-picker-source"></p>
         <label for="label-picker-filter">Filter</label>
         <div class="move-filter">
-          <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
-            <circle cx="11" cy="11" r="8" fill="none" stroke="currentColor" stroke-width="2"></circle>
-            <line x1="21" y1="21" x2="16.65" y2="16.65" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"></line>
-          </svg>
+          <svg class="ico ico-search" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><g class="ico-p ico-lens"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></g></svg>
           <input id="label-picker-filter" type="search" autocomplete="off" spellcheck="false" placeholder="Filter labels" />
         </div>
         <div id="label-picker-list" role="group" aria-label="Gmail labels"></div>
@@ -2633,8 +2531,7 @@
           <summary>Check recipient domains</summary>
           <div class="recipient-domain-controls">
             <label for="compose-preview-recipient-domains-input">Expected domains</label>
-            <p class="hint" id="compose-preview-recipient-domains-help">Check this preview’s To, Cc and Bcc on this device. Separate exact domains with spaces, commas, semicolons or line breaks. Clear the field to skip.</p>
-            <textarea id="compose-preview-recipient-domains-input" aria-describedby="compose-preview-recipient-domains-help compose-preview-recipient-domains-status" rows="2" autocomplete="off" spellcheck="false"></textarea>
+            <textarea id="compose-preview-recipient-domains-input" aria-describedby="compose-preview-recipient-domains-status" rows="2" autocomplete="off" spellcheck="false" placeholder="example.com, example.org"></textarea>
             <button type="button" class="ghost" id="compose-preview-recipient-domains-check">Check</button>
             <p id="compose-preview-recipient-domains-status" role="status"></p>
             <div id="compose-preview-recipient-domains-findings" role="region" aria-label="Recipient domain findings" tabindex="0" hidden></div>
@@ -2645,13 +2542,11 @@
         </details>
         <section id="compose-preview-attachment-review" aria-labelledby="compose-preview-attachment-review-title" tabindex="-1" hidden>
           <h3 id="compose-preview-attachment-review-title">Check for missing attachments</h3>
-          <p class="hint">These exact filenames are mentioned as attached but are not in Files. Cancel to edit or continue if the file list is intentional.</p>
           <ul id="compose-preview-attachment-review-items"></ul>
         </section>
         <details id="compose-preview-attachment-ai" hidden>
           <summary>Check attachments with AI</summary>
           <div id="compose-preview-attachment-ai-review" class="preview-roster-controls" hidden>
-            <p class="hint">The saved AI connection receives the text below with instructions to classify attachment promises. Morrow compares filenames with Files on this device.</p>
             <dl class="preview-meta">
               <div class="preview-row"><dt>Saved AI destination</dt><dd id="compose-preview-attachment-ai-destination"></dd></div>
               <div class="preview-row"><dt>Saved model</dt><dd id="compose-preview-attachment-ai-model"></dd></div>
@@ -2673,14 +2568,13 @@
           <summary>Check Bcc roster</summary>
           <div class="preview-roster-controls">
             <label for="compose-preview-bcc-roster-input">Bcc roster</label>
-            <p class="hint" id="compose-preview-bcc-roster-help">Paste one spreadsheet column with one bare email address per row and no header (up to 64,000 characters). The check compares this preview’s To, Cc and Bcc locally. To edit recipients, cancel the preview. Paste the roster again when you reopen it.</p>
-            <textarea id="compose-preview-bcc-roster-input" aria-describedby="compose-preview-bcc-roster-help" rows="3" autocomplete="off" spellcheck="false"></textarea>
+            <textarea id="compose-preview-bcc-roster-input" rows="3" autocomplete="off" spellcheck="false" placeholder="One email address per line"></textarea>
             <button type="button" class="ghost" id="compose-preview-bcc-roster-check">Check roster</button>
             <p id="compose-preview-bcc-roster-status" role="status" aria-live="polite"></p>
             <div id="compose-preview-bcc-roster-findings" role="region" aria-label="Bcc roster findings" tabindex="0" hidden></div>
           </div>
         </details>
-        <p class="hint">Preview shows the reviewed message with safe formatting. Remote images stay blocked. Finish or cancel AI writing before previewing; changes require a new preview.</p>
+        <p class="hint">Remote images stay blocked.</p>
         <div class="row">
           <button type="submit" class="primary" id="compose-preview-confirm">Confirm send</button>
           <button type="button" class="ghost" id="compose-preview-cancel">Cancel</button>
