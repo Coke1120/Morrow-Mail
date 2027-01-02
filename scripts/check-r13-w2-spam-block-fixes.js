@@ -405,3 +405,46 @@ test("Bug 3: manual add calls loadBlockedSenders once while non-manual openBlock
   assert.equal(f.ctl.saveCalls.length, 1);
   assert.deepEqual(f.ctl.listCalls, ["gm", "im"]);
 });
+
+test("V25-W1-B #9b: 1-click Mark as spam Undo toast handles dismiss, timeout, and mailbox-change invalidation", async t => {
+  const f = setupFixture(t);
+  const api = f.window.morrowSpamBlock;
+  const moveCalls = [];
+  f.ui.run(`
+    const origCall = call;
+    globalThis.__moveCalls = [];
+    call = async (channel, payload) => {
+      if (channel === 'mail:moveToFolder') {
+        globalThis.__moveCalls.push(payload);
+        return { outcomes: [{ id: payload.emailId, status: 'completed' }] };
+      }
+      return origCall(channel, payload);
+    };
+  `);
+
+  const msg = { id: "im-undo-1", accountId: "im", folderId: "INBOX", from: '"ceo@example.com" <scammer@evil.com>' };
+  await api.markAsSpamImmediate(msg, { undoTimeoutMs: 8000 });
+  const toast = f.document.getElementById("spam-undo-toast");
+  const undoBtn = f.document.getElementById("spam-undo-btn");
+  const dismissBtn = f.document.getElementById("spam-undo-dismiss");
+  assert.equal(toast.hidden, false);
+  assert.equal(f.document.getElementById("spam-block-dialog").hasAttribute("open"), false);
+
+  // Dismiss closes toast without triggering restore IPC
+  dismissBtn.click();
+  await tick();
+  assert.equal(toast.hidden, true);
+  assert.equal(api.getSpamUndoState().active, false);
+  assert.equal(f.ui.run("globalThis.__moveCalls.length"), 1);
+
+  // Connection change invalidates pending Undo safely
+  f.ui.run("state.accounts[1].bodyEpoch = 1;");
+  await api.markAsSpamImmediate(msg, { undoTimeoutMs: 8000 });
+  assert.equal(toast.hidden, false);
+  f.ui.run("state.accounts[1].bodyEpoch = 2;");
+  undoBtn.click();
+  await tick();
+  assert.equal(toast.hidden, true);
+  assert.equal(f.ui.run("globalThis.__moveCalls.length"), 2, "Stale connection must not execute moveToFolder restore");
+  assert.match(f.ui.run("globalThis.__statuses.at(-1).text"), /mailbox changed/i);
+});

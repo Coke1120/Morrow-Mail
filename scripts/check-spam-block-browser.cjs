@@ -208,35 +208,74 @@ const MIME = {
       await btn.click();
     }
 
-    // 1. Reader toolbar Mark as spam + Also block future mail (Gmail)
+    // 1. Reader toolbar 1-click Mark as spam (Gmail): no modal, shows 8s Undo toast, 1-click Undo restores labels
     await clickReaderAction("mark-spam");
-    await page.locator("#spam-block-dialog[open]").waitFor();
-    assert.match(await page.locator("#spam-block-also-label").textContent(), /promo@coldleads\.example/);
-    assert.equal(await page.locator("#spam-block-preview").isHidden(), true);
-    await page.locator("#spam-block-also").check();
-    assert.equal(await page.locator("#spam-block-preview").isVisible(), true);
-    assert.match(await page.locator("#spam-block-preview-address").textContent(), /promo@coldleads\.example/);
-    assert.match(await page.locator("#spam-block-preview-scope").textContent(), /Server filter · Moves to Trash/);
-    await page.locator("#spam-block-confirm").click();
-    await page.waitForFunction(() => !document.getElementById("spam-block-dialog").open);
+    await page.locator("#spam-undo-toast:not([hidden])").waitFor();
+    assert.equal(await page.locator("#spam-block-dialog").evaluate(d => d.open), false, "1-click Mark as spam must not open modal");
+    assert.equal(await page.locator("#spam-undo-toast [style]").count(), 0, "Undo toast must have 0 inline styles");
+    assert.match(await page.locator("#spam-undo-text").textContent(), /Marked as spam/);
+    assert.match(await page.locator("#spam-undo-btn").textContent(), /^Undo \([78]s\)$/);
 
     const gmailCalls = await page.evaluate(() => window.__ipcCalls.slice());
     const labelReq = gmailCalls.find(c => c.channel === "mail:modifyMessageLabels");
     assert.deepEqual(labelReq.payload.addLabelIds, ["SPAM"]);
     assert.deepEqual(labelReq.payload.removeLabelIds, ["INBOX", "Label_Deals"]);
-    const saveReq = gmailCalls.find(c => c.channel === "mail:saveInboxRule");
-    assert.equal(saveReq.payload.rule.kind, "block_sender");
-    assert.equal(saveReq.payload.rule.match.from, "promo@coldleads.example");
 
-    // Verify status-bar Undo restores Gmail labels
-    assert.equal(await page.locator("#undo").isVisible(), true);
-    await page.locator("#undo").click();
-    await page.locator("#confirm[open]").waitFor();
-    await page.locator("#confirm-ok").click();
+    // Click Undo within 8s -> directly restores Gmail labels without opening #confirm modal
+    await page.locator("#spam-undo-btn").click();
     await page.waitForFunction(() => window.__ipcCalls.filter(c => c.channel === "mail:modifyMessageLabels").length === 2);
+    assert.equal(await page.locator("#confirm").evaluate(d => d.open), false, "1-click Undo must not open #confirm dialog");
+    assert.equal(await page.locator("#spam-undo-toast").isHidden(), true, "Undo toast must hide after Undo completes");
     const undoLabelReq = await page.evaluate(() => window.__ipcCalls.filter(c => c.channel === "mail:modifyMessageLabels")[1]);
     assert.deepEqual(undoLabelReq.payload.addLabelIds, ["INBOX", "Label_Deals"]);
     assert.deepEqual(undoLabelReq.payload.removeLabelIds, ["SPAM"]);
+
+    // 1b. IMAP (with Junk folder) 1-click Mark as spam -> moves to Junk, 1-click Undo moves back to INBOX
+    await page.evaluate(() => {
+      state.accountId = "im-junk";
+      state.folderId = "INBOX";
+      state.email = { id: "msg-im-junk-1", accountId: "im-junk", folderId: "INBOX", subject: "Junk Promo", from: "bulk@promo.example", fromAddress: "bulk@promo.example", textBody: "Promo", unread: false };
+      renderReader(false);
+    });
+    await clickReaderAction("mark-spam");
+    await page.locator("#spam-undo-toast:not([hidden])").waitFor();
+    assert.equal(await page.locator("#spam-block-dialog").evaluate(d => d.open), false);
+    await page.locator("#spam-undo-btn").click();
+    await page.waitForFunction(() => window.__ipcCalls.filter(c => c.channel === "mail:moveToFolder" && c.payload.accountId === "im-junk").length === 2);
+    const imJunkMoves = await page.evaluate(() => window.__ipcCalls.filter(c => c.channel === "mail:moveToFolder" && c.payload.accountId === "im-junk"));
+    assert.equal(imJunkMoves[0].payload.targetFolderId, "Junk");
+    assert.equal(imJunkMoves[0].payload.targetWellKnown, "junkemail");
+    assert.equal(imJunkMoves[1].payload.folderId, "Junk");
+    assert.equal(imJunkMoves[1].payload.targetFolderId, "INBOX");
+    assert.equal(imJunkMoves[1].payload.targetWellKnown, "inbox");
+    assert.equal(await page.locator("#spam-undo-toast").isHidden(), true);
+
+    // 1c. Undo toast timeout expiry auto-hides toast and prevents late restore
+    const callsBeforeExpire = await page.evaluate(() => window.__ipcCalls.length);
+    await page.evaluate(() => window.morrowSpamBlock.markAsSpamImmediate(
+      { id: "msg-gm-expire", accountId: "gm", folderId: "INBOX", fromAddress: "expire@cold.example" },
+      { undoTimeoutMs: 120 }
+    ));
+    await page.locator("#spam-undo-toast:not([hidden])").waitFor();
+    await page.waitForFunction(() => document.getElementById("spam-undo-toast").hidden === true, null, { timeout: 2000 });
+    assert.equal(await page.evaluate(() => window.morrowSpamBlock.getSpamUndoState().active), false);
+    assert.equal(await page.evaluate(() => window.__ipcCalls.length), callsBeforeExpire + 1);
+
+    // 1d. Block sender… remains an explicit dialog (saving Gmail server filter for promo@coldleads.example)
+    await page.evaluate(() => {
+      state.accountId = "gm";
+      state.folderId = "Label_Deals";
+      state.email = window.__fixtureEmails[0];
+      window.morrowSpamBlock.openBlockSenderFromMessage(state.email);
+    });
+    await page.locator("#spam-block-dialog[open]").waitFor();
+    assert.match(await page.locator("#spam-block-preview-address").textContent(), /promo@coldleads\.example/);
+    assert.match(await page.locator("#spam-block-preview-scope").textContent(), /Server filter · Moves to Trash/);
+    await page.locator("#spam-block-confirm").click();
+    await page.waitForFunction(() => !document.getElementById("spam-block-dialog").open);
+    const saveReq = await page.evaluate(() => window.__ipcCalls.find(c => c.channel === "mail:saveInboxRule"));
+    assert.equal(saveReq.payload.rule.kind, "block_sender");
+    assert.equal(saveReq.payload.rule.match.from, "promo@coldleads.example");
 
     // 2. Outlook Not spam from Junk Email folder
     await page.evaluate(() => {
@@ -251,7 +290,7 @@ const MIME = {
     assert.equal(olMove.payload.targetFolderId, "INBOX");
     assert.equal(olMove.payload.targetWellKnown, "inbox");
 
-    // 3. IMAP missing Junk folder non-destructive warning & error
+    // 3. IMAP missing Junk folder non-destructive error notice (1-click, no modal, no Undo toast, never deletes)
     await page.evaluate(() => {
       state.accountId = "im-nojunk";
       state.folderId = "INBOX";
@@ -259,14 +298,12 @@ const MIME = {
       renderReader(false);
     });
     await clickReaderAction("mark-spam");
-    await page.locator("#spam-block-dialog[open]").waitFor();
-    assert.match(await page.locator("#spam-block-warning").textContent(), /no Spam or Junk folder/);
-    await page.locator("#spam-block-confirm").click();
-    await page.waitForFunction(() => /no Spam or Junk folder/.test(document.getElementById("spam-block-status").textContent || ""));
+    await page.waitForFunction(() => /no Spam or Junk folder/.test(document.getElementById("status").textContent || ""));
+    assert.equal(await page.locator("#spam-block-dialog").evaluate(d => d.open), false);
+    assert.equal(await page.locator("#spam-undo-toast").isHidden(), true);
     assert.equal(await page.evaluate(() => window.__ipcCalls.some(c => c.channel === "mail:delete")), false);
-    await page.locator("#spam-block-cancel").click();
 
-    // 3b. Gmail moveError with Also block checked must surface moveError and never claim missing Junk folder
+    // 3b. Explicit spam dialog moveError with Also block checked must surface moveError and never claim missing Junk folder
     await page.evaluate(() => {
       state.accountId = "gm";
       state.folderId = "Label_Deals";
@@ -281,8 +318,8 @@ const MIME = {
         return origCall(channel, payload);
       };
       renderReader(false);
+      window.morrowSpamBlock.openMarkAsSpamDialog(state.email);
     });
-    await clickReaderAction("mark-spam");
     await page.locator("#spam-block-dialog[open]").waitFor();
     await page.locator("#spam-block-also").check();
     await page.locator("#spam-block-confirm").click();

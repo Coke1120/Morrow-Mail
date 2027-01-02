@@ -260,11 +260,81 @@
   animation: spam-block-reveal 140ms var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
 }
 
+.spam-undo-toast {
+  position: fixed;
+  z-index: 35;
+  left: 50%;
+  bottom: 16px;
+  translate: -50% 0;
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  max-width: min(440px, calc(100vw - 32px));
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: var(--rail, #193c34);
+  color: #ffffff;
+  box-shadow: var(--shadow-pop, 0 20px 60px rgba(16, 40, 34, 0.22));
+  font-size: 13px;
+  line-height: 1.4;
+  animation: spam-block-reveal 140ms var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+}
+
+.spam-undo-toast[hidden] {
+  display: none;
+}
+
+.spam-undo-text {
+  font-weight: 500;
+  color: #ffffff;
+}
+
+.spam-undo-sep {
+  opacity: 0.65;
+}
+
+.spam-undo-toast button.ghost {
+  border-color: rgba(255, 255, 255, 0.28);
+  background: transparent;
+  color: #ffffff;
+  padding: 3px 10px;
+  font-size: 13px;
+}
+
+.spam-undo-toast button.ghost:hover:not(:disabled),
+.spam-undo-toast button.ghost:focus-visible:not(:disabled) {
+  background: rgba(255, 255, 255, 0.14);
+  border-color: rgba(255, 255, 255, 0.45);
+}
+
+.spam-undo-toast button.ghost:focus-visible {
+  outline: 2px solid var(--accent-ink, #b9d5ad);
+  outline-offset: 2px;
+}
+
+.spam-undo-btn {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.spam-undo-dismiss {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+}
+
 @media (prefers-reduced-motion: reduce) {
   #spam-block-dialog,
   #spam-block-dialog::backdrop,
   .spam-block-preview,
   .spam-block-alert,
+  .spam-undo-toast,
   .blocked-sender-row,
   #blocked-senders-list > .body-pending,
   #blocked-senders-list > .body-pending .page-busy-spin {
@@ -277,6 +347,7 @@
 :root[data-reduced-motion="1"] #spam-block-dialog::backdrop,
 :root[data-reduced-motion="1"] .spam-block-preview,
 :root[data-reduced-motion="1"] .spam-block-alert,
+:root[data-reduced-motion="1"] .spam-undo-toast,
 :root[data-reduced-motion="1"] .blocked-sender-row,
 :root[data-reduced-motion="1"] #blocked-senders-list > .body-pending,
 :root[data-reduced-motion="1"] #blocked-senders-list > .body-pending .page-busy-spin {
