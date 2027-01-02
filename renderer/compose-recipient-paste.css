@@ -1,8 +1,48 @@
-#compose-recipient-paste { width: min(560px, calc(100vw - 24px)); }
+#compose-recipient-paste {
+  width: min(560px, calc(100vw - 24px));
+}
+#compose-recipient-paste-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+#compose-recipient-paste-title svg.ico {
+  flex: none;
+  color: var(--accent-ink, #193c34);
+}
 #compose-recipient-paste-help { margin: 0 0 8px; }
 #compose-recipient-paste-text { min-height: 96px; resize: vertical; }
 #compose-recipient-paste-status { margin: 8px 0 0; }
 #compose-recipient-paste-status.error { color: var(--danger); }
+.recipient-paste-busy {
+  position: absolute;
+  inset: 0;
+  z-index: 6;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 20px;
+  border-radius: inherit;
+  background: rgba(90, 98, 94, 0.22);
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 600;
+  text-align: center;
+}
+.recipient-paste-busy[hidden] { display: none; }
+.recipient-paste-spin {
+  width: 24px;
+  height: 24px;
+  border: 2.5px solid var(--line);
+  border-top-color: var(--accent-ink, #193c34);
+  border-radius: 50%;
+  animation: recipient-paste-spin 0.8s linear infinite;
+}
+@keyframes recipient-paste-spin {
+  to { transform: rotate(360deg); }
+}
 #compose-recipient-paste-preview {
   margin-top: 8px;
   padding: 8px 10px;
@@ -15,7 +55,14 @@
   overflow-wrap: anywhere;
 }
 #compose-recipient-paste-preview[hidden] { display: none; }
-#compose-recipient-paste-preview h3 { margin: 0 0 4px; font-size: inherit; }
+#compose-recipient-paste-preview h3 {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 0 4px;
+  font-size: inherit;
+}
+#compose-recipient-paste-preview h3 svg.ico { flex: none; }
 #compose-recipient-paste-preview ul { margin: 0; padding-inline-start: 20px; }
 #compose-recipient-paste-preview ul + h3 { margin-top: 8px; }
 
@@ -40,7 +87,8 @@
 @media (prefers-reduced-motion: reduce) {
   #compose-recipient-paste,
   #compose-recipient-paste::backdrop,
-  #compose-recipient-paste-preview {
+  #compose-recipient-paste-preview,
+  .recipient-paste-spin {
     animation: none !important;
     transition: none !important;
   }
@@ -48,7 +96,8 @@
 
 :root[data-reduced-motion="1"] #compose-recipient-paste,
 :root[data-reduced-motion="1"] #compose-recipient-paste::backdrop,
-:root[data-reduced-motion="1"] #compose-recipient-paste-preview {
+:root[data-reduced-motion="1"] #compose-recipient-paste-preview,
+:root[data-reduced-motion="1"] .recipient-paste-spin {
   animation: none !important;
   transition: none !important;
 }

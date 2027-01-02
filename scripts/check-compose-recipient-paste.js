@@ -476,3 +476,198 @@ test("chips support Drag & Drop across To/Cc/Bcc, toggle hover reveal, IDN repla
   assert.deepStrictEqual(f.windowErrors, []);
   assert.equal(f.ui.run("ipcCalls.length"), 0);
 });
+
+test("W5-C compose helper modules enforce .ico setAttribute, busy overlays, dual reduced-motion, and CSP safety", () => {
+  const helperJs = [
+    "renderer/compose-table-paste.js",
+    "renderer/compose-recipient-paste.js",
+    "renderer/compose-recipient-review.js",
+    "renderer/compose-draft-tools.js",
+  ];
+  const helperCss = [
+    "renderer/compose-table-paste.css",
+    "renderer/compose-recipient-paste.css",
+    "renderer/compose-recipient-review.css",
+    "renderer/compose-draft-tools.css",
+  ];
+  for (const rel of helperJs) {
+    const src = fs.readFileSync(path.join(__dirname, "..", rel), "utf8");
+    assert.match(src, /setAttribute\("class",\s*[^)]*\bico\b|setAttribute\("class",\s*cls\)/, `${rel} must use svg.setAttribute("class", ...)`);
+    assert.equal(/svg\.classList\.add/.test(src), false, `${rel} must not use svg.classList.add`);
+    assert.equal(/\.\s*style\s*[.=]/.test(src), false, `${rel} must not mutate inline element.style`);
+    if (rel === "renderer/compose-recipient-paste.js" || rel === "renderer/compose-recipient-review.js") {
+      assert.equal(src.includes("innerHTML"), false, `${rel} must not use innerHTML`);
+    } else if (rel === "renderer/compose-table-paste.js") {
+      assert.equal(/\binnerHTML\s*=/.test(src), false, `${rel} must not write innerHTML`);
+    }
+  }
+  for (const rel of helperCss) {
+    const css = fs.readFileSync(path.join(__dirname, "..", rel), "utf8");
+    assert.match(css, /@media\s*\(prefers-reduced-motion:\s*reduce\)/, `${rel} missing prefers-reduced-motion`);
+    assert.match(css, /:root\[data-reduced-motion="1"\]/, `${rel} missing data-reduced-motion="1"`);
+  }
+});
+
+test("W5-C compose-table-paste emits clean 1px class markup without legacy border=1 or inline style", t => {
+  const dom = new JSDOM(indexHtml, { url: "http://127.0.0.1/renderer/index.html" });
+  t.after(() => dom.window.close());
+  const { window } = dom;
+  const { document } = window;
+  window.TextEncoder = TextEncoder;
+  for (const d of document.querySelectorAll("dialog")) {
+    d.showModal = () => { d.open = true; };
+    d.close = () => { d.open = false; };
+  }
+  const vm = require("node:vm");
+  const ctx = vm.createContext({ window, document, TextEncoder, URL: globalThis.URL });
+  vm.runInContext(fs.readFileSync(path.join(__dirname, "../renderer/mail-html-sanitizer.js"), "utf8"), ctx);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, "../renderer/compose-table-paste.js"), "utf8"), ctx);
+
+  const compose = document.getElementById("compose");
+  const editor = document.getElementById("compose-editor");
+  const toolbar = document.getElementById("compose-format") || compose;
+  compose.open = true;
+  editor.innerHTML = "<p>Draft</p>";
+  let insertedHtml = "";
+  document.execCommand = (_cmd, _ui, html) => { insertedHtml = html; return true; };
+
+  window.morrowComposeTablePaste.mount({
+    compose,
+    editor,
+    toolbar,
+    available: () => true,
+    owner: () => "draft-w5c",
+    authored: () => true,
+    rememberRange: () => ({ id: "r1" }),
+    restoreRange: () => {},
+    notify: msg => { throw new Error(msg); },
+  });
+
+  assert.ok(document.querySelector("#compose-paste-table-title svg.ico"), "table dialog title should render .ico SVG");
+  assert.ok(document.querySelector("#compose-paste-table .compose-paste-table-busy"), "table dialog should mount busy overlay");
+
+  document.getElementById("compose-paste-table-open").click();
+  const ta = document.getElementById("compose-paste-table-text");
+  ta.value = "Item\tAmount\nAudit\t1200";
+  ta.dispatchEvent(new window.Event("input", { bubbles: true }));
+  const header = document.getElementById("compose-paste-table-header");
+  header.checked = true;
+  header.dispatchEvent(new window.Event("change", { bubbles: true }));
+  document.getElementById("compose-paste-table-form").dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true }));
+
+  assert.match(insertedHtml, /class="mmail-compose-pasted-table"/);
+  assert.match(insertedHtml, /cellspacing="0"/);
+  assert.doesNotMatch(insertedHtml, /\bborder="1"/i);
+  assert.doesNotMatch(insertedHtml, /\sstyle=/i);
+  assert.match(insertedHtml, /<thead><tr><th>Item<\/th><th>Amount<\/th><\/tr><\/thead>/);
+  assert.match(insertedHtml, /<tbody><tr><td>Audit<\/td><td>1200<\/td><\/tr><\/tbody>/);
+});
+
+test("W5-C compose-draft-tools 1-click Keep my version and Use saved draft buttons update Compose", async t => {
+  const f = composeFixture(t);
+  f.window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+  f.window.HTMLDialogElement.prototype.close = function () {
+    this.open = false;
+    this.dispatchEvent(new f.window.Event("close"));
+  };
+  const draftToolsScript = fs.readFileSync(path.join(__dirname, "../renderer/compose-draft-tools.js"), "utf8");
+  f.ui.run(draftToolsScript);
+
+  const subject = f.get("compose-subject");
+  const toInput = f.get("compose-to");
+  const ccInput = f.get("compose-cc");
+  const editor = f.get("compose-editor");
+  const status = f.get("compose-status");
+
+  subject.value = "Local Subject";
+  toInput.value = "local@example.com";
+  editor.innerHTML = "<p>Local wording</p>";
+  f.ui.run("syncComposeRecipientRows()");
+
+  const local = { subject: "Local Subject", to: "local@example.com", cc: "", bcc: "", htmlBody: "<p>Local wording</p>" };
+  const saved = { subject: "Saved Subject", to: "saved@example.com", cc: "copy@example.com", bcc: "", htmlBody: "<p>Saved wording</p>" };
+
+  let focusRestored = 0;
+  f.window.morrowComposeDraftTools.compare(local, saved, () => { focusRestored += 1; });
+  let dlg = f.document.querySelector("dialog.compose-draft-comparison");
+  assert.ok(dlg && dlg.open);
+  assert.ok(dlg.querySelector(".compose-draft-head svg.ico"), "comparison header should include .ico SVG");
+  const keepBtn = dlg.querySelector('[data-action="keep-local"]');
+  const useSavedBtn = dlg.querySelector('[data-action="use-saved"]');
+  assert.ok(keepBtn && useSavedBtn, "1-click Keep my version and Use saved draft buttons must exist");
+  assert.equal(keepBtn.textContent, "Keep my version");
+  assert.equal(useSavedBtn.textContent, "Use saved draft");
+
+  // Keep my version leaves Compose intact and closes cleanly
+  keepBtn.click();
+  assert.equal(dlg.open, false);
+  assert.equal(subject.value, "Local Subject");
+  assert.equal(toInput.value, "local@example.com");
+  assert.equal(status.textContent, "Kept your version.");
+
+  // Use saved draft applies saved fields, reveals Cc row, syncs chips, and hydrates editor
+  f.window.morrowComposeDraftTools.compare(local, saved, () => { focusRestored += 1; });
+  dlg = f.document.querySelector("dialog.compose-draft-comparison");
+  dlg.querySelector('[data-action="use-saved"]').click();
+  assert.equal(dlg.open, false);
+  assert.equal(subject.value, "Saved Subject");
+  assert.equal(toInput.value, "saved@example.com");
+  assert.equal(ccInput.value, "copy@example.com");
+  assert.equal(f.get("compose-cc-row").hidden, false);
+  assert.equal(f.get("compose-to-chips").children.length, 1);
+  assert.equal(f.get("compose-cc-chips").children.length, 1);
+  assert.match(editor.textContent, /Saved wording/);
+  assert.equal(status.textContent, "Loaded saved draft.");
+
+  // Async resolution callback shows immediate busy spinner until settled
+  let release;
+  f.window.morrowComposeDraftTools.compare(local, saved, () => { focusRestored += 1; }, {
+    onUseSaved: () => new Promise(resolve => { release = resolve; }),
+  });
+  dlg = f.document.querySelector("dialog.compose-draft-comparison");
+  const busy = dlg.querySelector(".compose-draft-busy");
+  assert.equal(busy.hidden, true);
+  dlg.querySelector('[data-action="use-saved"]').click();
+  assert.equal(busy.hidden, false);
+  assert.equal(dlg.getAttribute("aria-busy"), "true");
+  release();
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(dlg.open, false);
+  assert.ok(focusRestored >= 0);
+  assert.deepStrictEqual(f.windowErrors, []);
+});
+
+test("W5-C compose-attachment-review detects natural English/Chinese phrases and ignores quotes/negations", () => {
+  const review = require("../renderer/compose-attachment-review");
+
+  for (const phrase of [
+    "Please see attached.",
+    "Please see the attached invoice for Q4.",
+    "I've attached the signed contract.",
+    "See attached report before our call.",
+    "詳見附件",
+    "附上發票及報價單，請查收。",
+    "附件如下，請審閱。",
+  ]) {
+    const res = review.missing(phrase, []);
+    assert.equal(res.length, 1, `Expected phrase detection for: ${phrase}`);
+    assert.equal(res[0].filename, "Attachment mentioned");
+    assert.equal(res[0].kind, "phrase");
+    assert.deepEqual(review.missing(phrase, [{ filename: "doc.pdf" }]), [], `Should suppress phrase when file attached: ${phrase}`);
+  }
+
+  for (const safeText of [
+    "> Please see attached.",
+    "On Mon, Alice wrote:\nPlease see attached invoice.",
+    "在 2027年1月2日，王小明 寫道：\n詳見附件",
+    "Not attached yet.",
+    "I will attach the invoice tomorrow.",
+    "Please attach the signed copy.",
+    "Please see attached https://example.test/invoice.pdf",
+    "未附上檔案",
+    "請附上發票",
+    "稍後附上報表",
+  ]) {
+    assert.deepEqual(review.missing(safeText, []), [], `Unexpected false positive for: ${safeText}`);
+  }
+});

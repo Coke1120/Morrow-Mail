@@ -13,11 +13,74 @@
   const PLAIN_SEARCH_MAX_CHARS = 200;
   const MID_TOKEN_MAX_CHARS = 254;
   const MAX_DETAIL_ROWS = 100;
+  const SVG_NS = "http://www.w3.org/2000/svg";
   const ROLES = { to: "To", cc: "Cc", bcc: "Bcc" };
   const FIELDS = Object.keys(ROLES);
   const mountedDialogs = new WeakSet();
   let callbacks = { owner: () => "", update: () => {}, notify: () => {} };
   let refresh = () => {};
+
+  function createIcon(kind) {
+    const svg = document.createElementNS(SVG_NS, "svg");
+    const cls = kind === "valid" ? "ico ico-check"
+      : kind === "duplicate" ? "ico ico-copy"
+      : kind === "invalid" ? "ico ico-alert"
+      : "ico ico-mail";
+    svg.setAttribute("class", cls);
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("width", "15");
+    svg.setAttribute("height", "15");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "2");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    svg.setAttribute("aria-hidden", "true");
+    if (kind === "valid") {
+      const p = document.createElementNS(SVG_NS, "path");
+      p.setAttribute("class", "ico-p");
+      p.setAttribute("d", "M5 13l4 4L19 7");
+      svg.append(p);
+    } else if (kind === "duplicate") {
+      const back = document.createElementNS(SVG_NS, "rect");
+      back.setAttribute("class", "ico-p ico-back");
+      back.setAttribute("x", "9");
+      back.setAttribute("y", "9");
+      back.setAttribute("width", "11");
+      back.setAttribute("height", "11");
+      back.setAttribute("rx", "2");
+      const front = document.createElementNS(SVG_NS, "path");
+      front.setAttribute("class", "ico-p ico-front");
+      front.setAttribute("d", "M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1");
+      svg.append(back, front);
+    } else if (kind === "invalid") {
+      const tri = document.createElementNS(SVG_NS, "path");
+      tri.setAttribute("class", "ico-p");
+      tri.setAttribute("d", "M10.3 3.9L1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z");
+      const stem = document.createElementNS(SVG_NS, "path");
+      stem.setAttribute("class", "ico-p");
+      stem.setAttribute("d", "M12 9v4");
+      const dot = document.createElementNS(SVG_NS, "circle");
+      dot.setAttribute("class", "ico-p ico-dot");
+      dot.setAttribute("cx", "12");
+      dot.setAttribute("cy", "17");
+      dot.setAttribute("r", "0.7");
+      svg.append(tri, stem, dot);
+    } else {
+      const box = document.createElementNS(SVG_NS, "rect");
+      box.setAttribute("class", "ico-p");
+      box.setAttribute("x", "3");
+      box.setAttribute("y", "5");
+      box.setAttribute("width", "18");
+      box.setAttribute("height", "14");
+      box.setAttribute("rx", "2");
+      const flap = document.createElementNS(SVG_NS, "path");
+      flap.setAttribute("class", "ico-p ico-flap");
+      flap.setAttribute("d", "M3 7l9 6 9-6");
+      svg.append(box, flap);
+    }
+    return svg;
+  }
 
   function mailboxKey(mailbox) {
     if (!mailbox || /[<>\p{Cc}\p{Cf}]/u.test(mailbox)) return "";
@@ -156,7 +219,7 @@
         continue;
       }
       if (trimmed.includes("\t")) {
-        invalid.push({ row, raw: trimmed, reason: "Multiple columns (paste one column or comma-separated list)" });
+        invalid.push({ row, raw: trimmed, reason: "Multiple columns (paste one column or comma list)" });
         continue;
       }
       const candidate = unwrapSpreadsheetCell(trimmed);
@@ -206,7 +269,7 @@
 
   function formatSummary(result, fieldLabel) {
     if (result.error) return result.error;
-    if (result.emptyInput) return `Paste recipients to preview before adding to ${fieldLabel}.`;
+    if (result.emptyInput) return `Paste recipients to add to ${fieldLabel}.`;
     const parts = [`${result.valid.length} valid`];
     if (result.duplicates.length) {
       parts.push(`${result.duplicates.length} duplicate${result.duplicates.length === 1 ? "" : "s"} skipped`);
@@ -221,7 +284,7 @@
   function addSection(container, title, kind, lines) {
     if (!lines.length) return;
     const heading = document.createElement("h3");
-    heading.textContent = `${title} (${lines.length})`;
+    heading.append(createIcon(kind), `${title} (${lines.length})`);
     const list = document.createElement("ul");
     list.className = "recipient-paste-list";
     list.dataset.kind = kind;
@@ -280,6 +343,30 @@
     const confirm = get("confirm");
     const form = get("form");
     if (!inputs.to || !target || !textInput || !status || !preview || !cancel || !confirm || !form) return;
+    const titleEl = get("title");
+    if (titleEl && !titleEl.querySelector("svg.ico")) titleEl.prepend(createIcon("title"));
+    const helpEl = get("help");
+    if (helpEl) helpEl.textContent = "Paste one column or address list (up to 64,000 chars). Stays local.";
+    let busyOverlay = dialog.querySelector(".recipient-paste-busy");
+    if (!busyOverlay) {
+      busyOverlay = document.createElement("div");
+      busyOverlay.className = "recipient-paste-busy";
+      busyOverlay.setAttribute("role", "status");
+      busyOverlay.setAttribute("aria-live", "polite");
+      busyOverlay.hidden = true;
+      const spinner = document.createElement("span");
+      spinner.className = "recipient-paste-spin";
+      spinner.setAttribute("aria-hidden", "true");
+      const label = document.createElement("span");
+      label.textContent = "Updating recipients…";
+      busyOverlay.append(spinner, label);
+      dialog.append(busyOverlay);
+    }
+    function setBusy(active) {
+      busyOverlay.hidden = !active;
+      if (active) dialog.setAttribute("aria-busy", "true");
+      else dialog.removeAttribute("aria-busy");
+    }
 
     let draft = null;
     let parsed = null;
@@ -338,6 +425,7 @@
     }
 
     function clearState() {
+      setBusy(false);
       draft = null;
       parsed = null;
       returnFocusEl = null;
@@ -532,7 +620,7 @@
       if (dialog.dataset.closing === "1") return;
       if (!dialog.open || !owns(draft)) {
         void close(true);
-        callbacks.notify("The draft changed. Paste recipients again.", true);
+        callbacks.notify("Draft changed. Paste recipients again.", true);
         return;
       }
       const field = parsed?.field || target.value;
@@ -542,12 +630,20 @@
       const validRows = result.valid;
       const addedCount = validRows.length;
       const baseValue = draft.values[field];
+      setBusy(true);
       const afterClose = close(false);
       applyRecipientsToField(field, validRows, { clearSelection: false, baseValue });
       refresh();
       const targetEl = entries[field] || inputs[field];
-      if (!dialog.open) focusTarget(targetEl);
-      else void afterClose.then(() => { if (!dialog.open) focusTarget(targetEl); });
+      if (!dialog.open) {
+        setBusy(false);
+        focusTarget(targetEl);
+      } else {
+        void afterClose.then(() => {
+          setBusy(false);
+          if (!dialog.open) focusTarget(targetEl);
+        });
+      }
       callbacks.notify(`Added ${addedCount} recipient${addedCount === 1 ? "" : "s"} to ${label}.`);
     });
 
