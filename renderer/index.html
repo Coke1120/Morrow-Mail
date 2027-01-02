@@ -1243,11 +1243,11 @@
             <button type="button" class="ghost" id="compose-reply-scope-apply">Apply</button>
             <button type="button" class="ghost" id="compose-reply-scope-cancel">Cancel</button>
           </section>
-          <div class="field-row">
+          <div class="field-row field-row-subject">
             <label for="compose-subject">Subject</label>
             <input id="compose-subject" type="text" />
+            <button type="button" class="ghost field-toggle" id="compose-template-open" aria-haspopup="dialog" aria-controls="compose-template-picker" hidden>Use template…</button>
           </div>
-          <button type="button" class="ghost field-toggle" id="compose-template-open" aria-haspopup="dialog" aria-controls="compose-template-picker" hidden>Use template…</button>
         </div>
         <ul id="recipient-suggest" class="recipient-suggest" role="listbox" hidden></ul>
         <div class="compose-format-wrap">
@@ -1374,6 +1374,7 @@
           <p class="hint">Wait for Preparing attachment to finish before Save, preview, Send or Schedule. Closing Compose abandons unfinished file preparation. Undo saves an inert recovery draft before reopening; if the window fails, resume from local Drafts. Recovered recipients and signatures stay exactly as queued.</p>
         </details>
         </div>
+        <div class="compose-meta-bar">
         <details id="compose-schedule-tools"><summary>Send later</summary>
           <label for="schedule-preset">When</label>
           <select id="schedule-preset">
@@ -1402,6 +1403,7 @@
           <p id="signature-empty" class="hint" hidden>No signatures.</p>
           <button type="button" class="ghost" id="signatures-from-compose">Signatures</button>
           <button type="button" class="ghost" id="compose-view-scheduled">View scheduled mail</button>
+        </div>
         </div>
           </div>
         </div>

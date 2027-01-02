@@ -15028,6 +15028,7 @@ function renderReader(focus, onlyChanged = false, refreshPosition = false) {
       motion.swapContent(child, { y: 3, duration: 0.14 });
     }
   };
+  parkReaderSaveListOpener();
   pane.replaceChildren();
   syncAttachmentPreview(email);
   const paintReaderHistory = () => {
@@ -16337,6 +16338,11 @@ function attachmentIcon(kind) {
     add("path", { class: "ico-p ico-tray", d: "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" });
     add("polyline", { class: "ico-p ico-arrow", points: "7 10 12 15 17 10" });
     add("line", { class: "ico-p ico-arrow", x1: "12", y1: "15", x2: "12", y2: "3" });
+  } else if (kind === "more") {
+    svg.setAttribute("class", "ico ico-more");
+    add("circle", { class: "ico-p ico-dot-1", cx: "5", cy: "12", r: "1.5", fill: "currentColor", stroke: "none" });
+    add("circle", { class: "ico-p ico-dot-2", cx: "12", cy: "12", r: "1.5", fill: "currentColor", stroke: "none" });
+    add("circle", { class: "ico-p ico-dot-3", cx: "19", cy: "12", r: "1.5", fill: "currentColor", stroke: "none" });
   } else if (kind === "chevron") {
     add("polyline", { points: "6 9 12 15 18 9" });
   } else {
@@ -16889,11 +16895,38 @@ async function saveAttachmentAs(email, file, isCurrent) {
   showStatus("Saved attachment copy.");
 }
 
+function parkReaderSaveListOpener() {
+  const opener = $("reader-save-list-open");
+  const area = $("reader-area");
+  const reader = $("reader");
+  if (!opener || !area || opener.parentElement === area) return;
+  if (reader && reader.parentElement === area && typeof area.insertBefore === "function") area.insertBefore(opener, reader);
+  else if (typeof area.appendChild === "function") area.appendChild(opener);
+}
+
+let openAttachmentMore = null;
+let attachmentMorePointerWired = false;
+function closeOpenAttachmentMore(except = null) {
+  if (openAttachmentMore && openAttachmentMore !== except) {
+    openAttachmentMore.open = false;
+    openAttachmentMore = null;
+  }
+}
+function ensureAttachmentMoreDismiss() {
+  if (attachmentMorePointerWired || typeof document === "undefined" || typeof document.addEventListener !== "function") return;
+  attachmentMorePointerWired = true;
+  document.addEventListener("pointerdown", (event) => {
+    if (openAttachmentMore && !openAttachmentMore.contains(event.target)) {
+      closeOpenAttachmentMore();
+    }
+  });
+}
+
 function renderAttachments(pane, email) {
   const key = JSON.stringify([email.accountId || "", email.id || ""]);
   let disclosure = attachmentDisclosures.get(pane);
   if (!disclosure || disclosure.key !== key) {
-    disclosure = { key, expanded: false };
+    disclosure = { key, expanded: true };
     attachmentDisclosures.set(pane, disclosure);
   }
   const files = (email.attachments || []).filter((item) => item && (item.filename || item.id));
@@ -16931,22 +16964,31 @@ function renderAttachments(pane, email) {
       disclosure.expanded = !disclosure.expanded;
       toggle.setAttribute("aria-expanded", String(disclosure.expanded));
       list.hidden = !disclosure.expanded;
+      if (!disclosure.expanded) closeOpenAttachmentMore();
     });
     title.appendChild(toggle);
   }
   head.appendChild(title);
+  const headActions = document.createElement("div");
+  headActions.className = "attachment-head-actions";
+  if (pane === $("reader")) {
+    const saveListOpener = $("reader-save-list-open");
+    if (saveListOpener) headActions.appendChild(saveListOpener);
+  }
   if (files.some((file) => file.id)) {
     const zip = document.createElement("button");
     zip.type = "button";
     zip.className = "attachment-zip";
+    zip.dataset.action = "zip";
     zip.appendChild(attachmentIcon("download"));
     const zipLabel = document.createElement("span");
     zipLabel.textContent = "Save as ZIP";
     zip.appendChild(zipLabel);
     zip.setAttribute("aria-label", "Save all attachments as ZIP");
     zip.addEventListener("click", () => attachmentAction(() => saveAttachmentsZip(email, files)));
-    head.appendChild(zip);
+    headActions.appendChild(zip);
   }
+  if (headActions.childElementCount) head.appendChild(headActions);
   card.appendChild(head);
   if (!files.length) {
     const note = document.createElement("p");
@@ -17010,6 +17052,7 @@ function renderAttachments(pane, email) {
     name.title = label;
     if (kind) {
       name.type = "button";
+      name.dataset.action = "preview";
       name.setAttribute("aria-label", "Preview " + actionLabel);
       name.addEventListener("click", preview);
     }
@@ -17024,18 +17067,76 @@ function renderAttachments(pane, email) {
     if (file.id) {
       const actions = document.createElement("div");
       actions.className = "attachment-actions";
-      if (kind) actions.appendChild(attachmentGhost("Preview", "Preview " + actionLabel, preview));
-      actions.appendChild(attachmentGhost("Save", "Save " + actionLabel, () => attachmentAction(save)));
+      const saveBtn = document.createElement("button");
+      saveBtn.type = "button";
+      saveBtn.className = "ghost attachment-save-btn";
+      saveBtn.dataset.action = "save";
+      saveBtn.setAttribute("aria-label", "Save " + actionLabel);
+      saveBtn.title = "Save " + actionLabel;
+      saveBtn.appendChild(attachmentIcon("download"));
+      const saveText = document.createElement("span");
+      saveText.textContent = "Save";
+      saveBtn.appendChild(saveText);
+      saveBtn.addEventListener("click", () => attachmentAction(save));
+      actions.appendChild(saveBtn);
+
+      const more = document.createElement("details");
+      more.className = "attachment-more";
+      const moreToggle = document.createElement("summary");
+      moreToggle.className = "ghost attachment-more-toggle";
+      moreToggle.setAttribute("aria-label", "More actions for " + actionLabel);
+      moreToggle.title = "More actions";
+      moreToggle.appendChild(attachmentIcon("more"));
+      more.appendChild(moreToggle);
+
+      const menu = document.createElement("div");
+      menu.className = "attachment-more-menu";
+      menu.setAttribute("role", "group");
+      menu.setAttribute("aria-label", "More actions for " + actionLabel);
+      const addMoreAction = (btnLabel, aria, actionName, fn) => {
+        const btn = attachmentGhost(btnLabel, aria, () => {
+          more.open = false;
+          fn();
+        });
+        btn.dataset.action = actionName;
+        menu.appendChild(btn);
+      };
+      if (kind) addMoreAction("Preview", "Preview " + actionLabel, "preview", preview);
       if (pane === $("reader") && window.morrowAttachmentFilename) {
-        actions.appendChild(attachmentGhost("Save as…", "Save " + actionLabel + " under a different name",
+        addMoreAction("Save as…", "Save " + actionLabel + " under a different name", "save-as",
           () => attachmentAction(() => saveAttachmentAs(email, file, () => item.isConnected && pane.contains(item)
-            && state.email?.id === email.id && state.email?.accountId === email.accountId))));
+            && state.email?.id === email.id && state.email?.accountId === email.accountId)));
       }
-      actions.appendChild(attachmentGhost("Open", "Open " + actionLabel, () => attachmentAction(() => useAttachment("mail:openAttachmentExternally", email, file))));
+      addMoreAction("Open", "Open " + actionLabel, "open",
+        () => attachmentAction(() => useAttachment("mail:openAttachmentExternally", email, file)));
       if (pane === $("reader") && readerAttachmentSaveList) {
-        actions.appendChild(attachmentGhost("Add to save list", "Add " + actionLabel + " to save list",
-          () => readerAttachmentSaveList.add(email, file)));
+        addMoreAction("Add to save list", "Add " + actionLabel + " to save list", "save-list-add",
+          () => readerAttachmentSaveList.add(email, file));
       }
+      more.appendChild(menu);
+      more.addEventListener("toggle", () => {
+        if (more.open) {
+          ensureAttachmentMoreDismiss();
+          closeOpenAttachmentMore(more);
+          openAttachmentMore = more;
+          if (typeof more.getBoundingClientRect === "function" && typeof card.getBoundingClientRect === "function") {
+            const mr = more.getBoundingClientRect();
+            const cr = card.getBoundingClientRect();
+            more.classList.toggle("is-align-left", mr.right - cr.left < 180);
+          }
+        } else if (openAttachmentMore === more) {
+          openAttachmentMore = null;
+        }
+      });
+      more.addEventListener("keydown", (event) => {
+        if (event.key === "Escape" && more.open) {
+          event.preventDefault();
+          event.stopPropagation();
+          more.open = false;
+          moreToggle.focus();
+        }
+      });
+      actions.appendChild(more);
       item.appendChild(actions);
     }
     list.appendChild(item);
@@ -23058,6 +23159,7 @@ function paintReaderPending(email) {
   pane.morrowReaderSignature = null;
   pane.morrowReaderContentSignature = null;
   if (typeof pane.replaceChildren !== "function") return;
+  parkReaderSaveListOpener();
   pane.replaceChildren();
   if (isReaderWindow()) pane.appendChild(readerCloseBar());
   pane.setAttribute?.("aria-busy", "true");
@@ -25246,12 +25348,14 @@ function wireComposeCalendarSlots() {
 }
 
 function paintComposeNote() {
+  const note = $("compose-note");
+  if (!note) return;
   const account = composeAccount();
   const live = isLive(account);
-  let text = live
-    ? "From " + window.morrowComposePolicy.senderPreview((state.composeMeta && state.composeMeta.fromAddress) || account.preferredFromAddress || account.email, state.composeMeta?.fromDisplayName || "")
-    : "Connect an account before saving or sending.";
-  if (state.composeInitializing) text += " Checking sender identities. You can edit text or close; Save, Send and Schedule wait for this check.";
+  const parts = [];
+  if (!live) {
+    parts.push("Connect an account before saving or sending.");
+  }
   const review = state.botDraftReview;
   if (review) {
     const accountId = (state.composeMeta && state.composeMeta.accountId) || "";
@@ -25262,15 +25366,50 @@ function paintComposeNote() {
       && review.subject === $("compose-subject").value
       && review.body === $("compose-body").value
       && (review.attachments || "") === attachmentKey(state.composeAttachments);
-    text += same
-      ? " Reviewing a draft proposal. Nothing is sent until you press Send."
-      : " This compose no longer matches the reviewed draft. Nothing is sent until you press Send.";
+    parts.push(same
+      ? "Reviewing a draft proposal. Nothing is sent until you press Send."
+      : "This compose no longer matches the reviewed draft. Nothing is sent until you press Send.");
   }
   const delayLabel = formatScheduleDelay(state.prefs.scheduleDelay);
   if (live && !review && delayLabel) {
-    text += " Send schedules " + delayLabel + " ahead. Send now delivers immediately.";
+    parts.push("Send schedules " + delayLabel + " ahead. Send now delivers immediately.");
   }
-  $("compose-note").textContent = text;
+  const checking = !!(live && state.composeInitializing);
+  if (checking) {
+    note.setAttribute?.("aria-busy", "true");
+    note.title = "You can edit text or close; Save, Send and Schedule wait for this check.";
+  } else {
+    note.removeAttribute?.("aria-busy");
+    note.removeAttribute?.("title");
+  }
+  if (!checking && !parts.length) {
+    note.textContent = "";
+    note.hidden = true;
+    return;
+  }
+  note.hidden = false;
+  if (checking && typeof note.replaceChildren === "function" && typeof document !== "undefined" && typeof document.createElement === "function") {
+    const nodes = [];
+    const pill = document.createElement("span");
+    pill.className = "compose-identity-pill";
+    const spinner = document.createElement("span");
+    spinner.className = "compose-identity-spinner";
+    spinner.setAttribute?.("aria-hidden", "true");
+    const label = document.createElement("span");
+    label.textContent = "Checking sender…";
+    if (typeof pill.append === "function") {
+      pill.append(spinner, label);
+      nodes.push(pill);
+      if (parts.length) {
+        const extra = document.createElement("span");
+        extra.textContent = " " + parts.join(" ");
+        nodes.push(extra);
+      }
+      note.replaceChildren(...nodes);
+      return;
+    }
+  }
+  note.textContent = (checking ? ["Checking sender…", ...parts] : parts).join(" ");
 }
 
 function setComposeAttachError(text) {
@@ -27296,7 +27435,11 @@ async function initializeComposeIdentity(fields) {
   const account = composeAccount();
   const picker = $("compose-from");
   picker.replaceChildren();
-  $("compose-from-note").textContent = "";
+  const fromNote = $("compose-from-note");
+  if (fromNote) {
+    fromNote.textContent = "";
+    fromNote.hidden = true;
+  }
   if (!account) return;
   const session = state.composeSession;
   const accountEpoch = account.bodyEpoch ?? 0;
@@ -27388,23 +27531,39 @@ function applyComposeRecipients() {
 function paintComposeIdentity() {
   const context = state.composeIdentity;
   if (!context) return;
-  const row = context.sendAs.find((item) => item.email === state.composeMeta.fromAddress);
+  const fromAddress = state.composeMeta.fromAddress || "";
+  const row = context.sendAs.find((item) => item.email === fromAddress);
   for (const choice of $("compose-from").options || []) {
     const identity = context.sendAs.find(item => item.email === choice.value);
     if (identity) choice.textContent = window.morrowComposePolicy.senderPreview(choice.value,
-      choice.value === state.composeMeta.fromAddress ? state.composeMeta.fromDisplayName : identity.displayName || "");
+      choice.value === fromAddress ? state.composeMeta.fromDisplayName : identity.displayName || "");
   }
   const text = [];
-  text.push("Recipients see: " + window.morrowComposePolicy.senderPreview(state.composeMeta.fromAddress, state.composeMeta.fromDisplayName) + ".");
   const mailbox = composeAccount();
-  if (mailbox && state.accounts.filter(isLive).length > 1) text.push("Mailbox: " + mailbox.email + ".");
-  if (context.receivedAddress) text.push("Received as " + context.receivedAddress + ".");
-  else if (context.fallback) text.push("No received address matched this mailbox's known aliases. Add a missing alias in Email Brain or choose From.");
-  text.push("CC domain: " + (context.domain || "none") + ".");
-  if (context.policyDomain && context.policyDomain !== context.domain) text.push("Signature domain: " + context.policyDomain + ".");
+  const emailDomain = (addr) => {
+    const value = String(addr || "").trim().toLowerCase();
+    const at = value.lastIndexOf("@");
+    return at > 0 ? value.slice(at + 1) : "";
+  };
+  const fromDomain = emailDomain(fromAddress);
+  const mailboxDomain = emailDomain(mailbox?.email);
+  const crossAccount = !!(mailbox && state.accounts.filter(isLive).length > 1 && state.accountId && mailbox.id !== state.accountId);
+  if (crossAccount && mailbox.email) text.push("Sending via mailbox " + mailbox.email + ".");
+  if (fromDomain && mailboxDomain && fromDomain !== mailboxDomain) {
+    text.push("External sender domain (" + fromDomain + ") via " + mailbox.email + ".");
+  }
+  if (context.receivedAddress && String(context.receivedAddress).toLowerCase() !== fromAddress.toLowerCase()) {
+    text.push("Received as " + context.receivedAddress + ".");
+  } else if (context.fallback) {
+    text.push("No received address matched this mailbox's known aliases. Add a missing alias in Email Brain or choose From.");
+  }
   if (row && row.source === "configured") text.push("Confirm this alias is enabled for sending with your provider.");
   if (context.warning) text.push(context.warning);
-  $("compose-from-note").textContent = text.join(" ");
+  const fromNote = $("compose-from-note");
+  if (fromNote) {
+    fromNote.textContent = text.join(" ");
+    fromNote.hidden = text.length === 0;
+  }
 }
 
 function changeComposeFrom() {
@@ -27534,7 +27693,11 @@ async function switchComposeMailbox(accountId, fromAddress) {
     paintComposeFromPicker(previous.identity);
     $("compose-from").value = previous.fromAddress || "";
     paintComposeIdentity();
-    $("compose-from-note").textContent = "Could not switch mailbox. " + (error.message || String(error));
+    const fromNote = $("compose-from-note");
+    if (fromNote) {
+      fromNote.textContent = "Could not switch mailbox. " + (error.message || String(error));
+      fromNote.hidden = false;
+    }
   } finally {
     if (session === state.composeSession) {
       state.composeInitializing = false;
@@ -27865,6 +28028,7 @@ function showReaderOpenError(message, emailId, accountId = state.accountId) {
   const pane = $("reader");
   if (!pane) return;
   pane.removeAttribute("aria-busy");
+  parkReaderSaveListOpener();
   pane.replaceChildren();
   const heading = document.createElement("h2");
   heading.textContent = "Message";
@@ -28103,7 +28267,11 @@ async function openCompose(seed) {
   catch (error) {
     if (replySession !== state.composeSession) return;
     state.composeIdentityError = true;
-    $("compose-from-note").textContent = "Could not resolve the From address. Close and reopen compose to retry. " + error.message;
+    const fromNote = $("compose-from-note");
+    if (fromNote) {
+      fromNote.textContent = "Could not resolve the From address. Close and reopen compose to retry. " + error.message;
+      fromNote.hidden = false;
+    }
     setComposeStatus("From address could not be loaded. Your text is retained.", true);
   }
   await history;
