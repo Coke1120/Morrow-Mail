@@ -4660,6 +4660,7 @@ button.chip[aria-pressed="true"] {
 .select-visible:focus-visible { background: var(--hover); }
 
 .selection-bar {
+  container-type: inline-size;
   display: flex;
   flex-wrap: nowrap;
   align-items: center;
@@ -5333,10 +5334,10 @@ button.message:focus-visible { outline-offset: -2px; }
   display: flex;
   align-items: center;
   gap: 1px;
-  padding: 0 3px;
+  padding: 1px 3px 1px 12px;
   border: 1px solid var(--line);
   border-radius: 6px;
-  background: color-mix(in srgb, var(--paper) 94%, var(--hover));
+  background: linear-gradient(90deg, color-mix(in srgb, var(--paper) 82%, transparent), color-mix(in srgb, var(--paper) 94%, var(--hover)) 12px, color-mix(in srgb, var(--paper) 94%, var(--hover)));
   color: var(--ink);
   box-shadow: 0 1px 3px rgba(16, 40, 34, 0.08);
   transform: translateY(-50%);
@@ -5345,17 +5346,17 @@ button.message:focus-visible { outline-offset: -2px; }
 
 .message-row.selected .row-actions,
 .message-row:has(> button.message[aria-current="true"]) .row-actions {
-  background: color-mix(in srgb, var(--selected) 92%, var(--paper));
+  background: linear-gradient(90deg, color-mix(in srgb, var(--selected) 82%, transparent), color-mix(in srgb, var(--selected) 92%, var(--paper)) 12px, color-mix(in srgb, var(--selected) 92%, var(--paper)));
 }
 
 :root[data-theme="dark"] .row-actions {
-  background: color-mix(in srgb, var(--paper) 96%, var(--hover));
+  background: linear-gradient(90deg, color-mix(in srgb, var(--paper) 84%, transparent), color-mix(in srgb, var(--paper) 96%, var(--hover)) 12px, color-mix(in srgb, var(--paper) 96%, var(--hover)));
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.28);
 }
 
 :root[data-theme="dark"] .message-row.selected .row-actions,
 :root[data-theme="dark"] .message-row:has(> button.message[aria-current="true"]) .row-actions {
-  background: color-mix(in srgb, var(--paper) 86%, var(--accent-ink));
+  background: linear-gradient(90deg, color-mix(in srgb, var(--paper) 80%, transparent), color-mix(in srgb, var(--paper) 86%, var(--accent-ink)) 12px, color-mix(in srgb, var(--paper) 86%, var(--accent-ink)));
 }
 
 .message-row:hover .row-actions,
@@ -5382,11 +5383,11 @@ button.message:focus-visible { outline-offset: -2px; }
 #messages.compact-list .from { flex: 0 1 28%; font-size: 12px; }
 #messages.compact-list .subject-line { flex: 1; align-items: center; }
 #messages.compact-list .when { flex: none; }
-#messages.compact-list .row-action { width: 20px; height: 20px; }
+#messages.compact-list .row-action { width: 24px; height: 24px; }
 
 .row-action {
-  width: 20px;
-  height: 20px;
+  width: 24px;
+  height: 24px;
   display: grid;
   place-items: center;
   padding: 0;
@@ -5930,7 +5931,8 @@ button.attachment-name:hover { text-decoration: underline; }
 
 #reader-area > #reader-save-list-open:not([hidden]) {
   position: absolute;
-  top: 8px;
+  top: auto;
+  bottom: 12px;
   right: 16px;
   z-index: 4;
   margin: 0;
@@ -9061,7 +9063,6 @@ html[data-window="translate"] #reader .translate-column h2 {
 #messages #message-list .recipient, #messages #message-list .from { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 12px; }
 #messages #message-list .snippet { grid-column: 1 / -1; }
 #messages.compact-list #message-list button.message {
-  flex: 1 0 auto;
   padding-top: 3px;
   padding-bottom: 3px;
 }
@@ -9071,16 +9072,13 @@ html[data-window="translate"] #reader .translate-column h2 {
 #messages #message-list .message-row:is(:hover, :focus-within) .row-actions { transform: none; }
 #messages #message-list .message-row:is(:hover, :focus-within) .snippet { padding-right: 118px; }
 #messages.compact-list #message-list .row-actions {
-  position: static;
-  top: auto;
+  position: absolute;
+  top: 50%;
   bottom: auto;
-  right: auto;
-  flex: none;
-  align-self: center;
-  margin: 0 6px 0 4px;
-  transform: none;
+  right: 6px;
+  transform: translateY(-50%);
 }
-#messages.compact-list #message-list .message-row:is(:hover, :focus-within) .row-actions { transform: none; }
+#messages.compact-list #message-list .message-row:is(:hover, :focus-within) .row-actions { transform: translateY(-50%); }
 
 #draft-recipients { margin-top: 6px; }
 #list-head:has(#draft-recipients[aria-pressed="true"]) ~ #message-list { container-type: inline-size; }
