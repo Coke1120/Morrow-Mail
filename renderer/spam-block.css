@@ -285,6 +285,16 @@
   display: none;
 }
 
+body:has(
+  #notice:not(.is-dismissing) #status:not(:empty),
+  #notice:not(.is-dismissing) #undo:not([hidden]),
+  #notice:not(.is-dismissing) #undo-details:not([hidden]),
+  #notice:not(.is-dismissing) #undo-send:not([hidden]),
+  #notice:not(.is-dismissing) #undo-schedule:not([hidden])
+) .spam-undo-toast {
+  bottom: 72px;
+}
+
 .spam-undo-text {
   font-weight: 500;
   color: #ffffff;

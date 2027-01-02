@@ -452,6 +452,16 @@
     }
   }
 
+  function assertActionOutcomesOk(data, fallbackMessage) {
+    const outcomes = Array.isArray(data?.outcomes) ? data.outcomes : [];
+    const failed = outcomes.find(
+      row => row && (row.status === "failed" || row.status === "not_attempted" || row.status === "unknown")
+    );
+    if (failed) {
+      throw new Error(failed.error || fallbackMessage || "Could not complete mail action.");
+    }
+  }
+
   async function applyGmailSpamChange(email, addLabelIds, removeLabelIds, statusText, undoLabel, options = {}) {
     const account = findAccount(email.accountId);
     const labels = host?.providerLabelTree && host?.providerPayloadFor
@@ -490,8 +500,11 @@
         host?.showStatus?.(statusText, false);
       }
     }
-    if (!isReaderWindow() && host?.loadList) await host.loadList();
-    else if (isReaderWindow() && host?.renderReader) {
+    if (!isReaderWindow() && host?.loadList) {
+      try {
+        await host.loadList();
+      } catch { /* list refresh error must not swallow a completed spam move or Undo toast */ }
+    } else if (isReaderWindow() && host?.renderReader) {
       if (host.state.email) {
         host.state.email.folderId = addLabelIds.includes("SPAM") ? "SPAM" : "INBOX";
         host.state.email.folderWellKnownName = addLabelIds.includes("SPAM") ? "junkemail" : "inbox";
@@ -551,6 +564,11 @@
       ...(junk ? { targetFolderId: junk.id } : {}),
       targetWellKnown: "junkemail",
     });
+    if (options.useUndoToast) {
+      assertActionOutcomesOk(data, "Could not mark message as spam.");
+    }
+    const actionId = data?.pending?.[0]?.actionId || data?.outcomes?.[0]?.actionId || "";
+    const opId = data?.opIds?.[0] || data?.outcomes?.[0]?.opId || "";
     const movedEmailId = data?.newEmailId || data?.emailId || data?.outcomes?.[0]?.newId || email.id;
     const spamFolderId = data?.targetFolderId || data?.folderId || (junk ? junk.id : "SPAM");
     if (options.useUndoToast) {
@@ -567,8 +585,11 @@
       if (Array.isArray(host?.state?.selectedIds)) {
         host.state.selectedIds = host.state.selectedIds.filter(id => String(id) !== String(email.id));
       }
-      if (!isReaderWindow() && host?.loadList) await host.loadList();
-      else if (isReaderWindow() && host?.renderReader) {
+      if (!isReaderWindow() && host?.loadList) {
+        try {
+          await host.loadList();
+        } catch { /* list refresh error must not swallow a completed spam move or Undo toast */ }
+      } else if (isReaderWindow() && host?.renderReader) {
         if (host.state?.email && String(host.state.email.id) === String(email.id)) {
           host.state.email.folderId = spamFolderId;
           host.state.email.folderWellKnownName = "junkemail";
@@ -593,6 +614,8 @@
         accountId: email.accountId,
         emailId: email.id,
         movedEmailId,
+        actionId,
+        opId,
         email,
         spamFolderId,
         originFolderId,
@@ -784,8 +807,11 @@
         if (host?.stampLabelIds && s.email) {
           host.stampLabelIds(s.email, labels, s.addLabelIds, s.removeLabelIds, data?.labelIds);
         }
-        if (!isReaderWindow() && host?.loadList) await host.loadList();
-        else if (isReaderWindow() && host?.renderReader) {
+        if (!isReaderWindow() && host?.loadList) {
+          try {
+            await host.loadList();
+          } catch { /* list refresh error must not mask a completed undo */ }
+        } else if (isReaderWindow() && host?.renderReader) {
           if (host.state?.email && String(host.state.email.id) === String(s.emailId)) {
             host.state.email.folderId = s.originFolderId || "INBOX";
             host.state.email.folderWellKnownName = s.originWellKnown || "inbox";
@@ -793,15 +819,27 @@
           host.renderReader(false);
         }
       } else {
-        await host.call("mail:moveToFolder", {
-          emailId: s.movedEmailId || s.emailId,
-          accountId: s.accountId,
-          folderId: s.spamFolderId,
-          targetFolderId: s.originFolderId,
-          ...(s.originWellKnown ? { targetWellKnown: s.originWellKnown } : {}),
-        });
-        if (!isReaderWindow() && host?.loadList) await host.loadList();
-        else if (isReaderWindow() && host?.renderReader) {
+        let undoData;
+        if (!isReaderWindow() && (s.actionId || s.opId)) {
+          undoData = await host.call(
+            "mail:undoRemoval",
+            s.actionId ? { actionIds: [s.actionId] } : { opIds: [s.opId] }
+          );
+        } else {
+          undoData = await host.call("mail:moveToFolder", {
+            emailId: s.movedEmailId || s.emailId,
+            accountId: s.accountId,
+            folderId: s.spamFolderId,
+            targetFolderId: s.originFolderId,
+            ...(s.originWellKnown ? { targetWellKnown: s.originWellKnown } : {}),
+          });
+        }
+        assertActionOutcomesOk(undoData, "Could not undo Mark as spam.");
+        if (!isReaderWindow() && host?.loadList) {
+          try {
+            await host.loadList();
+          } catch { /* list refresh error must not mask a completed undo */ }
+        } else if (isReaderWindow() && host?.renderReader) {
           if (host.state?.email && String(host.state.email.id) === String(s.emailId)) {
             host.state.email.folderId = s.originFolderId;
             host.state.email.folderWellKnownName = s.originWellKnown || "";
@@ -863,6 +901,8 @@
       kind: spamUndoSession.kind,
       accountId: spamUndoSession.accountId,
       emailId: spamUndoSession.emailId,
+      actionId: spamUndoSession.actionId || "",
+      opId: spamUndoSession.opId || "",
       originFolderId: spamUndoSession.originFolderId,
       expiresAt: spamUndoSession.expiresAt,
       timeoutMs: spamUndoSession.timeoutMs,

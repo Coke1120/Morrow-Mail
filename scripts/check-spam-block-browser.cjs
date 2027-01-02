@@ -158,10 +158,15 @@ const MIME = {
             err.code = "no_junk_folder";
             throw err;
           }
-          return { outcomes: [{ id: payload.emailId, status: "completed", opId: "op-" + payload.emailId }] };
+          return {
+            pending: [{ actionId: "act-" + payload.emailId }],
+            outcomes: [{ id: payload.emailId, status: "completed", opId: "op-" + payload.emailId }],
+            opIds: ["op-" + payload.emailId],
+          };
         }
         if (channel === "mail:undoRemoval") {
-          return { outcomes: (payload.opIds || []).map(id => ({ id, kind: "undo", status: "completed" })) };
+          const ids = [...(payload.actionIds || []), ...(payload.opIds || [])];
+          return { outcomes: ids.map(id => ({ id, kind: "undo", status: "completed" })) };
         }
         if (channel === "mail:listInboxRules") {
           if (payload.accountId === "ol" && !window.__outlookGranted) {
@@ -230,7 +235,8 @@ const MIME = {
     assert.deepEqual(undoLabelReq.payload.addLabelIds, ["INBOX", "Label_Deals"]);
     assert.deepEqual(undoLabelReq.payload.removeLabelIds, ["SPAM"]);
 
-    // 1b. IMAP (with Junk folder) 1-click Mark as spam -> moves to Junk, 1-click Undo moves back to INBOX
+    // 1b. IMAP (with Junk folder) 1-click Mark as spam -> moves to Junk, 1-click Undo uses mail:undoRemoval fast-path;
+    // also verify .spam-undo-toast lifts to bottom: 72px when #notice (#undo-send) is visible
     await page.evaluate(() => {
       state.accountId = "im-junk";
       state.folderId = "INBOX";
@@ -240,14 +246,29 @@ const MIME = {
     await clickReaderAction("mark-spam");
     await page.locator("#spam-undo-toast:not([hidden])").waitFor();
     assert.equal(await page.locator("#spam-block-dialog").evaluate(d => d.open), false);
+
+    const toastBottomWhenNoticeVisible = await page.evaluate(() => {
+      const notice = document.getElementById("notice");
+      const undoSend = document.getElementById("undo-send");
+      notice.classList.remove("is-dismissing");
+      undoSend.hidden = false;
+      const lifted = getComputedStyle(document.getElementById("spam-undo-toast")).bottom;
+      undoSend.hidden = true;
+      document.getElementById("status").textContent = "";
+      const base = getComputedStyle(document.getElementById("spam-undo-toast")).bottom;
+      return { lifted, base };
+    });
+    assert.equal(toastBottomWhenNoticeVisible.lifted, "72px", ".spam-undo-toast must lift to 72px when #notice is visible");
+    assert.equal(toastBottomWhenNoticeVisible.base, "16px", ".spam-undo-toast must sit at 16px when #notice is hidden");
+
     await page.locator("#spam-undo-btn").click();
-    await page.waitForFunction(() => window.__ipcCalls.filter(c => c.channel === "mail:moveToFolder" && c.payload.accountId === "im-junk").length === 2);
+    await page.waitForFunction(() => window.__ipcCalls.some(c => c.channel === "mail:undoRemoval"));
     const imJunkMoves = await page.evaluate(() => window.__ipcCalls.filter(c => c.channel === "mail:moveToFolder" && c.payload.accountId === "im-junk"));
+    assert.equal(imJunkMoves.length, 1);
     assert.equal(imJunkMoves[0].payload.targetFolderId, "Junk");
     assert.equal(imJunkMoves[0].payload.targetWellKnown, "junkemail");
-    assert.equal(imJunkMoves[1].payload.folderId, "Junk");
-    assert.equal(imJunkMoves[1].payload.targetFolderId, "INBOX");
-    assert.equal(imJunkMoves[1].payload.targetWellKnown, "inbox");
+    const imJunkUndo = await page.evaluate(() => window.__ipcCalls.find(c => c.channel === "mail:undoRemoval"));
+    assert.deepEqual(imJunkUndo.payload.actionIds, ["act-msg-im-junk-1"]);
     assert.equal(await page.locator("#spam-undo-toast").isHidden(), true);
 
     // 1c. Undo toast timeout expiry auto-hides toast and prevents late restore

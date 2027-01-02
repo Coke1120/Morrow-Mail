@@ -406,17 +406,33 @@ test("Bug 3: manual add calls loadBlockedSenders once while non-manual openBlock
   assert.deepEqual(f.ctl.listCalls, ["gm", "im"]);
 });
 
-test("V25-W1-B #9b: 1-click Mark as spam Undo toast handles dismiss, timeout, and mailbox-change invalidation", async t => {
+test("V25-W1-B #9b: 1-click Mark as spam Undo toast handles dismiss, timeout, mailbox-change invalidation, outcome failures, and loadList isolation", async t => {
   const f = setupFixture(t);
   const api = f.window.morrowSpamBlock;
-  const moveCalls = [];
   f.ui.run(`
     const origCall = call;
     globalThis.__moveCalls = [];
+    globalThis.__undoCalls = [];
+    globalThis.__nextMoveResponse = null;
+    globalThis.__nextUndoResponse = null;
     call = async (channel, payload) => {
       if (channel === 'mail:moveToFolder') {
         globalThis.__moveCalls.push(payload);
+        if (globalThis.__nextMoveResponse) {
+          const res = globalThis.__nextMoveResponse;
+          globalThis.__nextMoveResponse = null;
+          return res;
+        }
         return { outcomes: [{ id: payload.emailId, status: 'completed' }] };
+      }
+      if (channel === 'mail:undoRemoval') {
+        globalThis.__undoCalls.push(payload);
+        if (globalThis.__nextUndoResponse) {
+          const res = globalThis.__nextUndoResponse;
+          globalThis.__nextUndoResponse = null;
+          return res;
+        }
+        return { outcomes: [{ id: payload.actionIds?.[0] || payload.opIds?.[0], kind: 'undo', status: 'completed' }] };
       }
       return origCall(channel, payload);
     };
@@ -447,4 +463,42 @@ test("V25-W1-B #9b: 1-click Mark as spam Undo toast handles dismiss, timeout, an
   assert.equal(toast.hidden, true);
   assert.equal(f.ui.run("globalThis.__moveCalls.length"), 2, "Stale connection must not execute moveToFolder restore");
   assert.match(f.ui.run("globalThis.__statuses.at(-1).text"), /mailbox changed/i);
+
+  // Rust mailbox-state resolved-with-failed-outcome must not remove UI state or open Undo toast
+  for (const status of ["failed", "not_attempted", "unknown"]) {
+    f.ui.run(`
+      state.emails = [{ id: 'im-fail-${status}', accountId: 'im', folderId: 'INBOX', fromAddress: 'bad@evil.com' }];
+      state.email = state.emails[0];
+      globalThis.__nextMoveResponse = {
+        pending: [],
+        outcomes: [{ id: 'im-fail-${status}', status: '${status}', error: 'Server rejected (${status})' }],
+        opIds: [],
+      };
+    `);
+    const failRes = await api.markAsSpamImmediate(f.ui.run("state.email"), { undoTimeoutMs: 8000 });
+    assert.equal(failRes.moved, false);
+    assert.equal(toast.hidden, true, `Outcome status=${status} must not open Undo toast`);
+    assert.equal(f.ui.run("state.email?.id"), `im-fail-${status}`, `Outcome status=${status} must preserve open email`);
+    assert.equal(f.ui.run("state.emails.length"), 1, `Outcome status=${status} must preserve list row`);
+    const st = f.ui.run("globalThis.__statuses.at(-1)");
+    assert.equal(st.err, true);
+    assert.match(st.text, new RegExp(`Server rejected \\(${status}\\)`));
+  }
+
+  // Transient host.loadList() throw after successful move/Gmail spam must not swallow Undo toast
+  f.ui.run(`
+    const origLoadList = loadList;
+    loadList = async () => { throw new Error('Transient list reload error'); };
+    globalThis.__restoreLoadList = () => { loadList = origLoadList; };
+  `);
+  const imReloadRes = await api.markAsSpamImmediate({ id: "im-reload-err", accountId: "im", folderId: "INBOX", fromAddress: "s@evil.com" }, { undoTimeoutMs: 8000 });
+  assert.equal(imReloadRes.moved, true);
+  assert.equal(toast.hidden, false, "IMAP loadList failure must not swallow Undo toast");
+  api.dismissSpamUndoToast();
+
+  const gmReloadRes = await api.markAsSpamImmediate({ id: "gm-reload-err", accountId: "gm", folderId: "INBOX", fromAddress: "s@evil.com" }, { undoTimeoutMs: 8000 });
+  assert.equal(gmReloadRes.moved, true);
+  assert.equal(toast.hidden, false, "Gmail loadList failure must not swallow Undo toast");
+  api.dismissSpamUndoToast();
+  f.ui.run("globalThis.__restoreLoadList();");
 });
