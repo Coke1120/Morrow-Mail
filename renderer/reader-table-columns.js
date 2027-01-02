@@ -6,9 +6,52 @@ window.morrowReaderTableColumns = (() => {
   const MAX_CELLS = 6000;
   const MAX_TEXT = 250000;
   const PREVIEW_ROWS = 10;
+  const SVG_NS = "http://www.w3.org/2000/svg";
   const unsafeText = /[\p{Cc}\p{Cf}\u2028\u2029]/u;
   const hiddenMarkup = '[hidden], [aria-hidden="true" i], [role="presentation" i], [role="none" i]';
   const inlineText = "a,b,code,em,font,i,s,small,span,strong,sub,sup,u";
+
+  function makeIcon(doc, familyClass, shapes, size = 13) {
+    if (!doc || typeof doc.createElementNS !== "function") return null;
+    const svg = doc.createElementNS(SVG_NS, "svg");
+    svg.setAttribute("class", `ico ${familyClass}`);
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("width", String(size));
+    svg.setAttribute("height", String(size));
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "2");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    svg.setAttribute("aria-hidden", "true");
+    for (const shape of shapes) {
+      const node = doc.createElementNS(SVG_NS, shape.tag);
+      if (shape.part) node.setAttribute("class", `ico-p ${shape.part}`);
+      for (const [k, v] of Object.entries(shape.attrs || {})) {
+        node.setAttribute(k, String(v));
+      }
+      if (Array.isArray(shape.children)) {
+        for (const child of shape.children) {
+          const childNode = doc.createElementNS(SVG_NS, child.tag);
+          if (child.part) childNode.setAttribute("class", `ico-p ${child.part}`);
+          for (const [ck, cv] of Object.entries(child.attrs || {})) {
+            childNode.setAttribute(ck, String(cv));
+          }
+          node.appendChild(childNode);
+        }
+      }
+      svg.appendChild(node);
+    }
+    return svg;
+  }
+
+  function setButtonIconLabel(doc, btn, svg, label) {
+    if (svg && doc && typeof doc.createTextNode === "function") {
+      btn.replaceChildren(svg, doc.createTextNode(label));
+    } else {
+      btn.textContent = label;
+    }
+  }
 
   function failedSpan(cell) {
     return ["colspan", "rowspan"].some(name =>
@@ -184,7 +227,7 @@ window.morrowReaderTableColumns = (() => {
     // repeating their text in an entry before checking the original structure.
     const labelHeaders = !/\bhidden\b/i.test(html);
     const controls = make("div");
-    controls.className = "meta";
+    controls.className = "meta reader-table-picker-bar";
     const initial = layout(wrapper);
 
     for (const [index, table] of tables.entries()) {
@@ -195,7 +238,21 @@ window.morrowReaderTableColumns = (() => {
       details.className = "reader-table-picker";
       details.dataset.readerTableColumns = "";
       const summary = labels.slice(0, 3).join(", ") + (labels.length > 3 ? ", …" : "");
-      details.append(make("summary", `Table ${index + 1} · Choose columns` + (labelHeaders ? ` (${summary})` : "")));
+      const summaryNode = make("summary");
+      const tableIcon = makeIcon(doc, "ico-grid", [
+        { tag: "rect", part: "ico-tile-1", attrs: { x: 3, y: 3, width: 7, height: 7, rx: 1 } },
+        { tag: "rect", part: "ico-tile-2", attrs: { x: 14, y: 3, width: 7, height: 7, rx: 1 } },
+        { tag: "rect", part: "ico-tile-3", attrs: { x: 3, y: 14, width: 7, height: 7, rx: 1 } },
+        { tag: "rect", part: "ico-tile-4", attrs: { x: 14, y: 14, width: 7, height: 7, rx: 1 } },
+      ], 13);
+      const summaryText = make("span", `Table ${index + 1} · Choose columns` + (labelHeaders ? ` (${summary})` : ""));
+      summaryText.className = "reader-table-picker-label";
+      const chevronIcon = makeIcon(doc, "ico-chev-r reader-table-picker-chevron", [
+        { tag: "polyline", part: "ico-head", attrs: { points: "9 18 15 12 9 6" } },
+      ], 12);
+      if (tableIcon && chevronIcon) summaryNode.append(tableIcon, summaryText, chevronIcon);
+      else summaryNode.append(summaryText);
+      details.append(summaryNode);
       const panel = make("div");
       panel.className = "reader-table-picker-panel";
       details.append(panel);
@@ -207,7 +264,7 @@ window.morrowReaderTableColumns = (() => {
         if (!details.open) return;
         const rows = readRows(table, labels, wrapper);
         if (!rows || !(isCleanTable?.(table) || originalIsSimple(index))) {
-          panel.append(make("p", "This table can’t be copied as columns. Select text in the message to copy it manually."));
+          panel.append(make("p", "This table can’t be copied as columns. Select text to copy it manually."));
           return;
         }
         const fields = make("fieldset");
@@ -235,14 +292,21 @@ window.morrowReaderTableColumns = (() => {
         }
         const actions = make("div");
         actions.className = "reader-table-picker-actions";
-        const copy = make("button", "Copy visible data rows");
+        const copy = make("button");
         copy.type = "button";
         copy.className = "ghost reader-table-copy";
         copy.dataset.tableAction = "copy";
-        const selectAll = make("button", "Select all");
+        setButtonIconLabel(doc, copy, makeIcon(doc, "ico-copy", [
+          { tag: "rect", part: "ico-front", attrs: { x: 9, y: 9, width: 13, height: 13, rx: 2, ry: 2 } },
+          { tag: "path", part: "ico-back", attrs: { d: "M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" } },
+        ], 13), "Copy visible data rows");
+        const selectAll = make("button");
         selectAll.type = "button";
         selectAll.className = "ghost reader-table-select-all";
         selectAll.dataset.tableAction = "select-all";
+        setButtonIconLabel(doc, selectAll, makeIcon(doc, "ico-check", [
+          { tag: "polyline", part: "ico-tick", attrs: { points: "20 6 9 17 4 12" } },
+        ], 13), "Select all");
         selectAll.addEventListener("click", () => {
           for (let column = 0; column < labels.length; column++) {
             if (!selected.includes(column)) selected.push(column);
@@ -250,10 +314,18 @@ window.morrowReaderTableColumns = (() => {
           }
           update();
         });
-        const clearSelection = make("button", "Clear");
+        const clearSelection = make("button");
         clearSelection.type = "button";
         clearSelection.className = "ghost reader-table-clear";
         clearSelection.dataset.tableAction = "clear";
+        setButtonIconLabel(doc, clearSelection, makeIcon(doc, "ico-close", [{
+          tag: "g",
+          part: "ico-cross",
+          children: [
+            { tag: "line", attrs: { x1: 18, y1: 6, x2: 6, y2: 18 } },
+            { tag: "line", attrs: { x1: 6, y1: 6, x2: 18, y2: 18 } },
+          ],
+        }], 13), "Clear");
         clearSelection.addEventListener("click", () => {
           selected.length = 0;
           for (const check of checks) check.checked = false;
@@ -271,7 +343,7 @@ window.morrowReaderTableColumns = (() => {
         preview.setAttribute("aria-label", "Table data preview");
         preview.style.overflow = "auto";
         preview.style.maxHeight = "240px";
-        const note = make("p", "Paste into cells formatted as Text to keep values such as leading zeros.");
+        const note = make("p", "Paste into Text-formatted cells to keep leading zeros.");
         note.className = "reader-table-note";
         const status = make("p");
         status.className = "reader-table-status";
@@ -287,19 +359,19 @@ window.morrowReaderTableColumns = (() => {
           clearSelection.disabled = selected.length === 0;
           order.textContent = selected.length
             ? "Paste order: " + selected.map((column, i) => `${i + 1}. ${labels[column]}`).join(" → ")
-            : "Select one or more columns to preview.";
+            : "Pick columns to preview.";
           const projected = rows.map(row => selected.map(column => row[column]));
           if (projected.some(row => row.some(cell => cell === null))) {
             value = "";
             copy.disabled = true;
-            status.textContent = "A selected column contains a value that cannot be copied as plain rows. Deselect it or copy manually.";
+            status.textContent = "Selected column cannot be copied as plain rows. Deselect it or copy manually.";
             return;
           }
           const blankRecords = selected.length === 1 && projected.some(([cell]) => !cell.trim());
           value = selected.length && !blankRecords ? projected.map(row => row.join("\t")).join("\n") : "";
           copy.disabled = !value;
           if (!selected.length) return;
-          if (blankRecords) status.textContent = "A blank row in one column may be lost on paste. Select another column or copy manually.";
+          if (blankRecords) status.textContent = "Blank cell in one column may drop on paste. Add another column or copy manually.";
           const grid = make("table");
           grid.className = "reader-table-preview-grid";
           grid.append(make("caption", rows.length > PREVIEW_ROWS
@@ -328,7 +400,7 @@ window.morrowReaderTableColumns = (() => {
           if (!value || !details.open || !copy.isConnected || !table.isConnected) return;
           if (JSON.stringify(readRows(table, labels, wrapper)) !== JSON.stringify(rows)) {
             copy.disabled = true;
-            status.textContent = "The table changed. Close and reopen this preview before copying.";
+            status.textContent = "The table changed. Reopen preview before copying.";
             return;
           }
           const text = value;
@@ -337,7 +409,7 @@ window.morrowReaderTableColumns = (() => {
             await doc.defaultView.navigator.clipboard.writeText(text);
             if (value === text) status.textContent = `Copied ${count} data rows without headers.`;
           } catch {
-            if (value === text) status.textContent = "Clipboard unavailable. Select text in the message to copy it manually.";
+            if (value === text) status.textContent = "Clipboard unavailable. Select text to copy it manually.";
           }
         });
         update();

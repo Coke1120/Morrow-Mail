@@ -632,8 +632,16 @@ async function runCdp() {
     await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = reject; });
     let nextId = 1;
     const inflight = new Map();
+    const cdpConsoleErrors = [];
+    const cdpExceptions = [];
     ws.onmessage = (ev) => {
       const msg = JSON.parse(ev.data);
+      if (msg.method === "Runtime.consoleAPICalled" && msg.params?.type === "error") {
+        cdpConsoleErrors.push(msg.params.args?.map(a => a.value ?? a.description ?? "").join(" ") || "console.error");
+      }
+      if (msg.method === "Runtime.exceptionThrown") {
+        cdpExceptions.push(msg.params?.exceptionDetails?.exception?.description || msg.params?.exceptionDetails?.text || "exception");
+      }
       if (msg.id && inflight.has(msg.id)) {
         const { resolve, reject } = inflight.get(msg.id);
         inflight.delete(msg.id);
@@ -661,7 +669,26 @@ async function runCdp() {
           async invoke(channel, payload) {
             window.__cdpRequests.push({ channel, payload });
             if (channel === "mail:fetchAttachmentBytes") {
-              return { success: true, data: payload.attachmentId === "att-img" ? pngBytes : payload.attachmentId === "att-bad" ? Uint8Array.from([1,2,3]) : pdfBytes };
+              if (payload.attachmentId === "att-img-fail-once" && !window.__imgFailOnceDone) {
+                window.__imgFailOnceDone = true;
+                return { success: true, data: Uint8Array.from([0, 1, 2, 3]) };
+              }
+              return { success: true, data: (payload.attachmentId === "att-img" || payload.attachmentId === "att-img-fail-once") ? pngBytes : payload.attachmentId === "att-bad" ? Uint8Array.from([1,2,3]) : pdfBytes };
+            }
+            if (channel === "mail:previewAttachmentData") {
+              return {
+                success: true,
+                data: {
+                  type: "csv",
+                  columns: 3,
+                  total: 3,
+                  rows: [
+                    ["Invoice", "Vendor", "Amount"],
+                    ["00001", "Acme", "$120.00"],
+                    ["00002", "Globex", "$450.00"],
+                  ],
+                },
+              };
             }
             if (channel === "mail:openEmail") {
               return new Promise(resolve => {
@@ -748,9 +775,126 @@ async function runCdp() {
       window.__releaseOpen();
       await openPromise;
 
-      return { zipCall, beforeZoom, afterPlus, afterOne, badPagesHidden, badPagesChildren, lazyPage4BeforeFind, page4AfterFind, closedImmediatelyOnSwitch, closeBtnId: closeBtn.id };
+      // W2-C Real Chrome checks: CSV checkbox width, centre-centre spinners, .ico SVGs, Light/Dark + reduced motion + retry
+      const rootEl = document.documentElement;
+      const stage = $("attachment-preview-stage");
+      const dataPanel = $("attachment-preview-data");
+
+      function measureCentered(el) {
+        const sr = stage.getBoundingClientRect();
+        const er = el.getBoundingClientRect();
+        const stageCx = sr.left + sr.width / 2;
+        const stageCy = sr.top + sr.height / 2;
+        const elCx = er.left + er.width / 2;
+        const elCy = er.top + er.height / 2;
+        return {
+          dx: Math.abs(elCx - stageCx),
+          dy: Math.abs(elCy - stageCy),
+          w: er.width,
+          h: er.height,
+        };
+      }
+
+      // W2-C CSV Light + Dark + Reduced Motion
+      clearAttachmentPreview();
+      rootEl.setAttribute("data-theme", "light");
+      rootEl.removeAttribute("data-reduced-motion");
+      openDialog("attachment-preview");
+      stage.classList.remove("is-image", "is-pdf");
+      setAttachmentPreviewBusy(false);
+      window.morrowAttachmentDataPreview.showLoading("Decoding CSV…");
+      const csvLoaderEl = dataPanel.querySelector(".data-preview-loader");
+      const csvSpinEl = dataPanel.querySelector(".data-preview-spinner");
+      const csvLoaderLightCenter = measureCentered(csvLoaderEl);
+      const csvSpinAnimNormal = getComputedStyle(csvSpinEl).animationName;
+
+      rootEl.setAttribute("data-reduced-motion", "1");
+      const csvSpinAnimReduced = getComputedStyle(csvSpinEl).animationName;
+      rootEl.removeAttribute("data-reduced-motion");
+
+      await previewAttachment(e1, { id: "att-csv", filename: "ledger.csv", mimeType: "text/csv" }, null, null, { dataOwner: () => true });
+      const csvCheckbox = dataPanel.querySelector('input[type="checkbox"][data-tabular-header-toggle="1"]');
+      const csvCheckboxRect = csvCheckbox.getBoundingClientRect();
+      const csvCheckboxPadding = getComputedStyle(csvCheckbox).paddingLeft;
+      const csvMetaSvg = dataPanel.querySelector(".tabular-preview-meta svg.ico");
+      const csvBgLight = getComputedStyle(dataPanel.querySelector("table")).backgroundColor;
+
+      rootEl.setAttribute("data-theme", "dark");
+      const csvBgDark = getComputedStyle(dataPanel.querySelector("table")).backgroundColor;
+      csvCheckbox.click();
+      const csvFirstHeaderAfterToggle = dataPanel.querySelector("thead th").textContent;
+      closeAttachmentPreview();
+
+      // W2-C Image preview: centre-centre spinner, no double spinner, .ico toolbar icons, Light/Dark, reduced motion, failure + retry
+      state.email = e1;
+      rootEl.setAttribute("data-theme", "light");
+      rootEl.removeAttribute("data-reduced-motion");
+      await previewAttachment(e1, { id: "att-img-fail-once", filename: "retry.png", mimeType: "image/png" }, null, null, { imageOwner: () => e1 });
+      const imgFailedLoaderRemaining = Boolean(stage.querySelector(".image-preview-loader"));
+      const imgFailedStatus = $("attachment-preview-status").textContent;
+      closeAttachmentPreview();
+
+      // Retry same image succeeds
+      await previewAttachment(e1, { id: "att-img-fail-once", filename: "retry.png", mimeType: "image/png" }, null, null, { imageOwner: () => e1 });
+      const imgRetryVisible = !$("attachment-preview-image").hidden;
+      const imgControlSvgs = Array.from(document.querySelectorAll(".image-preview-controls button svg.ico")).map(svg => ({
+        cls: svg.getAttribute("class"),
+        viewBox: svg.getAttribute("viewBox"),
+        ariaHidden: svg.getAttribute("aria-hidden"),
+        parts: svg.querySelectorAll(".ico-p").length,
+      }));
+      const imgPressedBgLight = getComputedStyle(document.querySelector("[data-image-fit]")).backgroundColor;
+      rootEl.setAttribute("data-theme", "dark");
+      await new Promise(r => setTimeout(r, 180));
+      const imgPressedBgDark = getComputedStyle(document.querySelector("[data-image-fit]")).backgroundColor;
+
+      // Measure standalone image loader centering + reduced-motion kill switch + no double spinner with .stage-busy
+      imageAttachmentPreview.setLoading(true, "Decoding image…");
+      const imgLoaderEl = stage.querySelector(".image-preview-loader");
+      const imgSpinEl = stage.querySelector(".image-preview-spinner");
+      const imgLoaderCenter = measureCentered(imgLoaderEl);
+      const imgSpinAnimNormal = getComputedStyle(imgSpinEl).animationName;
+      rootEl.setAttribute("data-reduced-motion", "1");
+      const imgSpinAnimReduced = getComputedStyle(imgSpinEl).animationName;
+      setAttachmentPreviewBusy(true, "Loading preview…");
+      const imgLoaderDisplayWhenStageBusy = getComputedStyle(imgLoaderEl).display;
+      setAttachmentPreviewBusy(false);
+      imageAttachmentPreview.setLoading(false);
+      rootEl.removeAttribute("data-reduced-motion");
+      rootEl.setAttribute("data-theme", "light");
+      closeAttachmentPreview();
+
+      return {
+        zipCall, beforeZoom, afterPlus, afterOne, badPagesHidden, badPagesChildren,
+        lazyPage4BeforeFind, page4AfterFind, closedImmediatelyOnSwitch, closeBtnId: closeBtn.id,
+        w2c: {
+          csvLoaderLightCenter,
+          csvSpinAnimNormal,
+          csvSpinAnimReduced,
+          csvCheckboxWidth: csvCheckboxRect.width,
+          csvCheckboxPadding,
+          csvMetaSvgClass: csvMetaSvg?.getAttribute("class") || "",
+          csvMetaSvgViewBox: csvMetaSvg?.getAttribute("viewBox") || "",
+          csvMetaSvgAriaHidden: csvMetaSvg?.getAttribute("aria-hidden") || "",
+          csvBgLight,
+          csvBgDark,
+          csvFirstHeaderAfterToggle,
+          imgFailedLoaderRemaining,
+          imgFailedStatus,
+          imgRetryVisible,
+          imgControlSvgs,
+          imgPressedBgLight,
+          imgPressedBgDark,
+          imgLoaderCenter,
+          imgSpinAnimNormal,
+          imgSpinAnimReduced,
+          imgLoaderDisplayWhenStageBusy,
+        },
+      };
     })()`);
 
+    assert.deepEqual(cdpConsoleErrors, [], `Expected 0 console errors in CDP smoke, got: ${cdpConsoleErrors.join("; ")}`);
+    assert.deepEqual(cdpExceptions, [], `Expected 0 uncaught exceptions in CDP smoke, got: ${cdpExceptions.join("; ")}`);
     assert.deepEqual(cdpResult.zipCall.attachmentIds, ["att-img", "att-pdf", "att-bad"]);
     assert.equal(cdpResult.zipCall.filename, "Budget Q4 2026.zip");
     assert.match(cdpResult.beforeZoom, /^Fit · /);
@@ -761,7 +905,38 @@ async function runCdp() {
     assert.equal(cdpResult.lazyPage4BeforeFind, "");
     assert.match(cdpResult.page4AfterFind, /Real Chrome Page 4/);
     assert.equal(cdpResult.closedImmediatelyOnSwitch, true);
-    console.log("r15-w1a-cdp-ok: real Headless Chrome verified ZIP filter+filename, image zoom shortcuts, corrupt PDF hide, lazy PDF text, and immediate close on message switch");
+
+    const { w2c } = cdpResult;
+    assert.ok(w2c.csvLoaderLightCenter.dx <= 4 && w2c.csvLoaderLightCenter.dy <= 4,
+      `CSV spinner must be centre-centre (dx=${w2c.csvLoaderLightCenter.dx}, dy=${w2c.csvLoaderLightCenter.dy})`);
+    assert.notEqual(w2c.csvSpinAnimNormal, "none", "CSV spinner animates normally when motion is enabled");
+    assert.equal(w2c.csvSpinAnimReduced, "none", "CSV spinner must stop under data-reduced-motion='1'");
+    assert.ok(w2c.csvCheckboxWidth >= 10 && w2c.csvCheckboxWidth <= 24,
+      `CSV header checkbox must not inherit global width:100% (actual width=${w2c.csvCheckboxWidth}px)`);
+    assert.equal(w2c.csvCheckboxPadding, "0px", "CSV header checkbox must reset global input padding");
+    assert.match(w2c.csvMetaSvgClass, /\bico\b/);
+    assert.equal(w2c.csvMetaSvgViewBox, "0 0 24 24");
+    assert.equal(w2c.csvMetaSvgAriaHidden, "true");
+    assert.notEqual(w2c.csvBgLight, w2c.csvBgDark, "CSV preview surface must adapt between Light and Dark themes");
+    assert.equal(w2c.csvFirstHeaderAfterToggle, "Invoice");
+
+    assert.equal(w2c.imgFailedLoaderRemaining, false, "Image decode failure must not leave a stuck spinner");
+    assert.match(w2c.imgFailedStatus, /could not be previewed/);
+    assert.equal(w2c.imgRetryVisible, true, "Second retry after image decode failure must succeed");
+    assert.equal(w2c.imgControlSvgs.length, 6, "All 6 image preview toolbar buttons must have .ico SVGs");
+    for (const svg of w2c.imgControlSvgs) {
+      assert.match(svg.cls, /\bico\b/);
+      assert.equal(svg.viewBox, "0 0 24 24");
+      assert.equal(svg.ariaHidden, "true");
+      assert.ok(svg.parts >= 1, `SVG ${svg.cls} must have .ico-p parts`);
+    }
+    assert.notEqual(w2c.imgPressedBgLight, w2c.imgPressedBgDark, "Image Fit active button must adapt between Light and Dark themes");
+    assert.ok(w2c.imgLoaderCenter.dx <= 4 && w2c.imgLoaderCenter.dy <= 4,
+      `Image spinner must be centre-centre (dx=${w2c.imgLoaderCenter.dx}, dy=${w2c.imgLoaderCenter.dy})`);
+    assert.notEqual(w2c.imgSpinAnimNormal, "none", "Image spinner animates normally when motion is enabled");
+    assert.equal(w2c.imgSpinAnimReduced, "none", "Image spinner must stop under data-reduced-motion='1'");
+    assert.equal(w2c.imgLoaderDisplayWhenStageBusy, "none", "Image loader hides when host .stage-busy is active (no double spinner)");
+    console.log("r15-w1a-cdp-ok: real Headless Chrome verified ZIP filter+filename, image zoom shortcuts, corrupt PDF hide, lazy PDF text, immediate close on switch, and W2-C spinners/.ico/CSV checkbox in Light & Dark + reduced motion (0 console errors)");
   } finally {
     try { ws?.close(); } catch {}
     await new Promise((resolve) => server.close(resolve));
@@ -1004,6 +1179,140 @@ async function testVisiblePdfPageExtractsSrTextOnDemand() {
   }
 }
 
+async function testW2cSpinnersIconsCheckboxAndRetry() {
+  const dataJs = fs.readFileSync(path.join(root, "renderer", "attachment-data-preview.js"), "utf8");
+  const dataCss = fs.readFileSync(path.join(root, "renderer", "attachment-data-preview.css"), "utf8");
+  const imgJs = fs.readFileSync(path.join(root, "renderer", "image-preview.js"), "utf8");
+  const imgCss = fs.readFileSync(path.join(root, "renderer", "image-preview.css"), "utf8");
+
+  // Security & contract static invariants (0 innerHTML, 0 inline style=, setAttribute class on SVG, dual reduced-motion, checkbox width fix)
+  for (const [name, src] of [["attachment-data-preview.js", dataJs], ["image-preview.js", imgJs]]) {
+    assert.doesNotMatch(src, /\binnerHTML\b|\bouterHTML\b|\binsertAdjacentHTML\b/, `${name} must not use HTML injection sinks`);
+    assert.doesNotMatch(src, /svg\.classList\.add/, `${name} must use setAttribute("class", ...) on SVG elements`);
+  }
+  assert.match(dataCss, /#attachment-preview-data\s+input\[type="checkbox"\][\s\S]*?width:\s*auto;/, "attachment-data-preview.css must scope checkbox width:auto");
+  assert.match(dataCss, /align-items:\s*center;\s*justify-content:\s*center;/, "attachment-data-preview.css must centre-centre its loader");
+  assert.match(imgCss, /align-items:\s*center;\s*justify-content:\s*center;/, "image-preview.css must centre-centre its loader");
+  for (const [name, css] of [["attachment-data-preview.css", dataCss], ["image-preview.css", imgCss]]) {
+    assert.match(css, /@media\s*\(\s*prefers-reduced-motion:\s*reduce\s*\)/, `${name} must honour prefers-reduced-motion`);
+    assert.match(css, /:root\[data-reduced-motion="1"\]/, `${name} must honour data-reduced-motion="1"`);
+  }
+
+  // Offline JSDOM: tabular async decode spinner, failure + retry, .ico SVG icons
+  {
+    const { dom, window, document, ctx } = createIndexDom();
+    try {
+      vm.runInContext(dataJs, ctx, { filename: "attachment-data-preview.js" });
+      const panel = document.getElementById("attachment-preview-data");
+      const status = document.getElementById("attachment-preview-status");
+
+      // Immediate centre-centre loading spinner on async render -> error -> clean retry
+      let rejectFirst;
+      const failPromise = new Promise((_, rej) => { rejectFirst = rej; });
+      const p1 = window.morrowAttachmentDataPreview.render(failPromise, status, { loadingLabel: "Decoding CSV…" });
+      assert.equal(panel.hidden, false);
+      assert.equal(panel.className, "is-loading");
+      assert.equal(panel.getAttribute("aria-busy"), "true");
+      assert.ok(panel.querySelector(".data-preview-loader .data-preview-spinner"));
+      rejectFirst(new Error("Corrupt CSV"));
+      await p1;
+      assert.equal(panel.hidden, true, "Failed async tabular render clears loader");
+      assert.equal(panel.getAttribute("aria-busy"), null);
+      assert.equal(status.textContent, "Corrupt CSV");
+
+      // Second retry succeeds and renders .ico SVG + checkbox
+      let resolveSecond;
+      const okPromise = new Promise((res) => { resolveSecond = res; });
+      const p2 = window.morrowAttachmentDataPreview.render(okPromise, status);
+      assert.equal(panel.className, "is-loading");
+      resolveSecond({ type: "csv", columns: 2, total: 2, rows: [["A", "B"], ["1", "2"]] });
+      await p2;
+      assert.equal(panel.className, "is-tabular-preview");
+      assert.equal(panel.firstElementChild.tagName, "TABLE");
+      const metaSvg = panel.querySelector(".tabular-preview-meta svg.ico");
+      assert.ok(metaSvg, "Tabular preview meta pill must include .ico SVG");
+      assert.equal(metaSvg.getAttribute("viewBox"), "0 0 24 24");
+      assert.equal(metaSvg.getAttribute("aria-hidden"), "true");
+      assert.equal(metaSvg.getAttribute("stroke"), "currentColor");
+      assert.ok(metaSvg.querySelectorAll(".ico-p").length >= 4);
+
+      // ICS Prepare calendar button includes .ico-calendar SVG
+      window.morrowAttachmentDataPreview.render(
+        { type: "ics", total: 1, events: [{ summary: "Review", start: { iso: "2027-01-02", dateOnly: true }, allDay: true }] },
+        status,
+        { onPrepareCalendarEvent() {} },
+      );
+      const icsSvg = panel.querySelector(".ics-prepare-btn svg.ico.ico-calendar");
+      assert.ok(icsSvg, "ICS prepare button must include .ico-calendar SVG");
+      assert.equal(icsSvg.getAttribute("viewBox"), "0 0 24 24");
+      assert.equal(icsSvg.getAttribute("aria-hidden"), "true");
+    } finally {
+      dom.window.close();
+    }
+  }
+
+  // Offline JSDOM: image preview .ico toolbar icons, decode spinner + failure + retry + pointer capture boundary
+  {
+    const { dom, window, document, ctx } = createIndexDom();
+    try {
+      vm.runInContext(imgJs, ctx, { filename: "image-preview.js" });
+      const dialog = document.getElementById("attachment-preview");
+      dialog.open = true;
+      const stage = document.getElementById("attachment-preview-stage");
+      const img = document.getElementById("attachment-preview-image");
+      Object.defineProperty(stage, "clientWidth", { value: 400, configurable: true });
+      Object.defineProperty(stage, "clientHeight", { value: 300, configurable: true });
+      Object.defineProperty(stage, "scrollWidth", { value: 800, configurable: true });
+      Object.defineProperty(stage, "scrollHeight", { value: 600, configurable: true });
+      Object.defineProperty(img, "naturalWidth", { value: 800, configurable: true });
+      Object.defineProperty(img, "naturalHeight", { value: 600, configurable: true });
+
+      const preview = window.morrowImagePreview.create(dialog, () => "image", () => {});
+      const toolbarSvgs = dialog.querySelectorAll(".image-preview-controls button svg.ico");
+      assert.equal(toolbarSvgs.length, 6, "All 6 image preview buttons must be upgraded to .ico SVGs");
+      for (const svg of toolbarSvgs) {
+        assert.equal(svg.getAttribute("viewBox"), "0 0 24 24");
+        assert.equal(svg.getAttribute("stroke"), "currentColor");
+        assert.equal(svg.getAttribute("aria-hidden"), "true");
+        assert.ok(svg.querySelectorAll(".ico-p").length >= 1);
+      }
+
+      const email = { accountId: "a1", id: "m1", folderId: "INBOX", bodyEpoch: 0, attachments: [{ id: "i1", filename: "a.png", mimeType: "image/png" }] };
+      const t1 = preview.show(email, email.attachments[0], () => email);
+      assert.ok(stage.querySelector(".image-preview-loader .image-preview-spinner"), "show() must mount immediate spinner");
+      assert.equal(stage.classList.contains("is-image-loading"), true);
+
+      // Failed decode clears spinner cleanly so retry works
+      img.decode = async () => { throw new Error("decode failed"); };
+      await assert.rejects(preview.decode(t1), /decode failed/);
+      assert.equal(stage.querySelector(".image-preview-loader"), null, "decode failure must clear spinner");
+      assert.equal(stage.classList.contains("is-image-loading"), false);
+
+      // Retry succeeds
+      const t2 = preview.show(email, email.attachments[0], () => email);
+      assert.ok(stage.querySelector(".image-preview-loader"));
+      img.decode = async () => {};
+      img.hidden = false;
+      assert.equal(await preview.decode(t2), true);
+      assert.equal(stage.querySelector(".image-preview-loader"), null);
+
+      // Pointer capture boundary: setPointerCapture throwing must not crash drag, and lostpointercapture ends drag cleanly
+      stage.classList.add("can-pan-image");
+      img.setPointerCapture = () => { throw new Error("InvalidStateError"); };
+      img.hasPointerCapture = () => false;
+      img.dispatchEvent(Object.assign(new window.Event("pointerdown", { bubbles: true }), {
+        button: 0, pointerType: "mouse", pointerId: 99, clientX: 50, clientY: 50,
+      }));
+      assert.equal(stage.classList.contains("is-dragging-image"), true);
+      img.dispatchEvent(Object.assign(new window.Event("lostpointercapture", { bubbles: true }), { pointerId: 99 }));
+      assert.equal(stage.classList.contains("is-dragging-image"), false);
+      preview.clear();
+    } finally {
+      dom.window.close();
+    }
+  }
+}
+
 async function run() {
   await testSaveZipFiltersNullIdAndPassesSubjectFilename();
   await testPdfFailureClearsAndHidesPages();
@@ -1014,8 +1323,9 @@ async function run() {
   await testWindowsPreloadLargeAttachmentChannels();
   await testPdfLazyTextExtraction();
   await testImageZoomShortcutsOnOpen();
+  await testW2cSpinnersIconsCheckboxAndRetry();
   if (process.argv.includes("--cdp")) await runCdp();
-  console.log("r15-w1a-attachment-preview-ux-ok: all 7 R15-W1a fixes & UX improvements verified");
+  console.log("r15-w1a-attachment-preview-ux-ok: all R15-W1a + W2-C attachment/image preview UX & regression checks verified");
 }
 
 module.exports = {
@@ -1029,6 +1339,7 @@ module.exports = {
   testWindowsPreloadLargeAttachmentChannels,
   testPdfLazyTextExtraction,
   testImageZoomShortcutsOnOpen,
+  testW2cSpinnersIconsCheckboxAndRetry,
 };
 if (require.main === module) {
   run().catch((error) => {

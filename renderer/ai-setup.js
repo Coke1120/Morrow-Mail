@@ -158,9 +158,17 @@ let saveBusy = false;
 let fetchBusy = false;
 let testBusy = false;
 let savedBaseline = null;
+function setStatus(text, tone = "") {
+  statusNode.textContent = text || "";
+  if (typeof statusNode.setAttribute === "function" && typeof statusNode.removeAttribute === "function") {
+    if (tone) statusNode.setAttribute("data-tone", tone);
+    else statusNode.removeAttribute("data-tone");
+  }
+}
+
 const changed = () => {
   editRevision++;
-  statusNode.textContent = "Unsaved changes. Save to apply them.";
+  setStatus("Unsaved changes. Save to apply them.");
   syncConnectionState();
 };
 const authActions = {
@@ -174,9 +182,10 @@ const authActions = {
 const accountSettings = window.morrowChatgptSettings.mount({
   container: document.getElementById("ai-account-settings"),
   consentContainer: document.getElementById("ai-data-settings"),
+  compact: true,
   invoke: (channel, input) => authActions[channel](input),
   onChange: changed,
-  onContext: () => { operation++; statusNode.textContent = ""; },
+  onContext: () => { operation++; setStatus(""); },
   onMode: chatgpt => { document.getElementById("api-fields").hidden = chatgpt; },
 });
 const draft = () => ({ baseUrl: baseUrl.value, model: model.value, apiKey: apiKey.value, ...accountSettings.draft() });
@@ -205,7 +214,7 @@ async function load() {
     if (view !== viewRevision || edit !== editRevision) return;
     syncConnectionState();
   } catch (error) {
-    if (currentLoad()) statusNode.textContent = error.message || "AI setup failed.";
+    if (currentLoad()) setStatus(error.message || "AI setup failed.", "error");
   }
 }
 load();
@@ -235,7 +244,7 @@ async function saveConnection() {
   syncConnectionState();
   saveBtn.disabled = true;
   saveBtn.setAttribute("aria-busy", "true");
-  statusNode.textContent = "Saving…";
+  setStatus("Saving…", "busy");
   try {
     const saved = await bridge.save(payload);
     if (view !== viewRevision) return;
@@ -249,10 +258,12 @@ async function saveConnection() {
     keyHint(saved);
     savedBaseline = saved;
     accountSettings.refreshConsent();
-    if (owner === operation) statusNode.textContent = formState(draft()) === formState(saved)
-      ? "Saved." : "Earlier settings saved. Your newer changes are not saved.";
+    if (owner === operation) {
+      const clean = formState(draft()) === formState(saved);
+      setStatus(clean ? "Saved." : "Earlier settings saved. Your newer changes are not saved.", clean ? "ok" : "");
+    }
   } catch (error) {
-    if (owner === operation && view === viewRevision) statusNode.textContent = error.message || "Could not save AI settings.";
+    if (owner === operation && view === viewRevision) setStatus(error.message || "Could not save AI settings.", "error");
   } finally {
     saveBusy = false;
     saveBtn.disabled = false;
@@ -262,33 +273,39 @@ async function saveConnection() {
 }
 saveBtn.onclick = saveConnection;
 fetchBtn.onclick = async () => {
-  if (fetchBusy) return;
+  if (fetchBusy || saveBusy) return;
   const input = draft(), owner = ++operation, view = viewRevision, context = accountSettings.context();
   fetchBusy = true;
   fetchBtn.disabled = true;
   fetchBtn.setAttribute("aria-busy", "true");
-  statusNode.textContent = "Fetching models…";
+  setStatus("Fetching models…", "busy");
   try {
     if (input.authMode === "chatgpt") {
       const count = await accountSettings.fetchModels();
       if (owner === operation && view === viewRevision && draft().authMode === "chatgpt" && context === accountSettings.context()) {
-        statusNode.textContent = count ? `Fetched ${count} ChatGPT models. Choose one, then Save.` : "No ChatGPT models are available for this account.";
+        setStatus(
+          count ? `Fetched ${count} ChatGPT models. Choose one, then Save.` : "No ChatGPT models are available for this account.",
+          count ? "ok" : "",
+        );
       }
     } else {
       const result = await bridge.listModels(input);
       if (current(owner, view, input, context)) {
         if (result.ok) {
           const count = populateModelOptions(result.models);
-          statusNode.textContent = count
-            ? `Fetched ${count} ${count === 1 ? "model" : "models"}. Choose one or type a model id.`
-            : "No models were returned for this endpoint. Type a model id.";
+          setStatus(
+            count
+              ? `Fetched ${count} ${count === 1 ? "model" : "models"}. Choose one or type a model id.`
+              : "No models were returned for this endpoint. Type a model id.",
+            count ? "ok" : "",
+          );
         } else {
-          statusNode.textContent = result.message;
+          setStatus(result.message || "Could not fetch models.", "error");
         }
       }
     }
   } catch (error) {
-    if (current(owner, view, input, context)) statusNode.textContent = error.message || "Could not fetch models.";
+    if (current(owner, view, input, context)) setStatus(error.message || "Could not fetch models.", "error");
   } finally {
     fetchBusy = false;
     fetchBtn.disabled = false;
@@ -296,19 +313,22 @@ fetchBtn.onclick = async () => {
   }
 };
 testBtn.onclick = async () => {
-  if (testBusy) return;
+  if (testBusy || saveBusy) return;
   const input = draft(), owner = ++operation, view = viewRevision, context = accountSettings.context();
   testBusy = true;
   testBtn.disabled = true;
   testBtn.setAttribute("aria-busy", "true");
-  statusNode.textContent = "Checking the saved connection…";
+  setStatus("Testing connection…", "busy");
   try {
     const result = await bridge.test({ ...input, ...(input.authMode === "chatgpt" ? { accountId: accountSettings.accountId() } : {}) });
-    if (current(owner, view, input, context)) statusNode.textContent = result.ok ? `Connected. ${result.preview}` : result.message;
-    else if (owner === operation && view === viewRevision) statusNode.textContent = "Settings changed. Test the current settings again.";
+    if (current(owner, view, input, context)) {
+      setStatus(result.ok ? `Connected. ${result.preview}` : (result.message || "Connection test failed."), result.ok ? "ok" : "error");
+    } else if (owner === operation && view === viewRevision) {
+      setStatus("Settings changed. Test the current settings again.");
+    }
   } catch (error) {
-    if (current(owner, view, input, context)) statusNode.textContent = error.message || "AI setup failed.";
-    else if (owner === operation && view === viewRevision) statusNode.textContent = "Settings changed. Test the current settings again.";
+    if (current(owner, view, input, context)) setStatus(error.message || "AI setup failed.", "error");
+    else if (owner === operation && view === viewRevision) setStatus("Settings changed. Test the current settings again.");
   } finally {
     testBusy = false;
     testBtn.disabled = false;

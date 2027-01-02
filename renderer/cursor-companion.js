@@ -10,6 +10,7 @@
   const CANVAS_SIZE = 88;
   const SPRITE_SIZE = 44;
   const EDGE_PAD = 8;
+  const AVOID_PAD = 12;
   const STOP_RADIUS = 28;
   const WAKE_RADIUS = 36;
   const FLIP_DEADZONE = 6;
@@ -228,8 +229,12 @@
   let isDragging = false;
   let dragDepth = 0;
   let reducedMotion = false;
+  let occludedByObstacles = false;
   let mediaQuery = null;
   let attrObserver = null;
+  let obstacleObserver = null;
+  let noticeObserver = null;
+  let obstacleSyncQueued = false;
 
   function clamp(val, min, max) {
     if (max < min) return min;
@@ -277,7 +282,122 @@
     container.style.transform = "translate3d(" + x.toFixed(1) + "px, " + y.toFixed(1) + "px, 0)";
   }
 
-  function computeGoal(px, py) {
+  function hideTopLayer() {
+    if (!container) return;
+    try {
+      if (typeof container.hidePopover === "function" && typeof container.matches === "function" && container.matches(":popover-open")) {
+        container.hidePopover();
+      }
+    } catch {}
+  }
+
+  function getObstacleRects() {
+    const rects = [];
+    if (!doc) return rects;
+    const pushRect = (el) => {
+      if (!el || el.hidden || typeof el.getBoundingClientRect !== "function") return;
+      const r = el.getBoundingClientRect();
+      if (!r || r.width <= 0 || r.height <= 0) return;
+      rects.push({
+        left: r.left - AVOID_PAD,
+        top: r.top - AVOID_PAD,
+        right: r.right + AVOID_PAD,
+        bottom: r.bottom + AVOID_PAD,
+      });
+    };
+    const notice = doc.getElementById("notice");
+    if (notice && !notice.classList.contains("is-dismissing")) {
+      pushRect(notice);
+    }
+    if (typeof doc.querySelectorAll === "function") {
+      const dialogs = doc.querySelectorAll("dialog[open]");
+      for (let i = 0; i < dialogs.length; i += 1) {
+        pushRect(dialogs[i]);
+      }
+    }
+    return rects;
+  }
+
+  function rectsOverlap(cx, cy, rect) {
+    return cx < rect.right && cx + SPRITE_SIZE > rect.left && cy < rect.bottom && cy + SPRITE_SIZE > rect.top;
+  }
+
+  function overlapsAny(cx, cy, obstacles) {
+    for (let i = 0; i < obstacles.length; i += 1) {
+      if (rectsOverlap(cx, cy, obstacles[i])) return true;
+    }
+    return false;
+  }
+
+  function findClearPosition(targetX, targetY, obstacles) {
+    const maxX = Math.max(EDGE_PAD, vw - SPRITE_SIZE - EDGE_PAD);
+    const maxY = Math.max(EDGE_PAD, vh - SPRITE_SIZE - EDGE_PAD);
+    const tx = clamp(targetX, EDGE_PAD, maxX);
+    const ty = clamp(targetY, EDGE_PAD, maxY);
+    if (!obstacles || !obstacles.length || !overlapsAny(tx, ty, obstacles)) {
+      return { x: tx, y: ty, occluded: false };
+    }
+
+    const xs = [EDGE_PAD, tx, maxX];
+    const ys = [EDGE_PAD, ty, maxY];
+    for (let i = 0; i < obstacles.length; i += 1) {
+      const r = obstacles[i];
+      xs.push(r.left - SPRITE_SIZE, r.right);
+      ys.push(r.top - SPRITE_SIZE, r.bottom);
+    }
+
+    let bestX = tx;
+    let bestY = ty;
+    let bestDist = Infinity;
+    let found = false;
+    for (let xi = 0; xi < xs.length; xi += 1) {
+      const cx = xs[xi];
+      if (!Number.isFinite(cx) || cx < EDGE_PAD || cx > maxX) continue;
+      for (let yi = 0; yi < ys.length; yi += 1) {
+        const cy = ys[yi];
+        if (!Number.isFinite(cy) || cy < EDGE_PAD || cy > maxY) continue;
+        if (overlapsAny(cx, cy, obstacles)) continue;
+        const d = Math.hypot(cx - tx, cy - ty);
+        if (d < bestDist) {
+          bestDist = d;
+          bestX = cx;
+          bestY = cy;
+          found = true;
+        }
+      }
+    }
+    if (found) {
+      return { x: bestX, y: bestY, occluded: false };
+    }
+    return { x: tx, y: ty, occluded: true };
+  }
+
+  function hideForReducedMotion() {
+    cancelFrame();
+    occludedByObstacles = false;
+    state = "dormant";
+    setSpriteImage(false);
+    hideTopLayer();
+    if (container) {
+      container.classList.add("is-reduced-motion");
+      container.hidden = true;
+      container.style.removeProperty("transform");
+    }
+    if (imgEl) imgEl.classList.remove("is-flipped");
+  }
+
+  function hideForOcclusion() {
+    occludedByObstacles = true;
+    cancelFrame();
+    state = "dormant";
+    setSpriteImage(false);
+    hideTopLayer();
+    if (container) {
+      container.hidden = true;
+    }
+  }
+
+  function computeGoal(px, py, obstacles) {
     const maxX = Math.max(EDGE_PAD, vw - SPRITE_SIZE - EDGE_PAD);
     const maxY = Math.max(EDGE_PAD, vh - SPRITE_SIZE - EDGE_PAD);
     const primaryOffsetX = facingLeft ? 20 : -64;
@@ -301,11 +421,72 @@
         }
       }
     }
-    return { gx, gy };
+
+    if (obstacles && obstacles.length) {
+      const clear = findClearPosition(gx, gy, obstacles);
+      return { gx: clear.x, gy: clear.y, occluded: clear.occluded };
+    }
+    return { gx, gy, occluded: false };
+  }
+
+  function syncObstacleAvoidance(options) {
+    if (!active || !container || reducedMotion) return false;
+    if ((doc && doc.hidden) || !readViewport()) return false;
+    const obstacles = getObstacleRects();
+    if (!obstacles.length) {
+      if (occludedByObstacles) {
+        occludedByObstacles = false;
+        container.hidden = false;
+        if (state === "dormant") state = "resting";
+        applyTransform();
+        if (!options || !options.skipPromote) {
+          promoteTopLayer({ force: false, skipObstacleSync: true });
+        }
+      }
+      return false;
+    }
+
+    const currentlyOverlapping = overlapsAny(x, y, obstacles);
+    if (!currentlyOverlapping && !occludedByObstacles) return false;
+
+    const clear = findClearPosition(x, y, obstacles);
+    if (clear.occluded) {
+      hideForOcclusion();
+      return true;
+    }
+
+    occludedByObstacles = false;
+    x = clear.x;
+    y = clear.y;
+    container.hidden = false;
+    if (state === "dormant") state = "resting";
+    applyTransform();
+    if (!options || !options.skipPromote) {
+      promoteTopLayer({ force: false, skipObstacleSync: true });
+    }
+    return true;
+  }
+
+  function scheduleObstacleSync() {
+    if (obstacleSyncQueued || !active || reducedMotion) return;
+    obstacleSyncQueued = true;
+    const runSync = () => {
+      obstacleSyncQueued = false;
+      syncObstacleAvoidance();
+    };
+    if (typeof global.queueMicrotask === "function") {
+      global.queueMicrotask(runSync);
+    } else {
+      Promise.resolve().then(runSync);
+    }
   }
 
   function promoteTopLayer(options) {
-    if (!active || !container || container.hidden) return;
+    if (!active || reducedMotion || !container) return;
+    if (!options || !options.skipObstacleSync) {
+      syncObstacleAvoidance({ skipPromote: true });
+    }
+    if (occludedByObstacles || container.hidden) return;
     if (!shouldUsePopover(container)) return;
     const forceReopen = !options || options.force !== false;
     try {
@@ -350,23 +531,24 @@
 
   function destroyDom() {
     if (container) {
-      try {
-        if (typeof container.hidePopover === "function" && typeof container.matches === "function" && container.matches(":popover-open")) {
-          container.hidePopover();
-        }
-      } catch {}
+      hideTopLayer();
       if (imgEl) imgEl.removeAttribute("src");
       if (container.parentNode) container.parentNode.removeChild(container);
     }
     container = null;
     imgEl = null;
     isWalkSrc = false;
+    occludedByObstacles = false;
   }
 
   function stopToRest() {
     cancelFrame();
     if (!active) return;
-    state = doc && doc.hidden ? "dormant" : "resting";
+    if (reducedMotion) {
+      hideForReducedMotion();
+      return;
+    }
+    state = (doc && doc.hidden) || occludedByObstacles ? "dormant" : "resting";
     setSpriteImage(false);
   }
 
@@ -396,12 +578,28 @@
     }
 
     updateFacingFromPointer();
-    const { gx, gy } = computeGoal(pointerX, pointerY);
+    const obstacles = getObstacleRects();
+    const { gx, gy, occluded } = computeGoal(pointerX, pointerY, obstacles);
+    if (occluded) {
+      hideForOcclusion();
+      return;
+    }
+    if (occludedByObstacles) {
+      occludedByObstacles = false;
+      if (container) container.hidden = false;
+      promoteTopLayer({ force: false, skipObstacleSync: true });
+    }
+
     const dx = gx - x;
     const dy = gy - y;
     const dist = Math.hypot(dx, dy);
 
     if (dist <= STOP_RADIUS) {
+      if (obstacles.length && overlapsAny(x, y, obstacles)) {
+        x = gx;
+        y = gy;
+        applyTransform();
+      }
       stopToRest();
       return;
     }
@@ -412,8 +610,29 @@
     const move = Math.min(stepPx, dist);
     const maxX = Math.max(EDGE_PAD, vw - SPRITE_SIZE - EDGE_PAD);
     const maxY = Math.max(EDGE_PAD, vh - SPRITE_SIZE - EDGE_PAD);
-    x = clamp(x + (dx / dist) * move, EDGE_PAD, maxX);
-    y = clamp(y + (dy / dist) * move, EDGE_PAD, maxY);
+    let nextX = clamp(x + (dx / dist) * move, EDGE_PAD, maxX);
+    let nextY = clamp(y + (dy / dist) * move, EDGE_PAD, maxY);
+
+    if (obstacles.length && overlapsAny(nextX, nextY, obstacles)) {
+      const slideXClear = !overlapsAny(nextX, y, obstacles);
+      const slideYClear = !overlapsAny(x, nextY, obstacles);
+      const slideXDist = slideXClear ? Math.hypot(gx - nextX, gy - y) : Infinity;
+      const slideYDist = slideYClear ? Math.hypot(gx - x, gy - nextY) : Infinity;
+      if (slideXDist < dist - 0.5 && slideXDist <= slideYDist) {
+        nextY = y;
+      } else if (slideYDist < dist - 0.5) {
+        nextX = x;
+      } else {
+        x = gx;
+        y = gy;
+        applyTransform();
+        stopToRest();
+        return;
+      }
+    }
+
+    x = nextX;
+    y = nextY;
     applyTransform();
 
     rafId = win.requestAnimationFrame(step);
@@ -424,12 +643,29 @@
     pointerY = e.clientY;
     hasPointer = true;
     resetDragState();
-    if (!active || reducedMotion || state === "dormant") return;
+    if (!active || reducedMotion || (doc && doc.hidden)) return;
     if (vw < MIN_VIEWPORT_W || vh < MIN_VIEWPORT_H) return;
     if (rafId !== 0) return;
 
     updateFacingFromPointer();
-    const { gx, gy } = computeGoal(pointerX, pointerY);
+    const obstacles = getObstacleRects();
+    const { gx, gy, occluded } = computeGoal(pointerX, pointerY, obstacles);
+    if (occluded) {
+      hideForOcclusion();
+      return;
+    }
+    if (occludedByObstacles) {
+      occludedByObstacles = false;
+      x = gx;
+      y = gy;
+      state = "resting";
+      if (container) container.hidden = false;
+      applyTransform();
+      promoteTopLayer({ force: false, skipObstacleSync: true });
+      return;
+    }
+    if (state === "dormant") return;
+
     const dx = gx - x;
     const dy = gy - y;
     const dist = Math.hypot(dx, dy);
@@ -438,6 +674,10 @@
       setSpriteImage(true);
       lastTs = win.performance && typeof win.performance.now === "function" ? win.performance.now() : Date.now();
       rafId = win.requestAnimationFrame(step);
+    } else if (obstacles.length && overlapsAny(x, y, obstacles)) {
+      x = gx;
+      y = gy;
+      applyTransform();
     }
   }
 
@@ -462,13 +702,22 @@
       cancelFrame();
       state = "dormant";
       setSpriteImage(false);
+      hideTopLayer();
       container.hidden = true;
+    } else if (reducedMotion) {
+      hideForReducedMotion();
     } else {
       state = "resting";
       const okViewport = readViewport();
       container.hidden = !okViewport;
       setSpriteImage(false);
-      if (okViewport) promoteTopLayer({ force: false });
+      if (okViewport) {
+        syncObstacleAvoidance({ skipPromote: true });
+        if (!occludedByObstacles) {
+          applyTransform();
+          promoteTopLayer({ force: false, skipObstacleSync: true });
+        }
+      }
     }
   }
 
@@ -495,38 +744,56 @@
 
   function onResize() {
     if (!active || !container) return;
+    if (reducedMotion) {
+      hideForReducedMotion();
+      return;
+    }
     const okViewport = readViewport();
     if (!okViewport) {
       cancelFrame();
+      hideTopLayer();
       container.hidden = true;
       setSpriteImage(false);
       return;
     }
+    x = clamp(x, EDGE_PAD, Math.max(EDGE_PAD, vw - SPRITE_SIZE - EDGE_PAD));
+    y = clamp(y, EDGE_PAD, Math.max(EDGE_PAD, vh - SPRITE_SIZE - EDGE_PAD));
     if (!doc || !doc.hidden) {
+      occludedByObstacles = false;
+      if (state === "dormant") state = "resting";
       container.hidden = false;
-      promoteTopLayer({ force: false });
-    }
-    if (!reducedMotion) {
-      x = clamp(x, EDGE_PAD, Math.max(EDGE_PAD, vw - SPRITE_SIZE - EDGE_PAD));
-      y = clamp(y, EDGE_PAD, Math.max(EDGE_PAD, vh - SPRITE_SIZE - EDGE_PAD));
       applyTransform();
+      syncObstacleAvoidance({ skipPromote: true });
+      if (!occludedByObstacles) {
+        promoteTopLayer({ force: false, skipObstacleSync: true });
+      }
     }
   }
 
   function applyReducedMotionMode() {
     reducedMotion = readReducedMotion();
     if (!active || !container) return;
-    container.classList.toggle("is-reduced-motion", reducedMotion);
     if (reducedMotion) {
-      cancelFrame();
-      state = doc && doc.hidden ? "dormant" : "resting";
-      setSpriteImage(false);
-      container.style.removeProperty("transform");
-      if (imgEl) imgEl.classList.remove("is-flipped");
+      hideForReducedMotion();
     } else {
+      container.classList.remove("is-reduced-motion");
+      const okViewport = readViewport();
+      if (!okViewport || (doc && doc.hidden)) {
+        container.hidden = true;
+        state = "dormant";
+        return;
+      }
+      occludedByObstacles = false;
+      state = "resting";
+      setSpriteImage(false);
       x = clamp(x || (vw - 64), EDGE_PAD, Math.max(EDGE_PAD, vw - SPRITE_SIZE - EDGE_PAD));
       y = clamp(y || (vh - 60), EDGE_PAD, Math.max(EDGE_PAD, vh - SPRITE_SIZE - EDGE_PAD));
+      container.hidden = false;
       applyTransform();
+      syncObstacleAvoidance({ skipPromote: true });
+      if (!occludedByObstacles) {
+        promoteTopLayer({ force: false, skipObstacleSync: true });
+      }
     }
   }
 
@@ -552,15 +819,33 @@
         mediaQuery.addListener(applyReducedMotionMode);
       }
     }
-    if (typeof global.MutationObserver === "function" && doc.documentElement) {
-      attrObserver = new global.MutationObserver(applyReducedMotionMode);
-      attrObserver.observe(doc.documentElement, { attributes: true, attributeFilter: ["data-reduced-motion"] });
+    if (typeof global.MutationObserver === "function") {
+      if (doc.documentElement) {
+        attrObserver = new global.MutationObserver(applyReducedMotionMode);
+        attrObserver.observe(doc.documentElement, { attributes: true, attributeFilter: ["data-reduced-motion"] });
+      }
+      if (doc.body) {
+        obstacleObserver = new global.MutationObserver(scheduleObstacleSync);
+        obstacleObserver.observe(doc.body, { subtree: true, attributes: true, attributeFilter: ["open"] });
+      }
+      const notice = doc.getElementById("notice");
+      if (notice) {
+        noticeObserver = new global.MutationObserver(scheduleObstacleSync);
+        noticeObserver.observe(notice, {
+          attributes: true,
+          attributeFilter: ["class", "hidden", "style"],
+          childList: true,
+          subtree: true,
+          characterData: true,
+        });
+      }
     }
   }
 
   function unbindRuntimeListeners() {
     if (!listenersBound || !win || !doc) return;
     listenersBound = false;
+    obstacleSyncQueued = false;
     win.removeEventListener("pointermove", onPointerMove);
     doc.removeEventListener("pointerleave", onLeave);
     win.removeEventListener("mouseout", onMouseOut);
@@ -583,6 +868,14 @@
     if (attrObserver) {
       attrObserver.disconnect();
       attrObserver = null;
+    }
+    if (obstacleObserver) {
+      obstacleObserver.disconnect();
+      obstacleObserver = null;
+    }
+    if (noticeObserver) {
+      noticeObserver.disconnect();
+      noticeObserver = null;
     }
   }
 
@@ -616,6 +909,7 @@
     if (!ensureDom()) return;
     bindRuntimeListeners();
     active = true;
+    occludedByObstacles = false;
     reducedMotion = readReducedMotion();
     const okViewport = readViewport();
 
@@ -629,19 +923,22 @@
       y = clamp(y, EDGE_PAD, maxY);
     }
 
-    container.classList.toggle("is-reduced-motion", reducedMotion);
-    container.hidden = !okViewport || !!(doc && doc.hidden);
     cancelFrame();
-    state = doc && doc.hidden ? "dormant" : "resting";
-    setSpriteImage(false);
     if (reducedMotion) {
-      container.style.removeProperty("transform");
-      if (imgEl) imgEl.classList.remove("is-flipped");
-    } else {
-      applyTransform();
+      hideForReducedMotion();
+      return;
     }
+
+    container.classList.remove("is-reduced-motion");
+    state = !okViewport || (doc && doc.hidden) ? "dormant" : "resting";
+    container.hidden = !okViewport || (doc && doc.hidden);
+    setSpriteImage(false);
+    applyTransform();
     if (!container.hidden) {
-      promoteTopLayer({ force: false });
+      syncObstacleAvoidance({ skipPromote: true });
+      if (!occludedByObstacles) {
+        promoteTopLayer({ force: false, skipObstacleSync: true });
+      }
     }
   }
 
@@ -734,6 +1031,7 @@
       facingLeft,
       isDragging,
       reducedMotion,
+      occludedByObstacles,
       hidden: container ? !!container.hidden : true,
       src: imgEl ? (imgEl.getAttribute("src") || "") : "",
       isWalkSrc,

@@ -196,7 +196,11 @@
       for (const summary of popup.querySelectorAll("summary")) summary.tabIndex = 0;
     }
     function focusableItems() {
-      return [...popup.querySelectorAll(focusable)].filter(available);
+      const items = [...popup.querySelectorAll(focusable)].filter(available);
+      if (items.length > 1 && typeof items[0].compareDocumentPosition === "function") {
+        items.sort((a, b) => (a === b ? 0 : (a.compareDocumentPosition(b) & 4 ? -1 : 1)));
+      }
+      return items;
     }
     function position() {
       const anchor = trigger.getBoundingClientRect();
@@ -341,10 +345,14 @@
     const recipient = get("recipient-filter");
     const searchDates = get("search-dates");
     const scope = get("search-scope");
-    for (const details of [recipient, scope]) details.open = true;
+    for (const details of [recipient, scope, searchDates]) {
+      if (details) details.open = false;
+    }
+    const toMeBtn = get("list-to-me");
+    const filesBtn = get("list-has-files");
     const filtersActions = document.createElement("div");
     filtersActions.className = "compact-filter-options";
-    filtersActions.append(get("list-to-me"), get("list-has-files"));
+    filtersActions.append(toMeBtn, filesBtn);
     filters.popup.append(filtersActions, recipient);
     const submit = button("Search");
     submit.type = "submit";
@@ -360,12 +368,14 @@
     conditions.setAttribute("aria-label", "Active list filters");
     conditions.hidden = true;
     const chip = get("filter-chip");
+    chip.classList.add("compact-condition-chip");
     const active = [
       ["recipient", () => get("recipient-filter-clear").click()],
       ["files", () => get("list-has-files").click()],
       ["to-me", () => get("list-to-me").click()],
     ].map(([key, clear]) => {
       const node = button("", "compact-clear-" + key);
+      node.classList.add("compact-condition-chip");
       node.hidden = true;
       node.addEventListener("click", () => { clear(); quick.focus(); });
       return node;
@@ -386,12 +396,24 @@
     get("saved-search-run").addEventListener("click", recordSubmit, true);
     get("saved-search").addEventListener("keydown", event => { if (event.key === "Enter") recordSubmit(); }, true);
     inbox = { filters, search, searchInput, submitted: () => submitted, resetSubmit: () => { submitted = false; },
-      conditions, chip, active, quick };
+      conditions, chip, active, quick, toMeBtn, filesBtn };
   }
 
   function paintInbox({ recipient, files, toMe }) {
     if (!inbox) return;
-    const labels = [recipient, files ? "Has files" : "", toMe ? "To Me" : ""];
+    const activeFiles = !!files;
+    const activeToMe = !!toMe;
+    if (inbox.toMeBtn) {
+      inbox.toMeBtn.textContent = activeToMe ? "To Me ×" : "To Me";
+      inbox.toMeBtn.setAttribute("aria-label", activeToMe ? "To Me, clear filter" : "To Me");
+      inbox.toMeBtn.classList.toggle("is-active-chip", activeToMe);
+    }
+    if (inbox.filesBtn) {
+      inbox.filesBtn.textContent = activeFiles ? "Has files ×" : "Has files";
+      inbox.filesBtn.setAttribute("aria-label", activeFiles ? "Has files, clear filter" : "Has files");
+      inbox.filesBtn.classList.toggle("is-active-chip", activeFiles);
+    }
+    const labels = [recipient, activeFiles ? "Has files" : "", activeToMe ? "To Me" : ""];
     for (const [index, chip] of inbox.active.entries()) {
       chip.hidden = !labels[index];
       chip.textContent = labels[index] ? labels[index] + " ×" : "";
@@ -461,29 +483,98 @@
     const view = panel("compact-reader-view", "View", true);
     const more = panel("compact-reader-more", "More", true);
     readerPanels = [view, more];
+    let summaryAction = null;
+    let retryBody = null;
     if (summary) {
-      more.popup.append(...[...summary.children].filter(node => ["summary", "retry-body"].includes(node.dataset.action)));
+      for (const node of [...summary.children]) {
+        if (node.dataset?.action === "summary") {
+          summaryAction = node;
+          node.remove();
+        } else if (node.dataset?.action === "retry-body") {
+          retryBody = node;
+          node.remove();
+        }
+      }
       view.popup.append(summary);
     }
     for (const node of [find("timeline"), find("open-in-new-window"), find("reader-conversation-files")]) {
       if (node) view.popup.append(node);
     }
-    for (const node of [historyNav, resumeDraft, reply, replyAll, forward, archive, move, trash, close]) node?.remove();
-    const actions = [...bar.children];
-    more.popup.append(...actions);
-    if (trash) {
-      const danger = document.createElement("div");
-      danger.className = "compact-delete";
-      danger.append(trash);
-      more.popup.append(danger);
+
+    const suggest = find("suggest");
+    const starGroup = bar.querySelector(".reader-star-group");
+    const star = find("star");
+    const translate = bar.querySelector(".translate");
+    const extraStarNodes = starGroup
+      ? [...starGroup.children].filter(node => node !== star && node !== translate)
+      : [];
+    const spam = find("mark-spam") || find("not-spam");
+    const snooze = find("snooze");
+    const copyLocal = find("copy-local");
+    const exportLocal = find("export-local");
+    const dsnRedraft = find("dsn-redraft");
+    const menus = bar.querySelector(".reader-menus");
+
+    for (const node of [
+      historyNav, resumeDraft, reply, replyAll, forward, archive, move, trash, close,
+      suggest, starGroup, star, translate, spam, snooze, copyLocal, exportLocal, dsnRedraft, menus,
+      ...extraStarNodes,
+    ]) {
+      node?.remove();
     }
+    const remainingActions = [...bar.children];
+    for (const node of remainingActions) node.remove();
+
+    function buildMoreSection(key, title, nodes) {
+      const items = nodes.filter(Boolean);
+      if (!items.length) return null;
+      const section = document.createElement("div");
+      section.className = "compact-menu-section";
+      section.dataset.section = key;
+      section.setAttribute("role", "group");
+      const heading = document.createElement("div");
+      heading.className = "compact-menu-heading";
+      heading.id = `compact-reader-more-sec-${key}`;
+      heading.textContent = title;
+      section.setAttribute("aria-labelledby", heading.id);
+      const list = document.createElement("div");
+      list.className = "compact-menu-items";
+      list.append(...items);
+      section.append(heading, list);
+      return section;
+    }
+
+    const overflow = document.createElement("div");
+    overflow.className = "compact-reader-secondary compact-menu-overflow";
+    overflow.hidden = true;
+    more.popup.append(overflow);
+
+    const aiSection = buildMoreSection("ai", "AI", [summaryAction, translate, suggest]);
+    const organizeSection = buildMoreSection("organize", "Organize", [
+      star,
+      snooze,
+      spam,
+      move,
+      copyLocal,
+      ...extraStarNodes,
+      menus && menus.children.length > 0 ? menus : null,
+    ]);
+    const advancedSection = buildMoreSection("advanced", "Advanced", [
+      exportLocal,
+      retryBody,
+      dsnRedraft,
+      ...remainingActions,
+    ]);
+    for (const section of [aiSection, organizeSection, advancedSection]) {
+      if (section) more.popup.append(section);
+    }
+
     const space = document.createElement("span");
     space.className = "compact-reader-space";
     const secondary = document.createElement("div");
     secondary.className = "compact-reader-secondary";
-    const overflow = document.createElement("div");
-    overflow.className = "compact-reader-secondary";
-    more.popup.prepend(overflow);
+    const coreSecondary = [forward, archive, trash].filter(Boolean);
+    for (const node of coreSecondary) secondary.append(node);
     if (historyNav) bar.append(historyNav);
     if (resumeDraft) {
       resumeDraft.classList.add("compact-trigger");
@@ -551,10 +642,11 @@
     syncViewBadge();
 
     function syncMoreSummary() {
-      const moved = [forward, archive, move]
+      const moved = [forward, archive, trash]
         .filter(action => action && action.parentNode === overflow && !action.hidden)
         .map(actionLabel)
         .filter(Boolean);
+      overflow.hidden = moved.length === 0;
       if (moved.length > 0) {
         const text = `More (${moved.length} moved: ${moved.join(", ")})`;
         more.trigger.setAttribute("data-overflow-count", String(moved.length));
@@ -569,6 +661,7 @@
       }
     }
 
+    const ICON_ONLY_MAX_WIDTH = 620;
     let lastLayoutWidth = -1;
     function layout(force = false) {
       if (!bar.isConnected) {
@@ -594,16 +687,30 @@
       const place = (action, target) => {
         if (!action || action.parentNode === target) return;
         if (document.activeElement === action && target === overflow && !more.opened()) more.trigger.focus({ preventScroll: true });
+        if (target === secondary) {
+          const idx = coreSecondary.indexOf(action);
+          const nextSibling = coreSecondary.slice(idx + 1).find(node => node.parentNode === secondary) || null;
+          secondary.insertBefore(action, nextSibling);
+          return;
+        }
         target.append(action);
       };
-      for (const [action, minimum] of [[forward, 375], [archive, 520], [move, 520]]) {
-        place(action, width < minimum ? overflow : secondary);
+      for (const action of coreSecondary) place(action, secondary);
+      let iconOnly = width > 0 && width <= ICON_ONLY_MAX_WIDTH;
+      bar.classList.toggle("compact-reader-icon-only", iconOnly);
+      if (!iconOnly && width > 0 && bar.scrollWidth > width) {
+        iconOnly = true;
+        bar.classList.add("compact-reader-icon-only");
       }
-      for (const action of [move, archive, forward]) {
-        if (bar.scrollWidth <= width) break;
+      if (width > 0 && width < 250) {
+        place(forward, overflow);
+        if (width < 220) place(archive, overflow);
+      }
+      for (const action of [forward, archive, trash]) {
+        if (width <= 0 || bar.scrollWidth <= width) break;
         if (action?.parentNode === secondary) place(action, overflow);
       }
-      bar.classList.toggle("compact-reader-wrap", bar.scrollWidth > width);
+      bar.classList.toggle("compact-reader-wrap", width > 0 && bar.scrollWidth > width);
       syncMoreSummary();
     }
     function scheduleLayout() {

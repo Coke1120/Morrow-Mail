@@ -3,12 +3,65 @@
 
   const policy = window.morrowComposePolicy;
   const { recipientRanges } = window.morrowRecipientSuggest;
+  const SVG_NS = "http://www.w3.org/2000/svg";
   const replyRoles = ["To", "Cc"];
   const recipientRoles = [...replyRoles, "Bcc"];
   let baseline = null;
   let preview = null;
   let checked = null;
   let view;
+
+  function createIcon(kind) {
+    const svg = document.createElementNS(SVG_NS, "svg");
+    const cls = kind === "alert" ? "ico ico-alert"
+      : kind === "filter" ? "ico ico-filter"
+      : "ico ico-info";
+    svg.setAttribute("class", cls);
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("width", "15");
+    svg.setAttribute("height", "15");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "2");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    svg.setAttribute("aria-hidden", "true");
+    if (kind === "alert") {
+      const tri = document.createElementNS(SVG_NS, "path");
+      tri.setAttribute("class", "ico-p");
+      tri.setAttribute("d", "M10.3 3.9L1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z");
+      const stem = document.createElementNS(SVG_NS, "path");
+      stem.setAttribute("class", "ico-p");
+      stem.setAttribute("d", "M12 9v4");
+      const dot = document.createElementNS(SVG_NS, "circle");
+      dot.setAttribute("class", "ico-p ico-dot");
+      dot.setAttribute("cx", "12");
+      dot.setAttribute("cy", "17");
+      dot.setAttribute("r", "0.7");
+      svg.append(tri, stem, dot);
+    } else if (kind === "filter") {
+      const funnel = document.createElementNS(SVG_NS, "path");
+      funnel.setAttribute("class", "ico-p ico-funnel");
+      funnel.setAttribute("d", "M3 5h18l-7 8v6l-4-2v-4L3 5z");
+      svg.append(funnel);
+    } else {
+      const circle = document.createElementNS(SVG_NS, "circle");
+      circle.setAttribute("class", "ico-p");
+      circle.setAttribute("cx", "12");
+      circle.setAttribute("cy", "12");
+      circle.setAttribute("r", "9");
+      const line = document.createElementNS(SVG_NS, "path");
+      line.setAttribute("class", "ico-p");
+      line.setAttribute("d", "M12 11v5");
+      const dot = document.createElementNS(SVG_NS, "circle");
+      dot.setAttribute("class", "ico-p ico-dot");
+      dot.setAttribute("cx", "12");
+      dot.setAttribute("cy", "8");
+      dot.setAttribute("r", "0.7");
+      svg.append(circle, line, dot);
+    }
+    return svg;
+  }
 
   function normalizeDomain(raw) {
     const candidate = String(raw || "").trim().replace(/^@/, "");
@@ -136,7 +189,7 @@
   function addFindings(title, rows) {
     if (!rows.length) return;
     const heading = document.createElement("h3");
-    heading.textContent = title;
+    heading.append(createIcon("alert"), title);
     const list = document.createElement("ul");
     paintRows(list, rows);
     view.findings.append(heading, list);
@@ -161,13 +214,13 @@
     const value = view.input.value;
     const text = value.trim();
     if (!text) {
-      view.status.textContent = "Enter expected domains to check this preview.";
+      view.status.textContent = "Enter expected domains to check.";
       return;
     }
     const domains = new Set(text.split(/[\s,;]+/u).filter(Boolean).map(normalizeDomain));
     if (!domains.size || domains.has("")) {
       view.input.setAttribute("aria-invalid", "true");
-      view.status.textContent = "Enter valid domains such as example.test, or clear the field to skip the check.";
+      view.status.textContent = "Enter valid domains (e.g. example.test), or clear to skip.";
       checked = { value, invalid: true };
       return checked;
     }
@@ -192,7 +245,7 @@
     view.findings.hidden = !hasFindings;
     view.findings.scrollTop = 0;
     view.keep.hidden = !hasFindings;
-    if (hasFindings) view.status.textContent = "Review the findings. Select Keep these recipients to continue, or cancel to edit.";
+    if (hasFindings) view.status.textContent = "Review findings, then check Keep these recipients or cancel.";
     else if (matches) view.status.textContent = "All recipient domains match the expected domains.";
     else view.status.textContent = "No recipient addresses to check.";
     checked = { value, hasFindings };
@@ -204,6 +257,12 @@
     const panel = get("domains");
     if (!panel) return;
     const keep = get("domains-keep");
+    const changesTitle = get("changes-title");
+    if (changesTitle && !changesTitle.querySelector("svg.ico")) changesTitle.prepend(createIcon("info"));
+    const summary = panel.querySelector(":scope > summary");
+    if (summary && !summary.querySelector("svg.ico")) summary.prepend(createIcon("filter"));
+    const help = get("domains-help");
+    if (help) help.textContent = "Separate expected domains with spaces, commas, or new lines. Leave blank to skip.";
     const controls = {
       dialog: document.getElementById("compose-preview"),
       changes: get("changes"),

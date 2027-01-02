@@ -7,6 +7,13 @@
   else root.morrowChangelog = api;
 })(typeof window === "object" ? window : globalThis, function () {
   const NOTES = {
+    "2.4.7": [
+      "Keep everyday mail reading and triage fast and uncluttered with always-visible Reply, Reply All, Forward, Archive, and Delete actions in the Reader toolbar, a grouped More menu, default-expanded compact attachment chips with direct preview and Save controls, horizontal scrolling for wide HTML email tables, single-row multi-select actions, and calmer hover rows and Undo send toast positioning (#1645, #1647, #1652, #1656).",
+      "Write and manage drafts more smoothly in Compose with a full-height scrollable layout and pinned footer, cleaner recipient, table-paste (1px borders), and attachment helper prompts, one-click saved-draft conflict resolution, and instant responsive filter switching (#1649, #1652, #1656).",
+      "Polish Calendar, Agent, Timeline, Rules, and AI Setup with unified theme accent colors, WCAG AA dark-mode contrast for custom accents and disabled controls, cleaner Calendar event details and sticky dialog footers, a calm no-AI Agent setup card, compact 1280x800 AI Setup layout, and consistent centered loading spinners and vector icons across views (#1641, #1644, #1646, #1648, #1653, #1654, #1655).",
+      "Upgrade attachment, image, and PDF previews with immediate centered loading indicators, cached PDF resize layout, crisp vector toolbar icons, and proper CSV header-toggle alignment, alongside smoother UI springs, active dialog and toast obstacle avoidance for the Cursor Companion, and full Reduced Motion compliance (#1642, #1651, #1653).",
+      "Refine native macOS window behavior with live Light/Dark NSAppearance and window background syncing, safe minimum window dimensions, Cmd+Shift+R reload, Edit -> Find (Cmd+F), About Morrow Mail menu routing, and resilient offline snooze-flush test coverage (#1643, #1650, #1655).",
+    ],
     "2.4.6": [
       "Fix IMAP account connection and sync failures on mailboxes with large folder trees or RFC 3501 / Dovecot literal folder names by raising bounded IMAP LIST response limits (16,384 lines / 8 MiB total, preserving 64 KiB single-line and literal caps) and parsing literal folder names within a single line-budget slot (#1639).",
     ],

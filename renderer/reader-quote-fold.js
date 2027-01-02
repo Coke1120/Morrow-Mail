@@ -12,7 +12,38 @@
   ]);
   const REPLACED_SELECTOR = "img, svg, table, video, audio, canvas, iframe, object, embed";
   const SIGNATURE_ATTR_RE = /(?:^|[\s_-])(?:gmail_signature|moz-signature|signature)(?:$|[\s_-])/i;
+  const SVG_NS = "http://www.w3.org/2000/svg";
   let foldSeq = 0;
+
+  function makeToggleIcon(doc, expanded) {
+    if (!doc || typeof doc.createElementNS !== "function") return null;
+    const svg = doc.createElementNS(SVG_NS, "svg");
+    svg.setAttribute("class", expanded ? "ico ico-collapse-all" : "ico ico-chev-r");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("width", "13");
+    svg.setAttribute("height", "13");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "2");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    svg.setAttribute("aria-hidden", "true");
+    const poly = doc.createElementNS(SVG_NS, "polyline");
+    poly.setAttribute("class", expanded ? "ico-p ico-chev-top" : "ico-p ico-head");
+    poly.setAttribute("points", expanded ? "18 15 12 9 6 15" : "6 9 12 15 18 9");
+    svg.appendChild(poly);
+    return svg;
+  }
+
+  function setToggleContent(doc, toggle, folded, lineCount) {
+    const label = folded ? `Show quoted history (${lineCount} lines)` : "Hide quoted history";
+    const svg = makeToggleIcon(doc, !folded);
+    if (svg && doc && typeof doc.createTextNode === "function") {
+      toggle.replaceChildren(svg, doc.createTextNode(label));
+    } else {
+      toggle.textContent = label;
+    }
+  }
 
   function applyQuoteStyle(quote, rawDepth) {
     const colorDepth = ((rawDepth - 1) % PALETTE_SIZE) + 1;
@@ -283,7 +314,7 @@
     if (panel) panel.hidden = isFolded;
     if (toggle) {
       toggle.setAttribute("aria-expanded", isFolded ? "false" : "true");
-      toggle.textContent = isFolded ? `Show quoted history (${lineCount} lines)` : "Hide quoted history";
+      setToggleContent(wrapper.ownerDocument, toggle, isFolded, lineCount);
     }
   }
 
@@ -307,7 +338,7 @@
     toggle.dataset.quoteToggle = "";
     toggle.setAttribute("aria-expanded", "false");
     toggle.setAttribute("aria-controls", panelId);
-    toggle.textContent = `Show quoted history (${lineCount} lines)`;
+    setToggleContent(doc, toggle, true, lineCount);
 
     const panel = doc.createElement("div");
     panel.className = "reader-quote-panel";

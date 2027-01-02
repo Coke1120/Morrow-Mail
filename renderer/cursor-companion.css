@@ -58,25 +58,15 @@
 
 #cursor-companion.is-reduced-motion,
 :root[data-reduced-motion="1"] #cursor-companion {
-  top: auto;
-  left: auto;
-  right: 20px;
-  bottom: 16px;
-  inset: auto 20px 16px auto;
+  display: none !important;
   transform: none !important;
-  opacity: 0.92;
   will-change: auto;
 }
 
 @media (prefers-reduced-motion: reduce) {
   #cursor-companion {
-    top: auto;
-    left: auto;
-    right: 20px;
-    bottom: 16px;
-    inset: auto 20px 16px auto;
+    display: none !important;
     transform: none !important;
-    opacity: 0.92;
     will-change: auto;
   }
 }
