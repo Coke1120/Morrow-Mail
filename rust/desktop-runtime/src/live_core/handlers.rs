@@ -13294,9 +13294,16 @@ mod transfer_to_local_tests {
         );
 
         // snoozeThread & unsnoozeThread leave 0 accepted rows
+        let future_snooze_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .saturating_add(std::time::Duration::from_secs(3600))
+            .as_millis() as i64;
+        let future_snooze_iso =
+            morrow_mailbox_state::actions::format_iso8601_millis(future_snooze_ms);
         let sn = core.reply(
             Window::Main,
-            &json!({ "channel": "mail:snoozeThread", "payload": { "accountId": "im-w3", "threadId": "t-im-7", "snoozedUntil": "2027-01-01T00:00:00Z" } }),
+            &json!({ "channel": "mail:snoozeThread", "payload": { "accountId": "im-w3", "threadId": "t-im-7", "snoozedUntil": future_snooze_iso } }),
         );
         assert_eq!(sn["value"]["success"], true, "{sn}");
         let usn = core.reply(
