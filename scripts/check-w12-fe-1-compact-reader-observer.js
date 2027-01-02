@@ -152,25 +152,58 @@ function createReaderPane(document, initialWidth = 640, { withViewToggles = fals
       readerWidth.textContent = readerWidth.textContent === "Original width" ? "Comfortable width" : "Original width";
     });
     summaryActions.append(contrast, plain, readerWidth);
+    const summaryBtn = document.createElement("button");
+    summaryBtn.type = "button";
+    summaryBtn.className = "ghost";
+    summaryBtn.dataset.action = "summary";
+    summaryBtn.textContent = "Summary";
+    const retryBtn = document.createElement("button");
+    retryBtn.type = "button";
+    retryBtn.className = "ghost";
+    retryBtn.dataset.action = "retry-body";
+    retryBtn.textContent = "Reload message";
+    summaryActions.append(summaryBtn, retryBtn);
     bar.appendChild(summaryActions);
   }
 
   const labels = {
     reply: "Reply",
     "reply-all": "Reply All",
+    suggest: "Suggest",
     forward: "Forward",
     archive: "Archive",
     move: "Move",
+    "mark-spam": "Mark as spam",
+    "export-local": "Save EML",
     trash: "Delete",
     "close-reader": "Close",
   };
-  for (const action of ["reply", "reply-all", "forward", "archive", "move", "trash", "close-reader"]) {
+  for (const action of ["reply", "reply-all", "suggest", "forward", "archive", "move", "mark-spam", "export-local", "trash", "close-reader"]) {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.dataset.action = action;
     btn.textContent = labels[action];
     bar.appendChild(btn);
   }
+  const starGroup = document.createElement("div");
+  starGroup.className = "reader-star-group";
+  const starBtn = document.createElement("button");
+  starBtn.type = "button";
+  starBtn.dataset.action = "star";
+  starBtn.textContent = "Star";
+  const translateWrap = document.createElement("div");
+  translateWrap.className = "translate";
+  const translateBtn = document.createElement("button");
+  translateBtn.type = "button";
+  translateBtn.dataset.action = "translate";
+  translateBtn.textContent = "Translate";
+  translateWrap.appendChild(translateBtn);
+  starGroup.append(starBtn, translateWrap);
+  bar.appendChild(starGroup);
+  const snoozeSel = document.createElement("select");
+  snoozeSel.dataset.action = "snooze";
+  snoozeSel.setAttribute("aria-label", "Snooze");
+  bar.appendChild(snoozeSel);
 
   pane.appendChild(bar);
   document.body.appendChild(pane);
@@ -279,14 +312,26 @@ function runChecks() {
     const overflow1 = morePopup1.querySelector(".compact-reader-secondary");
     const forward1 = first.bar.querySelector('[data-action="forward"]');
     const archive1 = first.bar.querySelector('[data-action="archive"]');
+    const trash1 = first.bar.querySelector('[data-action="trash"]');
     const move1 = first.bar.querySelector('[data-action="move"]');
 
     assert.equal(forward1.parentNode, secondary1, "at 640px forward starts in secondary bar");
     assert.equal(archive1.parentNode, secondary1, "at 640px archive starts in secondary bar");
-    assert.equal(move1.parentNode, secondary1, "at 640px move starts in secondary bar");
+    assert.equal(trash1.parentNode, secondary1, "at 640px Delete/trash stays unburied in secondary bar");
+    assert.equal(first.bar.classList.contains("compact-reader-icon-only"), false, "at 640px full labels are shown");
+    assert.equal(overflow1.hidden, true, "at 640px overflow container is hidden when empty");
     assert.equal(moreTrigger1.getAttribute("aria-label"), "More", "at 640px More has baseline aria-label");
     assert.equal(moreTrigger1.title, "More", "at 640px More has baseline title");
     assert.equal(moreTrigger1.getAttribute("data-overflow-count"), null, "at 640px More has no overflow count");
+
+    // Verify sectioned More menu: AI, Organize, Advanced
+    const aiSec = morePopup1.querySelector('[data-section="ai"]');
+    const orgSec = morePopup1.querySelector('[data-section="organize"]');
+    const advSec = morePopup1.querySelector('[data-section="advanced"]');
+    assert.ok(aiSec && aiSec.querySelector('[data-action="summary"]') && aiSec.querySelector('[data-action="translate"]') && aiSec.querySelector('[data-action="suggest"]'), "AI section groups Summary, Translate, Suggest");
+    assert.ok(orgSec && orgSec.querySelector('[data-action="star"]') && orgSec.querySelector('[data-action="snooze"]') && orgSec.querySelector('[data-action="mark-spam"]') && orgSec.contains(move1), "Organize section groups Star, Snooze, Spam, Move");
+    assert.ok(advSec && advSec.querySelector('[data-action="export-local"]') && advSec.querySelector('[data-action="retry-body"]'), "Advanced section groups Save EML and Reload");
+    assert.equal(morePopup1.contains(trash1), false, "Delete must not be buried in More");
 
     // Re-entrant mountReader(pane) on already-mounted .compact-reader
     f.window.morrowCompactMail.mountReader(first.pane);
@@ -294,34 +339,44 @@ function runChecks() {
     assert.equal(obs1.disconnected, false, "re-entry must NOT disconnect active ResizeObserver");
     assert.equal(obs1.observed.has(first.bar), true, "obs1 must remain observing first bar after re-entry");
 
-    // Resize to 500px (<520px, >=375px): Archive & Move fold into More with accessible summary
+    // Resize to 500px and 436px (1280x800 MacBook reader width): icon-only mode keeps Forward, Archive & Delete 1-click visible
     first.setWidth(500);
     assert.equal(f.triggerResize(first.bar), 1, "resize callback fires at 500px");
+    assert.equal(first.bar.classList.contains("compact-reader-icon-only"), true, "at 500px (420-620px) switches to icon-only buttons");
     assert.equal(forward1.parentNode, secondary1, "at 500px forward stays in secondary bar");
-    assert.equal(archive1.parentNode, overflow1, "at 500px archive folds into overflow");
-    assert.equal(move1.parentNode, overflow1, "at 500px move folds into overflow");
-    assert.equal(moreTrigger1.getAttribute("data-overflow-count"), "2", "at 500px overflow count is 2");
-    assert.equal(moreTrigger1.getAttribute("aria-label"), "More (2 moved: Archive, Move)", "at 500px More announces moved actions");
-    assert.equal(moreTrigger1.title, "More (2 moved: Archive, Move)", "at 500px More title lists moved actions");
+    assert.equal(archive1.parentNode, secondary1, "at 500px archive stays in secondary bar");
+    assert.equal(trash1.parentNode, secondary1, "at 500px Delete stays in secondary bar");
+    assert.equal(moreTrigger1.getAttribute("data-overflow-count"), null, "at 500px no core triage action overflows");
 
-    // Resize below 375px and verify layout() still fires and folds forward/archive/move into overflow
-    first.setWidth(320);
+    first.setWidth(436);
+    assert.equal(f.triggerResize(first.bar), 1, "resize callback fires at 436px");
+    assert.equal(first.bar.classList.contains("compact-reader-icon-only"), true, "at 436px stays in icon-only mode");
+    assert.equal(forward1.parentNode, secondary1, "at 436px forward stays visible");
+    assert.equal(archive1.parentNode, secondary1, "at 436px archive stays visible");
+    assert.equal(trash1.parentNode, secondary1, "at 436px Delete stays visible");
+
+    // Resize to ultra-narrow (<220px) and verify layout() still fires and folds forward/archive into overflow while Delete stays visible
+    first.setWidth(210);
     const firedNarrow = f.triggerResize(first.bar);
     assert.equal(firedNarrow, 1, "resize callback must still fire after re-entrant mountReader");
-    assert.equal(forward1.parentNode, overflow1, "at 320px (<375px) forward must fold into overflow");
-    assert.equal(archive1.parentNode, overflow1, "at 320px archive must fold into overflow");
-    assert.equal(move1.parentNode, overflow1, "at 320px move must fold into overflow");
-    assert.equal(moreTrigger1.getAttribute("data-overflow-count"), "3", "at 320px overflow count is 3");
-    assert.equal(moreTrigger1.getAttribute("aria-label"), "More (3 moved: Forward, Archive, Move)", "at 320px More lists all 3 moved actions");
-    assert.equal(moreTrigger1.title, "More (3 moved: Forward, Archive, Move)", "at 320px More title lists all 3 moved actions");
+    assert.equal(forward1.parentNode, overflow1, "at 210px (<250px) forward folds into overflow");
+    assert.equal(archive1.parentNode, overflow1, "at 210px (<220px) archive folds into overflow");
+    assert.equal(trash1.parentNode, secondary1, "at 210px Delete stays visible in bar when scrollWidth fits");
+    assert.equal(overflow1.hidden, false, "overflow container unhides when actions move to More");
+    assert.equal(moreTrigger1.getAttribute("data-overflow-count"), "2", "at 210px overflow count is 2");
+    assert.equal(moreTrigger1.getAttribute("aria-label"), "More (2 moved: Forward, Archive)", "at 210px More lists moved actions");
+    assert.equal(moreTrigger1.title, "More (2 moved: Forward, Archive)", "at 210px More title lists moved actions");
 
-    // Resize back to wide (640px) and verify actions unfold back to secondary bar and More resets
+    // Resize back to wide (640px) and verify actions unfold back in canonical order (Forward, Archive, Delete) and More resets
     first.setWidth(640);
     const firedWide = f.triggerResize(first.bar);
     assert.equal(firedWide, 1, "resize callback must fire when expanding back to 640px");
+    assert.equal(first.bar.classList.contains("compact-reader-icon-only"), false, "at 640px icon-only mode turns off");
     assert.equal(forward1.parentNode, secondary1, "at 640px forward unfolds back to secondary bar");
     assert.equal(archive1.parentNode, secondary1, "at 640px archive unfolds back to secondary bar");
-    assert.equal(move1.parentNode, secondary1, "at 640px move unfolds back to secondary bar");
+    assert.equal(trash1.parentNode, secondary1, "at 640px Delete remains in secondary bar");
+    assert.deepEqual([...secondary1.children].map(n => n.dataset.action), ["forward", "archive", "trash"], "unfolding restores canonical Forward, Archive, Delete order");
+    assert.equal(overflow1.hidden, true, "unfolding re-hides empty overflow container");
     assert.equal(moreTrigger1.getAttribute("data-overflow-count"), null, "unfolding clears data-overflow-count");
     assert.equal(moreTrigger1.getAttribute("aria-label"), "More", "unfolding restores baseline More aria-label");
 
@@ -413,9 +468,11 @@ function runChecks() {
     first.setWidth(640);
     assert.equal(f.triggerResize(first.bar), 1, "restore 640px after focus test");
 
-    // 4. Inbox Filters trigger pill active badge synchronization (0 -> 1 -> 2 -> 3 -> 0)
-    createInboxToolbar(f.document);
+    // 4. Inbox Filters trigger pill active badge synchronization, collapsed default <details>, and unified chip styling
+    const inboxEls = createInboxToolbar(f.document);
     f.window.morrowCompactMail.mountInbox();
+    assert.equal(f.document.getElementById("recipient-filter").open, false, "Filter by recipient <details> starts collapsed by default");
+    assert.equal(f.document.getElementById("search-scope").open, false, "Search scope <details> starts collapsed by default");
     const filtersTrigger = f.document.getElementById("compact-filters-open");
     assert.equal(filtersTrigger.textContent, "Filters", "Filters starts clean");
     assert.equal(filtersTrigger.getAttribute("aria-label"), "Filters");
@@ -426,6 +483,10 @@ function runChecks() {
     assert.equal(filtersTrigger.getAttribute("aria-label"), "Filters (1 active)");
     assert.equal(filtersTrigger.getAttribute("data-active-count"), "1");
     assert.equal(filtersTrigger.classList.contains("is-active-filter"), true);
+    assert.equal(inboxEls.hasFiles.textContent, "Has files ×", "active Has files chip shows unified ×");
+    assert.equal(inboxEls.hasFiles.classList.contains("is-active-chip"), true);
+    assert.equal(inboxEls.toMe.textContent, "To Me", "inactive To Me chip shows clean label");
+    assert.equal(inboxEls.toMe.classList.contains("is-active-chip"), false);
 
     f.window.morrowCompactMail.paintInbox({ recipient: "To: billing@example.invalid", files: true, toMe: false });
     assert.equal(filtersTrigger.textContent, "Filters · 2", "Filters badge updates 1 -> 2");
@@ -435,12 +496,18 @@ function runChecks() {
     f.window.morrowCompactMail.paintInbox({ recipient: "To: billing@example.invalid", files: true, toMe: true });
     assert.equal(filtersTrigger.textContent, "Filters · 3", "Filters badge updates 2 -> 3");
     assert.equal(filtersTrigger.getAttribute("aria-label"), "Filters (3 active)");
+    assert.equal(inboxEls.toMe.textContent, "To Me ×", "active To Me chip matches Has files × styling");
+    assert.equal(inboxEls.toMe.classList.contains("is-active-chip"), true);
 
     f.window.morrowCompactMail.paintInbox({ recipient: "", files: false, toMe: false });
     assert.equal(filtersTrigger.textContent, "Filters", "Filters badge resets 3 -> 0");
     assert.equal(filtersTrigger.getAttribute("aria-label"), "Filters");
     assert.equal(filtersTrigger.getAttribute("data-active-count"), null);
     assert.equal(filtersTrigger.classList.contains("is-active-filter"), false);
+    assert.equal(inboxEls.hasFiles.textContent, "Has files");
+    assert.equal(inboxEls.toMe.textContent, "To Me");
+    assert.equal(inboxEls.hasFiles.classList.contains("is-active-chip"), false);
+    assert.equal(inboxEls.toMe.classList.contains("is-active-chip"), false);
 
     // 5. Switching to a new pane must disconnect old observer and bind a new observer with 0 detached panels
     const second = createReaderPane(f.document, 640);
@@ -456,9 +523,9 @@ function runChecks() {
 
     const overflow2 = second.bar.querySelector("#compact-reader-more .compact-reader-secondary");
     const forward2 = second.bar.querySelector('[data-action="forward"]');
-    second.setWidth(320);
+    second.setWidth(210);
     assert.equal(f.triggerResize(second.bar), 1, "new pane resize triggers layout()");
-    assert.equal(forward2.parentNode, overflow2, "new pane folds forward into overflow at 320px");
+    assert.equal(forward2.parentNode, overflow2, "new pane folds forward into overflow at 210px");
 
     // 6. Mounting a pane with no .reader-actions must disconnect previous observer AND clean readerPanels (0 detached)
     second.pane.remove();
@@ -515,20 +582,20 @@ function runChecks() {
     const narrowContrast = narrow.bar.querySelector("#compact-reader-view button.reader-contrast");
 
     assert.equal(narrowFwd.parentNode, narrowSec, "at 395px with 0 active view controls, Forward stays in secondary bar");
-    assert.equal(narrowMore.getAttribute("data-overflow-count"), "2", "at 395px baseline overflow count is 2");
+    assert.equal(narrowMore.getAttribute("data-overflow-count"), null, "at 395px baseline overflow count is null");
     assert.equal(narrow.bar.scrollWidth <= narrow.bar.clientWidth, true, "baseline 395px bar has zero overflow");
 
     narrowContrast.click();
     assert.equal(narrowFwd.parentNode, narrowOverflow, "View 0 -> 1 badge widening forces layout(true) and folds Forward into More");
     assert.equal(narrow.bar.scrollWidth <= narrow.bar.clientWidth, true, "after folding Forward, 395px bar has zero overflow");
-    assert.equal(narrowMore.getAttribute("data-overflow-count"), "3", "More overflow count updates 2 -> 3");
-    assert.equal(narrowMore.getAttribute("aria-label"), "More (3 moved: Forward, Archive, Move)", "More summary includes Forward");
+    assert.equal(narrowMore.getAttribute("data-overflow-count"), "1", "More overflow count updates null -> 1");
+    assert.equal(narrowMore.getAttribute("aria-label"), "More (1 moved: Forward)", "More summary includes Forward");
 
     narrowContrast.click();
     assert.equal(narrowFwd.parentNode, narrowSec, "View 1 -> 0 badge removal restores Forward back to secondary bar");
     assert.equal(narrow.bar.scrollWidth <= narrow.bar.clientWidth, true, "restored 395px bar has zero overflow");
-    assert.equal(narrowMore.getAttribute("data-overflow-count"), "2", "More overflow count restores 3 -> 2");
-    assert.equal(narrowMore.getAttribute("aria-label"), "More (2 moved: Archive, Move)", "More summary restores Archive, Move");
+    assert.equal(narrowMore.getAttribute("data-overflow-count"), null, "More overflow count restores 1 -> null");
+    assert.equal(narrowMore.getAttribute("aria-label"), "More", "More summary restores baseline label");
     narrow.pane.remove();
 
     // 7. Static CSS & JS & feature catalog parity checks

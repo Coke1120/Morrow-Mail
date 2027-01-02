@@ -58,20 +58,20 @@
   max-width: calc(100vw - 16px);
   max-height: min(70vh, calc(100vh - 16px));
   margin: 0;
-  padding: 10px;
+  padding: 8px;
   overflow: auto;
-  border: 1px solid var(--line);
+  border: 1px solid color-mix(in srgb, var(--line) 88%, transparent);
   border-radius: 10px;
   background: var(--paper);
   color: var(--ink);
-  box-shadow: var(--shadow-card);
+  box-shadow: 0 4px 16px -2px rgba(15, 23, 42, 0.10), 0 2px 6px -1px rgba(15, 23, 42, 0.06), 0 0 0 1px rgba(15, 23, 42, 0.04);
 }
 .compact-menu:popover-open { display: grid; gap: 6px; }
 .compact-menu :is(button, summary, input, select):focus-visible {
   outline: 2px solid var(--accent-ink);
   outline-offset: 2px;
 }
-#compact-search { width: min(415px, calc(100vw - 16px)); }
+#compact-search { width: min(415px, calc(100vw - 16px)); padding: 10px; }
 #compact-search #search-form { display: flex; flex-wrap: wrap; gap: 6px; margin: 0; }
 #compact-search #search-query {
   flex: 1 1 175px;
@@ -83,14 +83,60 @@
 }
 #compact-search select { margin-block: 4px; }
 #compact-search :is(#search-date-from, #search-date-through) { width: 100%; }
-#compact-filters { width: min(350px, calc(100vw - 16px)); }
+#compact-search details > summary,
+#compact-filters details > summary {
+  cursor: pointer;
+  padding: 4px 2px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted, var(--ink));
+  border-radius: 6px;
+}
+#compact-search details > summary:hover,
+#compact-filters details > summary:hover {
+  color: var(--ink);
+}
+#compact-filters { width: min(350px, calc(100vw - 16px)); padding: 10px; }
 #compact-filters #recipient-filter-form { display: grid; gap: 5px; }
-.compact-filter-options { display: flex; gap: 6px; flex-wrap: wrap; }
-.compact-conditions:not([hidden]) { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 5px; }
-.compact-conditions button {
+.compact-filter-options { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+#compact-filters .compact-filter-options button.chip {
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 500;
+}
+#compact-filters .compact-filter-options button.chip[aria-pressed="true"],
+#compact-filters .compact-filter-options button.chip.is-active-chip {
+  background: var(--selected);
+  color: var(--accent-ink);
+  border: 1px solid color-mix(in srgb, var(--accent-ink) 36%, var(--line));
+  font-weight: 600;
+}
+.compact-conditions:not([hidden]) { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 5px; align-items: center; }
+.compact-conditions button,
+.compact-conditions button.compact-condition-chip,
+.compact-conditions #filter-chip {
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
   max-width: 100%;
+  margin: 0;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--accent-ink) 34%, var(--line));
+  background: var(--selected);
+  color: var(--accent-ink);
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1;
   overflow-wrap: anywhere;
   text-align: start;
+}
+.compact-conditions button:hover:not(:disabled):not([aria-disabled="true"]),
+.compact-conditions button:focus-visible:not(:disabled):not([aria-disabled="true"]) {
+  background-color: color-mix(in srgb, var(--selected) 82%, var(--accent-ink) 18%);
+  transition-duration: var(--motion-fast);
 }
 #list-head:has(#compact-search-open) .list-filter { flex-wrap: nowrap; gap: 4px; }
 #list-head:has(#compact-search-open) .list-filter > input { min-width: 52px; }
@@ -132,14 +178,76 @@
 .compact-reader-secondary { display: flex; gap: 4px; align-items: center; }
 .compact-reader-space { flex: 1; min-width: 0; }
 #reader .compact-reader [data-action="reply"] { background: var(--selected); color: var(--accent-ink); }
-#reader .compact-reader .compact-menu { min-width: min(174px, calc(100vw - 16px)); }
+#reader .compact-reader button.icon-btn { position: relative; }
+#reader .compact-reader .compact-reader-secondary > button[data-action="trash"] > span {
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#reader .compact-reader button[data-action="trash"]:hover:not(:disabled):not([aria-disabled="true"]),
+#reader .compact-reader button[data-action="trash"]:focus-visible:not(:disabled):not([aria-disabled="true"]) {
+  color: var(--danger, #b91c1c);
+  background-color: color-mix(in srgb, var(--danger, #b91c1c) 11%, transparent);
+  transition-duration: var(--motion-fast);
+}
+#reader .compact-reader.compact-reader-icon-only > button.icon-btn:has(> svg),
+#reader .compact-reader.compact-reader-icon-only > .compact-reader-secondary > button.icon-btn:has(> svg) {
+  width: 28px;
+  min-width: 28px;
+  height: 28px;
+  padding: 0;
+  justify-content: center;
+  gap: 0;
+}
+#reader .compact-reader.compact-reader-icon-only > button.icon-btn:has(> svg) > span,
+#reader .compact-reader.compact-reader-icon-only > .compact-reader-secondary > button.icon-btn:has(> svg) > span {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+#reader .compact-reader .compact-menu { min-width: min(210px, calc(100vw - 16px)); }
+#reader .compact-menu:popover-open { gap: 4px; }
+#reader .compact-menu-overflow[hidden] { display: none; }
+#reader .compact-menu-overflow {
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--line);
+}
+#reader .compact-menu-section {
+  display: grid;
+  gap: 2px;
+}
+#reader .compact-menu-section + .compact-menu-section {
+  margin-top: 2px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+}
+#reader .compact-menu-heading {
+  padding: 2px 8px 3px;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--muted, #64748b);
+  user-select: none;
+}
+#reader .compact-menu-items,
 #reader .compact-menu :is(.reader-summary-actions, .reader-menus, .reader-star-group, .compact-reader-secondary, .translate) {
   display: grid;
-  gap: 4px;
+  gap: 2px;
   margin: 0;
   max-width: none;
 }
-#reader .compact-menu button { width: 100%; text-align: start; justify-content: flex-start; border-radius: 6px; }
+#reader .compact-menu button {
+  width: 100%;
+  min-height: 29px;
+  padding: 0 8px;
+  text-align: start;
+  justify-content: flex-start;
+  border-radius: 6px;
+}
 #reader .compact-menu button:hover:not(:disabled):not([aria-disabled="true"]),
 #reader .compact-menu button:focus-visible:not(:disabled):not([aria-disabled="true"]) {
   background-color: var(--control-pill-hover);
@@ -147,11 +255,19 @@
 }
 #reader button[data-action="reader-conversation-files"][hidden] { display: none; }
 #reader .compact-menu select { width: 100%; }
-.compact-delete { padding-top: 6px; border-top: 1px solid var(--line); }
-#reader .compact-delete button { color: var(--danger, var(--ink)); }
+#reader .compact-menu button[data-action="trash"] { color: var(--danger, #b91c1c); }
 
 :root[data-theme="dark"] .compact-trigger.is-active-filter:not(:disabled):not([aria-disabled="true"]),
 :root[data-theme="dark"] #reader .compact-trigger.is-active-filter:not(:disabled):not([aria-disabled="true"]) {
+  background-color: rgba(185, 213, 173, 0.2);
+  border: 1px solid rgba(185, 213, 173, 0.48);
+  color: #e6f4df;
+}
+:root[data-theme="dark"] #compact-filters .compact-filter-options button.chip[aria-pressed="true"],
+:root[data-theme="dark"] #compact-filters .compact-filter-options button.chip.is-active-chip,
+:root[data-theme="dark"] .compact-conditions button,
+:root[data-theme="dark"] .compact-conditions button.compact-condition-chip,
+:root[data-theme="dark"] .compact-conditions #filter-chip {
   background-color: rgba(185, 213, 173, 0.2);
   border: 1px solid rgba(185, 213, 173, 0.48);
   color: #e6f4df;
@@ -161,9 +277,9 @@
   color: var(--badge-ink);
 }
 :root[data-theme="dark"] .compact-menu {
-  background: #252827;
-  color: #ffffff;
-  border-color: rgba(255, 255, 255, 0.28);
+  background: #232625;
+  color: #f4f6f5;
+  border-color: rgba(255, 255, 255, 0.18);
   box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.08), 0 14px 34px rgba(0, 0, 0, 0.68), 0 4px 12px rgba(0, 0, 0, 0.48);
 }
 :root[data-theme="dark"] .compact-menu :is(input, select),
@@ -175,14 +291,25 @@
 :root[data-theme="dark"] .compact-menu .list-filter-note {
   color: #c7cecb;
 }
+:root[data-theme="dark"] #reader .compact-menu-heading {
+  color: rgba(255, 255, 255, 0.56);
+}
+:root[data-theme="dark"] #reader .compact-menu-section + .compact-menu-section {
+  border-top-color: rgba(255, 255, 255, 0.14);
+}
+:root[data-theme="dark"] #reader .compact-menu-overflow {
+  border-bottom-color: rgba(255, 255, 255, 0.14);
+}
 :root[data-theme="dark"] #reader .compact-menu button:hover:not(:disabled):not([aria-disabled="true"]),
 :root[data-theme="dark"] #reader .compact-menu button:focus-visible:not(:disabled):not([aria-disabled="true"]) {
   background-color: rgba(255, 255, 255, 0.11);
 }
-:root[data-theme="dark"] .compact-delete {
-  border-top-color: rgba(255, 255, 255, 0.2);
+:root[data-theme="dark"] #reader .compact-reader button[data-action="trash"]:hover:not(:disabled):not([aria-disabled="true"]),
+:root[data-theme="dark"] #reader .compact-reader button[data-action="trash"]:focus-visible:not(:disabled):not([aria-disabled="true"]) {
+  color: #fca5a5;
+  background-color: rgba(248, 113, 113, 0.16);
 }
-:root[data-theme="dark"] #reader .compact-delete button {
+:root[data-theme="dark"] #reader .compact-menu button[data-action="trash"] {
   color: #fca5a5;
 }
 
@@ -191,8 +318,14 @@
   .compact-trigger:hover:not(:disabled):not([aria-disabled="true"]),
   .compact-trigger:focus-visible:not(:disabled):not([aria-disabled="true"]),
   .compact-trigger[aria-expanded="true"]:not(:disabled):not([aria-disabled="true"]),
+  .compact-conditions button,
+  .compact-conditions button:hover:not(:disabled):not([aria-disabled="true"]),
+  .compact-conditions button:focus-visible:not(:disabled):not([aria-disabled="true"]),
   .compact-menu,
   .compact-menu :is(button, summary, input, select),
+  #reader .compact-reader button[data-action="trash"],
+  #reader .compact-reader button[data-action="trash"]:hover:not(:disabled):not([aria-disabled="true"]),
+  #reader .compact-reader button[data-action="trash"]:focus-visible:not(:disabled):not([aria-disabled="true"]),
   #reader .compact-menu button,
   #reader .compact-menu button:hover:not(:disabled):not([aria-disabled="true"]),
   #reader .compact-menu button:focus-visible:not(:disabled):not([aria-disabled="true"]) {
@@ -207,8 +340,14 @@
 :root[data-reduced-motion="1"] .compact-trigger:hover:not(:disabled):not([aria-disabled="true"]),
 :root[data-reduced-motion="1"] .compact-trigger:focus-visible:not(:disabled):not([aria-disabled="true"]),
 :root[data-reduced-motion="1"] .compact-trigger[aria-expanded="true"]:not(:disabled):not([aria-disabled="true"]),
+:root[data-reduced-motion="1"] .compact-conditions button,
+:root[data-reduced-motion="1"] .compact-conditions button:hover:not(:disabled):not([aria-disabled="true"]),
+:root[data-reduced-motion="1"] .compact-conditions button:focus-visible:not(:disabled):not([aria-disabled="true"]),
 :root[data-reduced-motion="1"] .compact-menu,
 :root[data-reduced-motion="1"] .compact-menu :is(button, summary, input, select),
+:root[data-reduced-motion="1"] #reader .compact-reader button[data-action="trash"],
+:root[data-reduced-motion="1"] #reader .compact-reader button[data-action="trash"]:hover:not(:disabled):not([aria-disabled="true"]),
+:root[data-reduced-motion="1"] #reader .compact-reader button[data-action="trash"]:focus-visible:not(:disabled):not([aria-disabled="true"]),
 :root[data-reduced-motion="1"] #reader .compact-menu button,
 :root[data-reduced-motion="1"] #reader .compact-menu button:hover:not(:disabled):not([aria-disabled="true"]),
 :root[data-reduced-motion="1"] #reader .compact-menu button:focus-visible:not(:disabled):not([aria-disabled="true"]) {

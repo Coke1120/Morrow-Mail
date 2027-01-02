@@ -25,6 +25,7 @@ const root = path.resolve(__dirname, '..');
     await page.goto(`http://127.0.0.1:${server.address().port}/renderer/index.html`);
     await page.evaluate(() => {
       wire();
+      window.morrowCursorCompanion?.setPreference?.('off');
       refreshMailVacation=()=>{document.getElementById('mail-ooo').hidden=true};
       window.resetFixture = (layout, theme) => {
         clearUndo(); optimisticRemovals.clear(); pendingRemovalMessages.clear();
@@ -75,11 +76,9 @@ const root = path.resolve(__dirname, '..');
     }
     const output=process.env.MORROW_UI_OUTPUT||path.join(os.tmpdir(),'morrow-delete-ui');fs.mkdirSync(output,{recursive:true});
     const clickReaderTrash=async()=>{
-      const trash=page.locator('#reader [data-action="trash"]');
-      if(!(await trash.isVisible())){
-        await page.locator('#compact-reader-more-open').click();
-        await page.locator('#compact-reader-more:popover-open').waitFor();
-      }
+      const trash=page.locator('#reader .reader-actions > .compact-reader-secondary > [data-action="trash"]');
+      assert.equal(await trash.isVisible(),true,'Delete button must be directly visible in reader toolbar');
+      assert.equal(await page.locator('#compact-reader-more [data-action="trash"]').count(),0,'Delete button must not be buried in More');
       await trash.click();
     };
     for(const width of [1440,700]){
