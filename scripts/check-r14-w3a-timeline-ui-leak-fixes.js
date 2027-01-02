@@ -36,10 +36,14 @@ function createScenarioHarness() {
     const state = {
       progressCb: null,
       prepareCalls: [],
+      holdOpenPrepare: false,
+      openPrepareHolders: [],
       failOpenPrepare: false,
       holdCasePrepare: false,
       failCasePrepare: false,
       casePrepareHolders: [],
+      holdGet: false,
+      getHolders: [],
       holdGenerate: false,
       generateHolders: [],
       holdCancel: false,
@@ -54,11 +58,19 @@ function createScenarioHarness() {
             timeline_id: "tl-saved-1",
             title: "Saved Timeline Result",
             display_timezone: "UTC",
-            coverage: { included_message_count: 1, selected_message_count: 1, omitted_message_count: 0 },
+            coverage: { included_message_count: 2, selected_message_count: 2, omitted_message_count: 0 },
+            case_scope: { search_count: 1, limited_search_count: 0 },
+            case_report: {
+              current_status: [{ text: "Contract review in progress", uncertainty: "Awaiting countersignature", source_message_ids: ["m-saved-1"] }],
+              follow_ups: [{ text: "Confirm final clause wording", uncertainty: "Owner unassigned", source_message_ids: ["m-saved-1"] }],
+              gaps: [],
+              dates: [{ kind: "deadline", date_text: "2026-12-20", text: "Target sign-off date", uncertainty: "Tentative", source_message_ids: ["m-saved-2"] }],
+            },
             events: [
               {
                 occurred_at: "2026-12-16T00:00:00Z",
                 date_source: "Header Date",
+                phase: "main",
                 summary: "Saved event summary",
                 from: { name: "Sender", address: "sender@example.test" },
                 to: [{ name: "Recipient", address: "recipient@example.test" }],
@@ -68,6 +80,20 @@ function createScenarioHarness() {
                 unclear: [],
                 source_thread_id: "th-1",
                 source_message_id: "m-saved-1",
+              },
+              {
+                occurred_at: "2026-12-17T00:00:00Z",
+                date_source: "Header Date",
+                phase: "background",
+                summary: "Background reference note",
+                from: { name: "Advisor", address: "advisor@example.test" },
+                to: [{ name: "Recipient", address: "recipient@example.test" }],
+                cc: [],
+                attachments: [],
+                open_actions: [],
+                unclear: [],
+                source_thread_id: "th-2",
+                source_message_id: "m-saved-2",
               },
             ],
           },
@@ -106,7 +132,7 @@ function createScenarioHarness() {
           const msg = p.selection?.messages?.[0] || {};
           state.prepareCalls.push(msg.messageId || "");
           const acc = msg.accountId || "acc-a";
-          return {
+          const payload = {
             success: true,
             data: {
               manifestToken: "tok-" + acc,
@@ -129,6 +155,10 @@ function createScenarioHarness() {
               ],
             },
           };
+          if (state.holdOpenPrepare) {
+            return new Promise((resolve) => { state.openPrepareHolders.push(() => resolve(payload)); });
+          }
+          return payload;
         }
         if (ch === "timeline:check") return { success: true, data: {} };
         if (ch === "timeline:search") {
@@ -155,8 +185,11 @@ function createScenarioHarness() {
         if (ch === "timeline:list") return { success: true, data: state.savedRows };
         if (ch === "timeline:get") {
           const doc = state.savedDocs[p.id];
-          if (!doc) return { success: false, error: { code: "timeline-not-found" } };
-          return { success: true, data: doc };
+          const reply = doc ? { success: true, data: doc } : { success: false, error: { code: "timeline-not-found" } };
+          if (state.holdGet) {
+            return new Promise((resolve) => { state.getHolders.push(() => resolve(reply)); });
+          }
+          return reply;
         }
         if (ch === "timeline:source") {
           return {
@@ -464,6 +497,50 @@ async function runAssertions(evalPage) {
       resultText: document.getElementById("timeline-result").textContent,
     };
 
+    // --- W3-C: Immediate centre-centre busy overlay during preflight scan & saved-timeline load + .ico SVGs ---
+    document.getElementById("timeline-close").click();
+    await wait(260);
+    state.holdGenerate = false;
+    state.holdOpenPrepare = true;
+    const openPreflightPromise = tl.open({ id: "msg-w3c-1", accountId: "acc-b", subject: "W3C Preflight", from: "b@acc-b.test" });
+    await wait(10);
+    const busyDuringPreflight = {
+      busyHidden: document.getElementById("timeline-busy").hidden,
+      busyHasSpin: !!document.querySelector("#timeline-busy .page-busy-spin"),
+      busyLabel: document.querySelector("#timeline-busy .body-pending-label")?.textContent || "",
+    };
+    state.holdOpenPrepare = false;
+    state.openPrepareHolders.shift()();
+    await openPreflightPromise;
+    await wait(20);
+    const busyAfterPreflight = document.getElementById("timeline-busy").hidden;
+
+    state.holdGet = true;
+    document.querySelector("#timeline-saved button").click();
+    await wait(10);
+    const busyDuringSavedLoad = {
+      busyHidden: document.getElementById("timeline-busy").hidden,
+      busyHasSpin: !!document.querySelector("#timeline-busy .page-busy-spin"),
+      busyLabel: document.querySelector("#timeline-busy .body-pending-label")?.textContent || "",
+    };
+    state.holdGet = false;
+    state.getHolders.shift()();
+    await wait(20);
+    const busyAfterSavedLoad = document.getElementById("timeline-busy").hidden;
+
+    const svgs = [...document.querySelectorAll("#timeline-dialog svg")].map((svg) => ({
+      cls: svg.getAttribute("class") || "",
+      viewBox: svg.getAttribute("viewBox"),
+      stroke: svg.getAttribute("stroke"),
+      ariaHidden: svg.getAttribute("aria-hidden"),
+      icoParts: svg.querySelectorAll(".ico-p").length,
+    }));
+    const phaseBadges = [...document.querySelectorAll("#timeline-result .timeline-phase")].map((el) => ({
+      text: el.textContent,
+      phase: el.dataset.phase,
+    }));
+    const caseSections = document.querySelectorAll("#timeline-result .timeline-case-section").length;
+
     return {
       accASelBeforeClose,
       accACandBeforeClose,
@@ -486,6 +563,13 @@ async function runAssertions(evalPage) {
       savedResultOpen,
       savedAfterStale,
       completedResultOpen,
+      busyDuringPreflight,
+      busyAfterPreflight,
+      busyDuringSavedLoad,
+      busyAfterSavedLoad,
+      svgs,
+      phaseBadges,
+      caseSections,
     };
   })()`);
 
@@ -569,9 +653,46 @@ async function runAssertions(evalPage) {
   assert.equal(res.completedResultOpen.formHidden, true);
   assert.equal(res.completedResultOpen.exportsHidden, false);
   assert.match(res.completedResultOpen.resultText, /Saved Timeline Result/);
+
+  // W3-C assertions: immediate centre-centre busy state on preflight & saved load, .ico SVGs, case cards & phase badges
+  assert.equal(res.busyDuringPreflight.busyHidden, false, "#timeline-busy must appear immediately during preflight scan");
+  assert.equal(res.busyDuringPreflight.busyHasSpin, true, "#timeline-busy must contain .page-busy-spin during preflight scan");
+  assert.ok(res.busyDuringPreflight.busyLabel.length > 0, "#timeline-busy must show a label during preflight scan");
+  assert.equal(res.busyAfterPreflight, true, "#timeline-busy must hide once preflight settles");
+
+  assert.equal(res.busyDuringSavedLoad.busyHidden, false, "#timeline-busy must appear immediately during saved-timeline load");
+  assert.equal(res.busyDuringSavedLoad.busyHasSpin, true, "#timeline-busy must contain .page-busy-spin during saved-timeline load");
+  assert.match(res.busyDuringSavedLoad.busyLabel, /Loading saved timeline/i);
+  assert.equal(res.busyAfterSavedLoad, true, "#timeline-busy must hide once saved-timeline load settles");
+
+  assert.ok(res.svgs.length >= 10, `Expected >= 10 .ico SVGs in #timeline-dialog, found ${res.svgs.length}`);
+  for (const svg of res.svgs) {
+    assert.match(svg.cls, /\bico\b/, `Dynamic SVG missing .ico class: ${JSON.stringify(svg)}`);
+    assert.equal(svg.viewBox, "0 0 24 24", `Dynamic SVG must use viewBox="0 0 24 24": ${JSON.stringify(svg)}`);
+    assert.equal(svg.stroke, "currentColor", `Dynamic SVG must use currentColor stroke: ${JSON.stringify(svg)}`);
+    assert.equal(svg.ariaHidden, "true", `Dynamic SVG must set aria-hidden="true": ${JSON.stringify(svg)}`);
+    assert.ok(svg.icoParts >= 1, `Dynamic SVG must include at least one .ico-p part: ${JSON.stringify(svg)}`);
+  }
+  assert.equal(res.caseSections, 4, "Case report must render 4 structured .timeline-case-section cards");
+  assert.deepEqual(JSON.parse(JSON.stringify(res.phaseBadges)), [
+    { text: "Main", phase: "main" },
+    { text: "Background", phase: "background" },
+  ]);
+}
+
+function checkStaticW3cContracts() {
+  const jsSrc = fs.readFileSync(path.join(root, "renderer", "timeline.js"), "utf8");
+  const cssSrc = fs.readFileSync(path.join(root, "renderer", "timeline.css"), "utf8");
+  assert.doesNotMatch(jsSrc, /\b(?:innerHTML|outerHTML|insertAdjacentHTML)\b/, "timeline.js must have 0 innerHTML/outerHTML/insertAdjacentHTML");
+  assert.doesNotMatch(jsSrc, /\.style\./, "timeline.js must have 0 inline .style.* mutations");
+  assert.doesNotMatch(jsSrc, /svg\w*\.classList\./i, "timeline.js must use setAttribute('class', ...) on SVGs, never classList");
+  assert.match(cssSrc, /@media\s*\(prefers-reduced-motion:\s*reduce\)/, "timeline.css must guard prefers-reduced-motion: reduce");
+  assert.match(cssSrc, /:root\[data-reduced-motion="1"\]/, "timeline.css must guard :root[data-reduced-motion='1']");
+  assert.match(cssSrc, /#timeline-dialog\s+\.row\.between\s*\{[^}]*justify-content:\s*space-between/s, "timeline.css must style #timeline-dialog .row.between");
 }
 
 async function runOfflineTests() {
+  checkStaticW3cContracts();
   const html = fs.readFileSync(path.join(root, "renderer", "index.html"), "utf8");
   const dom = new JSDOM(html, { url: "https://fixture.invalid/", runScripts: "outside-only", pretendToBeVisual: true });
   try {
@@ -617,6 +738,11 @@ function startStaticServer() {
         res.writeHead(200, { "Content-Type": "text/javascript; charset=utf-8" }).end("");
         return;
       }
+      if (cleanUrl === "/renderer/app.js") {
+        // Avoid double-mounting morrowTimeline from app.js boot() during isolated timeline.js CDP tests.
+        res.writeHead(200, { "Content-Type": "text/javascript; charset=utf-8" }).end("");
+        return;
+      }
       const rel = cleanUrl === "/" ? "renderer/index.html" : cleanUrl.replace(/^\/+/, "");
       const target = path.resolve(root, rel);
       if (!target.startsWith(root + path.sep) && target !== root) {
@@ -646,6 +772,9 @@ async function connectCdp(chromePath) {
       "--headless=new",
       "--disable-gpu",
       "--no-sandbox",
+      "--no-first-run",
+      "--no-default-browser-check",
+      "--use-mock-keychain",
       "--remote-debugging-port=0",
       "about:blank",
     ],
@@ -668,6 +797,7 @@ async function connectCdp(chromePath) {
   let nextId = 1;
   const pending = new Map();
   const errors = [];
+  const loadWaiters = [];
   ws.addEventListener("message", (event) => {
     const msg = JSON.parse(event.data);
     if (msg.id && pending.has(msg.id)) {
@@ -675,6 +805,8 @@ async function connectCdp(chromePath) {
       pending.delete(msg.id);
       if (msg.error) reject(new Error(msg.error.message || JSON.stringify(msg.error)));
       else resolve(msg.result);
+    } else if (msg.method === "Page.loadEventFired") {
+      for (const resolve of loadWaiters.splice(0)) resolve();
     } else if (msg.method === "Runtime.exceptionThrown") {
       errors.push(msg.params?.exceptionDetails?.text || "Runtime.exceptionThrown");
     } else if (msg.method === "Log.entryAdded" && msg.params?.entry?.level === "error") {
@@ -687,6 +819,14 @@ async function connectCdp(chromePath) {
     pending.set(id, { resolve, reject });
     ws.send(JSON.stringify({ id, method, params }));
   });
+  const navigateAndWait = async (url) => {
+    const loaded = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`Timed out waiting for Page.loadEventFired: ${url}`)), 10000);
+      loadWaiters.push(() => { clearTimeout(timer); resolve(); });
+    });
+    await cdp("Page.navigate", { url });
+    await loaded;
+  };
   const evalPage = async (expression) => {
     const res = await cdp("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
     if (res.exceptionDetails) {
@@ -697,7 +837,7 @@ async function connectCdp(chromePath) {
   await cdp("Page.enable");
   await cdp("Runtime.enable");
   await cdp("Log.enable");
-  return { session, chrome, ws, userDataDir, cdp, evalPage, errors };
+  return { session, chrome, ws, userDataDir, cdp, navigateAndWait, evalPage, errors };
   } catch (err) {
     try { ws?.close(); } catch {}
     await session.close();
@@ -715,9 +855,9 @@ async function runCdpTests() {
     try { server.close(); } catch {}
     try { await session?.close(); } catch {}
   };
-  let cdp, evalPage, errors;
+  let cdp, navigateAndWait, evalPage, errors;
   try {
-    ({ session, ws, cdp, evalPage, errors } = await connectCdp(chromePath));
+    ({ session, ws, cdp, navigateAndWait, evalPage, errors } = await connectCdp(chromePath));
   } catch (err) {
     await cleanup();
     throw err;
@@ -734,7 +874,7 @@ async function runCdpTests() {
         };
       })()`,
     });
-    await cdp("Page.navigate", { url: `${baseUrl}/renderer/index.html` });
+    await navigateAndWait(`${baseUrl}/renderer/index.html`);
     await evalPage(`new Promise((resolve, reject) => {
       const deadline = Date.now() + 8000;
       const check = () => {
@@ -746,8 +886,158 @@ async function runCdpTests() {
     })`);
 
     await runAssertions(evalPage);
+
+    // Reload a clean page for W3-C CDP telemetry so only a single timeline mount is attached.
+    await navigateAndWait(`${baseUrl}/renderer/index.html?w3c=1`);
+    await evalPage(`new Promise((resolve, reject) => {
+      const deadline = Date.now() + 8000;
+      const check = () => {
+        if (window.morrowTimeline && document.getElementById("timeline-dialog")) return resolve(true);
+        if (Date.now() > deadline) return reject(new Error("index.html did not reboot for W3-C CDP check"));
+        setTimeout(check, 20);
+      };
+      check();
+    })`);
+
+    // W3-C Headless Chrome Light & Dark + Reduced-Motion geometry, contrast & SVG telemetry
+    const uxReport = await evalPage(`(async () => {
+      const wait = (ms = 20) => new Promise((r) => setTimeout(r, ms));
+      function parseRgb(str) {
+        const m = String(str || "").match(/rgba?\\(\\s*(\\d+)\\s*,\\s*(\\d+)\\s*,\\s*(\\d+)(?:\\s*,\\s*([0-9.]+))?\\s*\\)/i);
+        if (!m) return null;
+        return [Number(m[1]), Number(m[2]), Number(m[3]), m[4] === undefined ? 1 : Number(m[4])];
+      }
+      function blend(fg, bg) {
+        const a = fg[3];
+        if (a >= 1) return [fg[0], fg[1], fg[2]];
+        return [0, 1, 2].map((i) => Math.round(fg[i] * a + bg[i] * (1 - a)));
+      }
+      function effectiveBg(el) {
+        const layers = [];
+        let cur = el;
+        while (cur && cur.nodeType === 1) {
+          const c = parseRgb(getComputedStyle(cur).backgroundColor);
+          if (c && c[3] > 0) layers.push(c);
+          cur = cur.parentElement;
+        }
+        let rgb = [255, 255, 255];
+        for (let i = layers.length - 1; i >= 0; i--) rgb = blend(layers[i], rgb);
+        return rgb;
+      }
+      function lum([r, g, b]) {
+        const f = (v) => { const s = v / 255; return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4); };
+        return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+      }
+      function cr(el) {
+        const fg = parseRgb(getComputedStyle(el).color);
+        const bg = effectiveBg(el);
+        const fgRgb = blend(fg, bg);
+        const l1 = lum(fgRgb), l2 = lum(bg);
+        return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+      }
+      function busyCenterDelta() {
+        const dlg = document.getElementById("timeline-dialog").getBoundingClientRect();
+        const spin = document.querySelector("#timeline-busy .page-busy-spin").getBoundingClientRect();
+        const busy = document.getElementById("timeline-busy").getBoundingClientRect();
+        return {
+          busyDx: Math.abs((busy.left + busy.width / 2) - (dlg.left + dlg.width / 2)),
+          busyDy: Math.abs((busy.top + busy.height / 2) - (dlg.top + dlg.height / 2)),
+          spinDx: Math.abs((spin.left + spin.width / 2) - (dlg.left + dlg.width / 2)),
+          spinDy: Math.abs((spin.top + spin.height / 2) - (dlg.top + dlg.height / 2)),
+          spinW: spin.width,
+          spinH: spin.height,
+        };
+      }
+
+      const { state, api } = ${createScenarioHarness()};
+      const tl = window.morrowTimeline.mount({ api });
+
+      // 1. Light mode preflight centre-centre spinner (including scrolled body)
+      document.documentElement.dataset.theme = "light";
+      delete document.documentElement.dataset.reducedMotion;
+      state.holdOpenPrepare = true;
+      const pOpen = tl.open({ id: "msg-cdp-1", accountId: "acc-b", subject: "CDP Light Check", from: "b@acc-b.test" });
+      await wait(40);
+      const body = document.querySelector("#timeline-dialog .dialog-body");
+      const lightBusyTop = busyCenterDelta();
+      body.scrollTop = 180;
+      const lightBusyScrolled = busyCenterDelta();
+      const spinAnimNormal = getComputedStyle(document.querySelector("#timeline-busy .page-busy-spin")).animationName;
+      document.documentElement.dataset.reducedMotion = "1";
+      const spinAnimReduced = getComputedStyle(document.querySelector("#timeline-busy .page-busy-spin")).animationName;
+      delete document.documentElement.dataset.reducedMotion;
+      state.holdOpenPrepare = false;
+      state.openPrepareHolders.shift()();
+      await pOpen;
+      await wait(30);
+
+      // Header .row.between geometry check
+      const hRect = document.getElementById("timeline-heading").getBoundingClientRect();
+      const cRect = document.getElementById("timeline-close").getBoundingClientRect();
+      const headerRowJustify = getComputedStyle(document.querySelector("#timeline-dialog > .dialog-body > .row.between")).justifyContent;
+
+      // 2. Dark mode disabled button + card + badge WCAG AA contrast (>= 4.5:1)
+      document.documentElement.dataset.theme = "dark";
+      await wait(20);
+      document.getElementById("timeline-mode").value = "case";
+      document.getElementById("timeline-mode").dispatchEvent(new Event("change"));
+      await wait(40);
+      const darkDisabledContrast = {
+        generate: cr(document.getElementById("timeline-generate")),
+        hint: cr(document.getElementById("timeline-description")),
+        status: cr(document.getElementById("timeline-status")),
+      };
+
+      // Saved timeline load in Dark mode: centre-centre spinner + rendered case/thread cards
+      state.holdGet = true;
+      document.querySelector("#timeline-saved button").click();
+      await wait(40);
+      const darkSavedLoadBusy = busyCenterDelta();
+      state.holdGet = false;
+      state.getHolders.shift()();
+      await wait(40);
+
+      const darkResultContrast = {
+        exportDisabled: cr(document.getElementById("timeline-export")),
+        phaseMain: cr(document.querySelector("#timeline-result .timeline-phase[data-phase='main']")),
+        phaseBg: cr(document.querySelector("#timeline-result .timeline-phase[data-phase='background']")),
+        caseItemText: cr(document.querySelector("#timeline-result .timeline-case-item p")),
+        eventSummary: cr(document.querySelector("#timeline-result .timeline-event .timeline-summary")),
+        status: cr(document.getElementById("timeline-status")),
+      };
+      const renderedSvgs = [...document.querySelectorAll("#timeline-dialog svg")].filter((s) => s.getBoundingClientRect().width > 0).length;
+
+      document.getElementById("timeline-close").click();
+      await wait(260);
+      return {
+        lightBusyTop,
+        lightBusyScrolled,
+        spinAnimNormal,
+        spinAnimReduced,
+        headerGap: cRect.left - hRect.right,
+        headerRowJustify,
+        darkDisabledContrast,
+        darkSavedLoadBusy,
+        darkResultContrast,
+        renderedSvgs,
+      };
+    })()`);
+
+    assert.ok(uxReport.lightBusyTop.busyDx <= 2 && uxReport.lightBusyTop.busyDy <= 2, `Preflight busy overlay not centred: ${JSON.stringify(uxReport.lightBusyTop)}`);
+    assert.ok(uxReport.lightBusyScrolled.busyDx <= 2 && uxReport.lightBusyScrolled.busyDy <= 2, `Scrolled preflight busy overlay drifted: ${JSON.stringify(uxReport.lightBusyScrolled)}`);
+    assert.ok(uxReport.lightBusyTop.spinDx <= 2 && uxReport.lightBusyTop.spinDy <= 20, `Preflight spinner not centred: ${JSON.stringify(uxReport.lightBusyTop)}`);
+    assert.ok(uxReport.darkSavedLoadBusy.busyDx <= 2 && uxReport.darkSavedLoadBusy.busyDy <= 2, `Dark saved-load busy overlay not centred: ${JSON.stringify(uxReport.darkSavedLoadBusy)}`);
+    assert.equal(uxReport.spinAnimNormal, "timeline-spin", "Normal motion must animate timeline-spin");
+    assert.equal(uxReport.spinAnimReduced, "none", "data-reduced-motion=1 must halt timeline-spin");
+    assert.equal(uxReport.headerRowJustify, "space-between", "#timeline-dialog .row.between must space-between header & close");
+    assert.ok(uxReport.headerGap > 100, `Timeline heading and Cancel button smashed together (gap=${uxReport.headerGap}px)`);
+    assert.ok(uxReport.renderedSvgs >= 8, `Expected >= 8 visible .ico SVGs in rendered timeline dialog, got ${uxReport.renderedSvgs}`);
+    for (const [label, ratio] of Object.entries({ ...uxReport.darkDisabledContrast, ...uxReport.darkResultContrast })) {
+      assert.ok(ratio >= 4.5, `Dark mode WCAG AA contrast failed for ${label}: ${ratio.toFixed(2)}:1 < 4.5:1`);
+    }
+
     assert.deepEqual(errors, [], `Unexpected Chromium console/runtime errors: ${errors.join("; ")}`);
-    console.log("cdp-r14-w3a-timeline-ui-leak-fixes-ok (Chromium verified)");
+    console.log("cdp-r14-w3a-timeline-ui-leak-fixes-ok (Chromium Light+Dark+ReducedMotion verified)");
   } finally {
     await cleanup();
   }
