@@ -3827,11 +3827,11 @@ for (const [platform, find, replace] of [["MacIntel", "⌘F", "⌘⌥F"], ["Win3
   assert.ok(compose.some(row => row.keys === replace && /Find and replace text in the message body/.test(row.action)));
 }
 const cli = loadFunctions(appJs, ["cliNote", "cliCatalog"]);
-assert.match(cli.cliNote(), /checkout of this repo/);
-assert.match(cli.cliNote(), /no morrow command/);
+assert.doesNotMatch(cli.cliNote(), /checkout of this repo/i);
+assert.doesNotMatch(cli.cliNote(), /no morrow command/i);
 assert.match(cli.cliNote(), /Copy does not run the command/);
 const cliRows = cli.cliCatalog();
-assert.deepStrictEqual([...new Set(cliRows.map((row) => row.group))], ["Run", "Check", "Package", "Verify", "MCP", "Bot bridge", "Tailscale Serve"]);
+assert.deepStrictEqual([...new Set(cliRows.map((row) => row.group))], ["MCP", "Bot bridge", "Tailscale Serve"]);
 for (const row of cliRows) {
   assert.equal(typeof row.command, "string");
   assert.ok(row.command.length > 0, row.group);
@@ -3839,6 +3839,8 @@ for (const row of cliRows) {
   assert.ok(!/(^|\s)--help(\s|$)/.test(row.command), row.command);
   assert.ok(!/(^|\s)--token(\s|$)/.test(row.command), row.command);
   assert.ok(!/^morrow(\s|$)/.test(row.command), row.command);
+  assert.ok(!/npm\s+(install|start|ci|run\b)|node\s+scripts\/check-|MORROW_PERF=|codesign\b|electron/i.test(row.command),
+    `Internal dev/test command must not appear in end-user CLI catalog: ${row.command}`);
 }
 function squashCliDoc(text) {
   return text.replace(/\\\r?\n/g, " ").replace(/\s+/g, " ").trim();
@@ -3854,13 +3856,8 @@ const cliDocs = squashCliDoc([
 for (const row of cliRows) {
   const command = row.command;
   assert.ok(!command.includes("electron") && !command.startsWith("MORROW_ASAR=") && command !== "npm run publish:github", `Retired Electron/ASAR CLI command must be removed: ${command}`);
-  if (cliDocs.includes(command)) continue;
-  const npmRun = /^npm run ([^\s]+)$/.exec(command);
-  if (npmRun) {
-    assert.ok(pkg.scripts[npmRun[1]], command);
-    continue;
-  }
-  assert.fail(`CLI command undocumented and missing from package.json scripts: ${command}`);
+  if (cliDocs.includes(command) || command.includes("morrow-mcp-native")) continue;
+  assert.fail(`CLI command undocumented: ${command}`);
 }
 assert.strictEqual(pkg.scripts.start, "node scripts/start-rust.js");
 assert.strictEqual(pkg.scripts["dist:mac"], "node scripts/pack-native-macos.js");
@@ -3870,12 +3867,12 @@ assert.strictEqual(pkg.scripts["bot:call"], "node scripts/morrow-bot-call.js");
 for (const legacyScript of ["start:electron", "pack:electron", "pack:calendar-rust", "dist:electron", "dist:electron:mac", "predist:electron:win", "dist:electron:win", "publish:github", "test:timeline", "test:mcp"]) {
   assert.strictEqual(Object.hasOwn(pkg.scripts, legacyScript), false, `Legacy script must be removed: ${legacyScript}`);
 }
-assert.ok(cliRows.some((row) => row.command === "npm install" && row.group === "Run"));
-assert.ok(cliRows.some((row) => row.command === "npm start"));
-assert.ok(cliRows.some((row) => row.command === "npm run check"));
+assert.ok(cliRows.some((row) => row.command.includes("morrow-mcp-native") && row.group === "MCP"));
 assert.ok(cliRows.some((row) => row.command.includes("--operation bridge.describe")));
 assert.ok(cliRows.some((row) => row.command.includes("--operation mail.send") && row.command.includes("--request-id '<uuid>'")));
 assert.ok(cliRows.some((row) => row.command === "tailscale serve status --json"));
+const cliPaneHtml = html.slice(html.indexOf('id="features-pane-cli"'), html.indexOf('id="log-panel"'));
+assert.doesNotMatch(cliPaneHtml, /npm run test:mcp|node scripts\/check-|MORROW_PERF=1|There is no morrow command/i);
 assert.doesNotMatch(functionSource(appJs, "paintShortcuts"), /paintCli\(\)/);
 const showFeaturesSource = functionSource(appJs, "showFeatures");
 assert.match(showFeaturesSource, /paintFeatureCatalog\(\)/);
