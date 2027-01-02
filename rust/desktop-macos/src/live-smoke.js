@@ -193,7 +193,8 @@ if (location.search === "?role=reader") {
         && pairFrames?.reader
         && pairFrames.main.width > 0
         && pairFrames.reader.width > 0
-        && pairFrames.main.x + pairFrames.main.width <= pairFrames.reader.x + 1,
+        && pairFrames.main.x + pairFrames.main.width <= pairFrames.reader.x + 1
+        && Math.abs(pairFrames.main.height - pairFrames.reader.height) <= 1,
       `Side-by-side reader frames overlapped or invalid: ${JSON.stringify(pairFrames)}`,
     );
     const readerChrome = await morrow.invoke("live:smokeWindowAction", { action: "inspectWindowChrome" });
@@ -203,8 +204,15 @@ if (location.search === "?role=reader") {
         && readerChrome?.reader?.contentMinSize?.width > 0
         && readerChrome?.reader?.contentMinSize?.width <= 520
         && readerChrome?.reader?.contentMinSize?.height > 0
-        && readerChrome?.reader?.contentMinSize?.height <= 420,
-      `Reader window appearance/minSize mismatch: ${JSON.stringify(readerChrome)}`,
+        && readerChrome?.reader?.contentMinSize?.height <= 420
+        && readerChrome?.reader?.fullSizeContentView === false
+        && readerChrome?.reader?.titlebarAppearsTransparent === false
+        && readerChrome?.reader?.titleVisibility === "visible",
+      `Reader window appearance/titlebar/minSize mismatch: ${JSON.stringify(readerChrome)}`,
+    );
+    assert(
+      document.documentElement.dataset.macosTitlebar === undefined,
+      `Auxiliary Reader must not set data-macos-titlebar, got ${JSON.stringify(document.documentElement.dataset.macosTitlebar)}`,
     );
     await morrow.invoke("live:smokeWindowAction", {
       action: "saveReaderBounds",
@@ -217,6 +225,10 @@ if (location.search === "?role=reader") {
 }
 
 if (location.search === "?role=compose") {
+  assert(
+    document.documentElement.dataset.macosTitlebar === undefined,
+    `Auxiliary Compose must not set data-macos-titlebar, got ${JSON.stringify(document.documentElement.dataset.macosTitlebar)}`,
+  );
   const seed = await morrow.pullComposeSeed();
   if (seed?.subject === "Reader email link") {
     await wait(() => $("compose")?.open && !state.composeInitializing, "Email-link Compose did not open", 80);
@@ -369,6 +381,10 @@ if (location.search === "?role=compose") {
 }
 
 if (location.search === "?role=translate") {
+  assert(
+    document.documentElement.dataset.macosTitlebar === undefined,
+    `Auxiliary Translate must not set data-macos-titlebar, got ${JSON.stringify(document.documentElement.dataset.macosTitlebar)}`,
+  );
   const snap = await morrow.pullTranslateSeed();
   assert(snap?.reqId === "live-tr-win", "Live Translate seed mismatch");
   window.close();
@@ -448,8 +464,53 @@ assert(
     && lightChrome?.main?.contentMinSize?.width > 0
     && lightChrome?.main?.contentMinSize?.width <= 760
     && lightChrome?.main?.contentMinSize?.height > 0
-    && lightChrome?.main?.contentMinSize?.height <= 520,
-  `Initial light window appearance/minSize mismatch: ${JSON.stringify(lightChrome)}`,
+    && lightChrome?.main?.contentMinSize?.height <= 520
+    && lightChrome?.main?.fullSizeContentView === true
+    && lightChrome?.main?.titlebarAppearsTransparent === true
+    && lightChrome?.main?.titleVisibility === "hidden",
+  `Initial light window appearance/titlebar/minSize mismatch: ${JSON.stringify(lightChrome)}`,
+);
+assert(
+  document.documentElement.dataset.macosTitlebar === "inset",
+  `Main window missing data-macos-titlebar="inset": ${JSON.stringify(document.documentElement.dataset.macosTitlebar)}`,
+);
+await nextPaint();
+const railBrandEl = document.querySelector(".rail-brand");
+assert(railBrandEl, "Missing .rail-brand for macOS inset traffic-light clearance check");
+const railBrandTop = railBrandEl.getBoundingClientRect().top;
+assert(
+  railBrandTop >= 38,
+  `Expected .rail-brand top >= 38px below traffic lights, got ${railBrandTop}`,
+);
+await morrow.invoke("live:smokeWindowAction", { action: "simulateFullScreenNotification", enter: true, nonMain: true });
+await nextPaint();
+assert(
+  document.documentElement.dataset.macosFullscreen !== "1",
+  "Non-main window fullscreen notification mutated main data-macos-fullscreen",
+);
+await morrow.invoke("live:smokeWindowAction", { action: "simulateFullScreenNotification", enter: true });
+await wait(
+  () => document.documentElement.dataset.macosFullscreen === "1",
+  "windowDidEnterFullScreen did not set data-macos-fullscreen='1'",
+  40,
+);
+await nextPaint();
+const railBrandTopFullscreen = railBrandEl.getBoundingClientRect().top;
+assert(
+  railBrandTopFullscreen < 38,
+  `Expected .rail-brand top < 38px in fullscreen mode, got ${railBrandTopFullscreen}`,
+);
+await morrow.invoke("live:smokeWindowAction", { action: "simulateFullScreenNotification", enter: false });
+await wait(
+  () => document.documentElement.dataset.macosFullscreen === "",
+  "windowDidExitFullScreen did not reset data-macos-fullscreen=''",
+  40,
+);
+await nextPaint();
+const railBrandTopRestored = railBrandEl.getBoundingClientRect().top;
+assert(
+  railBrandTopRestored >= 38,
+  `Expected .rail-brand top >= 38px after exiting fullscreen, got ${railBrandTopRestored}`,
 );
 assert(await morrow.invoke("morrow:configGetTimeFormat") === "24h", "Initial timeFormat mismatch");
 assert(await morrow.invoke("config:setTheme", "dark") === "dark", "setTheme failed");
@@ -477,13 +538,29 @@ assert(
 );
 assert(await rejection("morrow:configSetUndoSendDelaySeconds", 99) === "Undo send delay must be 0 to 30 seconds", "Invalid undo delay admitted");
 
-// 2. Window state save + placement (desktop-runtime)
+// 2. Window state save + placement (desktop-runtime) + zero-drift NSWindowStyleMaskFullSizeContentView round-trip
 const placement = await morrow.invoke("live:smokeWindowAction", {
   action: "saveMainBounds", width: 840, height: 540,
 });
 assert(
   placement?.bounds?.width === 840 && placement?.bounds?.height === 540,
   `Saved main window bounds did not round-trip: ${JSON.stringify(placement?.bounds)}`,
+);
+const roundTrip = await morrow.invoke("live:smokeWindowAction", {
+  action: "verifyMainBoundsRoundTrip", width: 840, height: 540,
+});
+assert(
+  roundTrip?.ok === true
+    && roundTrip.heightDelta === 0
+    && roundTrip.widthDelta === 0
+    && roundTrip.placedHeightDelta === 0
+    && roundTrip.restoredFrameWidth === 840
+    && roundTrip.restoredFrameHeight === 540
+    && roundTrip.restoredContentHeight === 540
+    && roundTrip.fullSizeContentView === true
+    && roundTrip.titlebarAppearsTransparent === true
+    && roundTrip.titleVisibility === "hidden",
+  `Main window saveWindowState -> placeWindow round-trip drifted: ${JSON.stringify(roundTrip)}`,
 );
 
 // 3. SQLite/FTS synthetic mailbox list, search, openEmail, readCachedBody, error envelopes
@@ -1380,8 +1457,12 @@ await wait(async () => (await morrow.invoke("compose:smokeWindow", { id: cascade
 const composeChrome = await morrow.invoke("live:smokeWindowAction", { action: "inspectWindowChrome" });
 const c1Chrome = composeChrome?.compose?.find(w => w.id === cascade1.id);
 assert(
-  c1Chrome?.appearance === "NSAppearanceNameDarkAqua" && c1Chrome?.backgroundColorHex === "#141414",
-  `Compose window did not inherit dark appearance: ${JSON.stringify(c1Chrome)}`,
+  c1Chrome?.appearance === "NSAppearanceNameDarkAqua"
+    && c1Chrome?.backgroundColorHex === "#141414"
+    && c1Chrome?.fullSizeContentView === false
+    && c1Chrome?.titlebarAppearsTransparent === false
+    && c1Chrome?.titleVisibility === "visible",
+  `Compose window appearance/titlebar mismatch: ${JSON.stringify(c1Chrome)}`,
 );
 const cascade2 = await morrow.openComposeWindow({ title: "Cascade 2", subject: "Live Compose Assist", body: "Draft 2" });
 assert(cascade2?.ok === true && Number.isSafeInteger(cascade2.id), "Failed to open second cascade Compose window");

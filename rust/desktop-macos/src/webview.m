@@ -387,7 +387,7 @@ static NSString *hexStringForColor(NSColor *color) {
     return self;
 }
 
-- (WKWebView *)makeWebView:(NSRect)frame persistent:(BOOL)allowPersistent {
+- (WKWebView *)makeWebView:(NSRect)frame persistent:(BOOL)allowPersistent insetTitlebar:(BOOL)insetTitlebar {
     WKWebViewConfiguration *config = [WKWebViewConfiguration new];
     config.websiteDataStore = (allowPersistent && self.sharedDataStore)
         ? self.sharedDataStore
@@ -398,6 +398,21 @@ static NSString *hexStringForColor(NSColor *color) {
     WKUserScript *script = [[WKUserScript alloc] initWithSource:self.preload
         injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES];
     [config.userContentController addUserScript:script];
+    if (insetTitlebar) {
+        NSString *titlebarScriptSource =
+            @"(() => {\n"
+            "  if (document.documentElement) {\n"
+            "    document.documentElement.dataset.macosTitlebar = 'inset';\n"
+            "  } else {\n"
+            "    document.addEventListener('DOMContentLoaded', () => {\n"
+            "      if (document.documentElement) document.documentElement.dataset.macosTitlebar = 'inset';\n"
+            "    }, { once: true });\n"
+            "  }\n"
+            "})();";
+        WKUserScript *titlebarScript = [[WKUserScript alloc] initWithSource:titlebarScriptSource
+            injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES];
+        [config.userContentController addUserScript:titlebarScript];
+    }
 
     WKWebView *view = [[WKWebView alloc] initWithFrame:frame configuration:config];
     view.navigationDelegate = self;
@@ -405,8 +420,12 @@ static NSString *hexStringForColor(NSColor *color) {
     return view;
 }
 
+- (WKWebView *)makeWebView:(NSRect)frame persistent:(BOOL)allowPersistent {
+    return [self makeWebView:frame persistent:allowPersistent insetTitlebar:NO];
+}
+
 - (WKWebView *)makeWebView:(NSRect)frame {
-    return [self makeWebView:frame persistent:YES];
+    return [self makeWebView:frame persistent:YES insetTitlebar:NO];
 }
 
 - (NSColor *)backgroundColorForTheme:(NSString *)theme {
@@ -472,6 +491,7 @@ static NSString *hexStringForColor(NSColor *color) {
 }
 
 - (NSWindow *)makeWindow:(NSRect)frame view:(WKWebView *)view kind:(NSString *)kind {
+    BOOL isMainKind = [kind isEqualToString:@"main"];
     NSMutableArray *displays = [NSMutableArray new];
     for (NSScreen *screen in NSScreen.screens) {
         NSRect area = screen.visibleFrame;
@@ -491,15 +511,25 @@ static NSString *hexStringForColor(NSColor *color) {
             hasOrigin = YES;
         }
     }
+    NSWindowStyleMask styleMask = NSWindowStyleMaskTitled
+        | NSWindowStyleMaskClosable
+        | NSWindowStyleMaskMiniaturizable
+        | NSWindowStyleMaskResizable;
+    if (isMainKind) {
+        styleMask |= NSWindowStyleMaskFullSizeContentView;
+    }
     NSWindow *window = [[NSWindow alloc] initWithContentRect:frame
-        styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable
+        styleMask:styleMask
         backing:NSBackingStoreBuffered defer:NO];
+    if (isMainKind) {
+        window.titlebarAppearsTransparent = YES;
+        window.titleVisibility = NSWindowTitleHidden;
+    }
     window.releasedWhenClosed = NO;
     window.delegate = self;
     window.contentView = view;
     window.initialFirstResponder = view;
     NSScreen *targetScreen = window.screen ?: self.window.screen ?: NSScreen.mainScreen ?: NSScreen.screens.firstObject;
-    BOOL isMainKind = [kind isEqualToString:@"main"];
     CGFloat minW = isMainKind ? 760.0 : 520.0;
     CGFloat minH = isMainKind ? 520.0 : 420.0;
     if (targetScreen) {
@@ -508,6 +538,13 @@ static NSString *hexStringForColor(NSColor *color) {
         if (maxContent.size.height > 0.0) minH = MIN(minH, maxContent.size.height);
     }
     window.contentMinSize = NSMakeSize(minW, minH);
+    if (isMainKind) {
+        if (hasOrigin) {
+            [window setFrame:frame display:NO];
+        } else {
+            [window setContentSize:frame.size];
+        }
+    }
     [self applyTheme:self.currentTheme toWindow:window];
     if (!hasOrigin) [window center];
     return window;
@@ -520,7 +557,9 @@ static NSString *hexStringForColor(NSColor *color) {
 - (void)saveWindowState:(NSWindow *)window kind:(NSString *)kind {
     if (!window || !kind.length) return;
     NSRect frame = window.frame;
-    NSRect content = [window contentRectForFrameRect:frame];
+    NSRect content = (window.styleMask & NSWindowStyleMaskFullSizeContentView)
+        ? frame
+        : [window contentRectForFrameRect:frame];
     [self rustReply:@{@"source": @"saveWindowState", @"request": @{
         @"kind": kind,
         @"patch": @{
@@ -703,7 +742,7 @@ static NSString *hexStringForColor(NSColor *color) {
     CGFloat initW = initialVisible.size.width > 0 ? MIN(1240.0, initialVisible.size.width) : 1240.0;
     CGFloat initH = initialVisible.size.height > 0 ? MIN(792.0, initialVisible.size.height) : 792.0;
     NSRect frame = NSMakeRect(0, 0, initW, initH);
-    self.webView = [self makeWebView:frame];
+    self.webView = [self makeWebView:frame persistent:YES insetTitlebar:YES];
     self.window = [self makeWindow:frame view:self.webView kind:@"main"];
     self.window.title = (self.liveMode || self.liveSmoke) ? @"Morrow Mail" : @"Morrow Mail — native fixture";
     if (self.smoke.length && !self.smokeActivity) {
@@ -1350,8 +1389,24 @@ static NSString *hexStringForColor(NSColor *color) {
     return YES;
 }
 
+- (void)syncMainFullScreenDataset:(BOOL)inFullScreen {
+    if (!self.webView || self.shellClosed || ![self entryForView:self.webView]) return;
+    NSString *value = inFullScreen ? @"1" : @"";
+    [self.webView callAsyncJavaScript:@"if (document.documentElement) document.documentElement.dataset.macosFullscreen = value;"
+                            arguments:@{@"value": value}
+                              inFrame:nil
+                       inContentWorld:WKContentWorld.pageWorld
+                    completionHandler:nil];
+}
+
+- (void)windowDidEnterFullScreen:(NSNotification *)notification {
+    if (notification.object != self.window) return;
+    [self syncMainFullScreenDataset:YES];
+}
+
 - (void)windowDidExitFullScreen:(NSNotification *)notification {
     if (notification.object != self.window) return;
+    [self syncMainFullScreenDataset:NO];
     BOOL shouldHide = self.hideMainAfterFullScreenExit;
     self.hideMainAfterFullScreenExit = NO;
     if (shouldHide && !self.shellClosed && !self.terminating && !self.window.attachedSheet) {
@@ -3175,6 +3230,9 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
                         @"width": @(w.contentMinSize.width),
                         @"height": @(w.contentMinSize.height),
                     },
+                    @"fullSizeContentView": ((w.styleMask & NSWindowStyleMaskFullSizeContentView) != 0) ? @YES : @NO,
+                    @"titlebarAppearsTransparent": w.titlebarAppearsTransparent ? @YES : @NO,
+                    @"titleVisibility": (w.titleVisibility == NSWindowTitleHidden) ? @"hidden" : @"visible",
                 };
             };
             NSMutableArray *composeList = [NSMutableArray new];
@@ -3186,12 +3244,90 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
                     [composeList addObject:entry];
                 }
             }
+            NSMutableArray *translateList = [NSMutableArray new];
+            for (NSNumber *tid in self.translateWindows) {
+                NSDictionary *desc = describeWin(self.translateWindows[tid]);
+                if (desc) {
+                    NSMutableDictionary *entry = [desc mutableCopy];
+                    entry[@"id"] = tid;
+                    [translateList addObject:entry];
+                }
+            }
             reply(@{
                 @"theme": self.currentTheme ?: NSNull.null,
                 @"main": describeWin(self.window) ?: NSNull.null,
                 @"reader": describeWin(self.readerWindow) ?: NSNull.null,
+                @"pdf": describeWin(self.pdfWindow) ?: NSNull.null,
                 @"compose": composeList,
+                @"translate": translateList,
             }, nil);
+            return;
+        }
+        if (main && [action isEqual:@"verifyMainBoundsRoundTrip"]) {
+            if (!self.window) {
+                reply(@{@"ok": @NO, @"error": @"Missing main window"}, nil);
+                return;
+            }
+            CGFloat targetW = [payload[@"width"] isKindOfClass:NSNumber.class] ? [payload[@"width"] doubleValue] : 840.0;
+            CGFloat targetH = [payload[@"height"] isKindOfClass:NSNumber.class] ? [payload[@"height"] doubleValue] : 540.0;
+            [self.window setContentSize:NSMakeSize(targetW, targetH)];
+            NSRect beforeFrame = self.window.frame;
+            [self saveWindowState:self.window kind:@"main"];
+
+            WKWebViewConfiguration *probeConfig = [WKWebViewConfiguration new];
+            probeConfig.websiteDataStore = [WKWebsiteDataStore nonPersistentDataStore];
+            WKWebView *probeView = [[WKWebView alloc] initWithFrame:NSMakeRect(0, 0, 1240, 792) configuration:probeConfig];
+            NSWindow *probeWindow = [self makeWindow:NSMakeRect(0, 0, 1240, 792) view:probeView kind:@"main"];
+            NSRect restoredFrame = probeWindow.frame;
+            NSRect restoredContent = [probeWindow contentRectForFrameRect:restoredFrame];
+            BOOL restoredFullSize = (probeWindow.styleMask & NSWindowStyleMaskFullSizeContentView) != 0;
+            BOOL restoredTransparent = probeWindow.titlebarAppearsTransparent;
+            NSString *restoredTitleVis = (probeWindow.titleVisibility == NSWindowTitleHidden) ? @"hidden" : @"visible";
+
+            [self saveWindowState:probeWindow kind:@"main"];
+            NSDictionary *placedAgain = [self rustReply:@{@"source": @"placeWindow", @"request": @{
+                @"kind": @"main", @"width": @(1160), @"height": @(760), @"displays": @[]
+            }}][@"value"][@"bounds"];
+            double placedHeight = [placedAgain[@"height"] doubleValue];
+            double placedWidth = [placedAgain[@"width"] doubleValue];
+
+            probeWindow.delegate = nil;
+            probeWindow.contentView = nil;
+            [probeWindow close];
+
+            double heightDelta = restoredFrame.size.height - beforeFrame.size.height;
+            double widthDelta = restoredFrame.size.width - beforeFrame.size.width;
+            double placedHeightDelta = placedHeight - beforeFrame.size.height;
+            reply(@{
+                @"ok": (heightDelta == 0.0 && widthDelta == 0.0 && placedHeightDelta == 0.0) ? @YES : @NO,
+                @"beforeWidth": @(beforeFrame.size.width),
+                @"beforeHeight": @(beforeFrame.size.height),
+                @"restoredFrameWidth": @(restoredFrame.size.width),
+                @"restoredFrameHeight": @(restoredFrame.size.height),
+                @"restoredContentHeight": @(restoredContent.size.height),
+                @"placedWidth": @(placedWidth),
+                @"placedHeight": @(placedHeight),
+                @"widthDelta": @(widthDelta),
+                @"heightDelta": @(heightDelta),
+                @"placedHeightDelta": @(placedHeightDelta),
+                @"fullSizeContentView": restoredFullSize ? @YES : @NO,
+                @"titlebarAppearsTransparent": restoredTransparent ? @YES : @NO,
+                @"titleVisibility": restoredTitleVis,
+            }, nil);
+            return;
+        }
+        if (main && [action isEqual:@"simulateFullScreenNotification"]) {
+            BOOL enter = [payload[@"enter"] boolValue];
+            BOOL nonMain = [payload[@"nonMain"] boolValue];
+            id targetObj = nonMain ? [NSObject new] : self.window;
+            NSNotificationName name = enter ? NSWindowDidEnterFullScreenNotification : NSWindowDidExitFullScreenNotification;
+            NSNotification *note = [NSNotification notificationWithName:name object:targetObj];
+            if (enter) {
+                [self windowDidEnterFullScreen:note];
+            } else {
+                [self windowDidExitFullScreen:note];
+            }
+            reply(@YES, nil);
             return;
         }
         if (main && [action isEqual:@"verifySystemAppearanceReset"]) {
@@ -3882,6 +4018,7 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
     }
     if (webView == self.webView) {
         self.mainLoaded = YES;
+        [self syncMainFullScreenDataset:((self.window.styleMask & NSWindowStyleMaskFullScreen) != 0)];
         [self consumePendingMessageLinks];
     }
     if (!self.smoke.length) {
