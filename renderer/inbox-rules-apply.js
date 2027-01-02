@@ -11,8 +11,9 @@
   const MAX_BATCH_LIMIT = 200;
   const CHUNK_SIZE = 25;
   const MAX_PREVIEW_REQUEST_BYTES = 4096;
+  const SVG_NS = "http://www.w3.org/2000/svg";
   const IMAP_GUIDANCE_MESSAGE =
-    "Saved local rules run automatically on new Inbox mail. Applying a rule to existing downloaded mail is available for Gmail API and Outlook Graph accounts.";
+    "Local rules run on new Inbox mail. Retroactive apply requires Gmail API and Outlook Graph accounts.";
 
   let host = null;
   let wired = false;
@@ -31,6 +32,89 @@
   function el(id) {
     const d = doc();
     return d && typeof d.getElementById === "function" ? d.getElementById(id) : null;
+  }
+
+  function makeIcon(familyClass, shapes, size = 14) {
+    const d = doc();
+    if (!d || typeof d.createElementNS !== "function") return null;
+    const svg = d.createElementNS(SVG_NS, "svg");
+    svg.setAttribute("class", `ico ${familyClass}`);
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("width", String(size));
+    svg.setAttribute("height", String(size));
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "2");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    svg.setAttribute("aria-hidden", "true");
+    for (const shape of shapes) {
+      const node = d.createElementNS(SVG_NS, shape.tag);
+      if (shape.part) node.setAttribute("class", `ico-p ${shape.part}`);
+      for (const [k, v] of Object.entries(shape.attrs || {})) {
+        node.setAttribute(k, String(v));
+      }
+      if (Array.isArray(shape.children)) {
+        for (const child of shape.children) {
+          const childNode = d.createElementNS(SVG_NS, child.tag);
+          if (child.part) childNode.setAttribute("class", `ico-p ${child.part}`);
+          for (const [ck, cv] of Object.entries(child.attrs || {})) {
+            childNode.setAttribute(ck, String(cv));
+          }
+          node.appendChild(childNode);
+        }
+      }
+      svg.appendChild(node);
+    }
+    return svg;
+  }
+
+  function filterIcon(size = 14) {
+    return makeIcon("ico-filter", [
+      { tag: "polygon", part: "ico-funnel", attrs: { points: "22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3" } },
+    ], size);
+  }
+
+  function plusIcon(size = 13) {
+    return makeIcon("ico-plus", [
+      {
+        tag: "g",
+        part: "ico-cross",
+        children: [
+          { tag: "line", attrs: { x1: 12, y1: 5, x2: 12, y2: 19 } },
+          { tag: "line", attrs: { x1: 5, y1: 12, x2: 19, y2: 12 } },
+        ],
+      },
+    ], size);
+  }
+
+  function checkIcon(size = 13) {
+    return makeIcon("ico-check", [
+      { tag: "polyline", part: "ico-tick", attrs: { points: "20 6 9 17 4 12" } },
+    ], size);
+  }
+
+  function closeIcon(size = 13) {
+    return makeIcon("ico-close", [
+      {
+        tag: "g",
+        part: "ico-cross",
+        children: [
+          { tag: "line", attrs: { x1: 18, y1: 6, x2: 6, y2: 18 } },
+          { tag: "line", attrs: { x1: 6, y1: 6, x2: 18, y2: 18 } },
+        ],
+      },
+    ], size);
+  }
+
+  function setButtonIconLabel(btn, svg, label) {
+    const d = doc();
+    if (!btn) return;
+    if (svg && d && typeof d.createTextNode === "function") {
+      btn.replaceChildren(svg, d.createTextNode(label));
+    } else {
+      btn.textContent = label;
+    }
   }
 
   function isReaderWindow() {
@@ -195,23 +279,23 @@
 
   function createRuleEligibility(email, account) {
     if (isReaderWindow()) {
-      return { allowed: false, reason: "Open the main window to create an inbox rule from a message.", sender: "", subject: "", to: "" };
+      return { allowed: false, reason: "Switch to the main window to create a rule.", sender: "", subject: "", to: "" };
     }
     if (!email || typeof email !== "object") {
       return { allowed: false, reason: "Select a message first.", sender: "", subject: "", to: "" };
     }
     if (email.isDraft) {
-      return { allowed: false, reason: "Save or send this draft before creating a rule from it.", sender: "", subject: "", to: "" };
+      return { allowed: false, reason: "Save or send this draft first.", sender: "", subject: "", to: "" };
     }
     if (email.outbox) {
-      return { allowed: false, reason: "Outbox messages cannot be used to create an inbox rule.", sender: "", subject: "", to: "" };
+      return { allowed: false, reason: "Not available for Outbox messages.", sender: "", subject: "", to: "" };
     }
     if (isLocalMessage(email) || !account || account.id === "__local__" || account.id === "local") {
-      return { allowed: false, reason: "Connect an account mailbox to create an inbox rule.", sender: "", subject: "", to: "" };
+      return { allowed: false, reason: "Connect an account to create rules.", sender: "", subject: "", to: "" };
     }
     const sender = extractSenderAddress(email);
     if (!sender) {
-      return { allowed: false, reason: "This message has no valid sender email address.", sender: "", subject: "", to: "" };
+      return { allowed: false, reason: "No valid sender address.", sender: "", subject: "", to: "" };
     }
     return {
       allowed: true,
@@ -227,7 +311,7 @@
       throw new Error("Choose an inbox rule first.");
     }
     if (hasPermanentDelete(rule)) {
-      throw new Error("Permanent delete is not allowed when applying inbox rules.");
+      throw new Error("Permanent delete is not allowed.");
     }
     const match = rule.match && typeof rule.match === "object" ? rule.match : {};
     const actions = rule.actions && typeof rule.actions === "object" ? rule.actions : {};
@@ -276,7 +360,7 @@
     const cleanAccountId = String(accountId || "").trim();
     if (!cleanAccountId) throw new Error("Choose a connected mailbox first.");
     if (hasPermanentDelete(rule)) {
-      throw new Error("Permanent delete is not allowed when applying inbox rules.");
+      throw new Error("Permanent delete is not allowed.");
     }
     const boundedLimit = Math.min(MAX_BATCH_LIMIT, Math.max(1, Number(batchLimit) || MAX_BATCH_LIMIT));
     const cleanRuleId = String(ruleId || rule?.id || "").trim();
@@ -368,7 +452,7 @@
 
     const note = d.createElement("p");
     note.className = "inbox-rule-prefill-note";
-    note.append("Pre-filled from message by ");
+    note.append("From ");
     const addrSpan = d.createElement("strong");
     addrSpan.className = "inbox-rule-bidi";
     addrSpan.textContent = prefillState.sender;
@@ -376,8 +460,8 @@
 
     const dismiss = d.createElement("button");
     dismiss.type = "button";
-    dismiss.className = "ghost";
-    dismiss.textContent = "Dismiss";
+    dismiss.className = "ghost inbox-rule-icon-btn";
+    setButtonIconLabel(dismiss, closeIcon(13), "Dismiss");
     dismiss.addEventListener("click", () => clearPrefill());
 
     head.append(note, dismiss);
@@ -396,13 +480,15 @@
         const active = !!(subjectInput && subjectInput.value.trim() === prefillState.subject);
         subjectChip.setAttribute("aria-pressed", active ? "true" : "false");
         subjectChip.title = prefillState.subject;
-        subjectChip.textContent = "Include message subject";
+        setButtonIconLabel(subjectChip, active ? checkIcon(13) : plusIcon(13), "Include subject");
         subjectChip.addEventListener("click", () => {
           const input = el("inbox-rule-subject");
           if (!input || !prefillState) return;
           const isCurrentlyApplied = input.value.trim() === prefillState.subject;
           input.value = isCurrentlyApplied ? "" : prefillState.subject;
-          subjectChip.setAttribute("aria-pressed", isCurrentlyApplied ? "false" : "true");
+          const nextActive = !isCurrentlyApplied;
+          subjectChip.setAttribute("aria-pressed", nextActive ? "true" : "false");
+          setButtonIconLabel(subjectChip, nextActive ? checkIcon(13) : plusIcon(13), "Include subject");
           if (typeof input.focus === "function") input.focus();
         });
         chips.appendChild(subjectChip);
@@ -417,13 +503,15 @@
         const active = !!(toInput && toInput.value.trim().toLowerCase() === prefillState.to);
         toChip.setAttribute("aria-pressed", active ? "true" : "false");
         toChip.title = prefillState.to;
-        toChip.textContent = "Include To address";
+        setButtonIconLabel(toChip, active ? checkIcon(13) : plusIcon(13), "Include To");
         toChip.addEventListener("click", () => {
           const input = el("inbox-rule-to");
           if (!input || !prefillState) return;
           const isCurrentlyApplied = input.value.trim().toLowerCase() === prefillState.to;
           input.value = isCurrentlyApplied ? "" : prefillState.to;
-          toChip.setAttribute("aria-pressed", isCurrentlyApplied ? "false" : "true");
+          const nextActive = !isCurrentlyApplied;
+          toChip.setAttribute("aria-pressed", nextActive ? "true" : "false");
+          setButtonIconLabel(toChip, nextActive ? checkIcon(13) : plusIcon(13), "Include To");
           if (typeof input.focus === "function") input.focus();
         });
         chips.appendChild(toChip);
@@ -521,13 +609,13 @@
       sum.className = "inbox-rule-bidi";
       sum.textContent = summarizeRule(postSaveState.rule);
       copy.appendChild(sum);
-      copy.append(". Preview matching messages in your downloaded Inbox before making changes.");
+      copy.append(".");
 
       const applyBtn = d.createElement("button");
       applyBtn.type = "button";
       applyBtn.id = "inbox-rule-post-save-apply";
-      applyBtn.className = "primary";
-      applyBtn.textContent = "Apply to downloaded Inbox…";
+      applyBtn.className = "primary inbox-rule-icon-btn";
+      setButtonIconLabel(applyBtn, filterIcon(14), "Apply to downloaded Inbox…");
       applyBtn.setAttribute("aria-haspopup", "dialog");
       applyBtn.addEventListener("click", () => {
         const current = postSaveState;
@@ -547,8 +635,8 @@
 
     const dismiss = d.createElement("button");
     dismiss.type = "button";
-    dismiss.className = "ghost";
-    dismiss.textContent = "Dismiss";
+    dismiss.className = "ghost inbox-rule-icon-btn";
+    setButtonIconLabel(dismiss, closeIcon(13), "Dismiss");
     dismiss.addEventListener("click", () => clearPostSavePrompt());
     actions.appendChild(dismiss);
 
@@ -601,8 +689,8 @@
 
     const btn = d.createElement("button");
     btn.type = "button";
-    btn.className = "ghost inbox-rule-apply-btn";
-    btn.textContent = "Apply to downloaded Inbox…";
+    btn.className = "ghost inbox-rule-apply-btn inbox-rule-icon-btn";
+    setButtonIconLabel(btn, filterIcon(14), "Apply to downloaded Inbox…");
     btn.setAttribute("aria-haspopup", "dialog");
     btn.setAttribute("aria-label", "Apply " + summarizeRule(row) + " to downloaded Inbox");
     btn.addEventListener("click", () => {
@@ -649,7 +737,11 @@
         statusEl.textContent = "";
         statusEl.classList.remove("error");
       }
-      if (matchesBox) matchesBox.replaceChildren();
+      if (matchesBox) {
+        matchesBox.classList.remove("is-loading");
+        matchesBox.setAttribute("aria-busy", "false");
+        matchesBox.replaceChildren();
+      }
       return;
     }
 
@@ -677,28 +769,38 @@
         const total = Number(preview.totalMatched || matches.length);
         const limit = Number(preview.batchLimit || MAX_BATCH_LIMIT);
         capNote.textContent =
-          `Showing first ${matches.length} of ${total} matching messages (${limit}-message batch limit). Run again after this batch to handle remaining matches.`;
+          `Showing first ${matches.length} of ${total} matches (${limit} per batch). Run again for the rest.`;
       } else {
         capNote.textContent = "";
       }
     }
 
     if (matchesBox) {
+      const isPreviewing = session.phase === "previewing";
+      matchesBox.classList.toggle("is-loading", isPreviewing);
+      matchesBox.setAttribute("aria-busy", isPreviewing ? "true" : "false");
       matchesBox.replaceChildren();
-      if (session.phase === "previewing") {
+      if (isPreviewing) {
+        const pending = d.createElement("div");
+        pending.className = "body-pending inbox-rule-apply-pending";
+        pending.setAttribute("role", "status");
+        const spin = d.createElement("div");
+        spin.className = "page-busy-spin";
+        spin.setAttribute("aria-hidden", "true");
         const p = d.createElement("p");
-        p.className = "inbox-rule-apply-empty";
-        p.textContent = "Scanning downloaded Inbox headers…";
-        matchesBox.appendChild(p);
+        p.className = "body-pending-label";
+        p.textContent = "Scanning Inbox…";
+        pending.append(spin, p);
+        matchesBox.appendChild(pending);
       } else if (session.phase === "error") {
         const p = d.createElement("p");
         p.className = "inbox-rule-apply-empty";
-        p.textContent = "Preview could not be loaded.";
+        p.textContent = "Could not load preview.";
         matchesBox.appendChild(p);
       } else if (!matches.length) {
         const p = d.createElement("p");
         p.className = "inbox-rule-apply-empty";
-        p.textContent = "No downloaded Inbox messages match this rule.";
+        p.textContent = "No matching Inbox messages.";
         matchesBox.appendChild(p);
       } else {
         const ul = d.createElement("ul");
@@ -760,14 +862,20 @@
       const canConfirm = session.phase === "ready" && matches.length > 0;
       confirmBtn.hidden = session.phase === "applying" || session.phase === "done";
       confirmBtn.disabled = !canConfirm;
+      confirmBtn.classList.add("inbox-rule-icon-btn");
       const count = matches.length;
-      confirmBtn.textContent = count === 1 ? "Apply to 1 message" : `Apply to ${count} messages`;
+      setButtonIconLabel(
+        confirmBtn,
+        checkIcon(14),
+        count === 1 ? "Apply to 1 message" : `Apply to ${count} messages`
+      );
     }
 
     if (stopBtn) {
       stopBtn.hidden = session.phase !== "applying";
       stopBtn.disabled = session.phase !== "applying" || session.stopRequested;
-      stopBtn.textContent = session.stopRequested ? "Stopping…" : "Stop";
+      stopBtn.classList.add("inbox-rule-icon-btn");
+      setButtonIconLabel(stopBtn, closeIcon(14), session.stopRequested ? "Stopping…" : "Stop");
     }
 
     if (cancelBtn) {
@@ -818,11 +926,11 @@
   async function openApplyDialog({ account, backend, rule, opener } = {}) {
     if (!account || !rule) return false;
     if (isBlockedSenderRule(rule)) {
-      host?.showInboxRuleStatus?.("Blocked-sender rules are managed in Email Brain → Blocked Senders.", true);
+      host?.showInboxRuleStatus?.("Manage blocked senders in Email Brain → Blocked Senders.", true);
       return false;
     }
     if (hasPermanentDelete(rule)) {
-      host?.showInboxRuleStatus?.("Permanent delete is not allowed when applying inbox rules.", true);
+      host?.showInboxRuleStatus?.("Permanent delete is not allowed.", true);
       return false;
     }
     const resolvedBackend = backend || rulesBackend(account);
@@ -849,7 +957,7 @@
       appliedCount: 0,
       skippedCount: 0,
       totalSelected: 0,
-      statusText: "Scanning downloaded Inbox headers…",
+      statusText: "Scanning Inbox…",
       statusError: false,
       opener: openerEl,
     };
@@ -875,7 +983,7 @@
       if (!isSessionCurrent(session)) return false;
       if (res && res.cancelled) {
         session.phase = "error";
-        session.statusText = "Preview was cancelled.";
+        session.statusText = "Preview cancelled.";
         session.statusError = false;
         paintApplyDialog();
         return false;
@@ -887,8 +995,8 @@
       session.phase = "ready";
       session.statusError = false;
       session.statusText = matches.length
-        ? `${totalMatched} matching ${totalMatched === 1 ? "message" : "messages"} in downloaded Inbox (scanned ${scanned} headers).`
-        : `No downloaded Inbox messages match this rule (scanned ${scanned} headers).`;
+        ? `${totalMatched} ${totalMatched === 1 ? "match" : "matches"} in Inbox (${scanned} scanned).`
+        : `No Inbox matches (${scanned} scanned).`;
       paintApplyDialog();
       const focusTarget = matches.length ? el("inbox-rule-apply-confirm") : el("inbox-rule-apply-cancel");
       if (focusTarget && typeof focusTarget.focus === "function") focusTarget.focus();
@@ -908,7 +1016,7 @@
     if (!session || session.phase !== "applying" || session.stopRequested) return false;
     session.stopRequested = true;
     cancelEpoch += 1;
-    session.statusText = `Stopping… (${session.appliedCount} applied so far)`;
+    session.statusText = `Stopping… (${session.appliedCount} applied)`;
     session.statusError = false;
     paintApplyDialog();
     fireIngressCancel(cancelEpoch);
@@ -920,7 +1028,7 @@
     if (!session || !isSessionCurrent(session) || session.phase !== "ready") return false;
     if (hasPermanentDelete(session.rule)) {
       session.statusError = true;
-      session.statusText = "Permanent delete is not allowed when applying inbox rules.";
+      session.statusText = "Permanent delete is not allowed.";
       paintApplyDialog();
       return false;
     }
@@ -977,7 +1085,7 @@
         session.skippedCount += Number(res?.skippedCount || 0);
         const processed = Math.min(emailIds.length, session.appliedCount + session.skippedCount);
         session.statusText = session.stopRequested
-          ? `Stopping… (${session.appliedCount} applied so far)`
+          ? `Stopping… (${session.appliedCount} applied)`
           : `Applying… ${processed} of ${emailIds.length}`;
         paintApplyDialog();
         if (res?.cancelled || session.stopRequested) {
