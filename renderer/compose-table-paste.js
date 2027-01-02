@@ -5,8 +5,38 @@
   const MAX_ROWS = 200;
   const MAX_COLUMNS = 20;
   const MAX_CELLS = 2000;
-  const noTable = "Copy at least two spreadsheet columns, then paste the tab-separated text here.";
-  const tooLarge = "Use up to 200 rows, 20 columns and 2,000 cells (128 KiB of text).";
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  const noTable = "Copy at least two spreadsheet columns and paste here.";
+  const tooLarge = "Limit: 200 rows, 20 columns, 2,000 cells (128 KiB).";
+
+  function createTableIcon() {
+    const svg = document.createElementNS(SVG_NS, "svg");
+    svg.setAttribute("class", "ico ico-format");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("width", "16");
+    svg.setAttribute("height", "16");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "2");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    svg.setAttribute("aria-hidden", "true");
+    const rect = document.createElementNS(SVG_NS, "rect");
+    rect.setAttribute("class", "ico-p");
+    rect.setAttribute("x", "3");
+    rect.setAttribute("y", "4");
+    rect.setAttribute("width", "18");
+    rect.setAttribute("height", "16");
+    rect.setAttribute("rx", "2");
+    const rowLine = document.createElementNS(SVG_NS, "path");
+    rowLine.setAttribute("class", "ico-p ico-table-line");
+    rowLine.setAttribute("d", "M3 10h18M3 15h18");
+    const colLine = document.createElementNS(SVG_NS, "path");
+    colLine.setAttribute("class", "ico-p");
+    colLine.setAttribute("d", "M9 4v16M15 4v16");
+    svg.append(rect, rowLine, colLine);
+    return svg;
+  }
 
   function parse(text) {
     if (!text?.includes("\t")) return { error: noTable };
@@ -106,8 +136,9 @@
   function createTable(rows, options = {}) {
     const firstRowIsHeader = Boolean(options?.firstRowIsHeader);
     const table = document.createElement("table");
-    table.setAttribute("border", "1");
-    table.setAttribute("cellpadding", "4");
+    table.className = "compose-pasted-table";
+    table.setAttribute("cellspacing", "0");
+    table.setAttribute("cellpadding", "6");
 
     if (firstRowIsHeader && rows.length > 0) {
       const head = table.createTHead();
@@ -197,6 +228,30 @@
     const preview = $("compose-paste-table-preview");
     const message = $("compose-paste-table-status");
     const insert = $("compose-paste-table-insert");
+    const title = $("compose-paste-table-title");
+    if (title && !title.querySelector("svg.ico")) {
+      title.prepend(createTableIcon());
+    }
+    let busyOverlay = dialog.querySelector(".compose-paste-table-busy");
+    if (!busyOverlay) {
+      busyOverlay = document.createElement("div");
+      busyOverlay.className = "compose-paste-table-busy";
+      busyOverlay.setAttribute("role", "status");
+      busyOverlay.setAttribute("aria-live", "polite");
+      busyOverlay.hidden = true;
+      const spinner = document.createElement("span");
+      spinner.className = "compose-paste-table-spin";
+      spinner.setAttribute("aria-hidden", "true");
+      const label = document.createElement("span");
+      label.textContent = "Reading clipboard…";
+      busyOverlay.append(spinner, label);
+      dialog.append(busyOverlay);
+    }
+    function setBusy(active) {
+      busyOverlay.hidden = !active;
+      if (active) dialog.setAttribute("aria-busy", "true");
+      else dialog.removeAttribute("aria-busy");
+    }
     const { optionsRow, headerToggle, summaryBadge } = ensureOptionsBar(preview);
     let remembered = null;
     let operation = null;
@@ -258,6 +313,7 @@
       const range = op?.range;
       const finalize = () => {
         if (operation !== op) return;
+        setBusy(false);
         operation = null;
         input.value = "";
         preview.replaceChildren();
@@ -291,7 +347,7 @@
       if (dialog.open && dialog.dataset.closing !== "1") return;
       const range = document.activeElement === editor ? rememberRange(editor)
         : remembered?.owner === owner() ? remembered.range : rememberRange(editor);
-      if (!authored(editor, range)) return notify("Place the cursor in the message body to paste a table.");
+      if (!authored(editor, range)) return notify("Click inside the message body to paste a table.");
       const target = { range, owner: owner(), html: editor.innerHTML, edited: false, rows: null, paddedRows: 0 };
       operation = target;
       preview.hidden = true;
@@ -302,13 +358,19 @@
       if (motion?.openModal) motion.openModal(dialog);
       else if (!dialog.open) dialog.showModal();
       input.focus();
-      try {
-        const text = await navigator.clipboard.readText();
-        if (current(target) && !target.edited && text?.includes("\t")) {
-          if (text.length <= MAX_BYTES) input.value = text;
-          show(text);
+      if (typeof navigator !== "undefined" && typeof navigator.clipboard?.readText === "function") {
+        setBusy(true);
+        try {
+          const text = await navigator.clipboard.readText();
+          if (current(target) && !target.edited && text?.includes("\t")) {
+            if (text.length <= MAX_BYTES) input.value = text;
+            show(text);
+          }
+        } catch { /* The focused field still accepts native plain-text paste. */ }
+        finally {
+          if (operation === target || !dialog.open) setBusy(false);
         }
-      } catch { /* The focused field still accepts native plain-text paste. */ }
+      }
     });
 
     input.addEventListener("input", () => {
@@ -328,7 +390,7 @@
       event.preventDefault();
       if (dialog.dataset.closing === "1" || !operation?.rows) return;
       if (!available() || !current(operation)) {
-        message.textContent = "The draft changed. Cancel and choose Paste as table again.";
+        message.textContent = "Draft changed. Reopen Paste as table.";
         insert.disabled = true;
         return;
       }
@@ -345,12 +407,12 @@
       const finishInsert = () => {
         if (dialog.open || !available() || target.owner !== owner() || target.html !== editor.innerHTML
             || !authored(editor, target.range)) {
-          notify("The draft changed. Choose Paste as table again.");
+          notify("Draft changed. Paste the table again.");
           return;
         }
         restoreRange(editor, target.range);
         if (document.execCommand("insertHTML", false, html)) restoreQuoteStyles(editor);
-        else notify("Could not insert the table.");
+        else notify("Couldn't insert table.");
       };
       if (!dialog.open) finishInsert();
       else void afterClose.then(finishInsert);
