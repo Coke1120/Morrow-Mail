@@ -141,6 +141,36 @@ static NSString *attachmentPanelKey(BOOL isReader, id rawRequestId) {
     return [NSString stringWithFormat:@"%@:%@", isReader ? @"reader" : @"main", trimmed];
 }
 
+static NSString *normalizedThemeValue(id raw) {
+    NSString *str = nil;
+    if ([raw isKindOfClass:NSString.class]) {
+        str = (NSString *)raw;
+    } else if ([raw isKindOfClass:NSDictionary.class]) {
+        NSDictionary *dict = (NSDictionary *)raw;
+        if ([dict[@"theme"] isKindOfClass:NSString.class]) {
+            str = (NSString *)dict[@"theme"];
+        } else if ([dict[@"data"] isKindOfClass:NSDictionary.class]
+                   && [dict[@"data"][@"theme"] isKindOfClass:NSString.class]) {
+            str = (NSString *)dict[@"data"][@"theme"];
+        }
+    }
+    if (!str.length) return nil;
+    NSString *lower = [[str stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] lowercaseString];
+    if ([lower isEqualToString:@"dark"] || [lower isEqualToString:@"light"] || [lower isEqualToString:@"system"]) {
+        return lower;
+    }
+    return nil;
+}
+
+static NSString *hexStringForColor(NSColor *color) {
+    NSColor *rgb = [color colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+    if (!rgb) return @"";
+    int r = (int)lround(rgb.redComponent * 255.0);
+    int g = (int)lround(rgb.greenComponent * 255.0);
+    int b = (int)lround(rgb.blueComponent * 255.0);
+    return [NSString stringWithFormat:@"#%02x%02x%02x", r, g, b];
+}
+
 @protocol MorrowUNMutableContent <NSObject>
 @property(nonatomic, copy) NSString *title;
 @property(nonatomic, copy) NSString *body;
@@ -204,6 +234,7 @@ static NSString *attachmentPanelKey(BOOL isReader, id rawRequestId) {
 @property(nonatomic, strong) NSNumber *translateID;
 @property(nonatomic, copy) NSString *channel;
 @property(nonatomic, copy) NSString *revealToken;
+@property(nonatomic, copy) NSString *themeCandidate;
 @end
 
 @implementation PendingWebReply
@@ -327,6 +358,7 @@ static NSString *attachmentPanelKey(BOOL isReader, id rawRequestId) {
 @property(nonatomic, strong) NSDictionary *smokeLastShellAction;
 @property(nonatomic) BOOL smokeFailNextShellAction;
 @property(nonatomic, copy) NSString *smokeScratchDir;
+@property(nonatomic, copy) NSString *currentTheme;
 @property(nonatomic, strong) NSMutableDictionary<NSValue *, NSMutableDictionary *> *webViewRecoveryState;
 - (void)startStdinReaderThread;
 - (void)fail:(NSString *)message;
@@ -377,6 +409,68 @@ static NSString *attachmentPanelKey(BOOL isReader, id rawRequestId) {
     return [self makeWebView:frame persistent:YES];
 }
 
+- (NSColor *)backgroundColorForTheme:(NSString *)theme {
+    NSColor *darkColor = [NSColor colorWithSRGBRed:(20.0 / 255.0) green:(20.0 / 255.0) blue:(20.0 / 255.0) alpha:1.0];
+    NSColor *lightColor = [NSColor colorWithSRGBRed:(246.0 / 255.0) green:(247.0 / 255.0) blue:(245.0 / 255.0) alpha:1.0];
+    if ([theme isEqualToString:@"dark"]) return darkColor;
+    if ([theme isEqualToString:@"light"]) return lightColor;
+    NSAppearanceName best = [NSApp.effectiveAppearance bestMatchFromAppearancesWithNames:@[
+        NSAppearanceNameDarkAqua, NSAppearanceNameAqua
+    ]];
+    return [best isEqualToString:NSAppearanceNameDarkAqua] ? darkColor : lightColor;
+}
+
+- (void)applyTheme:(NSString *)theme toWindow:(NSWindow *)window {
+    if (!window) return;
+    if ([theme isEqualToString:@"dark"]) {
+        window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    } else if ([theme isEqualToString:@"light"]) {
+        window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
+    } else {
+        window.appearance = nil;
+    }
+    NSColor *bg = [self backgroundColorForTheme:theme];
+    window.backgroundColor = bg;
+    if ([window.contentView isKindOfClass:WKWebView.class]) {
+        if (@available(macOS 12.0, *)) {
+            ((WKWebView *)window.contentView).underPageBackgroundColor = bg;
+        }
+    }
+}
+
+- (void)applyThemeToAllWindows:(NSString *)theme {
+    self.currentTheme = theme;
+    [self applyTheme:theme toWindow:self.window];
+    [self applyTheme:theme toWindow:self.readerWindow];
+    [self applyTheme:theme toWindow:self.pdfWindow];
+    for (ComposeWindow *compose in self.composeWindows.allValues) {
+        [self applyTheme:theme toWindow:compose.window];
+    }
+    for (NSWindow *win in self.translateWindows.allValues) {
+        [self applyTheme:theme toWindow:win];
+    }
+}
+
+- (void)syncThemeFromChannel:(NSString *)channel replyValue:(id)replyValue fallbackCandidate:(NSString *)candidate {
+    if (!channel.length) return;
+    BOOL isThemeChannel = [channel isEqualToString:@"config:getTheme"]
+        || [channel isEqualToString:@"config:setTheme"]
+        || [channel isEqualToString:@"settings:get"]
+        || [channel isEqualToString:@"settings:save"];
+    if (!isThemeChannel) return;
+    NSString *theme = normalizedThemeValue(replyValue);
+    if (!theme && candidate.length) {
+        BOOL failedEnvelope = [replyValue isKindOfClass:NSDictionary.class]
+            && ([replyValue[@"success"] isEqual:@NO] || [replyValue[@"ok"] isEqual:@NO]);
+        if (!failedEnvelope) {
+            theme = candidate;
+        }
+    }
+    if (theme) {
+        [self applyThemeToAllWindows:theme];
+    }
+}
+
 - (NSWindow *)makeWindow:(NSRect)frame view:(WKWebView *)view kind:(NSString *)kind {
     NSMutableArray *displays = [NSMutableArray new];
     for (NSScreen *screen in NSScreen.screens) {
@@ -404,6 +498,17 @@ static NSString *attachmentPanelKey(BOOL isReader, id rawRequestId) {
     window.delegate = self;
     window.contentView = view;
     window.initialFirstResponder = view;
+    NSScreen *targetScreen = window.screen ?: self.window.screen ?: NSScreen.mainScreen ?: NSScreen.screens.firstObject;
+    BOOL isMainKind = [kind isEqualToString:@"main"];
+    CGFloat minW = isMainKind ? 760.0 : 520.0;
+    CGFloat minH = isMainKind ? 520.0 : 420.0;
+    if (targetScreen) {
+        NSRect maxContent = [window contentRectForFrameRect:targetScreen.visibleFrame];
+        if (maxContent.size.width > 0.0) minW = MIN(minW, maxContent.size.width);
+        if (maxContent.size.height > 0.0) minH = MIN(minH, maxContent.size.height);
+    }
+    window.contentMinSize = NSMakeSize(minW, minH);
+    [self applyTheme:self.currentTheme toWindow:window];
     if (!hasOrigin) [window center];
     return window;
 }
@@ -430,9 +535,10 @@ static NSString *attachmentPanelKey(BOOL isReader, id rawRequestId) {
 
     NSMenuItem *appItem = [[NSMenuItem alloc] initWithTitle:@"Morrow Mail" action:nil keyEquivalent:@""];
     NSMenu *appMenu = [[NSMenu alloc] initWithTitle:@"Morrow Mail"];
-    [appMenu addItemWithTitle:@"About Morrow Mail"
-                       action:@selector(orderFrontStandardAboutPanel:)
-                keyEquivalent:@""];
+    NSMenuItem *aboutItem = [appMenu addItemWithTitle:@"About Morrow Mail"
+                                               action:@selector(openAboutMenu:)
+                                        keyEquivalent:@""];
+    aboutItem.target = self;
     [appMenu addItem:[NSMenuItem separatorItem]];
     NSMenuItem *settingsItem = [appMenu addItemWithTitle:@"Settings…"
                                                   action:@selector(openSettingsMenu:)
@@ -507,6 +613,11 @@ static NSString *attachmentPanelKey(BOOL isReader, id rawRequestId) {
     [editMenu addItemWithTitle:@"Select All"
                         action:@selector(selectAll:)
                  keyEquivalent:@"a"];
+    [editMenu addItem:[NSMenuItem separatorItem]];
+    NSMenuItem *findItem = [editMenu addItemWithTitle:@"Find…"
+                                               action:@selector(findMenu:)
+                                        keyEquivalent:@"f"];
+    findItem.target = self;
     editItem.submenu = editMenu;
     [menuBar addItem:editItem];
 
@@ -514,7 +625,8 @@ static NSString *attachmentPanelKey(BOOL isReader, id rawRequestId) {
     NSMenu *viewMenu = [[NSMenu alloc] initWithTitle:@"View"];
     NSMenuItem *reloadItem = [viewMenu addItemWithTitle:@"Reload"
                                                  action:@selector(reloadActiveView:)
-                                          keyEquivalent:@"r"];
+                                          keyEquivalent:@"R"];
+    reloadItem.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;
     reloadItem.target = self;
     [viewMenu addItem:[NSMenuItem separatorItem]];
     NSMenuItem *actualSizeItem = [viewMenu addItemWithTitle:@"Actual Size"
@@ -578,6 +690,14 @@ static NSString *attachmentPanelKey(BOOL isReader, id rawRequestId) {
     self.aiSetupEntry = [NSURL URLWithString:@"morrow://local/renderer/ai-setup.html"];
     [self setupUserNotifications];
     [self setupMainMenu];
+    NSDictionary *initialThemeReply = [self rustReply:@{
+        @"source": @"main",
+        @"request": @{@"operation": @"invoke", @"channel": @"config:getTheme"}
+    }];
+    NSString *initialTheme = normalizedThemeValue(initialThemeReply[@"value"]);
+    if (initialTheme) {
+        self.currentTheme = initialTheme;
+    }
     NSScreen *initialScreen = NSScreen.mainScreen ?: NSScreen.screens.firstObject;
     NSRect initialVisible = initialScreen ? initialScreen.visibleFrame : NSMakeRect(0, 0, 1240, 792);
     CGFloat initW = initialVisible.size.width > 0 ? MIN(1240.0, initialVisible.size.width) : 1240.0;
@@ -753,6 +873,12 @@ static NSString *attachmentPanelKey(BOOL isReader, id rawRequestId) {
     if (item.action == @selector(openSettingsMenu:) || item.action == @selector(newMailMenu:)) {
         return self.webView != nil && !self.shellClosed && self.mainLoaded;
     }
+    if (item.action == @selector(findMenu:)) {
+        if (NSApp.keyWindow && NSApp.keyWindow != self.window) {
+            return NO;
+        }
+        return self.webView != nil && !self.shellClosed && self.mainLoaded;
+    }
     if (item.action == @selector(reloadActiveView:) || item.action == @selector(resetPageZoom:)) {
         WKWebView *view = [self activeWebViewForMenu];
         return view != nil && view != self.pdfView;
@@ -776,6 +902,16 @@ static NSString *attachmentPanelKey(BOOL isReader, id rawRequestId) {
     [self.window makeKeyAndOrderFront:nil];
 }
 
+- (void)openAboutMenu:(id)sender {
+    if (self.webView && !self.shellClosed && self.mainLoaded) {
+        [self bringMainWindowForward];
+        [self deliverBackgroundEvents:@[@{@"channel": @"host:menuAction", @"payload": @{@"action": @"about"}}]
+                               target:@"main" targetId:nil];
+        return;
+    }
+    [NSApp orderFrontStandardAboutPanel:sender];
+}
+
 - (void)openSettingsMenu:(__unused id)sender {
     if (!self.webView || self.shellClosed || !self.mainLoaded) return;
     [self bringMainWindowForward];
@@ -787,6 +923,13 @@ static NSString *attachmentPanelKey(BOOL isReader, id rawRequestId) {
     if (!self.webView || self.shellClosed || !self.mainLoaded) return;
     [self bringMainWindowForward];
     [self deliverBackgroundEvents:@[@{@"channel": @"host:menuAction", @"payload": @{@"action": @"new-mail"}}]
+                           target:@"main" targetId:nil];
+}
+
+- (void)findMenu:(__unused id)sender {
+    if (!self.webView || self.shellClosed || !self.mainLoaded) return;
+    [self bringMainWindowForward];
+    [self deliverBackgroundEvents:@[@{@"channel": @"host:menuAction", @"payload": @{@"action": @"find"}}]
                            target:@"main" targetId:nil];
 }
 
@@ -848,6 +991,24 @@ static NSString *attachmentPanelKey(BOOL isReader, id rawRequestId) {
     CGFloat rightWidth = visible.size.width - leftWidth;
     NSRect leftFrame = NSMakeRect(visible.origin.x, visible.origin.y, leftWidth, visible.size.height);
     NSRect rightFrame = NSMakeRect(visible.origin.x + leftWidth, visible.origin.y, rightWidth, visible.size.height);
+    NSWindow *leftWindow = (companion == self.pdfWindow) ? self.readerWindow : companion;
+    NSWindow *rightWindow = (companion == self.pdfWindow) ? companion : self.readerWindow;
+    NSSize leftMaxContent = [leftWindow contentRectForFrameRect:leftFrame].size;
+    NSSize rightMaxContent = [rightWindow contentRectForFrameRect:rightFrame].size;
+    if (leftMaxContent.width > 0.0 && leftMaxContent.height > 0.0) {
+        NSSize curMin = leftWindow.contentMinSize;
+        if (curMin.width > leftMaxContent.width || curMin.height > leftMaxContent.height) {
+            leftWindow.contentMinSize = NSMakeSize(MIN(curMin.width, leftMaxContent.width),
+                                                   MIN(curMin.height, leftMaxContent.height));
+        }
+    }
+    if (rightMaxContent.width > 0.0 && rightMaxContent.height > 0.0) {
+        NSSize curMin = rightWindow.contentMinSize;
+        if (curMin.width > rightMaxContent.width || curMin.height > rightMaxContent.height) {
+            rightWindow.contentMinSize = NSMakeSize(MIN(curMin.width, rightMaxContent.width),
+                                                    MIN(curMin.height, rightMaxContent.height));
+        }
+    }
     // Position readerWindow first so an attached child pdfWindow does not shift when reader moves.
     if (companion == self.pdfWindow) {
         [self.readerWindow setFrame:leftFrame display:YES];
@@ -2166,6 +2327,9 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
     id replyValue = [self resolveAttachmentShellReply:result[@"value"]
                                               channel:pending.channel
                                           revealToken:pending.revealToken];
+    if (!result[@"error"]) {
+        [self syncThemeFromChannel:pending.channel replyValue:replyValue fallbackCandidate:pending.themeCandidate];
+    }
     reply(replyValue, result[@"error"]);
     BOOL deliveredViaBus = [result[@"events"] isKindOfClass:NSArray.class];
     if (deliveredViaBus) {
@@ -3001,6 +3165,57 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
             }, nil);
             return;
         }
+        if ((main || reader) && [action isEqual:@"inspectWindowChrome"]) {
+            NSDictionary *(^describeWin)(NSWindow *) = ^NSDictionary *(NSWindow *w) {
+                if (!w) return nil;
+                return @{
+                    @"appearance": w.appearance ? (w.appearance.name ?: @"") : NSNull.null,
+                    @"backgroundColorHex": hexStringForColor(w.backgroundColor),
+                    @"contentMinSize": @{
+                        @"width": @(w.contentMinSize.width),
+                        @"height": @(w.contentMinSize.height),
+                    },
+                };
+            };
+            NSMutableArray *composeList = [NSMutableArray new];
+            for (NSNumber *cid in self.composeWindows) {
+                NSDictionary *desc = describeWin(self.composeWindows[cid].window);
+                if (desc) {
+                    NSMutableDictionary *entry = [desc mutableCopy];
+                    entry[@"id"] = cid;
+                    [composeList addObject:entry];
+                }
+            }
+            reply(@{
+                @"theme": self.currentTheme ?: NSNull.null,
+                @"main": describeWin(self.window) ?: NSNull.null,
+                @"reader": describeWin(self.readerWindow) ?: NSNull.null,
+                @"compose": composeList,
+            }, nil);
+            return;
+        }
+        if (main && [action isEqual:@"verifySystemAppearanceReset"]) {
+            NSString *prev = self.currentTheme;
+            [self applyThemeToAllWindows:@"system"];
+            BOOL systemNil = (self.window != nil && self.window.appearance == nil);
+            [self applyThemeToAllWindows:prev];
+            BOOL restored = (prev == nil)
+                ? (self.window.appearance == nil)
+                : ([prev isEqualToString:@"dark"]
+                    ? [self.window.appearance.name isEqualToString:NSAppearanceNameDarkAqua]
+                    : [self.window.appearance.name isEqualToString:NSAppearanceNameAqua]);
+            reply(@{
+                @"ok": (systemNil && restored) ? @YES : @NO,
+                @"systemAppearanceIsNil": systemNil ? @YES : @NO,
+                @"restored": restored ? @YES : @NO,
+            }, nil);
+            return;
+        }
+        if (main && [action isEqual:@"triggerAboutMenu"]) {
+            [self openAboutMenu:nil];
+            reply(@YES, nil);
+            return;
+        }
         if (main && [action isEqual:@"inspectMainMenu"]) {
             NSMutableArray *submenus = [NSMutableArray new];
             NSMenuItem *previewItem = nil;
@@ -3071,8 +3286,10 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
             NSString *charsIgnoring = shift ? key.uppercaseString : key.lowercaseString;
             unsigned short keyCode = 0;
             NSString *lowerKey = charsIgnoring.lowercaseString;
-            if ([lowerKey isEqualToString:@"z"]) keyCode = 6;
+            if ([lowerKey isEqualToString:@"f"]) keyCode = 3;
+            else if ([lowerKey isEqualToString:@"z"]) keyCode = 6;
             else if ([lowerKey isEqualToString:@"w"]) keyCode = 13;
+            else if ([lowerKey isEqualToString:@"r"]) keyCode = 15;
             else if ([lowerKey isEqualToString:@"="]) keyCode = 24;
             else if ([lowerKey isEqualToString:@"-"]) keyCode = 27;
             else if ([lowerKey isEqualToString:@"0"]) keyCode = 29;
@@ -3205,6 +3422,10 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
     pending.channel = [channel isKindOfClass:NSString.class] ? (NSString *)channel : nil;
 
     id rawPayload = message.body[@"payload"];
+    if ([pending.channel isEqualToString:@"config:setTheme"]
+        || [pending.channel isEqualToString:@"settings:save"]) {
+        pending.themeCandidate = normalizedThemeValue(rawPayload);
+    }
     NSDictionary *payloadDict = [rawPayload isKindOfClass:NSDictionary.class] ? (NSDictionary *)rawPayload : nil;
     if ((main || reader) && invoke && [channel isEqual:@"reader:openExternalLink"]) {
         if (data.length > 4096) {
