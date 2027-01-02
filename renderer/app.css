@@ -8541,7 +8541,7 @@ textarea { min-height: 140px; resize: vertical; }
 .unified-search-bar {
   flex: 1 1 130px;
   min-width: 0;
-  overflow: hidden;
+  overflow: visible;
   display: flex;
   align-items: center;
   gap: 3px;
@@ -9494,6 +9494,7 @@ html[data-window="translate"] #reader .translate-column h2 {
     overflow: auto;
   }
   #shell[data-mail-layout] > .side, #shell[data-mail-layout] > #messages, #shell[data-mail-layout] > #reader-area { grid-column: 1; grid-row: auto; }
+  #shell[data-welcome="1"] #welcome-connect { grid-column: 1; grid-row: auto; margin: 8px; }
   #shell[data-mail-layout="window"] { grid-template-rows: 120px minmax(max(var(--mail-list-min-height, 200px), 320px), 1fr); }
 }
 

@@ -406,9 +406,9 @@ const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     await evaluate("state.allInbox=true;renderAccounts()");
     assert.equal(await evaluate("document.getElementById('mail-ooo').checkVisibility()"), false, "Out of Office panel stays out of the sidebar");
     assert.equal(await evaluate("document.getElementById('scheduled-open') === null && document.getElementById('mail-ooo-open') === null"), true, "Redundant Scheduled and Out of Office buttons removed from #side-mail");
-    const openAccountOoo = async () => {
+    const openAccountOoo = async (accountIndex = 0) => {
       await evaluate(`(() => {
-        const more = document.querySelector('#folders .account-more-btn');
+        const more = document.querySelectorAll('#folders .account-more-btn')[${accountIndex}];
         more.click();
         const ooo = [...document.querySelectorAll('.organize-menu button.menuitem')].find(b => b.textContent.includes('Out of Office'));
         ooo.click();
@@ -430,7 +430,7 @@ const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     }
     assert.deepEqual(await evaluate("window.fixtureCalls.filter(call=>call.channel==='mail:vacationGet').map(call=>call.payload.accountId)"), ["leo","gmail"], "reopening uses cached selected-mailbox status");
     assert.equal(await evaluate("window.fixtureCalls.some(call=>call.channel==='mail:vacationPut')"), false, "opening and dismissing never writes provider settings");
-    await openAccountOoo();
+    await openAccountOoo(1);
     await evaluate(`window.originalOpenSettings=openSettings;window.originalAskConfirm=askConfirm;
       openSettings=()=>{};askConfirm=async()=>({ok:false});state.settingsAccountId='leo';
       oooBaseline=oooSnapshot();document.getElementById('ooo-subject').value='Unsaved reply subject';`);
@@ -438,7 +438,7 @@ const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     assert.equal(await evaluate("oooDirty() && state.settingsAccountId==='leo' && document.getElementById('mail-ooo-dialog').open"), true, "declining the unsaved edit guard preserves edits and the selected Settings mailbox");
     await evaluate("openSettings=originalOpenSettings;askConfirm=originalAskConfirm;oooBaseline='';document.getElementById('ooo-subject').value=''");
     await evaluate("manageMailVacation()");
-    await waitFor("!document.getElementById('mail-ooo-dialog').open && document.getElementById('settings').open", "Manage opens the chosen mailbox editor");
+    await waitFor("!document.getElementById('mail-ooo-dialog').open && document.getElementById('settings').open && state.settingsAccountId==='gmail'", "Manage opens the chosen mailbox editor");
     assert.equal(await evaluate("document.getElementById('settings-tab-ooo').getAttribute('aria-selected')"), "true");
     assert.equal(await evaluate("document.activeElement.id"), "ooo-refresh");
     assert.equal(await evaluate("window.fixtureCalls.some(call=>call.channel==='mail:vacationPut')"), false);

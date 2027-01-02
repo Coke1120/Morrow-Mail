@@ -9239,6 +9239,7 @@ function paintSidebarFolderTree(createConnectButton = connectButton) {
       }
       domNodes.push(entry.localHeadingRow);
     } else {
+      const moreLabel = "Account options for " + accountLabel(account);
       if (!entry.accountHeadingRow) {
         const row = document.createElement("div");
         row.className = "mailbox-account-row";
@@ -9246,7 +9247,7 @@ function paintSidebarFolderTree(createConnectButton = connectButton) {
         moreBtn.type = "button";
         moreBtn.className = "account-more-btn";
         moreBtn.setAttribute("aria-haspopup", "menu");
-        moreBtn.setAttribute("aria-label", "Account options for " + accountLabel(account));
+        moreBtn.setAttribute("aria-label", moreLabel);
         moreBtn.title = "Account options";
         moreBtn.appendChild(strokeIcon(["M5 12h.01", "M12 12h.01", "M19 12h.01"], 15, { icon: "more" }));
         moreBtn.addEventListener("click", (event) => {
@@ -9256,8 +9257,12 @@ function paintSidebarFolderTree(createConnectButton = connectButton) {
         });
         row.append(heading, moreBtn);
         entry.accountHeadingRow = row;
-      } else if (entry.accountHeadingRow.firstElementChild !== heading) {
-        entry.accountHeadingRow.prepend(heading);
+        entry.accountMoreBtn = moreBtn;
+      } else {
+        if (entry.accountHeadingRow.firstElementChild !== heading) {
+          entry.accountHeadingRow.prepend(heading);
+        }
+        entry.accountMoreBtn?.setAttribute("aria-label", moreLabel);
       }
       domNodes.push(entry.accountHeadingRow);
     }
@@ -9350,7 +9355,7 @@ function paintWelcomeConnect() {
   const card = $("welcome-connect");
   if (!shell || !card) return;
   const viewingLocalFolder = !!(selectedAccount()?.isLocal && state.folderId && foldersOf(state.localAccount).some((f) => f && f.id === state.folderId));
-  const showWelcome = !state.accounts.length && !viewingLocalFolder && !state.query;
+  const showWelcome = !state.accounts.length && !viewingLocalFolder && !state.query && !state.outbox;
   card.hidden = !showWelcome;
   if (shell.dataset) {
     if (showWelcome) shell.dataset.welcome = "1";
@@ -11778,11 +11783,17 @@ function setUnifiedSearchMode(mode, { focus = false, transfer = false } = {}) {
       }
     } else {
       const value = String(searchInput?.value || state.query || "").trim();
+      clearTimeout(listFilterTimer);
+      listFilterTimer = null;
+      listFilterEditPending = false;
+      filterBeforeComposition = null;
       if (searchInput) searchInput.value = "";
-      if (state.query) applySearch();
-      if (filterInput) {
-        filterInput.value = value;
-        if (value) applyListFilter();
+      if (value) endLocalFilterSearch();
+      if (filterInput) filterInput.value = value;
+      if (state.query) {
+        applySearch();
+      } else if (filterInput && value) {
+        applyListFilter();
       }
     }
   }
@@ -12985,6 +12996,7 @@ function finishSavedSearchEdit() {
 function runSavedSearch() {
   const entry = savedSearches.find(item => item.id === savedSearchId);
   if (!entry) return;
+  setUnifiedSearchMode("all");
   $("search-query").value = entry.query;
   $("search-date-from").value = entry.dateFrom;
   $("search-date-through").value = entry.dateThrough;
@@ -23600,6 +23612,7 @@ async function applySearch() {
   }
   if (wasOutbox !== state.outbox) renderAccounts();
   state.query = query;
+  if (query) setUnifiedSearchMode("all");
   syncMailListSortForCurrentView();
   const origin = query ? null : endLocalFilterSearch();
   if (origin && origin.folderId === localFilterSearchFolder()?.id) {
@@ -33214,9 +33227,12 @@ function showAgentTab(name, { skipBrainLoad = false } = {}) {
   const actionSurface = $("agent-actions-surface");
   if (actionSurface) actionSurface.hidden = name !== "home";
   const agentMeta = panel.querySelector(".agent-meta");
-  if (agentMeta) agentMeta.hidden = isBrain;
+  if (agentMeta) agentMeta.hidden = isBrain || agentNeedsKeyMode;
   if (agentNeedsKeyMode && !isBrain) syncAgentNeedsKeyState(agentPaintPayload, "");
   else if (isBrain && $("agent-setup")) $("agent-setup").hidden = true;
+  else if (!isBrain && !agentNeedsKeyMode && $("agent-setup") && agentStripAiState.configured !== null) {
+    $("agent-setup").hidden = agentStripAiState.configured === true && state.accounts.length > 0;
+  }
   // Switching sections should never scroll two competing containers.
   if (!changed) {
     if (isBrain && !skipBrainLoad) loadBrainTabData();
@@ -33444,7 +33460,11 @@ async function manageMailVacation() {
   await closeDialog("mail-ooo-dialog");
   openSettings();
   revealSettingsFold("ooo");
-  $("ooo-refresh").focus();
+  const pending = settingsFoldPending.get(settingsFoldKey("ooo"));
+  if (pending) await pending;
+  if ($("settings").open && $("settings-ooo")?.classList.contains("is-open")) {
+    $("ooo-refresh").focus();
+  }
 }
 
 let settingsVacationGen = 0;
@@ -36087,17 +36107,20 @@ async function refreshAiSetupState() {
     }
   } catch { /* keep previous */ }
   agentStripAiState = { configured, providerLabel, backgroundAuto };
+  const isBrain = agentTab === "brain";
+  const agentMeta = $("agent-panel")?.querySelector?.(".agent-meta");
+  if (agentMeta && (isBrain || agentNeedsKeyMode)) agentMeta.hidden = true;
   for (const space of ["agent", "brain"]) {
     const box = $(space + "-setup");
     if (!box) continue;
     if (space === "agent" && agentNeedsKeyMode) {
-      box.hidden = false;
+      box.hidden = isBrain;
       $(space + "-setup-copy").textContent = "Set up AI to see suggested todos, ask about your mail, and run skills.";
       $(space + "-setup-ai").hidden = false;
       $(space + "-setup-connect").hidden = state.accounts.length > 0;
       continue;
     }
-    box.hidden = configured === true && state.accounts.length > 0;
+    box.hidden = (space === "agent" && isBrain) || (configured === true && state.accounts.length > 0);
     $(space + "-setup-copy").textContent = !state.accounts.length ? "Connect a mailbox to use mail context. Cached profile and preferences remain available." : configured === false ? "Set up AI to ask questions and run skills. Cached content and local editing remain available." : "AI connection status is unknown. Open Settings → AI to check configuration.";
     $(space + "-setup-ai").hidden = configured === true;
     $(space + "-setup-connect").hidden = state.accounts.length > 0;
@@ -38511,6 +38534,7 @@ function syncAgentNeedsKeyState(payload, errorText) {
     if (needsKey) panel.dataset.agentNeedsKey = "1";
     else delete panel.dataset.agentNeedsKey;
   }
+  const isBrain = agentTab === "brain";
   const actions = typeof panel.querySelector === "function" ? panel.querySelector(".space-actions") : null;
   if (actions) actions.hidden = needsKey;
   const strip = $("agent-status-strip");
@@ -38518,9 +38542,9 @@ function syncAgentNeedsKeyState(payload, errorText) {
   const drawer = $("agent-instructions-drawer");
   if (drawer && needsKey) drawer.hidden = true;
   const nav = $("agent-nav");
-  if (nav) nav.hidden = needsKey;
+  if (nav) nav.hidden = false;
   const meta = typeof panel.querySelector === "function" ? panel.querySelector(".agent-meta") : null;
-  if (meta) meta.hidden = needsKey;
+  if (meta) meta.hidden = needsKey || isBrain;
   const chips = $("agent-skill-chips");
   const safety = $("agent-safety-review");
   const surface = $("agent-actions-surface");
@@ -38534,7 +38558,7 @@ function syncAgentNeedsKeyState(payload, errorText) {
     if (conv) conv.hidden = true;
     if (tools) tools.hidden = true;
     if (setup) {
-      setup.hidden = false;
+      setup.hidden = isBrain;
       const copy = $("agent-setup-copy");
       if (copy) copy.textContent = "Set up AI to see suggested todos, ask about your mail, and run skills.";
       const aiBtn = $("agent-setup-ai");
@@ -38543,7 +38567,7 @@ function syncAgentNeedsKeyState(payload, errorText) {
       if (connectBtn) connectBtn.hidden = state.accounts.length > 0;
     }
   } else if (wasNeedsKey) {
-    if (setup && agentStripAiState.configured !== false && state.accounts.length > 0) setup.hidden = true;
+    if (setup && (isBrain || (agentStripAiState.configured !== false && state.accounts.length > 0))) setup.hidden = true;
     if (chips) chips.hidden = agentTab !== "home";
     if (safety) safety.hidden = agentTab !== "home";
     if (surface) surface.hidden = agentTab !== "home";
