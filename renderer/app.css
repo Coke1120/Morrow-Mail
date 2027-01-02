@@ -6065,7 +6065,8 @@ button.attachment-name:hover { text-decoration: underline; }
   text-align: start;
 }
 
-#reader button.ghost,
+#reader > button.ghost,
+#reader > :not(#compose) button.ghost,
 .suggest-list button {
   height: 28px;
   padding: 0 8px;
@@ -6074,7 +6075,8 @@ button.attachment-name:hover { text-decoration: underline; }
   color: var(--ink);
 }
 
-#reader button.ghost:hover,
+#reader > button.ghost:hover,
+#reader > :not(#compose) button.ghost:hover,
 .suggest-list button:hover { background: var(--hover); }
 
 .reader-actions button[aria-pressed="true"] { background: var(--selected); color: var(--accent-ink); }
@@ -6085,7 +6087,7 @@ button.attachment-name:hover { text-decoration: underline; }
   background: color-mix(in srgb, var(--star) 18%, transparent);
 }
 
-#reader h2 {
+#reader > h2 {
   padding: 16px 20px 2px;
   font-size: 18px;
   font-weight: 600;
@@ -6519,12 +6521,275 @@ button.attachment-name:hover { text-decoration: underline; }
   flex: none;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 6px 8px;
   flex-wrap: wrap;
-  padding: 14px 22px 0;
+  padding: 12px 16px 0;
+  min-width: 0;
 }
 
-.compose-head h2 { margin: 0; }
+.compose-head h2 {
+  margin: 0;
+  min-width: 0;
+  flex: 1 1 90px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 15px;
+  line-height: 1.3;
+}
+
+.compose-head-actions {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  margin-left: auto;
+}
+
+.compose-head-actions #compose-quote-toggle {
+  min-width: 0;
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.compose-window-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+
+html[data-window="compose"] .compose-window-controls {
+  display: none;
+}
+
+#compose .compose-win-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 28px;
+  min-height: 28px;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 7px;
+  color: var(--muted);
+  flex: none;
+}
+
+#compose .compose-win-btn:hover:not(:disabled),
+#compose .compose-win-btn:focus-visible:not(:disabled) {
+  color: var(--ink);
+  background: var(--hover);
+}
+
+#compose .compose-win-btn:focus-visible {
+  outline: 2px solid var(--accent-ink);
+  outline-offset: 1px;
+}
+
+#compose:not([data-compose-minimized="true"]) #compose-minimize .compose-win-ico-restore,
+#compose[data-compose-minimized="true"] #compose-minimize .compose-win-ico-min,
+#compose:not([data-compose-mode="modal"]) #compose-expand .compose-win-ico-dock,
+#compose[data-compose-mode="modal"] #compose-expand .compose-win-ico-expand {
+  display: none;
+}
+
+/* Non-blocking bottom-right Docked Compose (main window default for New Mail & auto-floated drafts) */
+html:not([data-window="compose"]) #compose[open][data-compose-mode="docked"] {
+  position: fixed;
+  inset: auto;
+  right: 20px;
+  bottom: 0;
+  top: auto;
+  left: auto;
+  margin: 0;
+  width: min(480px, calc(100vw - 76px));
+  max-width: calc(100vw - 24px);
+  height: min(520px, calc(100vh - 24px));
+  max-height: calc(100vh - 24px);
+  border: 1px solid var(--line);
+  border-bottom: 0;
+  border-radius: 14px 14px 0 0;
+  box-shadow: var(--shadow-pop);
+  z-index: 25;
+}
+
+html[data-macos-titlebar="inset"]:not([data-macos-fullscreen="1"]):not([data-window="compose"]) #compose[open][data-compose-mode="docked"]:not([data-compose-minimized="true"]) {
+  height: min(520px, calc(100vh - 46px));
+  max-height: calc(100vh - 46px);
+}
+
+html:not([data-window="compose"]) #compose[open][data-compose-mode="docked"] > form {
+  flex: 1 1 auto;
+  height: 100%;
+  max-height: 100%;
+}
+
+html:not([data-window="compose"]) #compose[open][data-compose-mode="docked"] .compose-head {
+  padding: 8px 10px 6px 14px;
+  border-bottom: 1px solid var(--line);
+  background: var(--hover);
+}
+
+html:not([data-window="compose"]) #compose[open][data-compose-mode="docked"] #compose-note {
+  margin: 4px 14px 0;
+}
+
+html:not([data-window="compose"]) #compose[open][data-compose-mode="docked"] .compose-split {
+  flex: 1 1 0;
+  min-height: 0;
+  padding: 0 14px 8px;
+}
+
+html:not([data-window="compose"]) #compose[open][data-compose-mode="docked"] .compose-draft {
+  flex: 1 1 0;
+  min-height: 0;
+}
+
+html:not([data-window="compose"]) #compose[open][data-compose-mode="docked"] #compose-editor {
+  min-height: 132px;
+  flex: 1 1 140px;
+}
+
+html:not([data-window="compose"]) #compose[open][data-compose-mode="docked"] #compose-status {
+  padding: 2px 14px;
+}
+
+html:not([data-window="compose"]) #compose[open][data-compose-mode="docked"] > form > .row {
+  padding: 8px 14px;
+}
+
+/* Minimized 40px bottom-right draft bar */
+html:not([data-window="compose"]) #compose[open][data-compose-mode="docked"][data-compose-minimized="true"] {
+  width: min(340px, calc(100vw - 76px));
+  height: 40px;
+  min-height: 40px;
+  max-height: 40px;
+  overflow: hidden;
+}
+
+html:not([data-window="compose"]) #compose[open][data-compose-mode="docked"][data-compose-minimized="true"] .compose-head {
+  height: 40px;
+  flex-wrap: nowrap;
+  padding: 0 8px 0 12px;
+  border-bottom: 0;
+}
+
+html:not([data-window="compose"]) #compose[open][data-compose-mode="docked"][data-compose-minimized="true"] #compose-title {
+  cursor: pointer;
+  font-size: 13px;
+}
+
+html:not([data-window="compose"]) #compose[open][data-compose-mode="docked"][data-compose-minimized="true"] :is(#compose-note, #compose-split, #compose-status, #compose-quote-toggle, #compose-window-label-control),
+html:not([data-window="compose"]) #compose[open][data-compose-mode="docked"][data-compose-minimized="true"] > form > .row {
+  display: none;
+}
+
+/* Non-blocking Inline Reply mounted at bottom of #reader */
+html:not([data-window="compose"]) #compose[open][data-compose-mode="inline"] {
+  position: relative;
+  inset: auto;
+  top: auto;
+  right: auto;
+  bottom: auto;
+  left: auto;
+  margin: 16px 20px 24px;
+  width: auto;
+  max-width: none;
+  height: auto;
+  max-height: none;
+  overflow: visible;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  box-shadow: var(--shadow-card);
+  z-index: 2;
+}
+
+html:not([data-window="compose"]) #compose[open][data-compose-mode="inline"] > form {
+  flex: 0 0 auto;
+  height: auto;
+  max-height: none;
+  overflow: visible;
+}
+
+html:not([data-window="compose"]) #compose[open][data-compose-mode="inline"] .compose-head {
+  padding: 10px 12px 8px 16px;
+  border-bottom: 1px solid var(--line);
+  background: var(--hover);
+  border-radius: 13px 13px 0 0;
+}
+
+html:not([data-window="compose"]) #compose[open][data-compose-mode="inline"] #compose-note {
+  margin: 6px 16px 0;
+}
+
+html:not([data-window="compose"]) #compose[open][data-compose-mode="inline"] .compose-split {
+  padding: 0 16px 10px;
+  overflow: visible;
+}
+
+html:not([data-window="compose"]) #compose[open][data-compose-mode="inline"] .compose-draft {
+  overflow: visible;
+}
+
+html:not([data-window="compose"]) #compose[open][data-compose-mode="inline"] #compose-editor {
+  min-height: 140px;
+  max-height: 340px;
+  overflow: auto;
+}
+
+html:not([data-window="compose"]) #compose[open][data-compose-mode="inline"] #compose-status {
+  padding: 2px 16px;
+}
+
+html:not([data-window="compose"]) #compose[open][data-compose-mode="inline"] > form > .row {
+  padding: 10px 16px;
+  border-radius: 0 0 13px 13px;
+}
+
+/* Centered Modal Sheet when user expands via Expand / Center button */
+html:not([data-window="compose"]) #compose[open][data-compose-mode="modal"] {
+  position: fixed;
+  inset: auto;
+  top: 16px;
+  left: 0;
+  right: 0;
+  bottom: auto;
+  margin: 0 auto;
+  width: min(85vw, calc(100vw - 24px));
+  height: max-content;
+  max-height: calc(100vh - 32px);
+  border-radius: 16px;
+}
+
+:root[data-theme="dark"]:not([data-window="compose"]) #compose[open][data-compose-mode="docked"],
+:root[data-theme="dark"]:not([data-window="compose"]) #compose[open][data-compose-mode="inline"] {
+  border-color: var(--line);
+  background: var(--paper);
+}
+
+:root[data-theme="dark"]:not([data-window="compose"]) #compose[open][data-compose-mode="docked"] .compose-head,
+:root[data-theme="dark"]:not([data-window="compose"]) #compose[open][data-compose-mode="inline"] .compose-head {
+  background: var(--panel);
+  border-bottom-color: var(--line);
+}
+
+@media (max-width: 980px) {
+  html:not([data-window="compose"]) #compose[open][data-compose-mode="docked"] {
+    right: 12px;
+    width: min(440px, calc(100vw - 68px));
+  }
+  html:not([data-window="compose"]) #compose[open][data-compose-mode="inline"] {
+    margin: 12px 12px 20px;
+  }
+}
 
 #compose-note {
   flex: none;

@@ -681,14 +681,15 @@ try {
     y: composeClickY,
   });
   assert(composeClickRes?.ok === true, `#compose-open click failed: ${JSON.stringify(composeClickRes)}`);
-  await wait(async () => {
-    const st = await morrow.invoke("live:smokeWindowAction", { action: "receiptState" });
-    return Array.isArray(st?.composeTitles) && st.composeTitles.some((t) => t.includes("New Mail Menu Ready"));
-  }, "#compose-open click did not open Compose window", 100);
-  await morrow.invoke("live:smokeWindowAction", { action: "closeComposeWindows" });
   await wait(
-    async () => ((await morrow.invoke("live:smokeWindowAction", { action: "receiptState" }))?.composeCount || 0) === 0,
-    "Compose window opened by #compose-open did not close",
+    () => $("compose")?.open === true && $("compose")?.dataset?.composeMode === "docked" && !state.composeInitializing,
+    "#compose-open click did not open docked Compose",
+    100,
+  );
+  $("compose-head-close")?.click();
+  await wait(
+    () => $("compose")?.open === false,
+    "Docked Compose opened by #compose-open did not close",
     80,
   );
   const afterComposeDragState = await morrow.invoke("live:smokeWindowAction", { action: "titlebarDragState" });
@@ -1640,13 +1641,22 @@ const offMenu = morrow.on("host:menuAction", ev => menuEvents.push(ev?.action));
 const cmdN = await morrow.invoke("live:smokeWindowAction", { action: "smokeMenuDispatch", target: "main", key: "n" });
 assert(cmdN?.matchedAction === "newMailMenu:" && (cmdN.windowHandled || cmdN.menuHandled),
   `Cmd+N dispatch failed: ${JSON.stringify(cmdN)}`);
+await wait(
+  () => menuEvents.includes("new-mail")
+    && $("compose")?.open === true
+    && $("compose")?.dataset?.composeMode === "docked"
+    && !state.composeInitializing,
+  "Cmd+N host:menuAction did not open docked Compose",
+  80,
+);
+$("compose-popout")?.click();
 await wait(async () => {
   const st = await morrow.invoke("live:smokeWindowAction", { action: "receiptState" });
-  return menuEvents.includes("new-mail")
+  return $("compose")?.open === false
     && st?.composeCount === 1
     && Array.isArray(st.composeTitles)
     && st.composeTitles.includes("New Mail Menu Ready — Morrow Mail");
-}, "Cmd+N host:menuAction did not open Compose window", 80);
+}, "Compose pop-out after Cmd+N did not open detached Compose window", 80);
 await morrow.invoke("live:smokeWindowAction", { action: "closeComposeWindows" });
 await wait(async () => (await morrow.invoke("live:smokeWindowAction", { action: "receiptState" }))?.composeCount === 0,
   "Compose window did not close after Cmd+N", 60);
