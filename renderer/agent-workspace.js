@@ -66,7 +66,7 @@
   function shieldIcon(doc) {
     return createSvg(doc, "ico ico-alert", 16, [
       ["circle", { cx: 12, cy: 12, r: 10 }],
-      ["line", { class: "ico-p", x1: 12, y1: 8, x2: 12, y2: 12 }],
+      ["line", { class: "ico-p ico-stem", x1: 12, y1: 8, x2: 12, y2: 12 }],
       ["line", { class: "ico-p ico-dot", x1: 12, y1: 16, x2: 12.01, y2: 16 }],
     ]);
   }
@@ -81,13 +81,15 @@
   function clockIcon(doc) {
     return createSvg(doc, "ico ico-clock", 15, [
       ["circle", { cx: 12, cy: 12, r: 9.5 }],
-      ["path", { class: "ico-p", d: "M12 7v5l3 2" }],
+      ["line", { class: "ico-p ico-hand-min", x1: 12, y1: 12, x2: 12, y2: 7 }],
+      ["line", { class: "ico-p ico-hand-hr", x1: 12, y1: 12, x2: 15, y2: 14 }],
     ]);
   }
 
   function sparkIcon(doc) {
     return createSvg(doc, "ico ico-sparkles", 16, [
-      ["path", { class: "ico-p ico-spark-a", d: "M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3Z" }],
+      ["path", { class: "ico-p ico-spark-main", d: "M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3Z" }],
+      ["path", { class: "ico-p ico-spark-a", d: "M19 3v3M17.5 4.5h3" }],
     ]);
   }
 
@@ -197,11 +199,11 @@
         toggle.type = "button";
         toggle.setAttribute("class", "ghost agent-preview-toggle");
         toggle.setAttribute("aria-expanded", "false");
-        toggle.textContent = "Show full preview";
+        toggle.textContent = "Full preview";
         toggle.addEventListener("click", () => {
           const expanded = toggle.getAttribute("aria-expanded") === "true";
           toggle.setAttribute("aria-expanded", expanded ? "false" : "true");
-          toggle.textContent = expanded ? "Show full preview" : "Hide preview";
+          toggle.textContent = expanded ? "Full preview" : "Hide preview";
           pre.setAttribute("class", expanded ? "agent-draft-preview is-clamped" : "agent-draft-preview");
         });
         previewWrap.append(pre, toggle);
@@ -282,10 +284,10 @@
     head.setAttribute("class", "agent-empty-head");
     const title = doc.createElement("h3");
     title.setAttribute("class", "agent-empty-title");
-    title.textContent = "Ask about your mail or start a quick email task";
+    title.textContent = "Ask about your mail";
     const sub = doc.createElement("p");
     sub.setAttribute("class", "hint agent-empty-sub");
-    sub.textContent = "Drafts and filing suggestions always wait for your review.";
+    sub.textContent = "Drafts and moves wait for your approval.";
     head.append(title, sub);
     wrap.appendChild(head);
 
@@ -298,25 +300,25 @@
       {
         id: "morning-brief",
         title: "Morning Brief",
-        caption: "Key highlights and action items from recent inbox mail.",
+        caption: "Inbox highlights and action items.",
         onSelect: handlers && handlers.onMorningBrief,
       },
       {
         id: "needs-reply",
         title: "Needs reply today",
-        caption: "Find messages where someone is waiting on your answer.",
+        caption: "Messages waiting on your reply.",
         onSelect: handlers && handlers.onNeedsReply,
       },
       {
         id: "summarize-fyi",
         title: "Summarize unread FYI",
-        caption: "Catch up on unread newsletters, receipts, and updates.",
+        caption: "Unread newsletters, receipts, and updates.",
         onSelect: handlers && handlers.onSummarizeFyi,
       },
       {
         id: "organize-dry-run",
         title: "Organize Inbox test preview",
-        caption: "Preview proposed folder moves without changing your mailbox.",
+        caption: "Preview folder moves; no mail changed.",
         onSelect: handlers && handlers.onOrganizePreview,
       },
     ];
