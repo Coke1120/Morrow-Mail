@@ -1,28 +1,33 @@
 /* Agent Workspace — Scope 2 + Style B (Focused Email Client: Apple Mail / Superhuman).
    Strictly scoped to #agent-panel and its popover menu; other primary views remain untouched. */
 
-#agent-panel {
-  --aw-accent: #0066cc;
-  --aw-accent-hover: #0052a3;
-  --aw-accent-soft: rgba(0, 102, 204, 0.1);
-  --aw-accent-ink: #0055b3;
-  --aw-canvas: #ffffff;
-  --aw-surface: #f7f8fa;
-  --aw-surface-elevated: #ffffff;
-  --aw-hairline: rgba(15, 23, 42, 0.09);
-  --aw-hairline-strong: rgba(15, 23, 42, 0.16);
-  --aw-ink: #111827;
-  --aw-ink-secondary: #4b5563;
-  --aw-ink-muted: #596370;
+#agent-panel,
+.agent-row-menu {
+  --aw-accent: var(--accent, #193c34);
+  --aw-accent-hover: color-mix(in srgb, var(--accent, #193c34) 84%, #000000);
+  --aw-accent-soft: color-mix(in srgb, var(--accent, #193c34) 11%, var(--paper, #ffffff));
+  --aw-accent-ink: var(--accent-ink, var(--accent, #193c34));
+  --aw-canvas: var(--paper, #ffffff);
+  --aw-surface: color-mix(in srgb, var(--paper, #ffffff) 95%, var(--canvas, #193c34));
+  --aw-surface-elevated: var(--paper, #ffffff);
+  --aw-hairline: var(--line, #d7e6dc);
+  --aw-hairline-strong: color-mix(in srgb, var(--line, #d7e6dc) 76%, var(--ink, #102822));
+  --aw-ink: var(--ink, #102822);
+  --aw-ink-secondary: var(--ink-mid, #2c4a42);
+  --aw-ink-muted: var(--muted, #556660);
   --aw-ok-bg: rgba(22, 163, 74, 0.12);
   --aw-ok-ink: #14532d;
   --aw-warn-bg: rgba(217, 119, 6, 0.14);
   --aw-warn-ink: #78350f;
   --aw-danger-soft: rgba(159, 18, 57, 0.1);
   --aw-danger-ink: var(--danger, #9f1239);
-  --aw-neutral-bg: rgba(15, 23, 42, 0.06);
-  --aw-neutral-ink: #334155;
+  --aw-neutral-bg: color-mix(in srgb, var(--ink, #102822) 6%, var(--paper, #ffffff));
+  --aw-neutral-ink: var(--ink-mid, #2c4a42);
   --aw-shadow-menu: 0 12px 32px rgba(15, 23, 42, 0.14), 0 2px 6px rgba(15, 23, 42, 0.08);
+}
+
+#agent-panel {
+  position: relative;
   background: var(--aw-canvas);
   color: var(--aw-ink);
   min-width: 0;
@@ -38,24 +43,49 @@
   overflow-x: clip;
 }
 
+#agent-panel > .page-busy {
+  position: absolute;
+  inset: 0;
+  z-index: 6;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 24px;
+  text-align: center;
+  background: color-mix(in srgb, var(--aw-canvas) 78%, transparent);
+  backdrop-filter: blur(2px);
+  animation: none;
+}
+
+#agent-panel > .page-busy .page-busy-spin {
+  border-color: var(--aw-hairline-strong);
+  border-top-color: var(--aw-accent-ink);
+}
+
+#agent-panel > .page-busy .page-busy-label {
+  color: var(--aw-ink);
+}
+
 #agent-panel #agent-nav {
   flex-wrap: wrap;
 }
 
 :root[data-theme="dark"] #agent-panel,
 :root[data-theme="dark"] .agent-row-menu {
-  --aw-accent: #4da3ff;
-  --aw-accent-hover: #70b5ff;
-  --aw-accent-soft: rgba(77, 163, 255, 0.16);
-  --aw-accent-ink: #8cc2ff;
-  --aw-canvas: #16171a;
-  --aw-surface: #1e2024;
-  --aw-surface-elevated: #25282e;
-  --aw-hairline: rgba(255, 255, 255, 0.11);
-  --aw-hairline-strong: rgba(255, 255, 255, 0.2);
-  --aw-ink: #f5f5f7;
-  --aw-ink-secondary: #b4b9c2;
-  --aw-ink-muted: #98a0ad;
+  --aw-accent: var(--accent, #193c34);
+  --aw-accent-hover: color-mix(in srgb, var(--accent, #193c34) 84%, #ffffff);
+  --aw-accent-soft: color-mix(in srgb, var(--accent, #193c34) 32%, var(--paper, #1f1f1f));
+  --aw-accent-ink: color-mix(in srgb, var(--accent-ink, #b9d5ad) 48%, #ffffff);
+  --aw-canvas: var(--paper, #1f1f1f);
+  --aw-surface: color-mix(in srgb, var(--canvas, #141414) 55%, var(--paper, #1f1f1f));
+  --aw-surface-elevated: color-mix(in srgb, var(--paper, #1f1f1f) 94%, #ffffff);
+  --aw-hairline: var(--line, rgba(255, 255, 255, 0.16));
+  --aw-hairline-strong: color-mix(in srgb, var(--line, rgba(255, 255, 255, 0.16)) 75%, #ffffff);
+  --aw-ink: var(--ink, #ffffff);
+  --aw-ink-secondary: var(--ink-mid, #d6d6d6);
+  --aw-ink-muted: var(--muted, #a6a6a6);
   --aw-ok-bg: rgba(74, 222, 128, 0.14);
   --aw-ok-ink: #86efac;
   --aw-warn-bg: rgba(251, 191, 36, 0.16);
@@ -63,7 +93,7 @@
   --aw-danger-soft: rgba(248, 113, 113, 0.16);
   --aw-danger-ink: #fca5a5;
   --aw-neutral-bg: rgba(255, 255, 255, 0.08);
-  --aw-neutral-ink: #d1d5db;
+  --aw-neutral-ink: var(--ink-mid, #d6d6d6);
   --aw-shadow-menu: 0 16px 40px rgba(0, 0, 0, 0.52), 0 2px 8px rgba(0, 0, 0, 0.36);
 }
 
@@ -400,6 +430,73 @@
   box-shadow: 0 1px 3px rgba(15, 23, 42, 0.06);
 }
 
+#agent-panel .agent-card.unread .agent-card-sender {
+  color: var(--aw-accent-ink);
+}
+
+#agent-panel .agent-card-detail {
+  background: var(--aw-surface-elevated);
+  border-color: var(--aw-hairline-strong);
+  box-shadow: var(--aw-shadow-menu);
+}
+
+#agent-panel .agent-card-chips .agent-action,
+#agent-panel .agent-card-quick .agent-action {
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 999px;
+  font-size: 12.5px;
+  font-weight: 600;
+  transition: background var(--motion-fast, 140ms) var(--ease-out, ease),
+              border-color var(--motion-fast, 140ms) var(--ease-out, ease),
+              color var(--motion-fast, 140ms) var(--ease-out, ease);
+}
+
+#agent-panel .agent-card-chips .agent-action[data-action="reply"],
+#agent-panel .agent-card-quick .agent-action[data-action="reply"] {
+  background: var(--aw-accent);
+  color: #ffffff;
+  border-color: transparent;
+}
+
+#agent-panel .agent-card-chips .agent-action[data-action="reply"]:hover,
+#agent-panel .agent-card-chips .agent-action[data-action="reply"]:focus-visible,
+#agent-panel .agent-card-quick .agent-action[data-action="reply"]:hover,
+#agent-panel .agent-card-quick .agent-action[data-action="reply"]:focus-visible {
+  background: var(--aw-accent-hover);
+  color: #ffffff;
+  border-color: transparent;
+}
+
+#agent-panel .agent-card-chips .agent-action[data-action="done"],
+#agent-panel .agent-card-quick .agent-action[data-action="done"] {
+  background: var(--aw-surface-elevated);
+  color: var(--aw-ink);
+  border-color: var(--aw-hairline-strong);
+}
+
+#agent-panel .agent-card-chips .agent-action[data-action="done"]:hover,
+#agent-panel .agent-card-chips .agent-action[data-action="done"]:focus-visible,
+#agent-panel .agent-card-quick .agent-action[data-action="done"]:hover,
+#agent-panel .agent-card-quick .agent-action[data-action="done"]:focus-visible {
+  background: var(--aw-accent-soft);
+  color: var(--aw-accent-ink);
+  border-color: var(--aw-accent);
+}
+
+#agent-panel .agent-card-quick .agent-action[data-action="dismiss"] {
+  background: transparent;
+  color: var(--aw-ink-muted);
+  border-color: var(--aw-hairline);
+}
+
+#agent-panel .agent-card-quick .agent-action[data-action="dismiss"]:hover,
+#agent-panel .agent-card-quick .agent-action[data-action="dismiss"]:focus-visible {
+  background: var(--aw-neutral-bg);
+  color: var(--aw-ink);
+  border-color: var(--aw-hairline-strong);
+}
+
 #agent-panel .agent-item-main {
   flex: 1 1 auto;
   min-width: 0;
@@ -486,12 +583,9 @@
   border: 1px solid transparent;
 }
 
-:root[data-theme="dark"] #agent-panel .agent-pill-primary {
-  color: #0b1220;
-}
-
 #agent-panel .agent-pill-primary:hover {
   background: var(--aw-accent-hover);
+  color: #ffffff;
 }
 
 #agent-panel .agent-pill-done {
@@ -532,20 +626,22 @@
   font-size: 10.5px;
   font-weight: 600;
   line-height: 1;
-  background: rgba(15, 23, 42, 0.08);
-  color: inherit;
-  border: 1px solid currentColor;
-  opacity: 0.78;
+  background: var(--aw-neutral-bg);
+  color: var(--aw-ink);
+  border: 1px solid var(--aw-hairline-strong);
+  opacity: 1;
 }
 
 #agent-panel .agent-pill-primary .agent-kbd {
-  background: rgba(255, 255, 255, 0.18);
-  border-color: rgba(255, 255, 255, 0.35);
+  background: rgba(0, 0, 0, 0.26);
+  color: #ffffff;
+  border-color: rgba(255, 255, 255, 0.5);
 }
 
-:root[data-theme="dark"] #agent-panel .agent-pill-primary .agent-kbd {
-  background: rgba(11, 18, 32, 0.14);
-  border-color: rgba(11, 18, 32, 0.3);
+#agent-panel .agent-shortcut-legend .agent-kbd {
+  background: var(--aw-surface);
+  color: var(--aw-ink);
+  border-color: var(--aw-hairline-strong);
 }
 
 /* Shortcut legend */
@@ -573,9 +669,9 @@
   max-width: calc(100vw - 24px);
   padding: 6px;
   border-radius: 12px;
-  border: 1px solid var(--aw-hairline-strong, rgba(15, 23, 42, 0.16));
-  background: var(--aw-surface-elevated, #ffffff);
-  color: var(--aw-ink, #111827);
+  border: 1px solid var(--aw-hairline-strong, var(--line, #d7e6dc));
+  background: var(--aw-surface-elevated, var(--paper, #ffffff));
+  color: var(--aw-ink, var(--ink, #102822));
   box-shadow: var(--aw-shadow-menu, 0 12px 32px rgba(15, 23, 42, 0.14));
   display: flex;
   flex-direction: column;
@@ -591,7 +687,7 @@
   border: 0;
   border-radius: 8px;
   background: transparent;
-  color: var(--aw-ink, #111827);
+  color: var(--aw-ink, var(--ink, #102822));
   font: inherit;
   font-size: 13px;
   font-weight: 500;
@@ -601,8 +697,8 @@
 
 .agent-row-menu-item:hover,
 .agent-row-menu-item:focus-visible {
-  background: var(--aw-accent-soft, rgba(0, 102, 204, 0.1));
-  color: var(--aw-accent-ink, #0055b3);
+  background: var(--aw-accent-soft, var(--selected, #e3f0e6));
+  color: var(--aw-accent-ink, var(--accent-ink, #193c34));
   outline: none;
 }
 
@@ -619,7 +715,7 @@
 .agent-row-menu-sep {
   height: 1px;
   margin: 4px 6px;
-  background: var(--aw-hairline, rgba(15, 23, 42, 0.09));
+  background: var(--aw-hairline, var(--line, #d7e6dc));
 }
 
 /* Slice 2: Unified Review & Activity, .agent-action-card, Ask & Skills starters, Scope Pill, Inline Spinner */
@@ -1066,14 +1162,21 @@
   #agent-panel .agent-pill-primary,
   #agent-panel .agent-pill-done,
   #agent-panel .agent-more-btn,
-  #agent-panel .agent-starter-card {
+  #agent-panel .agent-starter-card,
+  #agent-panel .agent-card-chips .agent-action,
+  #agent-panel .agent-card-quick .agent-action {
     transition: none;
   }
 
-  #agent-panel .agent-inline-spinner {
+  #agent-panel .agent-inline-spinner,
+  #agent-panel > .page-busy .page-busy-spin {
     animation: none;
     border-top-color: currentColor;
     opacity: 0.75;
+  }
+
+  #agent-panel > .page-busy .page-busy-spin {
+    border-top-color: var(--aw-accent-ink);
   }
 }
 
@@ -1082,12 +1185,19 @@
 :root[data-reduced-motion="1"] #agent-panel .agent-pill-primary,
 :root[data-reduced-motion="1"] #agent-panel .agent-pill-done,
 :root[data-reduced-motion="1"] #agent-panel .agent-more-btn,
-:root[data-reduced-motion="1"] #agent-panel .agent-starter-card {
+:root[data-reduced-motion="1"] #agent-panel .agent-starter-card,
+:root[data-reduced-motion="1"] #agent-panel .agent-card-chips .agent-action,
+:root[data-reduced-motion="1"] #agent-panel .agent-card-quick .agent-action {
   transition: none;
 }
 
-:root[data-reduced-motion="1"] #agent-panel .agent-inline-spinner {
+:root[data-reduced-motion="1"] #agent-panel .agent-inline-spinner,
+:root[data-reduced-motion="1"] #agent-panel > .page-busy .page-busy-spin {
   animation: none;
   border-top-color: currentColor;
   opacity: 0.75;
+}
+
+:root[data-reduced-motion="1"] #agent-panel > .page-busy .page-busy-spin {
+  border-top-color: var(--aw-accent-ink);
 }
