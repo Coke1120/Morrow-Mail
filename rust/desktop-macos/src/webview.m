@@ -276,9 +276,43 @@ static NSString *hexStringForColor(NSColor *color) {
 }
 @end
 
+@interface MorrowInsetTitlebarWebView : WKWebView
+@property(nonatomic, strong) NSEvent *lastLeftMouseDownEvent;
+@property(nonatomic) NSTimeInterval lastLeftMouseDownUptime;
+- (NSEvent *)takeRecentLeftMouseDownEventWithMaxAge:(NSTimeInterval)maxAge;
+@end
+
+@implementation MorrowInsetTitlebarWebView
+
+- (void)mouseDown:(NSEvent *)event {
+    if (event && event.type == NSEventTypeLeftMouseDown && event.window == self.window) {
+        self.lastLeftMouseDownEvent = event;
+        self.lastLeftMouseDownUptime = NSProcessInfo.processInfo.systemUptime;
+    }
+    [super mouseDown:event];
+}
+
+- (NSEvent *)takeRecentLeftMouseDownEventWithMaxAge:(NSTimeInterval)maxAge {
+    NSEvent *event = self.lastLeftMouseDownEvent;
+    NSTimeInterval recordedAt = self.lastLeftMouseDownUptime;
+    self.lastLeftMouseDownEvent = nil;
+    self.lastLeftMouseDownUptime = 0;
+    if (!event || event.type != NSEventTypeLeftMouseDown || event.window != self.window) {
+        return nil;
+    }
+    NSTimeInterval age = NSProcessInfo.processInfo.systemUptime - recordedAt;
+    if (age < 0.0 || age > maxAge) {
+        return nil;
+    }
+    return event;
+}
+
+@end
+
 @interface MorrowWebView : NSObject <NSApplicationDelegate, NSWindowDelegate, NSMenuItemValidation,
                                       WKNavigationDelegate, WKUIDelegate, WKURLSchemeHandler,
-                                      WKScriptMessageHandlerWithReply, MorrowUNUserNotificationCenterDelegate>
+                                      WKScriptMessageHandler, WKScriptMessageHandlerWithReply,
+                                      MorrowUNUserNotificationCenterDelegate>
 @property(nonatomic, strong) NSWindow *window;
 @property(nonatomic, strong) WKWebView *webView;
 @property(nonatomic, strong) NSWindow *readerWindow;
@@ -318,6 +352,7 @@ static NSString *hexStringForColor(NSColor *color) {
 @property(nonatomic) BOOL shellClosed;
 @property(nonatomic) BOOL terminating;
 @property(nonatomic) BOOL hideMainAfterFullScreenExit;
+@property(nonatomic) BOOL mainInFullScreen;
 @property(nonatomic) BOOL smokeTerminateOnFinish;
 @property(nonatomic, strong) id<NSObject> smokeActivity;
 @property(nonatomic) NSTimeInterval smokeStartedAt;
@@ -352,6 +387,9 @@ static NSString *hexStringForColor(NSColor *color) {
 @property(nonatomic) NSUInteger smokeSecondaryClosedCount;
 @property(nonatomic) NSUInteger smokeOpenPanelCount;
 @property(nonatomic) NSUInteger smokePrintCount;
+@property(nonatomic) NSUInteger smokeTitlebarDragCount;
+@property(nonatomic) NSUInteger smokeTitlebarZoomCount;
+@property(nonatomic, copy) NSString *smokeLastTitlebarAction;
 @property(nonatomic) NSInteger smokeEventNumber;
 @property(nonatomic) BOOL smokeReaderClosedViaScript;
 @property(nonatomic) BOOL receiptPreparing;
@@ -399,22 +437,85 @@ static NSString *hexStringForColor(NSColor *color) {
         injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES];
     [config.userContentController addUserScript:script];
     if (insetTitlebar) {
+        [config.userContentController addScriptMessageHandler:self
+            contentWorld:WKContentWorld.defaultClientWorld name:@"morrowTitlebar"];
         NSString *titlebarScriptSource =
             @"(() => {\n"
+            "  const NO_DRAG = 'button, input, select, textarea, a, label, summary, [role=\"button\"], [tabindex], [contenteditable], dialog';\n"
+            "  const DRAG_ZONE = '.rail-brand, .workspace > header, .list-head, .space-head';\n"
+            "  const postTitlebar = (action) => {\n"
+            "    try {\n"
+            "      const handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.morrowTitlebar;\n"
+            "      if (handler) handler.postMessage({ action });\n"
+            "    } catch (_) {}\n"
+            "  };\n"
+            "  const syncRailWidth = () => {\n"
+            "    const root = document.documentElement;\n"
+            "    if (!root) return;\n"
+            "    const inset = root.dataset.macosTitlebar === 'inset';\n"
+            "    const fullscreen = root.dataset.macosFullscreen === '1';\n"
+            "    const expanded = root.dataset.nav === 'expanded';\n"
+            "    if (inset && !fullscreen && !expanded) {\n"
+            "      if (root.style.getPropertyValue('--rail-w') !== '78px') {\n"
+            "        root.style.setProperty('--rail-w', '78px');\n"
+            "      }\n"
+            "    } else if (root.style.getPropertyValue('--rail-w')) {\n"
+            "      root.style.removeProperty('--rail-w');\n"
+            "    }\n"
+            "  };\n"
+            "  const isDraggableEvent = (event) => {\n"
+            "    const root = document.documentElement;\n"
+            "    if (!root || root.dataset.macosTitlebar !== 'inset' || root.dataset.macosFullscreen === '1') return false;\n"
+            "    if (!event.isTrusted || event.defaultPrevented || event.button !== 0) return false;\n"
+            "    if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return false;\n"
+            "    const rawTarget = event.target;\n"
+            "    const target = rawTarget instanceof Element ? rawTarget : (rawTarget && rawTarget.parentElement);\n"
+            "    if (!target) return false;\n"
+            "    if (target.closest(NO_DRAG)) return false;\n"
+            "    return event.clientY < 38 || Boolean(target.closest(DRAG_ZONE));\n"
+            "  };\n"
+            "  let observedRoot = null;\n"
+            "  const attachRoot = () => {\n"
+            "    const root = document.documentElement;\n"
+            "    if (!root) return;\n"
+            "    root.dataset.macosTitlebar = 'inset';\n"
+            "    syncRailWidth();\n"
+            "    if (observedRoot !== root) {\n"
+            "      observedRoot = root;\n"
+            "      document.removeEventListener('readystatechange', attachRoot);\n"
+            "      const observer = new MutationObserver(syncRailWidth);\n"
+            "      observer.observe(root, {\n"
+            "        attributes: true,\n"
+            "        attributeFilter: ['data-nav', 'data-macos-fullscreen', 'data-macos-titlebar'],\n"
+            "      });\n"
+            "    }\n"
+            "  };\n"
             "  if (document.documentElement) {\n"
-            "    document.documentElement.dataset.macosTitlebar = 'inset';\n"
+            "    attachRoot();\n"
             "  } else {\n"
-            "    document.addEventListener('DOMContentLoaded', () => {\n"
-            "      if (document.documentElement) document.documentElement.dataset.macosTitlebar = 'inset';\n"
-            "    }, { once: true });\n"
+            "    document.addEventListener('readystatechange', attachRoot);\n"
+            "    document.addEventListener('DOMContentLoaded', attachRoot, { once: true });\n"
             "  }\n"
+            "  document.addEventListener('mousedown', (event) => {\n"
+            "    if (event.detail !== 1) return;\n"
+            "    if (!isDraggableEvent(event)) return;\n"
+            "    postTitlebar('drag');\n"
+            "  }, false);\n"
+            "  document.addEventListener('dblclick', (event) => {\n"
+            "    if (!isDraggableEvent(event)) return;\n"
+            "    postTitlebar('zoom');\n"
+            "  }, false);\n"
             "})();";
         WKUserScript *titlebarScript = [[WKUserScript alloc] initWithSource:titlebarScriptSource
-            injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES];
+            injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+            forMainFrameOnly:YES
+            inContentWorld:WKContentWorld.defaultClientWorld];
         [config.userContentController addUserScript:titlebarScript];
     }
 
-    WKWebView *view = [[WKWebView alloc] initWithFrame:frame configuration:config];
+    WKWebView *view = insetTitlebar
+        ? [[MorrowInsetTitlebarWebView alloc] initWithFrame:frame configuration:config]
+        : [[WKWebView alloc] initWithFrame:frame configuration:config];
     view.navigationDelegate = self;
     view.UIDelegate = self;
     return view;
@@ -1390,9 +1491,18 @@ static NSString *hexStringForColor(NSColor *color) {
 }
 
 - (void)syncMainFullScreenDataset:(BOOL)inFullScreen {
+    self.mainInFullScreen = inFullScreen;
     if (!self.webView || self.shellClosed || ![self entryForView:self.webView]) return;
     NSString *value = inFullScreen ? @"1" : @"";
-    [self.webView callAsyncJavaScript:@"if (document.documentElement) document.documentElement.dataset.macosFullscreen = value;"
+    [self.webView callAsyncJavaScript:
+        @"const root = document.documentElement;\n"
+         "if (!root) return;\n"
+         "root.dataset.macosFullscreen = value;\n"
+         "if (root.dataset.macosTitlebar === 'inset' && value !== '1' && root.dataset.nav !== 'expanded') {\n"
+         "  root.style.setProperty('--rail-w', '78px');\n"
+         "} else if (root.style.getPropertyValue('--rail-w')) {\n"
+         "  root.style.removeProperty('--rail-w');\n"
+         "}"
                             arguments:@{@"value": value}
                               inFrame:nil
                        inContentWorld:WKContentWorld.pageWorld
@@ -1453,6 +1563,10 @@ static NSString *hexStringForColor(NSColor *color) {
     [self cancelPendingRepliesForWebView:view reason:@"Window closed"];
     [view.configuration.userContentController removeScriptMessageHandlerForName:@"morrow"
         contentWorld:WKContentWorld.pageWorld];
+    if ([view isKindOfClass:MorrowInsetTitlebarWebView.class]) {
+        [view.configuration.userContentController removeScriptMessageHandlerForName:@"morrowTitlebar"
+            contentWorld:WKContentWorld.defaultClientWorld];
+    }
     view.navigationDelegate = nil;
     view.UIDelegate = nil;
     [view stopLoading];
@@ -2555,6 +2669,39 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
 }
 
 - (void)userContentController:(__unused WKUserContentController *)controller
+      didReceiveScriptMessage:(WKScriptMessage *)message {
+    if (![message.name isEqualToString:@"morrowTitlebar"]) return;
+    if (message.webView != self.webView || ![message.webView isKindOfClass:MorrowInsetTitlebarWebView.class]) return;
+    if (![self isTrustedUIWebView:message.webView frame:message.frameInfo]) return;
+    if (!self.window || self.shellClosed) return;
+    if (self.mainInFullScreen || (self.window.styleMask & NSWindowStyleMaskFullScreen) != 0) return;
+    if (![message.body isKindOfClass:NSDictionary.class]) return;
+    NSString *action = [message.body[@"action"] isKindOfClass:NSString.class]
+        ? (NSString *)message.body[@"action"] : nil;
+    if ([action isEqualToString:@"drag"]) {
+        MorrowInsetTitlebarWebView *insetView = (MorrowInsetTitlebarWebView *)message.webView;
+        NSEvent *event = [insetView takeRecentLeftMouseDownEventWithMaxAge:0.75];
+        if (!event) return;
+        if (self.smoke.length) {
+            self.smokeTitlebarDragCount++;
+            self.smokeLastTitlebarAction = @"drag";
+            return;
+        }
+        [self.window performWindowDragWithEvent:event];
+        return;
+    }
+    if ([action isEqualToString:@"zoom"]) {
+        if (self.smoke.length) {
+            self.smokeTitlebarZoomCount++;
+            self.smokeLastTitlebarAction = @"zoom";
+            return;
+        }
+        [self.window performZoom:nil];
+        return;
+    }
+}
+
+- (void)userContentController:(__unused WKUserContentController *)controller
     didReceiveScriptMessage:(WKScriptMessage *)message replyHandler:(void (^)(id, NSString *))reply {
     NSURL *entry = [self entryForView:message.webView];
     if (!entry || !message.frameInfo.mainFrame || ![message.frameInfo.request.URL isEqual:entry]
@@ -3042,6 +3189,7 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
             }
             CGFloat cx = [payload[@"x"] doubleValue];
             CGFloat cy = [payload[@"y"] doubleValue];
+            BOOL doubleClick = [payload[@"doubleClick"] boolValue];
             if (!isfinite(cx) || !isfinite(cy)) {
                 reply(@NO, nil);
                 return;
@@ -3141,17 +3289,83 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
                                                        clickCount:1
                                                          pressure:0.0];
                         [h3 mouseUp:up];
-                        reply(@{
-                            @"ok": @YES,
-                            @"hitView": hitName,
-                            @"flipped": @(v3.isFlipped),
-                            @"winX": @(winPt.x),
-                            @"winY": @(winPt.y),
-                            @"isKey": @(w3.isKeyWindow),
-                        }, nil);
+                        if (!doubleClick) {
+                            reply(@{
+                                @"ok": @YES,
+                                @"hitView": hitName,
+                                @"flipped": @(v3.isFlipped),
+                                @"winX": @(winPt.x),
+                                @"winY": @(winPt.y),
+                                @"isKey": @(w3.isKeyWindow),
+                            }, nil);
+                            return;
+                        }
+                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+                            MorrowWebView *s4 = weakSelf;
+                            NSWindow *w4 = weakWin;
+                            WKWebView *v4 = weakView;
+                            NSView *h4 = weakHit;
+                            if (!s4 || !w4 || !v4 || !h4 || ![s4 entryForView:v4]) {
+                                reply(@{@"ok": @NO, @"error": @"Target window closed before second mouseDown"}, nil);
+                                return;
+                            }
+                            NSInteger wNum4 = w4.windowNumber;
+                            NSTimeInterval down2Ts = NSProcessInfo.processInfo.systemUptime;
+                            NSInteger down2Num = ++s4.smokeEventNumber;
+                            NSEvent *down2 = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown
+                                                                location:winPt
+                                                           modifierFlags:0
+                                                               timestamp:down2Ts
+                                                            windowNumber:wNum4
+                                                                 context:nil
+                                                             eventNumber:down2Num
+                                                              clickCount:2
+                                                                pressure:1.0];
+                            [h4 mouseDown:down2];
+                            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 25 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+                                MorrowWebView *s5 = weakSelf;
+                                NSWindow *w5 = weakWin;
+                                WKWebView *v5 = weakView;
+                                NSView *h5 = weakHit;
+                                if (!s5 || !w5 || !v5 || !h5 || ![s5 entryForView:v5]) {
+                                    reply(@{@"ok": @NO, @"error": @"Target window closed before second mouseUp"}, nil);
+                                    return;
+                                }
+                                NSInteger wNum5 = w5.windowNumber;
+                                NSTimeInterval up2Ts = NSProcessInfo.processInfo.systemUptime;
+                                NSInteger up2Num = ++s5.smokeEventNumber;
+                                NSEvent *up2 = [NSEvent mouseEventWithType:NSEventTypeLeftMouseUp
+                                                                  location:winPt
+                                                             modifierFlags:0
+                                                                 timestamp:up2Ts
+                                                              windowNumber:wNum5
+                                                                   context:nil
+                                                               eventNumber:up2Num
+                                                                clickCount:2
+                                                                  pressure:0.0];
+                                [h5 mouseUp:up2];
+                                reply(@{
+                                    @"ok": @YES,
+                                    @"hitView": hitName,
+                                    @"flipped": @(v5.isFlipped),
+                                    @"winX": @(winPt.x),
+                                    @"winY": @(winPt.y),
+                                    @"isKey": @(w5.isKeyWindow),
+                                }, nil);
+                            });
+                        });
                     });
                 });
             });
+            return;
+        }
+        if (main && [action isEqual:@"titlebarDragState"]) {
+            reply(@{
+                @"dragCount": @(self.smokeTitlebarDragCount),
+                @"zoomCount": @(self.smokeTitlebarZoomCount),
+                @"lastAction": self.smokeLastTitlebarAction ?: NSNull.null,
+                @"isInsetSubclass": [self.webView isKindOfClass:MorrowInsetTitlebarWebView.class] ? @YES : @NO,
+            }, nil);
             return;
         }
         if (main && [action isEqual:@"secondaryClosedCount"]) {
