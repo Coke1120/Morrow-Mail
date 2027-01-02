@@ -196,6 +196,16 @@ if (location.search === "?role=reader") {
         && pairFrames.main.x + pairFrames.main.width <= pairFrames.reader.x + 1,
       `Side-by-side reader frames overlapped or invalid: ${JSON.stringify(pairFrames)}`,
     );
+    const readerChrome = await morrow.invoke("live:smokeWindowAction", { action: "inspectWindowChrome" });
+    assert(
+      readerChrome?.reader?.appearance === "NSAppearanceNameDarkAqua"
+        && readerChrome?.reader?.backgroundColorHex === "#141414"
+        && readerChrome?.reader?.contentMinSize?.width > 0
+        && readerChrome?.reader?.contentMinSize?.width <= 520
+        && readerChrome?.reader?.contentMinSize?.height > 0
+        && readerChrome?.reader?.contentMinSize?.height <= 420,
+      `Reader window appearance/minSize mismatch: ${JSON.stringify(readerChrome)}`,
+    );
     await morrow.invoke("live:smokeWindowAction", {
       action: "saveReaderBounds",
       width: 780,
@@ -430,12 +440,41 @@ if (Array.isArray(scheduledCheck?.data)
 
 // 1. Settings read/write + validation (desktop-runtime)
 assert(await morrow.invoke("config:getTheme") === "light", "Initial theme mismatch");
+const lightChrome = await morrow.invoke("live:smokeWindowAction", { action: "inspectWindowChrome" });
+assert(
+  lightChrome?.theme === "light"
+    && lightChrome?.main?.appearance === "NSAppearanceNameAqua"
+    && lightChrome?.main?.backgroundColorHex === "#f6f7f5"
+    && lightChrome?.main?.contentMinSize?.width > 0
+    && lightChrome?.main?.contentMinSize?.width <= 760
+    && lightChrome?.main?.contentMinSize?.height > 0
+    && lightChrome?.main?.contentMinSize?.height <= 520,
+  `Initial light window appearance/minSize mismatch: ${JSON.stringify(lightChrome)}`,
+);
 assert(await morrow.invoke("morrow:configGetTimeFormat") === "24h", "Initial timeFormat mismatch");
 assert(await morrow.invoke("config:setTheme", "dark") === "dark", "setTheme failed");
+const darkChrome = await morrow.invoke("live:smokeWindowAction", { action: "inspectWindowChrome" });
+assert(
+  darkChrome?.theme === "dark"
+    && darkChrome?.main?.appearance === "NSAppearanceNameDarkAqua"
+    && darkChrome?.main?.backgroundColorHex === "#141414",
+  `Dark window appearance sync mismatch: ${JSON.stringify(darkChrome)}`,
+);
 assert(await morrow.invoke("morrow:configSetAccent", "#112233") === "#112233", "setAccent failed");
 assert(await morrow.invoke("morrow:configSetUndoSendDelaySeconds", 15) === 15, "setUndoSendDelaySeconds failed");
 assert(await morrow.invoke("morrow:configSetTranslateTargetLanguage", "Japanese") === "ja", "setTranslateTargetLanguage failed");
 assert(await rejection("config:setTheme", "neon") === "Theme must be light or dark", "Invalid theme admitted");
+const afterInvalidThemeChrome = await morrow.invoke("live:smokeWindowAction", { action: "inspectWindowChrome" });
+assert(
+  afterInvalidThemeChrome?.theme === "dark"
+    && afterInvalidThemeChrome?.main?.appearance === "NSAppearanceNameDarkAqua",
+  `Invalid setTheme corrupted native appearance: ${JSON.stringify(afterInvalidThemeChrome)}`,
+);
+const systemResetCheck = await morrow.invoke("live:smokeWindowAction", { action: "verifySystemAppearanceReset" });
+assert(
+  systemResetCheck?.ok === true && systemResetCheck.systemAppearanceIsNil === true && systemResetCheck.restored === true,
+  `System appearance nil reset check failed: ${JSON.stringify(systemResetCheck)}`,
+);
 assert(await rejection("morrow:configSetUndoSendDelaySeconds", 99) === "Undo send delay must be 0 to 30 seconds", "Invalid undo delay admitted");
 
 // 2. Window state save + placement (desktop-runtime)
@@ -1186,7 +1225,7 @@ const findMenuItem = (submenuTitle, itemTitle) => {
   return item;
 };
 for (const [submenuTitle, itemTitle, action, keyEquivalent, mods, hasTarget] of [
-  ["Morrow Mail", "About Morrow Mail", "orderFrontStandardAboutPanel:", "", 0, false],
+  ["Morrow Mail", "About Morrow Mail", "openAboutMenu:", "", 0, true],
   ["Morrow Mail", "Settings…", "openSettingsMenu:", ",", CMD, true],
   ["Morrow Mail", "Hide Morrow Mail", "hide:", "h", CMD, false],
   ["Morrow Mail", "Hide Others", "hideOtherApplications:", "h", CMD | OPT, false],
@@ -1204,7 +1243,8 @@ for (const [submenuTitle, itemTitle, action, keyEquivalent, mods, hasTarget] of 
   ["Edit", "Paste and Match Style", "pasteAsPlainText:", "V", CMD | OPT | SHIFT, false],
   ["Edit", "Delete", "delete:", "", 0, false],
   ["Edit", "Select All", "selectAll:", "a", CMD, false],
-  ["View", "Reload", "reloadActiveView:", "r", CMD, true],
+  ["Edit", "Find…", "findMenu:", "f", CMD, true],
+  ["View", "Reload", "reloadActiveView:", "R", CMD | SHIFT, true],
   ["View", "Actual Size", "resetPageZoom:", "0", CMD, true],
   ["View", "Zoom In", "zoomPageIn:", "=", CMD, true],
   ["View", "Zoom Out", "zoomPageOut:", "-", CMD, true],
@@ -1313,12 +1353,36 @@ await wait(() => menuEvents.includes("settings") && $("settings")?.open === true
   "Cmd+, host:menuAction did not open Settings", 40);
 $("settings-close")?.click();
 if ($("settings")?.open) $("settings").close();
+
+// Verify plain Cmd+R no longer matches View -> Reload, while Cmd+F and About dispatch host:menuAction.
+const plainCmdR = await morrow.invoke("live:smokeWindowAction", { action: "smokeMenuDispatch", target: "main", key: "r" });
+assert(plainCmdR?.matchedAction === "" && !plainCmdR.menuHandled,
+  `Plain Cmd+R unexpectedly matched a menu action: ${JSON.stringify(plainCmdR)}`);
+
+assert((await morrow.invoke("live:smokeWindowAction", { action: "validateMenuAction", selector: "findMenu:" })) === true,
+  "Edit -> Find… should be enabled on Main window");
+const cmdF = await morrow.invoke("live:smokeWindowAction", { action: "smokeMenuDispatch", target: "main", key: "f" });
+assert(cmdF?.matchedAction === "findMenu:" && (cmdF.windowHandled || cmdF.menuHandled),
+  `Cmd+F dispatch failed: ${JSON.stringify(cmdF)}`);
+await wait(() => menuEvents.includes("find"), "Cmd+F host:menuAction did not deliver find", 40);
+
+assert((await morrow.invoke("live:smokeWindowAction", { action: "validateMenuAction", selector: "openAboutMenu:" })) === true,
+  "Morrow Mail -> About Morrow Mail should be enabled");
+const aboutRes = await morrow.invoke("live:smokeWindowAction", { action: "triggerAboutMenu" });
+assert(aboutRes === true, `triggerAboutMenu failed: ${JSON.stringify(aboutRes)}`);
+await wait(() => menuEvents.includes("about"), "About Morrow Mail host:menuAction did not deliver about", 40);
 offMenu();
 
 const cascade1 = await morrow.openComposeWindow({ title: "Cascade 1", subject: "Live Compose Assist", body: "Draft 1" });
 assert(cascade1?.ok === true && Number.isSafeInteger(cascade1.id), "Failed to open first cascade Compose window");
 await wait(async () => (await morrow.invoke("compose:smokeWindow", { id: cascade1.id })) === "Live Compose Ready — Morrow Mail",
   "First cascade Compose window did not become ready", 80);
+const composeChrome = await morrow.invoke("live:smokeWindowAction", { action: "inspectWindowChrome" });
+const c1Chrome = composeChrome?.compose?.find(w => w.id === cascade1.id);
+assert(
+  c1Chrome?.appearance === "NSAppearanceNameDarkAqua" && c1Chrome?.backgroundColorHex === "#141414",
+  `Compose window did not inherit dark appearance: ${JSON.stringify(c1Chrome)}`,
+);
 const cascade2 = await morrow.openComposeWindow({ title: "Cascade 2", subject: "Live Compose Assist", body: "Draft 2" });
 assert(cascade2?.ok === true && Number.isSafeInteger(cascade2.id), "Failed to open second cascade Compose window");
 await wait(async () => (await morrow.invoke("compose:smokeWindow", { id: cascade2.id })) === "Live Compose Ready — Morrow Mail",
