@@ -77,6 +77,8 @@ test('sidebar flag rows replace Inbox chip; counts, selection and invalidation u
   assert.equal(f.document.querySelector('.all-account-inbox .count').hidden,false);
   assert.equal(f.document.querySelector('.all-account-inbox .count').textContent,'9');
   assert.equal(f.document.querySelector('.all-unread .count').textContent,'9');
+  f.ui.run("state.accounts[0].folders.more.push({id:'Projects',name:'Projects',unreadCount:5});applyAllAccountMailChrome(nav)");
+  assert.equal(f.document.querySelector('.all-unread .count').textContent,'9');
   f.document.querySelector('.all-starred').click();assert.equal(f.ui.run('selected.starred'),true);
   f.ui.run("state.allInbox=true;state.allInboxStarredOnly=true;state.view='mail';onEmailsUpdated({accountId:'b',folderId:'Archive'})");assert.equal(f.ui.run('reloads'),1);
   f.ui.run("state.accounts[1].folders.primary[1].totalCount=0;applyAllAccountMailChrome(nav)");assert.equal(f.document.querySelector('.all-starred .count').textContent,'2');

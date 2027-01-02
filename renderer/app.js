@@ -7753,14 +7753,15 @@ function aggregateFlagCount(kind) {
           const count = Number(folder.totalCount ?? folder.unreadCount);
           return total + (Number.isFinite(count) && count > 0 ? Math.floor(count) : 0);
         }, 0);
-      const excluded = new Set(["all", "sentitems", "drafts", "deleteditems", "junkemail", "snoozed"]);
-      const folderUnread = account && account.isLocal ? 0 : folders
-        .filter((row) => !isVirtualMailbox(row) && !excluded.has(canonicalFolderRole(row.wellKnownName || row.wellKnown)))
+      if (account && account.isLocal) return sum + virtualUnread;
+      const primaryUnread = allInboxUnread([account]);
+      const inboxUnread = folders
+        .filter((row) => !isVirtualMailbox(row) && canonicalFolderRole(row.wellKnownName || row.wellKnown) === "inbox")
         .reduce((total, folder) => {
           const count = Number(folder.unreadCount);
           return total + (Number.isFinite(count) && count > 0 ? Math.floor(count) : 0);
         }, 0);
-      return sum + Math.max(virtualUnread, folderUnread);
+      return sum + Math.max(virtualUnread, primaryUnread > 0 ? Math.floor(primaryUnread) : 0, inboxUnread);
     }
     const matching = kind === "sent" || kind === "drafts"
       ? folders.filter(row => canonicalFolderRole(row.wellKnownName || row.wellKnown) === (kind === "sent" ? "sentitems" : "drafts"))

@@ -133,12 +133,14 @@ test("expanded custom IMAP, Gmail and Outlook accounts retain identical colorful
     );
   }
   view.ui.run("renderAccounts()");
-  const expected = { INBOX: "📥", Sent: "📤", "Sent Items": "📤", sent: "📤", Drafts: "📝", starred: "⭐", unread: "✉️", Trash: "🗑️", Junk: "🚫", Archived: "📦", Projects: "📁" };
+  const expected = { INBOX: "ico-folder", Sent: "ico-send", "Sent Items": "ico-send", sent: "ico-send", Drafts: "ico-pen", starred: "ico-star", unread: "ico-mail", Trash: "ico-trash", Junk: "ico-ban", Archived: "ico-archive", Projects: "ico-folder" };
   for (const row of view.accounts) {
-    for (const [folderId, icon] of Object.entries(expected)) {
+    for (const [folderId, iconClass] of Object.entries(expected)) {
       const button = [...view.get("folders").querySelectorAll("button.folder")].find(node => node.dataset.accountId === row.id && node.dataset.folderId === folderId);
       assert.ok(button, `${row.id}/${folderId}`);
-      assert.equal(button.querySelector(".folder-icon").textContent, icon, `${row.id}/${folderId}`);
+      const svg = button.querySelector(".folder-icon svg.ico");
+      assert.ok(svg, `${row.id}/${folderId}`);
+      assert.equal(svg.classList.contains(iconClass), true, `${row.id}/${folderId} (${svg.getAttribute("class")})`);
       assert.equal(button.querySelector(".folder-icon").getAttribute("aria-hidden"), "true");
       assert.ok(button.querySelector(".name").textContent);
       assert.equal(button.dataset.dropAccount, row.id);
@@ -156,7 +158,8 @@ test("saved provider collapse is respected and expanding restores the shared ico
   heading().click();
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(heading().getAttribute("aria-expanded"), "true");
-  assert.equal(view.get("folders").querySelector('[data-account-id="outlook"][data-folder-id="INBOX"] .folder-icon').textContent, "📥");
+  const outlookInboxSvg = view.get("folders").querySelector('[data-account-id="outlook"][data-folder-id="INBOX"] .folder-icon svg.ico');
+  assert.ok(outlookInboxSvg && outlookInboxSvg.classList.contains("ico-folder"));
   assert.deepEqual(JSON.parse(JSON.stringify(view.calls.filter(row => row.channel === "morrow:configSetSidebarAccountFoldersExpanded"))), [{ channel: "morrow:configSetSidebarAccountFoldersExpanded", payload: { accountId: "outlook", expanded: true } }]);
 });
 
@@ -164,9 +167,11 @@ test("a known-role metadata refresh updates the cached sidebar icon without rena
   const view = fixture(testContext);
   view.ui.run("renderAccounts()");
   const project = () => view.get("folders").querySelector('[data-account-id="custom"][data-folder-id="Projects"]');
-  assert.equal(project().querySelector(".folder-icon").textContent, "📁");
+  const initialProjectSvg = project().querySelector(".folder-icon svg.ico");
+  assert.ok(initialProjectSvg && initialProjectSvg.classList.contains("ico-folder"));
   view.ui.run("state.accounts[0].folders.more.find(folder => folder.id === 'Projects').wellKnown = 'Archived'; renderAccounts()");
-  assert.equal(project().querySelector(".folder-icon").textContent, "📦");
+  const updatedProjectSvg = project().querySelector(".folder-icon svg.ico");
+  assert.ok(updatedProjectSvg && updatedProjectSvg.classList.contains("ico-archive"));
   assert.equal(project().querySelector(".name").textContent, "Projects");
 });
 
