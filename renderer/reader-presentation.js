@@ -2,9 +2,42 @@
   "use strict";
 
   const widthKey = "morrow.readerComfortableWidth";
+  const SVG_NS = "http://www.w3.org/2000/svg";
   let comfortable = false;
   let highContrast = false;
   try { comfortable = localStorage.getItem(widthKey) === "1"; } catch { /* Use the window preference. */ }
+
+  function makeIcon(doc, familyClass, shapes, size = 14) {
+    if (!doc || typeof doc.createElementNS !== "function") return null;
+    const svg = doc.createElementNS(SVG_NS, "svg");
+    svg.setAttribute("class", `ico ${familyClass}`);
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("width", String(size));
+    svg.setAttribute("height", String(size));
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "2");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    svg.setAttribute("aria-hidden", "true");
+    for (const shape of shapes) {
+      const node = doc.createElementNS(SVG_NS, shape.tag);
+      if (shape.part) node.setAttribute("class", `ico-p ${shape.part}`);
+      for (const [k, v] of Object.entries(shape.attrs || {})) {
+        node.setAttribute(k, String(v));
+      }
+      svg.appendChild(node);
+    }
+    return svg;
+  }
+
+  function setButtonIconLabel(doc, btn, svg, label) {
+    if (svg && doc && typeof doc.createTextNode === "function") {
+      btn.replaceChildren(svg, doc.createTextNode(label));
+    } else {
+      btn.textContent = label;
+    }
+  }
 
   function markPlainCommands(body, readPlainText) {
     if (!body.classList.contains("is-plain")) return;
@@ -136,13 +169,23 @@
     const width = doc.createElement("button");
     width.type = "button";
     width.className = "ghost reader-width";
-    const labelWidth = () => { width.textContent = comfortable ? "Original width" : "Comfortable width"; };
+    const labelWidth = () => {
+      const svg = makeIcon(doc, "ico-layout", [
+        { tag: "rect", part: "ico-frame", attrs: { x: 3, y: 4, width: 18, height: 16, rx: 2 } },
+        { tag: "line", part: "ico-divider", attrs: { x1: 9, y1: 4, x2: 9, y2: 20 } },
+      ], 14);
+      setButtonIconLabel(doc, width, svg, comfortable ? "Original width" : "Comfortable width");
+    };
     labelWidth();
 
     const contrast = doc.createElement("button");
     contrast.type = "button";
     contrast.className = "ghost reader-contrast";
-    contrast.textContent = "High contrast body";
+    const eyeIcon = makeIcon(doc, "ico-eye", [
+      { tag: "path", part: "ico-frame", attrs: { d: "M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z" } },
+      { tag: "circle", part: "ico-pupil", attrs: { cx: 12, cy: 12, r: 3 } },
+    ], 14);
+    setButtonIconLabel(doc, contrast, eyeIcon, "High contrast body");
     contrast.setAttribute("aria-pressed", String(highContrast));
     controls.append(width, contrast);
 

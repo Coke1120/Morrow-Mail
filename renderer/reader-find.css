@@ -3,10 +3,10 @@
   top: var(--reader-actions-height, 0px);
   left: 0;
   z-index: 2;
+  box-sizing: border-box;
   width: 100%;
   max-width: 100%;
   margin: 0;
-  margin-bottom: calc(-1 * var(--reader-find-height, 0px));
   background: var(--paper);
   display: flex;
   flex-wrap: wrap;
@@ -25,8 +25,26 @@
   min-inline-size: 0;
 }
 
+.reader-find button,
+.reader-find-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: .3rem;
+}
+
 .reader-find button {
   min-height: 28px;
+}
+
+.reader-find button svg.ico,
+.reader-find-trigger svg.ico {
+  flex: none;
+}
+
+.reader-find [role="status"] {
+  font-size: 12px;
+  color: var(--muted, #556660);
+  font-variant-numeric: tabular-nums;
 }
 
 .reader-find input:focus-visible,

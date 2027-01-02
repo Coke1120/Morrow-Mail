@@ -1,3 +1,15 @@
+#reader .reader-width,
+#reader .reader-contrast {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+#reader .reader-width svg.ico,
+#reader .reader-contrast svg.ico {
+  flex: none;
+}
+
 #reader .reader-width {
   inline-size: auto;
   max-inline-size: 100%;
@@ -64,4 +76,16 @@
 #reader .reader-contrast[aria-pressed="true"] {
   background: var(--selected);
   color: var(--accent-ink);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #reader .reader-width,
+  #reader .reader-contrast {
+    transition: none !important;
+  }
+}
+
+:root[data-reduced-motion="1"] #reader .reader-width,
+:root[data-reduced-motion="1"] #reader .reader-contrast {
+  transition: none !important;
 }

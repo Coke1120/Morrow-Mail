@@ -1,5 +1,13 @@
 .reader-links-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
   margin-block: 0 0.5rem;
+}
+
+.reader-links-trigger svg.ico,
+.reader-links-dialog button svg.ico {
+  flex: none;
 }
 
 .reader-links-dialog {
@@ -13,6 +21,18 @@
   align-items: start;
   gap: 0.65rem;
   justify-content: space-between;
+}
+
+.reader-links-dialog header button,
+.reader-links-dialog li button {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+}
+
+.reader-links-dialog button:focus-visible {
+  outline: 2px solid var(--accent-ink, #193c34);
+  outline-offset: 2px;
 }
 
 .reader-links-dialog ol {
@@ -57,4 +77,11 @@
 :root[data-reduced-motion="1"] .reader-links-dialog::backdrop {
   animation: none !important;
   transition: none !important;
+}
+
+@media (forced-colors: active) {
+  .reader-links-dialog button:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
 }

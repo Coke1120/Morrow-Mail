@@ -13,6 +13,49 @@
   const ALL_MARKS = "reader-find";
   const ACTIVE_MARK = "reader-find-current";
   const PAINTED_MATCHES = 500;
+  const SVG_NS = "http://www.w3.org/2000/svg";
+
+  function makeIcon(doc, familyClass, shapes, size = 14) {
+    if (!doc || typeof doc.createElementNS !== "function") return null;
+    const svg = doc.createElementNS(SVG_NS, "svg");
+    svg.setAttribute("class", `ico ${familyClass}`);
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("width", String(size));
+    svg.setAttribute("height", String(size));
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "2");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    svg.setAttribute("aria-hidden", "true");
+    for (const shape of shapes) {
+      const node = doc.createElementNS(SVG_NS, shape.tag);
+      if (shape.part) node.setAttribute("class", `ico-p ${shape.part}`);
+      for (const [k, v] of Object.entries(shape.attrs || {})) {
+        node.setAttribute(k, String(v));
+      }
+      if (Array.isArray(shape.children)) {
+        for (const child of shape.children) {
+          const childNode = doc.createElementNS(SVG_NS, child.tag);
+          if (child.part) childNode.setAttribute("class", `ico-p ${child.part}`);
+          for (const [ck, cv] of Object.entries(child.attrs || {})) {
+            childNode.setAttribute(ck, String(cv));
+          }
+          node.appendChild(childNode);
+        }
+      }
+      svg.appendChild(node);
+    }
+    return svg;
+  }
+
+  function setButtonIconLabel(doc, btn, svg, label) {
+    if (svg && doc && typeof doc.createTextNode === "function") {
+      btn.replaceChildren(svg, doc.createTextNode(label));
+    } else {
+      btn.textContent = label;
+    }
+  }
 
   function toAsciiLower(text) {
     if (!NON_ASCII.test(text)) return text.toLowerCase();
@@ -243,17 +286,40 @@
     const status = doc.createElement("span");
     status.setAttribute("role", "status");
 
-    function button(label, act) {
+    function button(label, iconSpec, act) {
       const item = doc.createElement("button");
       item.type = "button";
       item.className = "ghost";
-      item.textContent = label;
+      const svg = iconSpec ? makeIcon(doc, iconSpec.family, iconSpec.shapes, 13) : null;
+      setButtonIconLabel(doc, item, svg, label);
       item.addEventListener("click", act);
       return item;
     }
-    const previous = button("Previous", () => { flushSearch(); step(-1); });
-    const next = button("Next", () => { flushSearch(); step(1); });
-    const done = button("Close", () => close(true));
+    const previous = button(
+      "Previous",
+      { family: "ico-chev-l", shapes: [{ tag: "polyline", part: "ico-head", attrs: { points: "15 18 9 12 15 6" } }] },
+      () => { flushSearch(); step(-1); },
+    );
+    const next = button(
+      "Next",
+      { family: "ico-chev-r", shapes: [{ tag: "polyline", part: "ico-head", attrs: { points: "9 18 15 12 9 6" } }] },
+      () => { flushSearch(); step(1); },
+    );
+    const done = button(
+      "Close",
+      {
+        family: "ico-close",
+        shapes: [{
+          tag: "g",
+          part: "ico-cross",
+          children: [
+            { tag: "line", attrs: { x1: 18, y1: 6, x2: 6, y2: 18 } },
+            { tag: "line", attrs: { x1: 6, y1: 6, x2: 18, y2: 18 } },
+          ],
+        }],
+      },
+      () => close(true),
+    );
     panel.append(input, previous, next, done, status);
 
     let root, savedFocus, index, total = 0, offsets = [], selected = 0, paintedFrom = -1;
@@ -453,8 +519,12 @@
     let search;
     const trigger = doc.createElement("button");
     trigger.type = "button";
-    trigger.className = "ghost";
-    trigger.textContent = "Find in this email";
+    trigger.className = "ghost reader-find-trigger";
+    const searchIcon = makeIcon(doc, "ico-search", [
+      { tag: "circle", part: "ico-lens", attrs: { cx: 11, cy: 11, r: 7 } },
+      { tag: "line", part: "ico-lens", attrs: { x1: 21, y1: 21, x2: 16.65, y2: 16.65 } },
+    ], 14);
+    setButtonIconLabel(doc, trigger, searchIcon, "Find in this email");
     trigger.setAttribute("aria-keyshortcuts", "Control+F Meta+F");
     const available = () => current() && body.isConnected && body.getClientRects().length > 0;
     function open(focusTarget) {
