@@ -959,6 +959,110 @@
 
   const cleanTables = new WeakSet();
   const TABLE_HIDDEN_SELECTOR = '[hidden], [aria-hidden="true" i], [role="presentation" i], [role="none" i]';
+  const SURFACE_CONTAINER_TAGS = new Set(["div", "p", "table", "thead", "tbody", "tfoot", "tr", "td", "th", "center"]);
+  const SECTIONING_CONTAINER_TAGS = new Set(["header", "footer", "section", "article", "main", "aside", "nav"]);
+  const SURFACE_BG_KEYWORDS = new Set([
+    "none", "transparent", "inherit", "initial", "unset", "revert", "revert-layer", "auto", "currentcolor",
+    "no-repeat", "repeat", "repeat-x", "repeat-y", "space", "round",
+    "center", "top", "bottom", "left", "right",
+    "scroll", "fixed", "local", "cover", "contain",
+    "border-box", "padding-box", "content-box",
+    "white", "snow", "ivory",
+  ]);
+
+  function parseSurfacePx(raw) {
+    const s = String(raw || "").trim();
+    const m = s.match(/^(\d{1,4}(?:\.\d+)?)(?:px)?$/i);
+    return m ? Number(m[1]) : 0;
+  }
+
+  function isNonWhiteRgb(r, g, b, a = 1) {
+    if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b) || !Number.isFinite(a)) return false;
+    if (a <= 0.05) return false;
+    return !(r >= 252 && g >= 252 && b >= 252);
+  }
+
+  function isNonWhiteColorToken(raw) {
+    const v = String(raw || "").trim().toLowerCase();
+    if (!v || SURFACE_BG_KEYWORDS.has(v)) return false;
+    if (v[0] === "#") {
+      const hex = v.slice(1);
+      if (hex.length === 3 || hex.length === 4) {
+        const r = parseInt(hex[0] + hex[0], 16);
+        const g = parseInt(hex[1] + hex[1], 16);
+        const b = parseInt(hex[2] + hex[2], 16);
+        const a = hex.length === 4 ? parseInt(hex[3] + hex[3], 16) / 255 : 1;
+        return isNonWhiteRgb(r, g, b, a);
+      }
+      if (hex.length === 6 || hex.length === 8) {
+        const r = parseInt(hex.slice(0, 2), 16);
+        const g = parseInt(hex.slice(2, 4), 16);
+        const b = parseInt(hex.slice(4, 6), 16);
+        const a = hex.length === 8 ? parseInt(hex.slice(6, 8), 16) / 255 : 1;
+        return isNonWhiteRgb(r, g, b, a);
+      }
+      return false;
+    }
+    const rgbMatch = v.match(/^rgba?\(\s*([0-9.]+%?)\s*[,\s]\s*([0-9.]+%?)\s*[,\s]\s*([0-9.]+%?)(?:\s*[,/]\s*([0-9.]+%?))?\s*\)$/);
+    if (rgbMatch) {
+      const ch = (t) => (t.endsWith("%") ? Math.round((parseFloat(t) / 100) * 255) : parseFloat(t));
+      const a = rgbMatch[4] == null ? 1 : (rgbMatch[4].endsWith("%") ? parseFloat(rgbMatch[4]) / 100 : parseFloat(rgbMatch[4]));
+      return isNonWhiteRgb(ch(rgbMatch[1]), ch(rgbMatch[2]), ch(rgbMatch[3]), a);
+    }
+    const hslMatch = v.match(/^hsla?\(\s*[-0-9.a-z]+\s*[,\s]\s*([0-9.]+)%\s*[,\s]\s*([0-9.]+)%(?:\s*[,/]\s*([0-9.]+%?))?\s*\)$/);
+    if (hslMatch) {
+      const l = parseFloat(hslMatch[2]);
+      const a = hslMatch[3] == null ? 1 : (hslMatch[3].endsWith("%") ? parseFloat(hslMatch[3]) / 100 : parseFloat(hslMatch[3]));
+      return a > 0.05 && l < 99;
+    }
+    if (/^(?:hwb|lab|lch|oklab|oklch|color|color-mix)\(/i.test(v)) return true;
+    return /^[a-z]{3,20}$/.test(v);
+  }
+
+  function splitCssWhitespaceTokens(value) {
+    const out = [];
+    let cur = "";
+    let paren = 0;
+    let quote = "";
+    for (let i = 0; i < value.length; i++) {
+      const ch = value[i];
+      if (quote) {
+        cur += ch;
+        if (ch === quote && value[i - 1] !== "\\") quote = "";
+        continue;
+      }
+      if (ch === '"' || ch === "'") { quote = ch; cur += ch; continue; }
+      if (ch === "(") paren += 1;
+      else if (ch === ")") paren = Math.max(0, paren - 1);
+      if (paren === 0 && /\s/.test(ch)) {
+        if (cur) { out.push(cur); cur = ""; }
+        continue;
+      }
+      cur += ch;
+    }
+    if (cur) out.push(cur);
+    return out;
+  }
+
+  function isStyledBackgroundProp(prop, val) {
+    const raw = String(val || "").trim();
+    if (!raw) return false;
+    if (prop === "background-color") return isNonWhiteColorToken(raw);
+    if (prop === "background-image") {
+      const lower = raw.toLowerCase();
+      return lower !== "none" && lower !== "initial" && lower !== "inherit" && lower !== "unset";
+    }
+    if (prop === "background") {
+      if (/(?:url|gradient)\s*\(/i.test(raw)) return true;
+      const tokens = splitCssWhitespaceTokens(raw);
+      for (let i = 0; i < tokens.length; i++) {
+        const tok = tokens[i];
+        if (tok === "/" || /^[-+]?\d+(?:\.\d+)?(?:px|%|em|rem|pt|vh|vw)?$/.test(tok)) continue;
+        if (isNonWhiteColorToken(tok)) return true;
+      }
+    }
+    return false;
+  }
 
   function sourceHasHiddenMarkup(el) {
     if (!el || typeof el.hasAttribute !== "function") return false;
@@ -1019,6 +1123,39 @@
     const markActiveTablesDirty = () => {
       for (let k = 0; k < activeTables.length; k++) activeTables[k].dirty = true;
     };
+    const trackSurface = policy === "received";
+    let isStyledSurface = false;
+    const extraSurfaceContainers = trackSurface ? new WeakSet() : null;
+    const imageDims = trackSurface ? new WeakMap() : null;
+    const isSurfaceContainer = (el) => {
+      if (!el) return false;
+      if (el === parent) return true;
+      if (el.className === "mail-image-hold") return false;
+      const tag = String(el.localName || "").toLowerCase();
+      if (SURFACE_CONTAINER_TAGS.has(tag)) return true;
+      return Boolean(extraSurfaceContainers && extraSurfaceContainers.has(el));
+    };
+    const noteImageDim = (el, w, h) => {
+      if (!trackSurface || isStyledSurface || !el) return;
+      let dims = imageDims.get(el);
+      if (!dims) { dims = { w: 0, h: 0 }; imageDims.set(el, dims); }
+      if (w > dims.w) dims.w = w;
+      if (h > dims.h) dims.h = h;
+      if (dims.w >= 480 && dims.h >= 100) isStyledSurface = true;
+    };
+    const noteSurfaceStyle = (el, prop, val) => {
+      if (!trackSurface || isStyledSurface || !el) return;
+      if (prop === "background-color" || prop === "background-image" || prop === "background") {
+        if (isSurfaceContainer(el) && isStyledBackgroundProp(prop, val)) {
+          isStyledSurface = true;
+        }
+        return;
+      }
+      if ((prop === "width" || prop === "height") && String(el.localName || "").toLowerCase() === "img") {
+        const px = parseSurfacePx(val);
+        if (px > 0) noteImageDim(el, prop === "width" ? px : 0, prop === "height" ? px : 0);
+      }
+    };
     const useIndex = !parent.childNodes || parent.childNodes.length === 0;
     const mountRoot = useIndex && typeof document.createDocumentFragment === "function" && typeof parent.appendChild === "function"
       ? document.createDocumentFragment()
@@ -1061,6 +1198,7 @@
     };
     const queueStyleProp = (el, prop, val) => {
       if (!el || !el.style || typeof el.style.setProperty !== "function") return;
+      noteSurfaceStyle(el, prop, val);
       let buf = styleBuffers.get(el);
       if (!buf) {
         buf = { ops: [], lastIndex: new Map() };
@@ -1077,6 +1215,7 @@
       }
       for (let i = 0; i < decls.length; i++) {
         const pair = decls[i];
+        noteSurfaceStyle(el, pair[0], pair[1]);
         queueStyleEntry(buf, pair[0], pair[1]);
       }
     };
@@ -1127,7 +1266,19 @@
     let blockedRemoteImages = 0;
     function decorate(dest, tag, source) {
       if (typeof source.hasAttributes === "function" && !source.hasAttributes()) return;
-      mailCopyLayout(dest, tag, source, imagesOn, scopedNames, recordBlockedRemote);
+      let blockedLayoutBg = false;
+      const layoutRemote = recordBlockedRemote
+        ? (url) => { blockedLayoutBg = true; recordBlockedRemote(url); }
+        : (trackSurface ? () => { blockedLayoutBg = true; } : null);
+      mailCopyLayout(dest, tag, source, imagesOn, scopedNames, layoutRemote);
+      if (trackSurface && !isStyledSurface && isSurfaceContainer(dest)) {
+        if (blockedLayoutBg || (typeof dest.getAttribute === "function" && dest.getAttribute("background"))) {
+          isStyledSurface = true;
+        } else if (typeof dest.getAttribute === "function") {
+          const bgAttr = dest.getAttribute("bgcolor");
+          if (bgAttr && isNonWhiteColorToken(bgAttr)) isStyledSurface = true;
+        }
+      }
       const inline = mailInlineStyle(source);
       if (inline) inlines.push({ el: dest, css: inline });
     }
@@ -1138,6 +1289,11 @@
       const shown = mailImageSrc(rawSrc, imagesOn);
       const width = mailMeasure(source.getAttribute("width"));
       const height = mailMeasure(source.getAttribute("height"));
+      if (trackSurface && !isStyledSurface && (remote || shown)) {
+        const wPx = parseSurfacePx(width);
+        const hPx = parseSurfacePx(height);
+        if (wPx >= 480 && hPx >= 100) isStyledSurface = true;
+      }
       if (shown) {
         const image = document.createElement("img");
         image.alt = alt;
@@ -1145,6 +1301,9 @@
         image.src = shown;
         if (width) image.setAttribute("width", width);
         if (height) image.setAttribute("height", height);
+        if (trackSurface && !isStyledSurface && (width || height)) {
+          noteImageDim(image, parseSurfacePx(width), parseSurfacePx(height));
+        }
         const align = String(source.getAttribute("align") || "").trim().toLowerCase();
         if (MAIL_ALIGN.has(align)) image.setAttribute("align", align);
         const klass = mailScopeClass(source.getAttribute("class"), scopedNames);
@@ -1199,6 +1358,7 @@
       if (text) queueStyleProp(dest, "color", text);
       const bgUrl = mailRemoteUrl(source.getAttribute("background"));
       if (bgUrl) {
+        if (trackSurface) isStyledSurface = true;
         if (imagesOn) queueStyleProp(dest, "background-image", 'url("' + bgUrl.replace(/"/g, "") + '")');
         else if (recordBlockedRemote) recordBlockedRemote(bgUrl, "");
       }
@@ -1258,6 +1418,9 @@
       }
       const keep = allowed.has(tag);
       const dest = keep ? document.createElement(tag) : document.createElement("span");
+      if (extraSurfaceContainers && !keep && SECTIONING_CONTAINER_TAGS.has(tag)) {
+        extraSurfaceContainers.add(dest);
+      }
       if (tag === "div" && source.getAttribute("data-mail-body") != null) {
         dest.setAttribute("data-mail-body", "");
         hasMailBodyNode = true;
@@ -1330,9 +1493,16 @@
       for (const rule of rules) {
         const rawLen = rule.body.length;
         if (!rawLen) continue;
-        if (!rule.parsed) rule.parsed = mailParseCssDecls(rule.body, imagesOn, recordBlockedRemote);
+        if (!rule.parsed) {
+          let blockedBg = false;
+          const onBlocked = recordBlockedRemote
+            ? (url) => { blockedBg = true; recordBlockedRemote(url); }
+            : (trackSurface ? () => { blockedBg = true; } : null);
+          rule.parsed = mailParseCssDecls(rule.body, imagesOn, onBlocked);
+          rule.hadBlockedBg = blockedBg;
+        }
         const decls = important ? rule.parsed.important : rule.parsed.normal;
-        if (!decls.length) continue;
+        if (!decls.length && !(trackSurface && !important && rule.hadBlockedBg)) continue;
         let maxNodes = Infinity;
         if (skipExcessStyles) {
           if (sheetChars + rawLen > maxStyleChars) {
@@ -1369,7 +1539,13 @@
           selectorCache.set(rule.selector, { nodes });
         }
         const count = typeof nodes.length === "number" ? nodes.length : nodes.size;
-        if (!count || !chargeBudget(rawLen * count, false)) continue;
+        if (!count) continue;
+        if (trackSurface && !isStyledSurface && rule.hadBlockedBg) {
+          for (const node of nodes) {
+            if (isSurfaceContainer(node)) { isStyledSurface = true; break; }
+          }
+        }
+        if (!decls.length || !chargeBudget(rawLen * count, false)) continue;
         for (const node of nodes) queueParsedCss(node, decls);
       }
     };
@@ -1381,8 +1557,16 @@
       if (!chargeBudget(len, true)) break;
       let parsed = inlineParseCache.get(item.css);
       if (!parsed) {
-        parsed = mailParseCssDecls(item.css, imagesOn, recordBlockedRemote);
+        let blockedBg = false;
+        const onBlocked = recordBlockedRemote
+          ? (url) => { blockedBg = true; recordBlockedRemote(url); }
+          : (trackSurface ? () => { blockedBg = true; } : null);
+        parsed = mailParseCssDecls(item.css, imagesOn, onBlocked);
+        parsed.hadBlockedBg = blockedBg;
         if (inlineParseCache.size < 512) inlineParseCache.set(item.css, parsed);
+      }
+      if (trackSurface && !isStyledSurface && parsed.hadBlockedBg && isSurfaceContainer(item.el)) {
+        isStyledSurface = true;
       }
       if (parsed.normal.length) queueParsedCss(item.el, parsed.normal);
       if (parsed.important.length) importantInlines.push({ el: item.el, decls: parsed.important, len });
@@ -1399,12 +1583,18 @@
       }
       parent.appendChild(mountRoot);
     }
+    const mailSurface = trackSurface ? (isStyledSurface ? "styled" : "plain-html") : undefined;
+    if (mailSurface && parent) {
+      if (parent.dataset) parent.dataset.mailSurface = mailSurface;
+      else if (typeof parent.setAttribute === "function") parent.setAttribute("data-mail-surface", mailSurface);
+    }
     return {
       formattingLimited,
       unsupportedImages,
       blockedRemoteImages,
       blockedRemoteImageList,
       removedImages: unsupportedImages + blockedRemoteImages,
+      ...(mailSurface ? { mailSurface } : {}),
     };
   }
 
