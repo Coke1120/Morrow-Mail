@@ -34,7 +34,7 @@ function loadRendererScriptWithoutAutoBoot(relPath) {
   return relPath.endsWith("app.js") ? src.replace(/boot\(\)\.catch\([^\n]+\);\s*$/, "") : src;
 }
 
-function bootJsdomHarness({ url = "https://fixture.invalid/" } = {}) {
+function bootJsdomHarness({ url = "https://fixture.invalid/", stubVacation = true } = {}) {
   const html = fs.readFileSync(path.join(root, "renderer", "index.html"), "utf8");
   const dom = new JSDOM(html, { url, runScripts: "outside-only", pretendToBeVisual: true });
   const { window } = dom;
@@ -87,7 +87,9 @@ function bootJsdomHarness({ url = "https://fixture.invalid/" } = {}) {
   ]) {
     vm.runInContext(loadRendererScriptWithoutAutoBoot(script), ctx);
   }
-  vm.runInContext("if (typeof refreshMailVacation === 'function') refreshMailVacation = async () => {};", ctx);
+  if (stubVacation) {
+    vm.runInContext("if (typeof refreshMailVacation === 'function') refreshMailVacation = async () => {};", ctx);
+  }
   return {
     dom,
     window,
@@ -343,12 +345,146 @@ async function testClue4InvalidateReaderOpenCallers() {
   }
 }
 
+async function testW3aImmediateModalAndSkillsSpinners() {
+  const h = bootJsdomHarness({ stubVacation: false });
+  try {
+    await h.run(`(async () => {
+      state.accounts = [
+        { id: "acc1", email: "a@example.test", platform: "imap", bodyEpoch: 1, folders: { primary: [{ id: "INBOX", name: "Inbox", wellKnownName: "inbox" }], more: [] } },
+      ];
+      state.accountId = "acc1";
+      state.folderId = "INBOX";
+      state.view = "mail";
+      wire();
+
+      const gates = {};
+      const hold = (key) => new Promise((resolve) => { gates[key] = resolve; });
+      call = async (ch) => {
+        if (ch === "mail:vacationGet") return hold("ooo");
+        if (ch === "mail:dsnRedraft") return hold("dsn");
+        if (ch === "mail:googleOauthStatus") return hold("setup");
+        if (ch === "emailBrain:getSkills") return hold("skillsHome");
+        if (ch === "emailBrain:getLibrarySkills") return hold("skillsLib");
+        if (ch === "mail:listFolderCapabilities") return { backend: "imap", folders: [] };
+        return {};
+      };
+
+      // 1. #mail-ooo-dialog mounts immediate spinner and clears on settle & close
+      const oooDialog = document.getElementById("mail-ooo-dialog");
+      oooDialog.showModal();
+      const pOoo = refreshMailVacation(true);
+      if (!oooDialog.querySelector(".dialog-body > .page-busy .page-busy-spin")) {
+        throw new Error("expected immediate spinner inside #mail-ooo-dialog");
+      }
+      gates.ooo({ accountId: "acc1", supported: true, settings: { mode: "disabled" } });
+      await pOoo;
+      if (oooDialog.querySelector(".dialog-body > .page-busy")) {
+        throw new Error("#mail-ooo-dialog spinner must clear after settle");
+      }
+      oooDialog.close();
+
+      // 2. #dsn-redraft mounts immediate spinner on open and clears on close
+      const pDsn = openDsnRedraft({ id: "m-dsn", accountId: "acc1", bodyEpoch: 1, dsnRedraftAvailable: true });
+      const dsnForm = document.getElementById("dsn-redraft-form");
+      if (!dsnForm.querySelector(":scope > .page-busy .page-busy-spin")) {
+        throw new Error("expected immediate spinner inside #dsn-redraft-form");
+      }
+      document.getElementById("dsn-redraft").close();
+      if (dsnForm.querySelector(":scope > .page-busy")) {
+        throw new Error("#dsn-redraft-form spinner must clear on close");
+      }
+      gates.dsn({ review: null });
+      await pDsn;
+
+      // 3. #setup-guide mounts immediate spinner on .setup-guide-card and clears on settle
+      setupProgress = { status: "active", step: 0, accountId: "acc1" };
+      const setupDialog = document.getElementById("setup-guide");
+      setupDialog.showModal();
+      const pSetup = paintSetupGuide();
+      const setupCard = setupDialog.querySelector(".setup-guide-card");
+      if (!setupCard.querySelector(":scope > .page-busy .page-busy-spin")) {
+        throw new Error("expected immediate spinner inside #setup-guide .setup-guide-card");
+      }
+      gates.setup({ ready: true });
+      await pSetup;
+      if (setupCard.querySelector(":scope > .page-busy")) {
+        throw new Error("#setup-guide spinner must clear after check completes");
+      }
+      setupDialog.close();
+
+      // 4. #brain-skills mounts immediate spinner and clears on settle
+      const pSkills = loadBrainSkills();
+      const brainSkills = document.getElementById("brain-skills");
+      if (!brainSkills.querySelector(":scope > .page-busy .page-busy-spin")) {
+        throw new Error("expected immediate spinner inside #brain-skills");
+      }
+      gates.skillsHome([]);
+      await new Promise((r) => setTimeout(r, 0));
+      gates.skillsLib([]);
+      await pSkills;
+      if (brainSkills.querySelector(":scope > .page-busy")) {
+        throw new Error("#brain-skills spinner must clear after skills load");
+      }
+
+      // 5. #local-transfer mounts immediate spinner when session.loading is true and clears on close
+      const transferDialog = document.getElementById("local-transfer");
+      transferDialog.showModal();
+      localTransfer = {
+        messages: [{ id: "m1", accountId: "acc1", folderId: "INBOX", subject: "S" }],
+        mode: "copy",
+        current: () => true,
+        generation: 1,
+        loading: true,
+        running: false,
+        finished: false,
+        destination: { accountId: "acc1" },
+      };
+      paintLocalTransferMode();
+      const transferForm = document.getElementById("local-transfer-form");
+      if (!transferForm.querySelector(":scope > .page-busy .page-busy-spin")) {
+        throw new Error("expected immediate spinner inside #local-transfer-form");
+      }
+      localTransfer.loading = false;
+      paintLocalTransferMode();
+      if (transferForm.querySelector(":scope > .page-busy")) {
+        throw new Error("#local-transfer-form spinner must clear when loading ends");
+      }
+      transferDialog.close();
+      localTransfer = null;
+
+      // 6. #settings .fold-loading mounts synchronously before afterPaint resolves
+      const settingsDialog = document.getElementById("settings");
+      settingsDialog.showModal();
+      const aiFold = document.querySelector('#settings .fold[data-fold="ai"]');
+      aiFold.classList.add("is-open");
+      settingsFoldLoaded.clear();
+      settingsFoldPending.clear();
+      const origAfterPaint = afterPaint;
+      afterPaint = () => {};
+      try {
+        loadSettingsFold("ai");
+        if (!aiFold.querySelector(".fold-panel > .fold-loading .fold-loading-spin")) {
+          throw new Error("expected immediate .fold-loading spinner inside #settings AI fold");
+        }
+      } finally {
+        afterPaint = origAfterPaint;
+        settingsFoldPending.clear();
+        clearSettingsFoldLoadingIfIdle("ai");
+        settingsDialog.close();
+      }
+    })()`);
+  } finally {
+    h.dom.window.close();
+  }
+}
+
 async function runOfflineTests() {
   await testBug1MailTemplatesLeaveClear();
   await testBug2LoadInboxRulesMismatch();
   await testBug3ReadScheduledConcurrent();
   await testClue4InvalidateReaderOpenCallers();
-  console.log("r14-w1a-spinner-stuck-fixes-ok (4/4 JSDOM fixes verified)");
+  await testW3aImmediateModalAndSkillsSpinners();
+  console.log("r14-w1a-spinner-stuck-fixes-ok (5/5 JSDOM checks verified)");
 }
 
 function findChrome() {

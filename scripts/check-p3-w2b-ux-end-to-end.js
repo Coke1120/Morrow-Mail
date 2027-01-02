@@ -1055,3 +1055,74 @@ test("Track C (P1 #3): openMessage from instant search suggestion ({ source, his
   assert.notEqual(openEmailCalls[0].cacheOnly, true, "Incomplete body opened from search suggestion must not set cacheOnly: true");
   assert.equal(openEmailCalls[0].preferCache, true);
 });
+
+test("W3-A: rapid #list-to-me + #list-has-files clicks are not dropped by global guard, openPopoverMenu ignores #cursor-companion, and CSS scroll/focus/busy invariants hold", async () => {
+  // 1. CSS invariants for J1 BUG-2, J1 BUG-3 / J2 BUG-6, J2 BUG-1
+  assert.match(appCss, /#messages,\s*#message-list,\s*#reader-area,\s*#reader\s*\{[^}]*position:\s*relative/i);
+  assert.match(appCss, /#reader:has\(>\s*\.body-pending\)\s*\{[^}]*display:\s*flex/i);
+  assert.match(appCss, /#reader\s*>\s*h2:focus:not\(:focus-visible\)\s*\{[^}]*outline:\s*none/i);
+  assert.match(appCss, /\.body\.is-html\s*\{[^}]*overflow-x:\s*auto/i);
+  const htmlBodyRule = appCss.match(/\.body\.is-html,\s*\.compose-editor[^{]*\{[^}]*\}/);
+  assert.ok(htmlBodyRule && !/contain:\s*paint/i.test(htmlBodyRule[0]), ".body.is-html must not apply contain: paint");
+
+  // 2. openPopoverMenu ignores #cursor-companion while still detecting real popovers
+  assert.match(appJs, /document\.querySelector\(":popover-open:not\(#cursor-companion\)"\)/);
+  const openPopoverSrc = extractFunction(appJs, "openPopoverMenu");
+  const popSb = {
+    window: { morrowCompactMail: { hasOpenPanel: () => false } },
+    document: {
+      querySelector: (sel) => (sel === ":popover-open:not(#cursor-companion)" ? null : sel === ".compact-menu:popover-open" ? null : { id: "cursor-companion" }),
+    },
+  };
+  vm.createContext(popSb);
+  vm.runInContext(openPopoverSrc, popSb);
+  assert.equal(popSb.openPopoverMenu(), false, "openPopoverMenu must return false when only #cursor-companion is popover-open");
+  popSb.document.querySelector = (sel) => (sel === ":popover-open:not(#cursor-companion)" ? { id: "mail-view-menu" } : null);
+  assert.equal(popSb.openPopoverMenu(), true, "openPopoverMenu must return true for real open popovers");
+
+  // 3. Rapid #list-to-me + #list-has-files clicks do not use global guard() and cancel/coalesce via morrowCancelClient
+  const wireSelectionSrc = extractFunction(appJs, "wireSelection");
+  assert.doesNotMatch(wireSelectionSrc, /\$\("list-to-me"\)\.addEventListener\("click",\s*\(\)\s*=>\s*guard\(/);
+  assert.doesNotMatch(wireSelectionSrc, /\$\("list-has-files"\)\.addEventListener\("click",\s*\(\)\s*=>\s*guard\(/);
+
+  const cancelClient = cancelClientMod.createCancelClient();
+  const listCalls = [];
+  let paintCount = 0;
+  const filterSb = {
+    window: { morrowCancelClient: cancelClient },
+    state: {
+      toMeOnly: false,
+      hasFilesOnly: false,
+      attachmentKind: "",
+      selectedIds: ["m-1"],
+      selectionAnchor: "m-1",
+      query: "",
+    },
+    hasFilesAvailable: () => true,
+    paintToMeFilter: () => { paintCount += 1; },
+    loadList: async () => {
+      const token = cancelClient.begin("list");
+      const snap = { toMeOnly: filterSb.state.toMeOnly, hasFilesOnly: filterSb.state.hasFilesOnly, token };
+      listCalls.push(snap);
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      return token.isCurrent() ? snap : null;
+    },
+  };
+  vm.createContext(filterSb);
+  vm.runInContext([
+    extractFunction(appJs, "toggleToMeFilter"),
+    extractFunction(appJs, "toggleHasFilesFilter"),
+  ].join("\n\n"), filterSb);
+
+  const p1 = filterSb.toggleToMeFilter();
+  const p2 = filterSb.toggleHasFilesFilter();
+  assert.equal(filterSb.state.toMeOnly, true, "toMeOnly must flip synchronously");
+  assert.equal(filterSb.state.hasFilesOnly, true, "hasFilesOnly must flip synchronously without being dropped");
+  assert.equal(paintCount, 2, "both filter clicks must repaint chips synchronously");
+  await Promise.all([p1, p2]);
+  assert.equal(listCalls.length, 2);
+  assert.equal(listCalls[0].token.isCurrent(), false, "first in-flight loadList must be cancelled by second click");
+  assert.equal(listCalls[1].token.isCurrent(), true, "second loadList must remain current");
+  assert.equal(listCalls[1].toMeOnly, true);
+  assert.equal(listCalls[1].hasFilesOnly, true);
+});

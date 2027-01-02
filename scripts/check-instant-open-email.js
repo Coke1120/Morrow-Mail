@@ -704,3 +704,124 @@ test("Stage-2 failure with epoch-ms bodyVersion does not block subsequent mail:r
   assert.equal(f.ui.run("state.email.bodyWarning"), "");
   assert.doesNotMatch(f.get("#reader")?.textContent || "", /Message body could not be downloaded/);
 });
+
+test("W3-A: uncached openMessage/peekMessage show immediate 0ms spinner, .reader-body-loading includes inline spinner, fastCacheOpen stays zero-flash, and local note is concise", async (t) => {
+  const openGate = deferred();
+  const fastGate = deferred();
+  const peekGate = deferred();
+  const f = createFixture(t, async (channel, payload) => {
+    if (channel === "mail:openEmail") {
+      if (payload.emailId === "msg-uncached-summary") return { success: true, data: await openGate.promise };
+      if (payload.emailId === "msg-fast-cache") return { success: true, data: await fastGate.promise };
+      if (payload.emailId === "msg-peek-uncached") return { success: true, data: await peekGate.promise };
+    }
+    return { success: true, data: null };
+  });
+
+  f.ui.run(`
+    state.emails = [
+      {
+        id: "msg-uncached-summary",
+        accountId: "acc-1",
+        folderId: "INBOX",
+        subject: "Uncached Summary",
+        from: "Sender <sender@fixture.invalid>",
+        date: "2026-12-22T08:00:00Z",
+        hasBody: true,
+      },
+      {
+        id: "msg-fast-cache",
+        accountId: "acc-1",
+        folderId: "INBOX",
+        subject: "Fast Cache Row",
+        from: "Sender <sender@fixture.invalid>",
+        date: "2026-12-22T08:05:00Z",
+        hasBody: true,
+        bodyComplete: true,
+      },
+      {
+        id: "msg-peek-uncached",
+        accountId: "acc-1",
+        folderId: "INBOX",
+        subject: "Uncached Peek",
+        from: "Sender <sender@fixture.invalid>",
+        date: "2026-12-22T08:10:00Z",
+        hasBody: false,
+        bodyComplete: false,
+      },
+    ];
+  `);
+
+  // 1. Uncached openMessage mounts #reader > .body-pending at 0ms (no 95ms delay)
+  const pUncached = f.ui.run(`openMessage("msg-uncached-summary", false)`);
+  assert.ok(f.get("#reader > .body-pending .page-busy-spin"), "uncached openMessage must show immediate 0ms spinner");
+  openGate.resolve({
+    email: {
+      id: "msg-uncached-summary",
+      accountId: "acc-1",
+      folderId: "INBOX",
+      subject: "Uncached Summary",
+      from: "Sender <sender@fixture.invalid>",
+      snippet: "Cached snippet",
+      bodyComplete: false,
+      hasBody: false,
+      bodyLoading: true,
+      bodyEpoch: 1,
+    },
+  });
+  await pUncached;
+  // .reader-body-loading preserves Stage-1 snippet and renders centred spinner element
+  assert.ok(f.get("#reader .reader-body-loading .reader-body-loading-spin.page-busy-spin"), ".reader-body-loading must include spinner");
+  assert.match(f.get("#reader .reader-body-loading")?.textContent || "", /Loading full message/);
+
+  // 2. fastCacheOpen (<1ms cached row) stays zero-flash at 0ms
+  const pFast = f.ui.run(`openMessage("msg-fast-cache", false)`);
+  assert.equal(f.get("#reader > .body-pending"), null, "fastCacheOpen must not flash .body-pending at 0ms");
+  fastGate.resolve({
+    email: {
+      id: "msg-fast-cache",
+      accountId: "acc-1",
+      folderId: "INBOX",
+      subject: "Fast Cache Row",
+      from: "Sender <sender@fixture.invalid>",
+      textBody: "Cached body",
+      bodyComplete: true,
+      hasBody: true,
+      bodyEpoch: 1,
+    },
+  });
+  await pFast;
+
+  // 3. Uncached peekMessage mounts #agent-peek-body > .body-pending at 0ms
+  const pPeek = f.ui.run(`peekMessage("msg-peek-uncached", false, "acc-1")`);
+  assert.ok(f.get("#agent-peek-body > .body-pending .page-busy-spin"), "uncached peekMessage must show immediate 0ms spinner");
+  peekGate.resolve({
+    email: {
+      id: "msg-peek-uncached",
+      accountId: "acc-1",
+      folderId: "INBOX",
+      subject: "Uncached Peek",
+      textBody: "Loaded peek body",
+      bodyComplete: true,
+      hasBody: true,
+      bodyEpoch: 1,
+    },
+  });
+  await pPeek;
+
+  // 4. Local copy reader note is concise
+  f.ui.run(`
+    state.email = {
+      id: "local-1",
+      accountId: "__morrow_local__",
+      folderId: "local-inbox",
+      subject: "Local Copy",
+      from: "Sender <sender@fixture.invalid>",
+      textBody: "Offline copy",
+      bodyComplete: true,
+      hasBody: true,
+    };
+    renderReader(false);
+  `);
+  assert.equal(f.get("#reader .local-reader-note")?.textContent, "Local copy · Available offline");
+});
