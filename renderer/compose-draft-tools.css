@@ -101,6 +101,15 @@
   gap: 6px;
 }
 
+.compose-draft-feedback {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.compose-draft-feedback:empty {
+  display: none;
+}
+
 .compose-draft-actions .compose-draft-close {
   margin-left: auto;
 }

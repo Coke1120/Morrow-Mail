@@ -484,10 +484,9 @@ test("W5-C compose helper modules enforce .ico setAttribute, busy overlays, dual
     "renderer/compose-recipient-review.js",
     "renderer/compose-draft-tools.js",
   ];
-  const helperCss = [
+  const animatedHelperCss = [
     "renderer/compose-table-paste.css",
     "renderer/compose-recipient-paste.css",
-    "renderer/compose-recipient-review.css",
     "renderer/compose-draft-tools.css",
   ];
   for (const rel of helperJs) {
@@ -501,10 +500,15 @@ test("W5-C compose helper modules enforce .ico setAttribute, busy overlays, dual
       assert.equal(/\binnerHTML\s*=/.test(src), false, `${rel} must not write innerHTML`);
     }
   }
-  for (const rel of helperCss) {
+  for (const rel of animatedHelperCss) {
     const css = fs.readFileSync(path.join(__dirname, "..", rel), "utf8");
     assert.match(css, /@media\s*\(prefers-reduced-motion:\s*reduce\)/, `${rel} missing prefers-reduced-motion`);
     assert.match(css, /:root\[data-reduced-motion="1"\]/, `${rel} missing data-reduced-motion="1"`);
+  }
+  // Synchronous compose-recipient-review must not carry dead busy/spinner code
+  for (const rel of ["renderer/compose-recipient-review.js", "renderer/compose-recipient-review.css"]) {
+    const text = fs.readFileSync(path.join(__dirname, "..", rel), "utf8");
+    assert.equal(/recipient-review-busy|recipient-review-spin/.test(text), false, `${rel} must not contain unused busy spinner code`);
   }
 });
 
@@ -563,13 +567,18 @@ test("W5-C compose-table-paste emits clean 1px class markup without legacy borde
   assert.match(insertedHtml, /<tbody><tr><td>Audit<\/td><td>1200<\/td><\/tr><\/tbody>/);
 });
 
-test("W5-C compose-draft-tools 1-click Keep my version and Use saved draft buttons update Compose", async t => {
+test("W5-C compose-draft-tools gates 1-click Use saved draft on callbacks and stays non-destructive without them", async t => {
   const f = composeFixture(t);
   f.window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
   f.window.HTMLDialogElement.prototype.close = function () {
     this.open = false;
     this.dispatchEvent(new f.window.Event("close"));
   };
+  let copiedText = "";
+  Object.defineProperty(f.window.navigator, "clipboard", {
+    configurable: true,
+    value: { writeText: async text => { copiedText = text; } },
+  });
   const draftToolsScript = fs.readFileSync(path.join(__dirname, "../renderer/compose-draft-tools.js"), "utf8");
   f.ui.run(draftToolsScript);
 
@@ -581,59 +590,84 @@ test("W5-C compose-draft-tools 1-click Keep my version and Use saved draft butto
 
   subject.value = "Local Subject";
   toInput.value = "local@example.com";
+  ccInput.value = "";
   editor.innerHTML = "<p>Local wording</p>";
+  status.textContent = "The newer draft was kept. Your unsaved edits are still here.";
+  status.classList.add("error");
   f.ui.run("syncComposeRecipientRows()");
 
   const local = { subject: "Local Subject", to: "local@example.com", cc: "", bcc: "", htmlBody: "<p>Local wording</p>" };
   const saved = { subject: "Saved Subject", to: "saved@example.com", cc: "copy@example.com", bcc: "", htmlBody: "<p>Saved wording</p>" };
 
+  // Path 1: No callbacks (3-arg call from current app.js) — never mutates Compose DOM or clears conflict error
   let focusRestored = 0;
   f.window.morrowComposeDraftTools.compare(local, saved, () => { focusRestored += 1; });
   let dlg = f.document.querySelector("dialog.compose-draft-comparison");
   assert.ok(dlg && dlg.open);
   assert.ok(dlg.querySelector(".compose-draft-head svg.ico"), "comparison header should include .ico SVG");
   const keepBtn = dlg.querySelector('[data-action="keep-local"]');
-  const useSavedBtn = dlg.querySelector('[data-action="use-saved"]');
-  assert.ok(keepBtn && useSavedBtn, "1-click Keep my version and Use saved draft buttons must exist");
+  const copyBtn = dlg.querySelector('[data-action="copy-saved"]');
+  assert.ok(keepBtn && copyBtn, "without onUseSaved, Keep my version and Copy saved draft buttons must render");
+  assert.equal(dlg.querySelector('[data-action="use-saved"]'), null, "Use saved draft must be gated on options.onUseSaved");
   assert.equal(keepBtn.textContent, "Keep my version");
-  assert.equal(useSavedBtn.textContent, "Use saved draft");
+  assert.equal(copyBtn.textContent, "Copy saved draft");
 
-  // Keep my version leaves Compose intact and closes cleanly
+  // Copy saved draft copies cleanly without mutating Compose fields or status.error
+  copyBtn.click();
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.match(copiedText, /Subject: Saved Subject/);
+  assert.match(copiedText, /Saved wording/);
+  assert.equal(dlg.querySelector(".compose-draft-feedback").textContent, "Copied saved draft.");
+  assert.equal(subject.value, "Local Subject");
+  assert.equal(toInput.value, "local@example.com");
+  assert.equal(ccInput.value, "");
+  assert.equal(status.classList.contains("error"), true);
+
+  // Keep my version without callback closes honestly while preserving conflict error status
   keepBtn.click();
   assert.equal(dlg.open, false);
   assert.equal(subject.value, "Local Subject");
   assert.equal(toInput.value, "local@example.com");
-  assert.equal(status.textContent, "Kept your version.");
+  assert.equal(status.textContent, "The newer draft was kept. Your unsaved edits are still here.");
+  assert.equal(status.classList.contains("error"), true);
+  assert.equal(focusRestored, 1);
 
-  // Use saved draft applies saved fields, reveals Cc row, syncs chips, and hydrates editor
-  f.window.morrowComposeDraftTools.compare(local, saved, () => { focusRestored += 1; });
-  dlg = f.document.querySelector("dialog.compose-draft-comparison");
-  dlg.querySelector('[data-action="use-saved"]').click();
-  assert.equal(dlg.open, false);
-  assert.equal(subject.value, "Saved Subject");
-  assert.equal(toInput.value, "saved@example.com");
-  assert.equal(ccInput.value, "copy@example.com");
-  assert.equal(f.get("compose-cc-row").hidden, false);
-  assert.equal(f.get("compose-to-chips").children.length, 1);
-  assert.equal(f.get("compose-cc-chips").children.length, 1);
-  assert.match(editor.textContent, /Saved wording/);
-  assert.equal(status.textContent, "Loaded saved draft.");
-
-  // Async resolution callback shows immediate busy spinner until settled
-  let release;
+  // Path 2: With revision-aware callbacks — renders 1-click Use saved draft & Keep my version with immediate busy overlay
+  let releaseSaved;
+  let receivedSaved = null;
   f.window.morrowComposeDraftTools.compare(local, saved, () => { focusRestored += 1; }, {
-    onUseSaved: () => new Promise(resolve => { release = resolve; }),
+    onUseSaved: draft => {
+      receivedSaved = draft;
+      return new Promise(resolve => { releaseSaved = resolve; });
+    },
   });
   dlg = f.document.querySelector("dialog.compose-draft-comparison");
+  const useSavedBtn = dlg.querySelector('[data-action="use-saved"]');
+  assert.ok(useSavedBtn, "Use saved draft must render when options.onUseSaved is provided");
+  assert.equal(useSavedBtn.textContent, "Use saved draft");
+  assert.equal(dlg.querySelector('[data-action="copy-saved"]'), null);
   const busy = dlg.querySelector(".compose-draft-busy");
   assert.equal(busy.hidden, true);
-  dlg.querySelector('[data-action="use-saved"]').click();
+  useSavedBtn.click();
   assert.equal(busy.hidden, false);
   assert.equal(dlg.getAttribute("aria-busy"), "true");
-  release();
+  assert.equal(receivedSaved, saved);
+  releaseSaved();
   await new Promise(resolve => setTimeout(resolve, 10));
   assert.equal(dlg.open, false);
-  assert.ok(focusRestored >= 0);
+  assert.equal(focusRestored, 2);
+
+  let keptLocal = null;
+  f.window.morrowComposeDraftTools.compare(local, saved, () => { focusRestored += 1; }, {
+    onKeepLocal: async draft => { keptLocal = draft; },
+    onUseSaved: async () => {},
+  });
+  dlg = f.document.querySelector("dialog.compose-draft-comparison");
+  dlg.querySelector('[data-action="keep-local"]').click();
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(keptLocal, local);
+  assert.equal(dlg.open, false);
+  assert.equal(focusRestored, 3);
   assert.deepStrictEqual(f.windowErrors, []);
 });
 

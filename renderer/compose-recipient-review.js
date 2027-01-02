@@ -263,27 +263,11 @@
     if (summary && !summary.querySelector("svg.ico")) summary.prepend(createIcon("filter"));
     const help = get("domains-help");
     if (help) help.textContent = "Separate expected domains with spaces, commas, or new lines. Leave blank to skip.";
-    let busy = panel.querySelector(".recipient-review-busy");
-    if (!busy) {
-      busy = document.createElement("div");
-      busy.className = "recipient-review-busy";
-      busy.setAttribute("role", "status");
-      busy.setAttribute("aria-live", "polite");
-      busy.hidden = true;
-      const spin = document.createElement("span");
-      spin.className = "recipient-review-spin";
-      spin.setAttribute("aria-hidden", "true");
-      const label = document.createElement("span");
-      label.textContent = "Checking domains…";
-      busy.append(spin, label);
-      panel.append(busy);
-    }
     const controls = {
       dialog: document.getElementById("compose-preview"),
       changes: get("changes"),
       changeList: get("changes-list"),
       panel,
-      busy,
       input: get("domains-input"),
       status: get("domains-status"),
       findings: get("domains-findings"),

@@ -55,85 +55,14 @@
     return svg;
   }
 
-  function dispatchFieldEvents(el, events) {
-    if (!el || typeof el.dispatchEvent !== "function") return;
-    const EventCtor = (typeof window !== "undefined" && window.Event) || globalThis.Event;
-    for (const type of events) {
-      el.dispatchEvent(new EventCtor(type, { bubbles: true }));
+  function formatSavedDraftForCopy(savedView) {
+    const parts = [];
+    for (const [field, label] of labels) {
+      const value = String(savedView[field] || "").trim();
+      if (!value) continue;
+      parts.push(field === "body" ? `\n${value}` : `${label}: ${value}`);
     }
-  }
-
-  function setComposeNotice(text) {
-    const status = document.getElementById("compose-status");
-    if (!status) return;
-    status.textContent = text;
-    status.classList.remove("error");
-  }
-
-  function fillEditorPlain(editor, text) {
-    editor.replaceChildren();
-    const lines = String(text || "").replace(/\r\n?/g, "\n").split("\n");
-    for (const line of lines) {
-      const p = document.createElement("p");
-      if (line) p.append(document.createTextNode(line));
-      else p.append(document.createElement("br"));
-      editor.append(p);
-    }
-  }
-
-  function applySavedDraftToCompose(rawSaved, savedView) {
-    const compose = document.getElementById("compose");
-    if (!compose || !compose.open) return false;
-
-    const fieldMap = [
-      ["compose-subject", savedView.subject || "", ["input", "change"]],
-      ["compose-to", savedView.to || "", ["input", "change"]],
-      ["compose-cc", savedView.cc || "", ["input", "change"]],
-      ["compose-bcc", savedView.bcc || "", ["input", "change"]],
-    ];
-    for (const [id, value, events] of fieldMap) {
-      const input = document.getElementById(id);
-      if (!input || input.disabled || input.readOnly) continue;
-      input.value = value;
-      dispatchFieldEvents(input, events);
-    }
-
-    for (const [field, value] of [["cc", savedView.cc], ["bcc", savedView.bcc]]) {
-      const hasValue = Boolean(String(value || "").trim());
-      if (!hasValue) continue;
-      const row = document.getElementById("compose-" + field + "-row");
-      const toggle = document.getElementById("compose-show-" + field);
-      if (row) row.hidden = false;
-      if (toggle) {
-        toggle.hidden = true;
-        toggle.setAttribute("aria-expanded", "true");
-      }
-    }
-
-    if (typeof window !== "undefined") {
-      window.morrowComposeRecipientMove?.refresh?.();
-      window.morrowComposeRecipientPaste?.refresh?.();
-    }
-
-    const editor = document.getElementById("compose-editor");
-    if (editor && editor.isContentEditable !== false) {
-      const format = typeof window !== "undefined" ? window.morrowComposeFormat : null;
-      if (rawSaved?.htmlBody && typeof format?.hydrate === "function") {
-        format.hydrate(editor, rawSaved.htmlBody);
-      } else {
-        fillEditorPlain(editor, savedView.body || "");
-      }
-      dispatchFieldEvents(editor, ["input"]);
-    }
-
-    const bodyInput = document.getElementById("compose-body");
-    if (bodyInput && !bodyInput.disabled && !bodyInput.readOnly) {
-      bodyInput.value = savedView.body || "";
-      dispatchFieldEvents(bodyInput, ["input", "change"]);
-    }
-
-    setComposeNotice("Loaded saved draft.");
-    return true;
+    return parts.join("\n").trim();
   }
 
   function reuseSeed(draft) {
@@ -231,9 +160,13 @@
     title.textContent = "Compare draft versions";
     head.append(createIcon("compare"), title);
 
+    const hasUseSaved = typeof options?.onUseSaved === "function";
+    const hasKeepLocal = typeof options?.onKeepLocal === "function";
     const hint = document.createElement("p");
     hint.className = "compose-draft-hint";
-    hint.textContent = "Choose a version below, or copy wording from either column.";
+    hint.textContent = hasUseSaved
+      ? "Choose a version below, or copy wording from either column."
+      : "Keep your unsaved edits, or copy the newer saved draft below.";
 
     const columns = document.createElement("div");
     columns.className = "compose-draft-versions";
@@ -279,11 +212,22 @@
     keepBtn.dataset.action = "keep-local";
     keepBtn.append(createIcon("keep"), "Keep my version");
 
-    const useSavedBtn = document.createElement("button");
-    useSavedBtn.type = "button";
-    useSavedBtn.className = "ghost compose-draft-use-saved";
-    useSavedBtn.dataset.action = "use-saved";
-    useSavedBtn.append(createIcon("saved"), "Use saved draft");
+    const secondaryBtn = document.createElement("button");
+    secondaryBtn.type = "button";
+    if (hasUseSaved) {
+      secondaryBtn.className = "ghost compose-draft-use-saved";
+      secondaryBtn.dataset.action = "use-saved";
+      secondaryBtn.append(createIcon("saved"), "Use saved draft");
+    } else {
+      secondaryBtn.className = "ghost compose-draft-copy-saved";
+      secondaryBtn.dataset.action = "copy-saved";
+      secondaryBtn.append(createIcon("compare"), "Copy saved draft");
+    }
+
+    const feedback = document.createElement("span");
+    feedback.className = "compose-draft-feedback";
+    feedback.setAttribute("role", "status");
+    feedback.setAttribute("aria-live", "polite");
 
     const done = document.createElement("button");
     done.type = "button";
@@ -298,7 +242,7 @@
       busyOverlay.hidden = !active;
       if (message) busyLabel.textContent = message;
       keepBtn.disabled = active;
-      useSavedBtn.disabled = active;
+      secondaryBtn.disabled = active;
       done.disabled = active;
       if (active) dialog.setAttribute("aria-busy", "true");
       else dialog.removeAttribute("aria-busy");
@@ -320,21 +264,38 @@
         }
         return;
       }
-      if (kind === "saved") {
-        applySavedDraftToCompose(rawSaved, savedView);
-      } else {
-        setComposeNotice("Kept your version.");
+      if (kind === "keep" && !hasKeepLocal) {
+        // Without a revision-aware callback from the caller, keep local edits and
+        // preserve the caller's conflict status untouched.
+        void close();
       }
-      void close();
+    }
+
+    async function copySavedDraft() {
+      if (resolving || dialog.dataset.closing === "1") return;
+      const text = formatSavedDraftForCopy(savedView);
+      const nav = (typeof window !== "undefined" && window.navigator)
+        || (typeof navigator !== "undefined" ? navigator : null);
+      try {
+        if (typeof nav?.clipboard?.writeText === "function") {
+          await nav.clipboard.writeText(text);
+          if (comparison === dialog) feedback.textContent = "Copied saved draft.";
+          return;
+        }
+      } catch { /* Fall through to manual copy guidance. */ }
+      if (comparison === dialog) feedback.textContent = "Select and copy text from the column above.";
     }
 
     keepBtn.addEventListener("click", () => { void runResolution("keep"); });
-    useSavedBtn.addEventListener("click", () => { void runResolution("saved"); });
+    secondaryBtn.addEventListener("click", () => {
+      if (hasUseSaved) void runResolution("saved");
+      else void copySavedDraft();
+    });
     done.addEventListener("click", () => {
       if (!resolving) void close();
     });
 
-    actions.append(keepBtn, useSavedBtn, done);
+    actions.append(keepBtn, secondaryBtn, feedback, done);
     const body = document.createElement("div");
     body.className = "compose-draft-body";
     body.append(head, hint, columns, actions);
