@@ -3,8 +3,8 @@
   box-sizing: border-box;
   min-width: 0;
   max-width: 100%;
-  margin-top: 16px;
-  padding: 14px 16px;
+  margin-top: 12px;
+  padding: 11px 14px;
   border: 1px solid var(--line, #d7e6dc);
   border-radius: 12px;
   background: var(--paper, #ffffff);
@@ -25,13 +25,19 @@
   box-shadow: 0 0 0 3px rgba(185, 213, 173, 0.28);
 }
 
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .ai-automatic.is-highlighted {
+    box-shadow: 0 0 0 3px rgba(185, 213, 173, 0.28);
+  }
+}
+
 .ai-automatic-head {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  margin-bottom: 6px;
+  gap: 8px;
+  margin-bottom: 4px;
 }
 
 #ai-automatic-card .ai-automatic-head h4 {
@@ -54,7 +60,7 @@
 
 .ai-automatic-badge[data-state="off"] {
   background: var(--hover, #eef5ef);
-  color: var(--muted, #5d756c);
+  color: var(--muted, #4b635a);
   border: 1px solid var(--line, #d7e6dc);
 }
 
@@ -67,8 +73,8 @@
 #ai-automatic-card .ai-automatic-help {
   margin: 0;
   font-size: 12px;
-  line-height: 1.45;
-  color: var(--muted, #5d756c);
+  line-height: 1.4;
+  color: var(--muted, #4b635a);
   overflow-wrap: anywhere;
 }
 
@@ -76,8 +82,8 @@
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 6px;
-  padding: 4px;
-  margin-top: 10px;
+  padding: 3px;
+  margin-top: 8px;
   border-radius: 10px;
   background: var(--hover, #eef5ef);
   border: 1px solid var(--line, #d7e6dc);
@@ -85,10 +91,10 @@
 
 .ai-automatic-option {
   min-width: 0;
-  min-height: 36px;
+  min-height: 32px;
   border-radius: 7px;
   border: 1px solid transparent;
-  padding: 7px 12px;
+  padding: 6px 10px;
   font: inherit;
   font-weight: 600;
   line-height: 1.25;
@@ -108,6 +114,13 @@
 :root[data-theme="dark"] .ai-automatic-option:not(:disabled):not([aria-pressed="true"]):hover {
   background: rgba(255, 255, 255, 0.08);
   color: var(--ink, #ffffff);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .ai-automatic-option:not(:disabled):not([aria-pressed="true"]):hover {
+    background: rgba(255, 255, 255, 0.08);
+    color: var(--ink, #ffffff);
+  }
 }
 
 .ai-automatic-option[aria-pressed="true"] {
@@ -132,10 +145,10 @@
 }
 
 #ai-automatic-card .ai-automatic-status {
-  margin: 8px 0 0;
+  margin: 6px 0 0;
   font-size: 12px;
-  line-height: 1.45;
-  color: var(--muted, #5d756c);
+  line-height: 1.4;
+  color: var(--muted, #4b635a);
   overflow-wrap: anywhere;
 }
 
