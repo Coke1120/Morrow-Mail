@@ -674,6 +674,10 @@
       setSpriteImage(true);
       lastTs = win.performance && typeof win.performance.now === "function" ? win.performance.now() : Date.now();
       rafId = win.requestAnimationFrame(step);
+    } else if (obstacles.length && overlapsAny(x, y, obstacles)) {
+      x = gx;
+      y = gy;
+      applyTransform();
     }
   }
 
@@ -756,6 +760,7 @@
     y = clamp(y, EDGE_PAD, Math.max(EDGE_PAD, vh - SPRITE_SIZE - EDGE_PAD));
     if (!doc || !doc.hidden) {
       occludedByObstacles = false;
+      if (state === "dormant") state = "resting";
       container.hidden = false;
       applyTransform();
       syncObstacleAvoidance({ skipPromote: true });

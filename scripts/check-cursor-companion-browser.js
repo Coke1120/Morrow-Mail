@@ -646,6 +646,74 @@ async function run() {
     })()`);
     pass("notice-undo-send-dodge");
 
+    // 7c. Full occlusion in 960x720 with open <dialog> -> resize to 1280x800 -> close <dialog> -> pointermove resumes walking (never stuck dormant).
+    await cdp("Emulation.setDeviceMetricsOverride", {
+      width: 960,
+      height: 720,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    await evalPage(`(() => {
+      window.dispatchEvent(new Event("resize"));
+      const dlg = document.getElementById("settings");
+      if (!dlg.open) dlg.showModal();
+    })()`);
+    const occludedAt960 = await waitFor(
+      () => evalPage(`(() => {
+        const s = window.morrowCursorCompanion.getDebugState();
+        return s.occludedByObstacles && s.hidden && s.state === "dormant" && s.rafId === 0 ? s : null;
+      })()`),
+      { timeoutMs: 4000, label: "companion hides cleanly when #settings fully occludes 960x720 viewport" }
+    );
+    assert.equal(occludedAt960.occludedByObstacles, true);
+    assert.equal(occludedAt960.hidden, true);
+    assert.equal(occludedAt960.state, "dormant");
+
+    await cdp("Emulation.setDeviceMetricsOverride", {
+      width: 1280,
+      height: 800,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    await evalPage(`window.dispatchEvent(new Event("resize"))`);
+    const restoredAt1280 = await waitFor(
+      () => evalPage(`(() => {
+        const s = window.morrowCursorCompanion.getDebugState();
+        return !s.occludedByObstacles && !s.hidden && s.state === "resting" ? s : null;
+      })()`),
+      { timeoutMs: 4000, label: "companion restores to resting after widening 960x720 -> 1280x800" }
+    );
+    assert.equal(restoredAt1280.state, "resting", "Widening viewport from occluded state must restore state from dormant to resting");
+
+    await cdp("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+    await cdp("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+    await waitFor(() => evalPage(`!document.getElementById("settings").open`), { label: "settings dialog closed after resize recovery" });
+
+    // Dispatch pointermove far from current companion coordinates and verify walking resumes cleanly.
+    const farTarget = await evalPage(`(() => {
+      const s = window.morrowCursorCompanion.getDebugState();
+      return { x: s.x > 640 ? 180 : 1060, y: s.y > 400 ? 160 : 620 };
+    })()`);
+    await cdp("Input.dispatchMouseEvent", { type: "mouseMoved", x: farTarget.x, y: farTarget.y });
+    const resumedWalk = await waitFor(
+      () => evalPage(`(() => {
+        const s = window.morrowCursorCompanion.getDebugState();
+        return s.state === "walking" && s.isWalkSrc ? s : null;
+      })()`),
+      { timeoutMs: 4000, label: "companion resumes walking after resize recovery and dialog close" }
+    );
+    assert.equal(resumedWalk.state, "walking");
+    assert.equal(resumedWalk.isWalkSrc, true);
+    await evalPage(`document.dispatchEvent(new Event("pointerleave"))`);
+    await cdp("Emulation.setDeviceMetricsOverride", {
+      width: 1280,
+      height: 840,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    await evalPage(`window.dispatchEvent(new Event("resize"))`);
+    pass("occlusion-resize-recovery-resumes-walking");
+
     // 8. Dual Reduced Motion (prefers-reduced-motion: reduce and data-reduced-motion="1"): cleanly hidden + 0 idle CPU/GIF.
     await cdp("Emulation.setEmulatedMedia", {
       features: [{ name: "prefers-reduced-motion", value: "reduce" }],
