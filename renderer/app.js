@@ -3349,7 +3349,7 @@ function paintMailListColumns(list) {
     header.addEventListener("contextmenu", event => openMailColumnMenu(event, event.target.closest("button") || header.querySelector("button:not(:disabled)")));
     list.prepend(header);
   }
-  const cardsMode = isCardsListStyle();
+  const cardsMode = typeof isCardsListStyle === "function" ? isCardsListStyle() : (state.prefs?.mailView?.listStyle !== "table");
   header.inert = cardsMode;
   if (cardsMode) header.setAttribute("aria-hidden", "true");
   else header.removeAttribute("aria-hidden");
@@ -13430,8 +13430,10 @@ function renderList(patchHint = null) {
   const messagesEl = $("messages");
   messagesEl.classList.toggle("compact-list", state.prefs.compactList === true);
   if (messagesEl.dataset) {
-    messagesEl.dataset.listStyle = mailViewPref(state.prefs.mailView).listStyle;
-    messagesEl.dataset.showRecipientCard = isRecipientFocusedFolder() ? "true" : "false";
+    messagesEl.dataset.listStyle = typeof mailViewPref === "function"
+      ? mailViewPref(state.prefs.mailView).listStyle
+      : (state.prefs.mailView?.listStyle === "table" ? "table" : "cards");
+    messagesEl.dataset.showRecipientCard = typeof isRecipientFocusedFolder === "function" && isRecipientFocusedFolder() ? "true" : "false";
   }
   const account = selectedAccount();
   const folder = foldersOf(account).find((item) => item.id === state.folderId);
@@ -27746,8 +27748,10 @@ async function initializeComposeIdentity(fields) {
     if (source.id && source.id === fields.sourceMessageId && source.id === state.composeMeta.sourceMessageId
         && source.accountId === account.id && fields.accountId === account.id && current?.id === account.id
         && (current.bodyEpoch ?? 0) === accountEpoch && (source.bodyEpoch == null || source.bodyEpoch === accountEpoch)) {
-      const seededBaselineCc = window.morrowComposePolicy.seedRecipients(parties.cc, context.defaultCc, [parties.to, fields.bcc], context.selfAddresses);
-      state.composeReplyBaseline = { session, accountId: account.id, accountEpoch, sourceMessageId: source.id, to: parties.to, cc: seededBaselineCc };
+      if (!state.composeReplyBaseline) {
+        const seededBaselineCc = window.morrowComposePolicy.seedRecipients(parties.cc, context.defaultCc, [parties.to, fields.bcc], context.selfAddresses);
+        state.composeReplyBaseline = { session, accountId: account.id, accountEpoch, sourceMessageId: source.id, to: parties.to, cc: seededBaselineCc };
+      }
       window.morrowComposeRecipientReview?.captureReply({ session, accountId: account.id, accountEpoch, sourceMessageId: source.id },
         parties, context, fields.bcc);
     }
@@ -29770,15 +29774,23 @@ function parseComposeRecipientEntriesForRisk(rawText) {
   const text = String(rawText || "");
   if (!text.trim()) return { addresses: [], unreadable: 0 };
   const policy = window.morrowComposePolicy;
-  const ranges = typeof window.morrowRecipientSuggest?.recipientRanges === "function"
+  const rawRanges = typeof window.morrowRecipientSuggest?.recipientRanges === "function"
     ? window.morrowRecipientSuggest.recipientRanges(text, { trailingComments: true })
     : null;
-  const tokens = ranges
-    ? ranges.map(({ start, end, mailboxEnd }) => ({
-      raw: text.slice(start, end).trim(),
-      prefix: (mailboxEnd === undefined ? text.slice(start, end) : text.slice(start, mailboxEnd)).trim(),
-    })).filter(entry => entry.raw)
-    : text.split(/[,;]/).map(item => ({ raw: item.trim(), prefix: item.trim() })).filter(entry => entry.raw);
+  const tokens = [];
+  if (rawRanges && typeof rawRanges[Symbol.iterator] === "function") {
+    for (const { start, end, mailboxEnd } of rawRanges) {
+      const raw = text.slice(start, end).trim();
+      if (!raw) continue;
+      const prefix = (mailboxEnd === undefined ? text.slice(start, end) : text.slice(start, mailboxEnd)).trim();
+      tokens.push({ raw, prefix });
+    }
+  } else {
+    for (const item of text.split(/[,;]/)) {
+      const raw = item.trim();
+      if (raw) tokens.push({ raw, prefix: raw });
+    }
+  }
   const addresses = [];
   let unreadable = 0;
   for (const { raw, prefix } of tokens) {

@@ -1008,4 +1008,11 @@ test('V25-W2-A default 2-line Inbox Cards, compactList=false, folder recipient g
   await settle();
   assert.equal(f.get('messages').dataset.listStyle, 'cards');
   assert.equal(f.window.localStorage.getItem('morrow.mailListStyle'), 'cards');
+
+  // WCAG 2.2 AA (>= 24x24px) guard: cards star overlay action must stay >= 24px and date keeps clearance
+  const appCss = fs.readFileSync(require.resolve('../renderer/app.css'), 'utf8');
+  const starRule = appCss.match(/#messages\[data-list-style="cards"\]\s+#message-list\s+\.row-star-overlay\s+\.row-action\s*\{([^}]*)\}/);
+  assert.ok(starRule, 'cards .row-star-overlay .row-action rule must exist');
+  assert.match(starRule[1], /width:\s*24px\s*;/);
+  assert.match(starRule[1], /height:\s*24px\s*;/);
 });

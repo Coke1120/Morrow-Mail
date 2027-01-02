@@ -443,9 +443,9 @@
   }
 
   function mergeInlineStyleAttr(attrs, defaults) {
-    const stylePattern = /\bstyle\s*=\s*"([^"]*)"/i;
+    const stylePattern = /\bstyle\s*=\s*(?:"([^"]*)"|'([^']*)')/i;
     const match = stylePattern.exec(attrs);
-    const existingText = match ? match[1].trim() : "";
+    const existingText = match ? (match[1] ?? match[2] ?? "").trim() : "";
     const existingProps = new Set();
     const parts = [];
     if (existingText) {
@@ -464,7 +464,7 @@
       if (!existingProps.has(prop)) additions.push(`${prop}: ${val}`);
     }
     if (!additions.length) return attrs;
-    const merged = [...parts, ...additions].join("; ") + ";";
+    const merged = ([...parts, ...additions].join("; ") + ";").replace(/"/g, "&quot;");
     if (match) {
       return attrs.slice(0, match.index)
         + `style="${merged}"`
@@ -474,9 +474,10 @@
   }
 
   function hasPastedTableClass(attrs) {
-    const match = /\bclass\s*=\s*"([^"]*)"/i.exec(attrs);
+    const match = /\bclass\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(attrs);
     if (!match) return false;
-    return match[1].split(/\s+/).some(token => token === "compose-pasted-table" || token === "mmail-compose-pasted-table");
+    const value = match[1] ?? match[2] ?? "";
+    return value.split(/\s+/).some(token => token === "compose-pasted-table" || token === "mmail-compose-pasted-table");
   }
 
   const OUTGOING_TABLE_DEFAULTS = [
@@ -492,6 +493,7 @@
   const OUTGOING_TH_DEFAULTS = [
     ...OUTGOING_TD_DEFAULTS,
     ["background-color", "#f2f6f3"],
+    ["color", "#17231e"],
     ["font-weight", "600"],
   ];
 
@@ -500,19 +502,22 @@
     const tableStack = [];
     return html.replace(/<(\/?)(table|th|td)\b([^>]*)>/gi, (full, slash, rawTag, attrs) => {
       const tag = rawTag.toLowerCase();
+      const selfCloseMatch = slash ? null : /(\s*\/)\s*$/.exec(attrs);
+      const attrBody = selfCloseMatch ? attrs.slice(0, selfCloseMatch.index) : attrs;
+      const selfClose = selfCloseMatch ? selfCloseMatch[1] : "";
       if (tag === "table") {
         if (slash) {
           tableStack.pop();
           return full;
         }
-        const isPasted = hasPastedTableClass(attrs);
-        tableStack.push(isPasted);
+        const isPasted = hasPastedTableClass(attrBody);
+        if (!selfClose) tableStack.push(isPasted);
         if (!isPasted) return full;
-        return `<${rawTag}${mergeInlineStyleAttr(attrs, OUTGOING_TABLE_DEFAULTS)}>`;
+        return `<${rawTag}${mergeInlineStyleAttr(attrBody, OUTGOING_TABLE_DEFAULTS)}${selfClose}>`;
       }
       if (slash || !tableStack.length || !tableStack[tableStack.length - 1]) return full;
       const defaults = tag === "th" ? OUTGOING_TH_DEFAULTS : OUTGOING_TD_DEFAULTS;
-      return `<${rawTag}${mergeInlineStyleAttr(attrs, defaults)}>`;
+      return `<${rawTag}${mergeInlineStyleAttr(attrBody, defaults)}${selfClose}>`;
     });
   }
 

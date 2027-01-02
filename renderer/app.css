@@ -9447,7 +9447,7 @@ html[data-window="translate"] #reader .translate-column h2 {
   color: var(--muted);
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
-  padding-right: 24px;
+  padding-right: 26px;
 }
 #messages[data-list-style="cards"] #message-list .outbox-row .row-main > [data-mail-column="date"] {
   padding-right: 0;
@@ -9455,7 +9455,7 @@ html[data-window="translate"] #reader .translate-column h2 {
 #messages[data-list-style="cards"] #message-list .row-star-overlay,
 #messages[data-list-style="cards"].compact-list #message-list .row-star-overlay {
   position: absolute;
-  inset: 7px 10px auto auto;
+  inset: 6px 8px auto auto;
   display: flex;
   align-items: center;
   grid-template-columns: none;
@@ -9463,8 +9463,8 @@ html[data-window="translate"] #reader .translate-column h2 {
 }
 #messages[data-list-style="cards"] #message-list .row-star-overlay .row-action {
   grid-column: auto;
-  width: 22px;
-  height: 22px;
+  width: 24px;
+  height: 24px;
   pointer-events: auto;
 }
 #messages[data-list-style="cards"] #message-list .row-main > [data-mail-column="subject"] {
