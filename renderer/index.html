@@ -212,7 +212,7 @@
           </div>
         </div>
       </section>
-      <div id="messages" aria-label="Messages">
+      <div id="messages" data-list-style="cards" aria-label="Messages">
         <div class="list-head" id="list-head">
           <div class="list-tools">
             <h2 class="list-title" id="list-title">Messages</h2>
@@ -244,6 +244,9 @@
                 <span class="compact-btn-label">View</span>
               </button>
               <div id="mail-view-menu" class="mail-view-menu" role="menu" aria-label="Reading layout" aria-describedby="mail-view-help" hidden>
+                <button type="button" role="menuitemradio" aria-checked="true" tabindex="-1" id="mail-view-style-cards" data-mail-list-style="cards">Cards (2-line)</button>
+                <button type="button" role="menuitemradio" aria-checked="false" tabindex="-1" id="mail-view-style-table" data-mail-list-style="table">Table columns</button>
+                <div class="mail-view-separator" role="separator"></div>
                 <button type="button" role="menuitemradio" aria-checked="true" tabindex="-1" data-mail-view="right">Right preview</button>
                 <button type="button" role="menuitemradio" aria-checked="false" tabindex="-1" data-mail-view="bottom">Bottom preview</button>
                 <button type="button" role="menuitemradio" aria-checked="false" tabindex="-1" data-mail-view="window">Separate window</button>
@@ -1423,6 +1426,7 @@
         <div class="row">
           <button type="submit" class="primary icon-label" id="compose-send" aria-keyshortcuts="Control+Enter Meta+Enter"><svg class="ico ico-send" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><g class="ico-p ico-plane"><path d="M22 2 11 13"></path><polygon points="22 2 15 22 11 13 2 9 22 2"></polygon></g></svg><span class="compose-send-label">Send</span></button>
           <button type="button" class="ghost" id="compose-send-now" hidden>Send now</button>
+          <button type="button" class="ghost" id="compose-preview-open">Preview…</button>
           <button type="button" class="ghost" id="compose-save" aria-keyshortcuts="Control+S Meta+S">Save draft</button>
           <button type="button" class="ghost" id="compose-close">Close</button>
         </div>
@@ -1777,7 +1781,7 @@
               </select>
             </div>
             <div class="checks">
-              <label class="check" for="pref-compact-list"><input id="pref-compact-list" type="checkbox" checked /> Compact message list <span class="hint">· one line per message</span></label>
+              <label class="check" for="pref-compact-list"><input id="pref-compact-list" type="checkbox" /> Compact message list <span class="hint">· one line per message in Table columns view</span></label>
               <label class="check" for="pref-date-separators"><input id="pref-date-separators" type="checkbox" /> Show date separators <span class="hint">· group chronological lists by local day</span></label>
             </div>
             <div class="settings-group">
@@ -1954,6 +1958,10 @@
         </section>
         <section class="fold" id="settings-compose" data-fold="compose" role="tabpanel" aria-labelledby="settings-tab-compose" tabindex="0" hidden>
           <div class="fold-panel" id="settings-compose-panel" hidden>
+            <div class="settings-group" id="settings-compose-send-prefs">
+              <h4>Sending</h4>
+              <label class="check" for="pref-always-preview-send"><input id="pref-always-preview-send" type="checkbox" /> Always preview before sending <span class="hint">· open Preview send even when no risks are detected</span></label>
+            </div>
             <h3 id="settings-compose-title">How you look when sending</h3>
             <p class="hint" id="brain-compose-basic">Most people only need a display name.</p>
             <form id="brain-compose-form">

@@ -137,6 +137,141 @@ test("Reader, Peek and the original sidebar retain their separate remote image d
   assert.equal(f.run("state.prefs.images"), false);
 });
 
+test("V25-W2-A: 1-click Send dispatches directly on zero risk and opens Preview send on every risk or opt-in", async t => {
+  const f = fixture(t);
+  f.context.window.morrowRecipientSuggest = require("../shared/recipient-suggest");
+  const tablePasteScript = fs.readFileSync(require.resolve("../renderer/compose-table-paste.js"), "utf8");
+  const recipientReviewScript = fs.readFileSync(require.resolve("../renderer/compose-recipient-review.js"), "utf8");
+  f.run(tablePasteScript);
+  f.run(recipientReviewScript);
+  f.get("compose-preview-open").addEventListener("click", () => f.run("openComposePreview(pendingScheduleWhen())"));
+  f.get("compose-editor").innerHTML = "<p>Clean update for the team.</p>";
+  f.run("syncComposePlainFromEditor()");
+
+  // 0. Guard Node 20 / ES2015 iterable compatibility: recipientRanges() is a generator without Array/Iterator.prototype.map
+  const realSuggest = f.context.window.morrowRecipientSuggest;
+  f.context.window.morrowRecipientSuggest = {
+    ...realSuggest,
+    recipientRanges: (...args) => ({ [Symbol.iterator]() { return realSuggest.recipientRanges(...args); } }),
+  };
+  assert.equal(
+    f.run("parseComposeRecipientEntriesForRisk('Ada <ada@fixture.invalid>, bob@fixture.invalid').addresses.map(a => a.address).join(',')"),
+    "ada@fixture.invalid,bob@fixture.invalid",
+  );
+  f.context.window.morrowRecipientSuggest = realSuggest;
+
+  // 1. Clean same-domain email: 1-click Send bypasses Preview send and invokes sendMail directly
+  assert.equal(await f.run("requestSendPreview()"), true);
+  assert.equal(f.get("compose-preview").open, false, "clean 1-click send must not open Preview send");
+  assert.equal(f.run("confirmed.length"), 1);
+  assert.equal(f.run("confirmed[0].kind"), "send");
+
+  // 2. Missing attachment phrase opens Preview send
+  f.get("compose-editor").innerHTML = "<p>Please see attached report.</p>";
+  f.run("syncComposePlainFromEditor()");
+  assert.equal(await f.run("requestSendPreview()"), true);
+  assert.equal(f.get("compose-preview").open, true, "missing attachment phrase must open Preview send");
+  assert.equal(f.run("confirmed.length"), 1);
+  await f.run("cancelComposePreview()");
+
+  // 3. External recipient domain opens Preview send
+  f.get("compose-editor").innerHTML = "<p>Plain note.</p>";
+  f.run("syncComposePlainFromEditor()");
+  f.get("compose-to").value = "partner@external.invalid";
+  assert.equal(await f.run("requestSendPreview()"), true);
+  assert.equal(f.get("compose-preview").open, true, "external recipient must open Preview send");
+  await f.run("cancelComposePreview()");
+  f.get("compose-to").value = "recipient@fixture.invalid";
+
+  // 4. Large BCC (>= 5 recipients) opens Preview send
+  f.get("compose-bcc").value = "u1@fixture.invalid, u2@fixture.invalid, u3@fixture.invalid, u4@fixture.invalid, u5@fixture.invalid";
+  assert.equal(await f.run("requestSendPreview()"), true);
+  assert.equal(f.get("compose-preview").open, true, "large BCC must open Preview send");
+  await f.run("cancelComposePreview()");
+  f.get("compose-bcc").value = "hidden@fixture.invalid";
+
+  // 5. Bot draft review ALWAYS opens Preview send even with zero other risks
+  f.run("state.botDraftReview = { id: 'bot-1' }");
+  assert.equal(await f.run("requestSendPreview()"), true);
+  assert.equal(f.get("compose-preview").open, true, "bot draft proposal must always open Preview send");
+  await f.run("cancelComposePreview()");
+  f.run("state.botDraftReview = null");
+
+  // 6. Always preview before sending preference forces Preview send
+  f.run("setAlwaysPreviewSend(true)");
+  assert.equal(f.get("pref-always-preview-send").checked, true);
+  assert.equal(await f.run("requestSendPreview()"), true);
+  assert.equal(f.get("compose-preview").open, true, "alwaysPreviewSend pref must open Preview send");
+  await f.run("cancelComposePreview()");
+  f.run("setAlwaysPreviewSend(false)");
+
+  // 7. Explicit Preview… button always opens Preview send
+  f.get("compose-preview-open").click();
+  assert.equal(f.get("compose-preview").open, true, "Preview… button must always open Preview send");
+  await f.run("cancelComposePreview()");
+
+  // 8. Reply with newer incoming thread message opens Preview send within <=150ms local check
+  f.run(`
+    state.composeMeta = { accountId: 'a', fromAddress: 'sender@fixture.invalid', fromDisplayName: 'Fixture Sender', kind: 'reply', sourceMessageId: 'src-1', threadId: 'thr-1' };
+    call = async (channel) => {
+      if (channel === 'mail:listThreadMessages') return [
+        { id: 'src-1', accountId: 'a', threadId: 'thr-1', from: 'other@fixture.invalid', date: '2026-11-01T10:00:00.000Z', listSortTs: 1793527200000 },
+        { id: 'new-2', accountId: 'a', threadId: 'thr-1', from: 'other@fixture.invalid', date: '2026-11-01T10:05:00.000Z', listSortTs: 1793527500000 },
+      ];
+      return null;
+    };
+  `);
+  assert.equal(await f.run("requestSendPreview()"), true);
+  assert.equal(f.get("compose-preview").open, true, "newer reply in thread must open Preview send");
+  await f.run("cancelComposePreview()");
+
+  // 9. PR #1657 Codex P2: Pasted table gets inline borders + dark th text color in outgoing HTML while local editor DOM keeps zero inline style
+  f.get("compose-editor").innerHTML = '<table class="mmail-compose-pasted-table" cellspacing="0" cellpadding="6"><thead><tr><th>Item</th><th>Qty</th></tr></thead><tbody><tr><td>Pen</td><td>3</td></tr></tbody></table>';
+  assert.equal(f.get("compose-editor").querySelector("table").hasAttribute("style"), false, "local editor table must stay style-free");
+  const outgoing = f.run("composePayload(composeAccount()).body");
+  assert.match(outgoing, /<table[^>]*class="mmail-compose-pasted-table"[^>]*style="[^"]*border-collapse:\s*collapse/i);
+  assert.match(outgoing, /<th[^>]*style="[^"]*border:\s*1px solid #d5ddd8[^"]*background-color:\s*#f2f6f3[^"]*color:\s*#17231e/i);
+  assert.match(outgoing, /<td[^>]*style="[^"]*border:\s*1px solid #d5ddd8[^"]*padding:\s*6px 10px/i);
+  // Idempotent on second pass
+  assert.equal(f.run("window.morrowComposeTablePaste.inlineOutgoingTableStyles(composePayload(composeAccount()).body)"), outgoing);
+  // Single-quoted class/style attributes and self-closing <td/>/<th/> cells remain valid HTML
+  const singleAndSelfClose = f.run(
+    "window.morrowComposeTablePaste.inlineOutgoingTableStyles(\"<table class='mmail-compose-pasted-table'><tr><th style='text-align: right'>H</th><td/><td class='x' /></tr></table>\")",
+  );
+  assert.match(singleAndSelfClose, /<table class='mmail-compose-pasted-table' style="border-collapse: collapse; border-spacing: 0;">/i);
+  assert.match(singleAndSelfClose, /<th style="text-align: right; border: 1px solid #d5ddd8; padding: 6px 10px; vertical-align: top; background-color: #f2f6f3; color: #17231e; font-weight: 600;">H<\/th>/i);
+  assert.match(singleAndSelfClose, /<td style="border: 1px solid #d5ddd8; padding: 6px 10px; text-align: left; vertical-align: top;"\/>/i);
+  assert.match(singleAndSelfClose, /<td class='x' style="border: 1px solid #d5ddd8; padding: 6px 10px; text-align: left; vertical-align: top;" \/>/i);
+
+  // 10. initializeComposeIdentity preserves an already-reanchored composeReplyBaseline
+  f.run(`
+    state.composeSession = 42;
+    state.composeInputVersions = { to: 1, cc: 1, bcc: 0 };
+    state.composeMeta = { accountId: 'a', fromAddress: 'sender@fixture.invalid', fromDisplayName: 'Fixture Sender', kind: 'reply', sourceMessageId: 'src-1', threadId: 'thr-1' };
+    state.composeReplyBaseline = { session: 42, accountId: 'a', accountEpoch: 0, sourceMessageId: 'src-1', to: 'reanchored@fixture.invalid', cc: 'team@fixture.invalid' };
+    call = async (channel) => {
+      if (channel === 'mail:getComposeContext') return {
+        fromAddress: 'sender@fixture.invalid',
+        fromDisplayName: 'Fixture Sender',
+        sendAs: [{ email: 'sender@fixture.invalid', displayName: 'Fixture Sender' }],
+        selfAddresses: ['sender@fixture.invalid'],
+        replyTo: ['original@fixture.invalid'],
+        defaultCc: '',
+        defaultBcc: '',
+      };
+      return null;
+    };
+  `);
+  await f.run(`initializeComposeIdentity(42, {
+    kind: 'reply',
+    accountId: 'a',
+    sourceMessageId: 'src-1',
+    quoteEmail: { id: 'src-1', accountId: 'a', from: 'original@fixture.invalid', to: ['sender@fixture.invalid'], cc: [] },
+  }, { to: 0, cc: 0, bcc: 0 })`);
+  assert.equal(f.run("state.composeReplyBaseline.to"), "reanchored@fixture.invalid");
+  assert.equal(f.run("state.composeReplyBaseline.cc"), "team@fixture.invalid");
+});
+
 test("Preview Send paints frozen rich HTML and attachment metadata instead of the plaintext cache", async t => {
   const f = fixture(t);
   f.get("compose-editor").innerHTML = '<h2>Heading</h2><p>Hello <b>Ada</b>, <a href="https://docs.fixture.invalid/plan">review</a>.</p><ul><li>First</li><li>Second</li></ul><table><tr><td>Item</td><td>Cost</td></tr></table><p style="color:#193c34">Signature</p>';

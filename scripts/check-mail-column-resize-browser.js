@@ -29,6 +29,7 @@ const output = process.env.MORROW_UI_OUTPUT || path.join(require('node:os').tmpd
         'morrow:configGetMailColumnOrder': 'resize.order', 'morrow:configSetMailColumnOrder': 'resize.order',
         'morrow:configGetMailHiddenColumns': 'resize.hidden', 'morrow:configSetMailHiddenColumns': 'resize.hidden',
         'morrow:configGetMailColumnWidths': 'resize.widths', 'morrow:configSetMailColumnWidths': 'resize.widths',
+        'morrow:configGetMailView': 'resize.mailView', 'morrow:configSetMailView': 'resize.mailView',
       };
       window.fixtureWrites = [];
       window.morrow = { on() {}, invoke: async (channel, value) => {
@@ -52,7 +53,7 @@ const output = process.env.MORROW_UI_OUTPUT || path.join(require('node:os').tmpd
         call = async (channel, params) => { fixtureCalls.push({ channel, params }); return channel === 'mail:listFromCache' ? { emails: state.emails, total: state.emails.length, initialSyncDone: true } : []; };
         offerChangelog = async () => {};
         refreshMailVacation = async () => {};
-        await loadMailColumnOrder(); wireMailColumns(); renderAccounts(); renderList();
+        await loadMailColumnOrder(); wireMailColumns(); wireMailView(); renderAccounts(); renderList();
         document.getElementById('mail-ooo').hidden = true;
       });
     }
@@ -99,6 +100,13 @@ const output = process.env.MORROW_UI_OUTPUT || path.join(require('node:os').tmpd
       return column.width;
     }
     await page.goto('http://127.0.0.1:' + server.address().port + '/renderer/index.html'); await initialize();
+    assert.equal(await page.locator('#messages').getAttribute('data-list-style'), 'cards', 'fresh Inbox defaults to Cards mode');
+    assert.equal(await page.locator('.mail-list-columns').isVisible(), false, 'column headers stay hidden in Cards mode');
+    assert.equal(await page.locator('.message-row [data-mail-column="recipient"]').first().isVisible(), false, 'Recipient hidden in Inbox Cards mode');
+    await page.locator('#mail-view-open').click();
+    await page.locator('#mail-view-style-table').click();
+    assert.equal(await page.locator('#messages').getAttribute('data-list-style'), 'table', '1-click switch to Table columns');
+    assert.equal(await page.locator('.mail-list-columns').isVisible(), true, 'column headers visible in Table columns mode');
     const originalSort = await sort(); await alignment();
     const senderBefore = await beginDrag('sender', 45); await page.mouse.up(); await settled();
     const dragWidths = await widths();

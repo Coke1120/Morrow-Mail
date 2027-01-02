@@ -18,7 +18,7 @@ const output = process.env.MORROW_UI_OUTPUT || path.join(require('os').tmpdir(),
   await page.addInitScript(()=>{
    if(!localStorage.getItem('fixture.mailColumnOrder'))localStorage.setItem('fixture.mailColumnOrder',JSON.stringify(['date','recipient','sender','subject']));
    window.morrow={invoke:async(channel,payload)=>{
-    const keys={'morrow:configGetMailColumnOrder':'fixture.mailColumnOrder','morrow:configSetMailColumnOrder':'fixture.mailColumnOrder','morrow:configGetMailHiddenColumns':'fixture.mailHiddenColumns','morrow:configSetMailHiddenColumns':'fixture.mailHiddenColumns'};
+    const keys={'morrow:configGetMailColumnOrder':'fixture.mailColumnOrder','morrow:configSetMailColumnOrder':'fixture.mailColumnOrder','morrow:configGetMailHiddenColumns':'fixture.mailHiddenColumns','morrow:configSetMailHiddenColumns':'fixture.mailHiddenColumns','morrow:configGetMailView':'fixture.mailView','morrow:configSetMailView':'fixture.mailView'};
     if(!keys[channel])throw new Error('Unsupported synthetic invoke');
     if(channel.includes('Set'))localStorage.setItem(keys[channel],JSON.stringify(payload));
     return JSON.parse(localStorage.getItem(keys[channel])||'null');
@@ -44,10 +44,24 @@ const output = process.env.MORROW_UI_OUTPUT || path.join(require('os').tmpdir(),
    offerChangelog=async()=>{};
    document.documentElement.dataset.view='mail';
    await loadMailColumnOrder();
+   wireMailView();
    renderAccounts();document.getElementById('mail-ooo').hidden=true;
   });
   await initialize();
   await page.evaluate(()=>loadList(false,0));
+  // Verify v2.5 default 2-line Inbox Cards mode before switching to Table columns.
+  assert.equal(await page.locator('#messages').getAttribute('data-list-style'),'cards','fresh Inbox defaults to Cards (2-line)');
+  assert.equal(await page.locator('#messages').getAttribute('data-show-recipient-card'),'false','Inbox hides Recipient in Cards mode');
+  assert.equal(await page.locator('.mail-list-columns').isVisible(),false,'column header bar is hidden in Cards mode');
+  assert.equal(await page.locator('.message-row [data-mail-column="recipient"]').first().isVisible(),false,'Recipient cell is hidden in Inbox Cards mode');
+  assert.equal(await page.locator('.message-row [data-mail-column="sender"]').first().isVisible(),true,'Sender is visible in Inbox Cards mode');
+  assert.equal(await page.locator('.message-row [data-mail-column="subject"]').first().isVisible(),true,'Subject is visible in Inbox Cards mode');
+  assert.equal(await page.locator('.message-row .snippet').first().isVisible(),true,'Snippet is visible in Inbox Cards mode');
+  assert.equal(await page.evaluate(()=>{const e=document.getElementById('message-list');return e.scrollWidth<=e.clientWidth+1;}),true,'Cards mode has no horizontal overflow');
+  await page.locator('#mail-view-open').click();
+  await page.locator('#mail-view-style-table').click();
+  assert.equal(await page.locator('#messages').getAttribute('data-list-style'),'table','1-click Table columns switches list style');
+  assert.equal(await page.locator('.mail-list-columns').isVisible(),true,'column header bar appears in Table columns mode');
   assert.equal(await page.locator('.mail-list-columns [role="columnheader"]').count(),5);
   assert.equal(await page.locator('[data-sort-key="status"], [data-mail-column="status"]').count(),0);
   assert.equal(await page.locator('[data-mail-column="subject"]').first().locator('.mail-reply-forward [data-state="replied"]').count(),1);

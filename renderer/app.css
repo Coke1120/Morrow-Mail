@@ -9371,6 +9371,170 @@ html[data-window="translate"] #reader .translate-column h2 {
 
 #messages #message-list .outbox-row { padding-left: 28px; }
 
+/* Default 2-line Inbox Cards view (#3); 1-click Table columns restores full column grid. */
+#messages[data-list-style="cards"] .mail-list-columns { display: none; }
+#messages[data-list-style="cards"] #message-list .message-row {
+  min-width: 0;
+  contain-intrinsic-size: auto 62px;
+  border-bottom: 1px solid color-mix(in srgb, var(--line) 68%, transparent);
+}
+#messages[data-list-style="cards"] #message-list .mail-date-separator {
+  min-width: 0;
+}
+#messages[data-list-style="cards"] #message-list button.message,
+#messages[data-list-style="cards"].compact-list #message-list button.message {
+  height: auto;
+  min-height: 58px;
+  padding: 9px 12px 9px 16px;
+  align-items: stretch;
+  gap: 0;
+}
+#messages[data-list-style="cards"] #message-list .gutter,
+#messages[data-list-style="cards"].compact-list #message-list .gutter {
+  position: absolute;
+  left: 4px;
+  top: 14px;
+  width: 10px;
+  padding-top: 0;
+}
+#messages[data-list-style="cards"] #message-list .row-main,
+#messages[data-list-style="cards"].compact-list #message-list .row-main {
+  display: grid;
+  grid-template-columns: minmax(0, max-content) minmax(0, 1fr) auto;
+  grid-template-rows: auto auto;
+  align-items: baseline;
+  column-gap: 6px;
+  row-gap: 3px;
+  padding-right: 0;
+}
+#messages[data-list-style="cards"] #message-list .row-main > [data-mail-column="star"] {
+  display: none;
+}
+#messages[data-list-style="cards"]:not([data-show-recipient-card="true"]) #message-list .row-main > [data-mail-column="recipient"] {
+  display: none;
+}
+#messages[data-list-style="cards"][data-show-recipient-card="true"] #message-list .row-main > [data-mail-column="sender"] {
+  display: none;
+}
+#messages[data-list-style="cards"] #message-list .row-main > [data-mail-column="sender"],
+#messages[data-list-style="cards"][data-show-recipient-card="true"] #message-list .row-main > [data-mail-column="recipient"] {
+  grid-row: 1;
+  grid-column: 1 / 3;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--ink);
+  line-height: 1.3;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#messages[data-list-style="cards"][data-show-recipient-card="true"] #message-list .row-main > [data-mail-column="recipient"]::before {
+  content: "To: ";
+  color: var(--muted);
+  font-weight: 400;
+}
+#messages[data-list-style="cards"] #message-list button.message.unread .row-main > [data-mail-column="sender"],
+#messages[data-list-style="cards"][data-show-recipient-card="true"] #message-list button.message.unread .row-main > [data-mail-column="recipient"] {
+  font-weight: 600;
+}
+#messages[data-list-style="cards"] #message-list .row-main > [data-mail-column="date"] {
+  grid-row: 1;
+  grid-column: 3;
+  justify-self: end;
+  text-align: right;
+  font-size: 11.5px;
+  line-height: 1.3;
+  color: var(--muted);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  padding-right: 26px;
+}
+#messages[data-list-style="cards"] #message-list .outbox-row .row-main > [data-mail-column="date"] {
+  padding-right: 0;
+}
+#messages[data-list-style="cards"] #message-list .row-star-overlay,
+#messages[data-list-style="cards"].compact-list #message-list .row-star-overlay {
+  position: absolute;
+  inset: 6px 8px auto auto;
+  display: flex;
+  align-items: center;
+  grid-template-columns: none;
+  pointer-events: none;
+}
+#messages[data-list-style="cards"] #message-list .row-star-overlay .row-action {
+  grid-column: auto;
+  width: 24px;
+  height: 24px;
+  pointer-events: auto;
+}
+#messages[data-list-style="cards"] #message-list .row-main > [data-mail-column="subject"] {
+  grid-row: 2;
+  grid-column: 1;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: min(100%, 42ch);
+  font-size: 12.5px;
+  line-height: 1.35;
+  color: var(--ink);
+  overflow: hidden;
+}
+#messages[data-list-style="cards"] #message-list .row-main:has(> .snippet:empty) > [data-mail-column="subject"] {
+  grid-column: 1 / -1;
+  max-width: 100%;
+}
+#messages[data-list-style="cards"] #message-list .row-main > [data-mail-column="subject"] .subject {
+  font-weight: 400;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#messages[data-list-style="cards"] #message-list button.message.unread .row-main > [data-mail-column="subject"] .subject {
+  font-weight: 600;
+}
+#messages[data-list-style="cards"] #message-list .snippet,
+#messages[data-list-style="cards"].compact-list #message-list .snippet {
+  display: block;
+  grid-row: 2;
+  grid-column: 2 / 4;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 1.35;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#messages[data-list-style="cards"] #message-list .snippet:not(:empty)::before {
+  content: "— ";
+  color: var(--muted);
+  opacity: 0.72;
+}
+#messages[data-list-style="cards"] #message-list .row-main > [data-mail-column="location"],
+#messages[data-list-style="cards"] #message-list .mail-attachment-match,
+#messages[data-list-style="cards"] #message-list .draft-recipient-preview {
+  grid-row: 3;
+  grid-column: 1 / -1;
+  font-size: 11px;
+  color: var(--muted);
+}
+#messages[data-list-style="cards"] #message-list .row-actions,
+#messages[data-list-style="cards"].compact-list #message-list .row-actions {
+  position: absolute;
+  top: auto;
+  bottom: 6px;
+  right: 8px;
+  transform: none;
+}
+#messages[data-list-style="cards"] #message-list .message-row:is(:hover, :focus-within) .row-actions,
+#messages[data-list-style="cards"].compact-list #message-list .message-row:is(:hover, :focus-within) .row-actions {
+  transform: none;
+}
+#messages[data-list-style="cards"] #message-list .message-row:is(:hover, :focus-within) .snippet {
+  padding-right: 112px;
+}
+
 /* The menu belongs to Mail's toolbar and stays above both preview panes. */
 .workspace:has(.mail-view-menu:not([hidden])),
 .workspace:has(#list-refresh-slot .sync-slot:not(.is-body-sync-suppressed):is(:hover, :focus-within) > .body-sync:not([hidden])) { z-index: 8; }
