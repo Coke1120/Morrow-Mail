@@ -569,37 +569,204 @@ async function run() {
     assert.equal(dialogState.popoverOpen, true, "Companion must remain in Top Layer popover above modal <dialog>");
     assert.equal(dialogState.activeInCompanion, false, "Companion must never steal focus");
 
+    // Verify companion actively dodges open <dialog> bounds even when pointer moves inside the dialog.
+    const dlgCenter = await evalPage(`(() => {
+      const r = document.getElementById("settings").getBoundingClientRect();
+      return { cx: Math.round(r.left + r.width / 2), cy: Math.round(r.top + r.height / 2) };
+    })()`);
+    await cdp("Input.dispatchMouseEvent", { type: "mouseMoved", x: dlgCenter.cx, y: dlgCenter.cy });
+    const dialogDodge = await waitFor(
+      () => evalPage(`(() => {
+        const s = window.morrowCursorCompanion.getDebugState();
+        if (s.rafId !== 0) return null;
+        const pet = document.getElementById("cursor-companion").getBoundingClientRect();
+        const dlg = document.getElementById("settings").getBoundingClientRect();
+        const overlaps = pet.left < dlg.right && pet.right > dlg.left && pet.top < dlg.bottom && pet.bottom > dlg.top;
+        return { overlaps, pet, dlg, state: s.state, rafId: s.rafId };
+      })()`),
+      { timeoutMs: 4000, label: "companion dodges open settings dialog" }
+    );
+    assert.equal(dialogDodge.overlaps, false, `Companion must not overlap open <dialog>: ${JSON.stringify(dialogDodge)}`);
+
+    // Show #notice (Undo send toast) while #settings dialog is open and verify 0 overlap with BOTH.
+    await evalPage(`(() => {
+      const notice = document.getElementById("notice");
+      const status = document.getElementById("status");
+      const undoSend = document.getElementById("undo-send");
+      notice.classList.remove("is-dismissing");
+      status.textContent = "Sending email...";
+      undoSend.hidden = false;
+    })()`);
+    const bothDodge = await waitFor(
+      () => evalPage(`(() => {
+        const notice = document.getElementById("notice").getBoundingClientRect();
+        if (notice.width <= 0 || notice.height <= 0) return null;
+        const pet = document.getElementById("cursor-companion").getBoundingClientRect();
+        const dlg = document.getElementById("settings").getBoundingClientRect();
+        const overlapsNotice = pet.left < notice.right && pet.right > notice.left && pet.top < notice.bottom && pet.bottom > notice.top;
+        const overlapsDlg = pet.left < dlg.right && pet.right > dlg.left && pet.top < dlg.bottom && pet.bottom > dlg.top;
+        return { overlapsNotice, overlapsDlg, pet, notice, dlg };
+      })()`),
+      { timeoutMs: 3000, label: "companion dodges simultaneous #notice and open <dialog>" }
+    );
+    assert.equal(bothDodge.overlapsNotice, false, `Companion must not overlap #notice while dialog open: ${JSON.stringify(bothDodge)}`);
+    assert.equal(bothDodge.overlapsDlg, false, `Companion must not overlap <dialog> while #notice visible: ${JSON.stringify(bothDodge)}`);
+
     // Press Escape to close dialog (verifying popover="manual" does not intercept Escape).
     await cdp("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
     await cdp("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
     await waitFor(() => evalPage(`!document.getElementById("settings").open`), { label: "settings dialog closed via Escape" });
-    pass("passthrough-and-dialog-top-layer");
+    pass("passthrough-and-dialog-dodge");
 
-    // 8. Dual Reduced Motion (prefers-reduced-motion: reduce and data-reduced-motion="1").
+    // 7b. Move pointer directly onto #notice Undo send button and verify companion dodges #notice with 0 overlap and 0 idle rAF.
+    const noticeCenter = await evalPage(`(() => {
+      const r = document.getElementById("notice").getBoundingClientRect();
+      return { cx: Math.round(r.left + r.width / 2), cy: Math.round(r.top + r.height / 2) };
+    })()`);
+    await cdp("Input.dispatchMouseEvent", { type: "mouseMoved", x: noticeCenter.cx, y: noticeCenter.cy });
+    const noticeDodge = await waitFor(
+      () => evalPage(`(() => {
+        const s = window.morrowCursorCompanion.getDebugState();
+        if (s.rafId !== 0) return null;
+        const pet = document.getElementById("cursor-companion").getBoundingClientRect();
+        const notice = document.getElementById("notice").getBoundingClientRect();
+        const overlaps = pet.left < notice.right && pet.right > notice.left && pet.top < notice.bottom && pet.bottom > notice.top;
+        return { overlaps, pet, notice, rafId: s.rafId, isWalkSrc: s.isWalkSrc };
+      })()`),
+      { timeoutMs: 4000, label: "companion dodges #notice Undo send toast" }
+    );
+    assert.equal(noticeDodge.overlaps, false, `Companion must not overlap #notice: ${JSON.stringify(noticeDodge)}`);
+    assert.equal(noticeDodge.rafId, 0);
+    assert.equal(noticeDodge.isWalkSrc, false);
+
+    // Clear #notice toast.
+    await evalPage(`(() => {
+      document.getElementById("status").textContent = "";
+      document.getElementById("undo-send").hidden = true;
+    })()`);
+    pass("notice-undo-send-dodge");
+
+    // 7c. Full occlusion in 960x720 with open <dialog> -> resize to 1280x800 -> close <dialog> -> pointermove resumes walking (never stuck dormant).
+    await cdp("Emulation.setDeviceMetricsOverride", {
+      width: 960,
+      height: 720,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    await evalPage(`(() => {
+      window.dispatchEvent(new Event("resize"));
+      const dlg = document.getElementById("settings");
+      if (!dlg.open) dlg.showModal();
+    })()`);
+    const occludedAt960 = await waitFor(
+      () => evalPage(`(() => {
+        const s = window.morrowCursorCompanion.getDebugState();
+        return s.occludedByObstacles && s.hidden && s.state === "dormant" && s.rafId === 0 ? s : null;
+      })()`),
+      { timeoutMs: 4000, label: "companion hides cleanly when #settings fully occludes 960x720 viewport" }
+    );
+    assert.equal(occludedAt960.occludedByObstacles, true);
+    assert.equal(occludedAt960.hidden, true);
+    assert.equal(occludedAt960.state, "dormant");
+
+    await cdp("Emulation.setDeviceMetricsOverride", {
+      width: 1280,
+      height: 800,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    await evalPage(`window.dispatchEvent(new Event("resize"))`);
+    const restoredAt1280 = await waitFor(
+      () => evalPage(`(() => {
+        const s = window.morrowCursorCompanion.getDebugState();
+        return !s.occludedByObstacles && !s.hidden && s.state === "resting" ? s : null;
+      })()`),
+      { timeoutMs: 4000, label: "companion restores to resting after widening 960x720 -> 1280x800" }
+    );
+    assert.equal(restoredAt1280.state, "resting", "Widening viewport from occluded state must restore state from dormant to resting");
+
+    await cdp("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+    await cdp("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+    await waitFor(() => evalPage(`!document.getElementById("settings").open`), { label: "settings dialog closed after resize recovery" });
+
+    // Dispatch pointermove far from current companion coordinates and verify walking resumes cleanly.
+    const farTarget = await evalPage(`(() => {
+      const s = window.morrowCursorCompanion.getDebugState();
+      return { x: s.x > 640 ? 180 : 1060, y: s.y > 400 ? 160 : 620 };
+    })()`);
+    await cdp("Input.dispatchMouseEvent", { type: "mouseMoved", x: farTarget.x, y: farTarget.y });
+    const resumedWalk = await waitFor(
+      () => evalPage(`(() => {
+        const s = window.morrowCursorCompanion.getDebugState();
+        return s.state === "walking" && s.isWalkSrc ? s : null;
+      })()`),
+      { timeoutMs: 4000, label: "companion resumes walking after resize recovery and dialog close" }
+    );
+    assert.equal(resumedWalk.state, "walking");
+    assert.equal(resumedWalk.isWalkSrc, true);
+    await evalPage(`document.dispatchEvent(new Event("pointerleave"))`);
+    await cdp("Emulation.setDeviceMetricsOverride", {
+      width: 1280,
+      height: 840,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    await evalPage(`window.dispatchEvent(new Event("resize"))`);
+    pass("occlusion-resize-recovery-resumes-walking");
+
+    // 8. Dual Reduced Motion (prefers-reduced-motion: reduce and data-reduced-motion="1"): cleanly hidden + 0 idle CPU/GIF.
     await cdp("Emulation.setEmulatedMedia", {
       features: [{ name: "prefers-reduced-motion", value: "reduce" }],
     });
     await sleep(60);
     await cdp("Input.dispatchMouseEvent", { type: "mouseMoved", x: 100, y: 100 });
     await sleep(80);
-    const rmMedia = await evalPage(`window.morrowCursorCompanion.getDebugState()`);
+    const rmMedia = await evalPage(`(() => {
+      const s = window.morrowCursorCompanion.getDebugState();
+      const pet = document.getElementById("cursor-companion");
+      return { ...s, display: pet ? getComputedStyle(pet).display : "none" };
+    })()`);
     assert.equal(rmMedia.reducedMotion, true, "Media prefers-reduced-motion must enable reducedMotion");
+    assert.equal(rmMedia.hidden, true, "Media prefers-reduced-motion must hide companion");
+    assert.equal(rmMedia.popoverOpen, false, "Media prefers-reduced-motion must close popover");
+    assert.equal(rmMedia.display, "none", "Media prefers-reduced-motion must compute display: none");
     assert.equal(rmMedia.rafId, 0, "Media reducedMotion must keep rafId === 0");
     assert.equal(rmMedia.isWalkSrc, false, "Media reducedMotion must use static PNG");
 
     await cdp("Emulation.setEmulatedMedia", {
       features: [{ name: "prefers-reduced-motion", value: "no-preference" }],
     });
-    await sleep(60);
+    await waitFor(
+      () => evalPage(`(() => {
+        const s = window.morrowCursorCompanion.getDebugState();
+        return !s.reducedMotion && !s.hidden ? s : null;
+      })()`),
+      { label: "companion restores after media reduced-motion clears" }
+    );
+
     await evalPage(`document.documentElement.setAttribute("data-reduced-motion", "1")`);
     await sleep(60);
     await cdp("Input.dispatchMouseEvent", { type: "mouseMoved", x: 900, y: 700 });
     await sleep(80);
-    const rmAttr = await evalPage(`window.morrowCursorCompanion.getDebugState()`);
+    const rmAttr = await evalPage(`(() => {
+      const s = window.morrowCursorCompanion.getDebugState();
+      const pet = document.getElementById("cursor-companion");
+      return { ...s, display: pet ? getComputedStyle(pet).display : "none" };
+    })()`);
     assert.equal(rmAttr.reducedMotion, true, "data-reduced-motion=1 must enable reducedMotion");
+    assert.equal(rmAttr.hidden, true, "data-reduced-motion=1 must hide companion");
+    assert.equal(rmAttr.popoverOpen, false, "data-reduced-motion=1 must close popover");
+    assert.equal(rmAttr.display, "none", "data-reduced-motion=1 must compute display: none");
     assert.equal(rmAttr.rafId, 0, "data-reduced-motion=1 must keep rafId === 0");
     assert.equal(rmAttr.isWalkSrc, false, "data-reduced-motion=1 must use static PNG");
     await evalPage(`document.documentElement.removeAttribute("data-reduced-motion")`);
+    await waitFor(
+      () => evalPage(`(() => {
+        const s = window.morrowCursorCompanion.getDebugState();
+        return !s.reducedMotion && !s.hidden ? s : null;
+      })()`),
+      { label: "companion restores after data-reduced-motion clears" }
+    );
     pass("dual-reduced-motion");
 
     // 9. Off mode leaves zero footprint.
