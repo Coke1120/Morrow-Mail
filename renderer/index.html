@@ -35,27 +35,35 @@
         <span class="rail-name">Morrow Mail</span>
       </div>
       <div class="rail-rule" aria-hidden="true"></div>
-      <button type="button" class="rail-btn nav-item nav-toggle" id="nav-collapse" aria-expanded="false" aria-label="Expand sidebar" data-label="Expand sidebar" title="Expand sidebar">
+      <button type="button" class="rail-btn nav-item nav-toggle" id="nav-collapse" aria-expanded="true" aria-label="Collapse sidebar" data-label="Collapse sidebar" title="Collapse sidebar">
         <svg class="chev-right ico ico-chev-r" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <polyline class="ico-p ico-head" points="9 18 15 12 9 6"></polyline>
         </svg>
         <svg class="chev-left ico ico-chev-l" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <polyline class="ico-p ico-head" points="15 18 9 12 15 6"></polyline>
         </svg>
-        <span class="nav-label">Expand</span>
+        <span class="nav-label">Collapse</span>
       </button>
       <div class="rail-main">
       <button type="button" class="rail-btn nav-item" id="rail-agent" aria-current="false" aria-label="Agent" data-label="Agent" title="Agent">
-        <svg class="ico ico-agent" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
-          <path class="ico-p ico-head" fill="currentColor" d="M12 3a3 3 0 0 1 3 3v1h2a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2h2V6a3 3 0 0 1 3-3Zm-1 4h2V6a1 1 0 1 0-2 0v1Zm-4 3v9h10V10H7Z" />
-          <path class="ico-p ico-eyes" fill="currentColor" d="M9 12h2v2H9v-2Zm4 0h2v2h-2v-2Z" />
+        <svg class="ico ico-agent" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <g class="ico-p ico-head">
+            <path d="M12 8V4H8"></path>
+            <rect x="4" y="8" width="16" height="12" rx="2"></rect>
+            <path d="M2 14h2"></path>
+            <path d="M20 14h2"></path>
+          </g>
+          <g class="ico-p ico-eyes">
+            <path d="M9 13v2"></path>
+            <path d="M15 13v2"></path>
+          </g>
         </svg>
         <span class="nav-label">Agent</span>
       </button>
       <button type="button" class="rail-btn nav-item" id="rail-mail" aria-current="page" aria-label="Mail" data-label="Mail" title="Mail">
-        <svg class="ico ico-mail" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
-          <path class="ico-p ico-body" fill="currentColor" d="M3.5 6.2 12 12.2l8.5-6V17a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3.5 17V6.2Z" />
-          <path class="ico-p ico-flap" fill="currentColor" d="M5.2 5.5h13.6L12 10.6 5.2 5.5Z" />
+        <svg class="ico ico-mail" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect class="ico-p ico-body" x="3" y="5" width="18" height="14" rx="2"></rect>
+          <path class="ico-p ico-flap" d="m3 7 9 6 9-6"></path>
         </svg>
         <span class="nav-label">Mail</span>
       </button>
@@ -68,16 +76,19 @@
         <span class="nav-label">Templates</span>
       </button>
       <button type="button" class="rail-btn nav-item" id="rail-calendar" aria-current="false" aria-label="Calendar" data-label="Calendar" title="Calendar">
-        <svg class="ico ico-calendar" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
-          <path class="ico-p ico-pins" fill="currentColor" d="M7 2h2v2H7V2Zm8 0h2v2h-2V2Z" />
-          <path class="ico-p ico-body" fill="currentColor" d="M4 4h16v16a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4Zm14 6H6v10h12V10Z" />
+        <svg class="ico ico-calendar" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path class="ico-p ico-pins" d="M8 2v4M16 2v4"></path>
+          <g class="ico-p ico-body">
+            <rect x="3" y="4" width="18" height="18" rx="2"></rect>
+            <path d="M3 10h18"></path>
+          </g>
         </svg>
         <span class="nav-label">Calendar</span>
       </button>
       <button type="button" class="rail-btn nav-item" id="rail-brain" aria-current="false" aria-label="Email Brain" data-label="Email Brain" title="Email Brain">
-        <svg class="ico ico-brain" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
-          <path class="ico-p ico-hemi-l" fill="currentColor" d="M8.5 4A3.5 3.5 0 0 0 5 7.5c0 .6.1 1.2.4 1.7A3 3 0 0 0 4 11.5a3 3 0 0 0 2.2 2.9A3 3 0 0 0 8 19h3V4.3A3.5 3.5 0 0 0 8.5 4Z" />
-          <path class="ico-p ico-hemi-r" fill="currentColor" d="M15.5 4A3.5 3.5 0 0 0 13 4.3V19h3a3 3 0 0 0 1.8-4.6A3 3 0 0 0 20 11.5a3 3 0 0 0-1.4-2.3c.3-.5.4-1.1.4-1.7A3.5 3.5 0 0 0 15.5 4Z" />
+        <svg class="ico ico-brain" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path class="ico-p ico-hemi-l" d="M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z"></path>
+          <path class="ico-p ico-hemi-r" d="M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z"></path>
         </svg>
         <span class="nav-label">Brain</span>
       </button>
@@ -178,7 +189,7 @@
         <div id="side-mail" class="side-pane">
           <div class="sidebar-compose">
             <button type="button" class="primary" id="compose-open" aria-keyshortcuts="Control+N Meta+N">
-              <svg class="ico ico-pen" viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><g class="ico-p ico-nib"><path fill="currentColor" d="M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25Z" /><path fill="currentColor" d="M20.71 7.04a1 1 0 0 0 0-1.41l-2.34-2.34a1 1 0 0 0-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83Z" /></g></svg>
+              <svg class="ico ico-pen" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path class="ico-p ico-nib" d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"></path><path class="ico-p ico-line" d="m15 5 4 4"></path></svg>
               New Mail
             </button>
           </div>
@@ -1084,8 +1095,8 @@
       <form id="connect-form">
         <h2 id="connect-title">Connect account</h2>
         <p id="connect-recovery-note" class="hint"></p>
-        <p id="connect-google-help" class="hint">Choose Continue with Google for Google browser sign-in; no password is needed in Morrow. The bundled Google client is used by default when present; a personal client is optional under Advanced in Settings → Accounts. Google OAuth connects Gmail API mail, labels, Out of Office and inbox rules. Calendar is separate. Existing Google OAuth IMAP accounts require migration review in Accounts. Microsoft connects mail first, then checks its feature permissions. Yahoo Mail uses an app password.</p>
-        <div class="row" role="group" aria-label="Account providers">
+        <p id="connect-google-help" class="hint">Sign in with Google or Microsoft in your browser—no password is needed in Morrow. Yahoo Mail uses an app password.</p>
+        <div class="row connect-providers" role="group" aria-label="Account providers">
           <button type="button" class="primary" id="oauth-google">Continue with Google</button>
           <button type="button" class="ghost" id="oauth-microsoft">Continue with Microsoft</button>
           <button type="button" class="ghost" id="connect-yahoo">Yahoo Mail</button>
@@ -1123,7 +1134,9 @@
           <button type="submit" class="primary" id="connect-submit">Connect</button>
         </div>
         </details>
-        <button type="button" class="ghost" id="connect-close">Cancel</button>
+        <div class="row connect-footer">
+          <button type="button" class="ghost" id="connect-close">Cancel</button>
+        </div>
       </form>
     </dialog>
 
@@ -1175,8 +1188,8 @@
             <div class="compose-quote-head">
               <p class="compose-quote-label" id="compose-quote-label">Original message</p>
               <button type="button" class="ghost icon-label" id="compose-quote-collapse" aria-expanded="true" aria-controls="compose-quote-body">
-                <svg class="quote-chevron" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <polyline points="6 9 12 15 18 9"></polyline>
+                <svg class="quote-chevron ico ico-chev-d" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <polyline class="ico-p ico-head" points="6 9 12 15 18 9"></polyline>
                 </svg>
                 <span id="compose-quote-collapse-label">Collapse</span>
               </button>
