@@ -368,7 +368,7 @@
             <ul id="timeline-processing-sources"></ul>
           </details>
           <label class="timeline-choice" id="timeline-partial-choice" hidden><input type="checkbox" id="timeline-partial" />I accept the omitted messages and partial coverage shown above.</label>
-          <button type="submit" id="timeline-generate" disabled>Generate</button>
+          <button type="submit" class="primary" id="timeline-generate" disabled>Generate</button>
         </form>
         <p id="timeline-status" role="status" aria-live="polite"></p>
         <button type="button" class="ghost" id="timeline-cancel" hidden>Cancel generation</button>
@@ -476,7 +476,7 @@
         <input id="calendar-end" type="datetime-local" />
         <p id="calendar-overlap-status" class="hint" role="status"></p>
         <p id="calendar-form-status" role="alert" tabindex="-1"></p>
-        <p id="calendar-save-note" class="hint">Cancel closes this editor, not a pending save or delete. Confirmed changes invalidate this mailbox's cached months. Retry unchanged creation in this editor to reuse the same provider operation; check the provider before starting another event after an uncertain result. Editing a timed event preserves each time you leave unchanged. Ambiguous local time edits need an explicit offset in the provider editor. Switching All day keeps the dates; an all-day end is exclusive. Switching back without changing the all-day range restores the previous times; otherwise timed defaults are 09:00/10:00.</p>
+        <p id="calendar-save-note" class="hint">Cancel closes this editor, not a pending save or delete.</p>
         <div class="row">
           <button type="submit" class="primary" id="calendar-save">Add event</button>
           <button type="button" class="ghost" id="calendar-delete" hidden>Delete</button>
@@ -1680,14 +1680,16 @@
                   <span id="pref-cursor-companion-custom-name" class="hint cursor-companion-custom-name" hidden></span>
                 </div>
                 <p id="pref-cursor-companion-custom-status" class="hint settings-inline-status" role="status" hidden></p>
-                <div class="cursor-companion-prompt">
-                  <div class="cursor-companion-prompt-head">
-                    <span class="cursor-companion-prompt-label">Suggested AI prompt for custom GIF</span>
-                    <button type="button" class="ghost" id="pref-cursor-companion-copy-prompt">Copy prompt</button>
+                <details class="cursor-companion-prompt">
+                  <summary class="cursor-companion-prompt-label">Suggested AI prompt for custom GIF</summary>
+                  <div class="cursor-companion-prompt-body">
+                    <p id="pref-cursor-companion-prompt-text" class="cursor-companion-prompt-text">Cute chibi character side-profile walking to the right (+X), 6-8 frame seamless walk cycle, transparent or solid neutral background, clean silhouette readable on light and dark themes, lightweight 88x88 animated GIF.</p>
+                    <div class="cursor-companion-prompt-head">
+                      <button type="button" class="ghost" id="pref-cursor-companion-copy-prompt">Copy prompt</button>
+                      <p id="pref-cursor-companion-copy-status" class="hint settings-inline-status" role="status" hidden></p>
+                    </div>
                   </div>
-                  <p id="pref-cursor-companion-prompt-text" class="cursor-companion-prompt-text">Cute chibi character side-profile walking to the right (+X), 6-8 frame seamless walk cycle, transparent or solid neutral background, clean silhouette readable on light and dark themes, lightweight 88x88 animated GIF.</p>
-                  <p id="pref-cursor-companion-copy-status" class="hint settings-inline-status" role="status" hidden></p>
-                </div>
+                </details>
               </div>
             </div>
             <div class="field">
