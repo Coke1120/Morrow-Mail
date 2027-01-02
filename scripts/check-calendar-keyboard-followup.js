@@ -164,7 +164,7 @@ function mailControls() {
   const row = node("mail-row"); row.classList.add("cursor"); row.click = () => clicks++;
   row.scrollIntoView = () => moves++;
   node("messages").querySelectorAll = () => [row];
-  for (const id of ["list-next", "list-prev", "refresh", "scheduled-open", "filter-chip", "select-visible", "reader-link", "custom-button"]) {
+  for (const id of ["list-next", "list-prev", "refresh", "outbox-scheduled-open", "filter-chip", "select-visible", "reader-link", "custom-button"]) {
     const target = node(id); const selector = id === "select-visible" ? "input" : id === "reader-link" ? "a[href]" : id === "custom-button" ? "[role='button']" : "button";
     target.closest = query => query.split(",").some(q => q.trim() === selector) ? target : null;
     document.activeElement = target;

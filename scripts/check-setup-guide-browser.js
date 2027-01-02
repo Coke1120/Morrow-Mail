@@ -18,7 +18,11 @@ const server=http.createServer((req,res)=>{
  const page=await browser.newPage({viewport:{width:1280,height:900}});const errors=[];page.on('pageerror',e=>errors.push(e.message));
  const url=`http://127.0.0.1:${server.address().port}/renderer/index.html?version=${require('../package.json').version}`;
  await page.goto(url); await page.waitForFunction(()=>window.syntheticStartup?.ready);
- await page.locator('#changelog-ok').click();await page.locator('#setup-guide[open]').waitFor();
+ await page.locator('#changelog-ok').click();
+ await page.locator('#welcome-connect:not([hidden])').waitFor();
+ assert.equal(await page.locator('dialog[open]').count(),0);
+ await page.locator('#welcome-setup-guide').click();
+ await page.locator('#setup-guide[open]').waitFor();
  await page.waitForFunction(()=>getComputedStyle(document.getElementById('setup-guide')).opacity==='1');
  await page.screenshot({path:path.join(output,'morrow-onboarding-desktop.png')});
  assert.equal(await page.locator('dialog[open]').count(),1);

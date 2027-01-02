@@ -334,14 +334,12 @@
     pruneManagedPanels();
     const get = id => document.getElementById(id);
     const quick = get("list-filter");
-    const row = quick?.parentElement;
+    const row = quick?.closest?.(".list-filter") || quick?.parentElement;
     const form = get("search-form");
-    if (!row || !form) return;
+    const searchInput = get("search-query");
+    if (!row || !form || !searchInput) return;
 
     const filters = panel("compact-filters", "Filters", false, [["polygon", { points: "22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3" }]], { icon: "filter", parts: ["ico-funnel"] });
-    const search = panel("compact-search", "Search mail", false, [["circle", { cx: "11", cy: "11", r: "8" }], ["path", { d: "m21 21-4.3-4.3" }]], { icon: "search", wrap: "ico-lens" });
-    const searchInput = get("search-query");
-    searchInput.setAttribute("autofocus", "");
     const recipient = get("recipient-filter");
     const searchDates = get("search-dates");
     const scope = get("search-scope");
@@ -353,14 +351,9 @@
     const filtersActions = document.createElement("div");
     filtersActions.className = "compact-filter-options";
     filtersActions.append(toMeBtn, filesBtn);
-    filters.popup.append(filtersActions, recipient);
-    const submit = button("Search");
-    submit.type = "submit";
-    submit.classList.add("primary");
-    form.append(submit);
     get("list-coverage").after(get("retrieval-status"), get("retrieval-cancel-reveal"));
-    search.popup.append(form, scope, searchDates);
-    for (const summary of [...filters.popup.querySelectorAll("summary"), ...search.popup.querySelectorAll("summary")]) {
+    filters.popup.append(filtersActions, recipient, scope, searchDates);
+    for (const summary of filters.popup.querySelectorAll("summary")) {
       summary.tabIndex = 0;
     }
     const conditions = document.createElement("div");
@@ -382,20 +375,19 @@
     });
     chip.addEventListener("click", () => quick.focus());
     conditions.append(chip, ...active);
-    row.append(filters.trigger, search.trigger);
-    (row.closest(".list-tools") || row).after(conditions, filters.popup, search.popup);
+    row.append(filters.trigger);
+    (row.closest(".list-tools") || row).after(conditions, filters.popup);
 
     let submitted = false;
     document.addEventListener("submit", event => {
       if (!event.defaultPrevented) return;
       if (event.target.id === "recipient-filter-form" && !get("recipient-filter-error").textContent) filters.close(true);
     });
-    // Arm before the form handler can finish a synchronous validation path.
-    const recordSubmit = () => { submitted = search.opened(); };
+    const recordSubmit = () => { submitted = filters.opened(); };
     form.addEventListener("submit", recordSubmit, true);
-    get("saved-search-run").addEventListener("click", recordSubmit, true);
-    get("saved-search").addEventListener("keydown", event => { if (event.key === "Enter") recordSubmit(); }, true);
-    inbox = { filters, search, searchInput, submitted: () => submitted, resetSubmit: () => { submitted = false; },
+    get("saved-search-run")?.addEventListener("click", recordSubmit, true);
+    get("saved-search")?.addEventListener("keydown", event => { if (event.key === "Enter") recordSubmit(); }, true);
+    inbox = { filters, searchInput, submitted: () => submitted, resetSubmit: () => { submitted = false; },
       conditions, chip, active, quick, toMeBtn, filesBtn };
   }
 
@@ -422,22 +414,26 @@
     const activeLabels = labels.filter(Boolean);
     inbox.filters.setBadge(activeLabels.length, activeLabels.join(", "));
     inbox.conditions.hidden = inbox.chip.hidden && !activeLabels.length;
-    const placeholders = { "Filter downloaded view": "Filter this list…", "Filter returned results": "Filter results…",
-      "Filter drafts by To or text": "Filter drafts…", "Filter loaded Outbox": "Filter Outbox…" };
+    const placeholders = { "Filter downloaded view": "Search mail…", "Filter returned results": "Search results…",
+      "Filter drafts by To or text": "Search drafts…", "Filter loaded Outbox": "Search Outbox…" };
     inbox.quick.placeholder = placeholders[inbox.quick.placeholder] || inbox.quick.placeholder;
   }
 
   function openSearch() {
-    if (!inbox) return;
-    const { search, searchInput } = inbox;
-    if (!search.opened()) search.trigger.click();
-    searchInput.focus();
+    const bar = document.getElementById("unified-search-bar");
+    if (bar && bar.dataset.searchScope !== "all") {
+      const allBtn = document.getElementById("search-scope-all");
+      if (allBtn) allBtn.click();
+      else bar.dataset.searchScope = "all";
+    }
+    const searchInput = inbox?.searchInput || document.getElementById("search-query");
+    searchInput?.focus?.();
   }
 
   function searchFinished() {
     if (!inbox?.submitted()) return;
     inbox.resetSubmit();
-    inbox.search.close(true);
+    inbox.filters.close(false);
   }
 
   function focusTarget(element) {

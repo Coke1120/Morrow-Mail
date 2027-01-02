@@ -7903,16 +7903,25 @@ function allAccountInboxRow() {
 function applyOutboxChrome(root) {
   if (!root) return;
   const count = state.outboxCount ?? (Array.isArray(state.outboxRows) ? state.outboxRows.length : 0);
+  const reviewCount = Number(state.scheduledReviewCount) || 0;
   const button = root.querySelector("button.outbox");
   if (button) {
     if (state.outbox) button.setAttribute("aria-current", "true");
     else button.removeAttribute("aria-current");
-    button.setAttribute("aria-label", count ? "Outbox, " + count + " waiting to send" : "Outbox");
+    const baseLabel = count ? "Outbox, " + count + " waiting to send" : "Outbox";
+    button.setAttribute("aria-label", reviewCount ? `${baseLabel}, ${reviewCount} need review` : baseLabel);
+    button.title = reviewCount
+      ? "Check Sent and review saved delivery records. These messages will not resend automatically."
+      : "Outbox";
+    if (button.dataset) {
+      if (reviewCount) button.dataset.reviewCount = String(reviewCount);
+      else delete button.dataset.reviewCount;
+    }
   }
   const badge = root.querySelector(".outbox-count");
   if (badge) {
-    badge.textContent = count ? String(count) : "";
-    badge.hidden = !count;
+    badge.textContent = count ? String(count) : (reviewCount ? `${reviewCount}!` : "");
+    badge.hidden = !count && !reviewCount;
   }
 }
 
@@ -9229,7 +9238,34 @@ function paintSidebarFolderTree(createConnectButton = connectButton) {
         entry.localHeadingRow.prepend(heading);
       }
       domNodes.push(entry.localHeadingRow);
-    } else domNodes.push(heading);
+    } else {
+      const moreLabel = "Account options for " + accountLabel(account);
+      if (!entry.accountHeadingRow) {
+        const row = document.createElement("div");
+        row.className = "mailbox-account-row";
+        const moreBtn = document.createElement("button");
+        moreBtn.type = "button";
+        moreBtn.className = "account-more-btn";
+        moreBtn.setAttribute("aria-haspopup", "menu");
+        moreBtn.setAttribute("aria-label", moreLabel);
+        moreBtn.title = "Account options";
+        moreBtn.appendChild(strokeIcon(["M5 12h.01", "M12 12h.01", "M19 12h.01"], 15, { icon: "more" }));
+        moreBtn.addEventListener("click", (event) => {
+          event.stopPropagation();
+          const rect = moreBtn.getBoundingClientRect();
+          openAccountLabelMenu(entry.account, rect.left, rect.bottom);
+        });
+        row.append(heading, moreBtn);
+        entry.accountHeadingRow = row;
+        entry.accountMoreBtn = moreBtn;
+      } else {
+        if (entry.accountHeadingRow.firstElementChild !== heading) {
+          entry.accountHeadingRow.prepend(heading);
+        }
+        entry.accountMoreBtn?.setAttribute("aria-label", moreLabel);
+      }
+      domNodes.push(entry.accountHeadingRow);
+    }
     if (account.needsReauth && account.reauthReason) {
       const card = document.createElement("div");
       card.className = "reauth-card";
@@ -9314,6 +9350,34 @@ function paintSidebarFolderTree(createConnectButton = connectButton) {
   }
 }
 
+function paintWelcomeConnect() {
+  const shell = $("shell");
+  const card = $("welcome-connect");
+  if (!shell || !card) return;
+  const viewingLocalFolder = !!(selectedAccount()?.isLocal && state.folderId && foldersOf(state.localAccount).some((f) => f && f.id === state.folderId));
+  const showWelcome = !state.accounts.length && !viewingLocalFolder && !state.query && !state.outbox;
+  card.hidden = !showWelcome;
+  if (shell.dataset) {
+    if (showWelcome) shell.dataset.welcome = "1";
+    else delete shell.dataset.welcome;
+  } else if (showWelcome) {
+    shell.setAttribute?.("data-welcome", "1");
+  } else {
+    shell.removeAttribute?.("data-welcome");
+  }
+  const busy = !!(state.oauthPending || state.connectPending || googleOauthClientBusy);
+  const google = oauthButtonState(state.oauthStatus, "google");
+  const gBtn = $("welcome-connect-google");
+  if (gBtn) {
+    gBtn.disabled = busy || google.disabled;
+    gBtn.title = google.reason || "";
+  }
+  const mBtn = $("welcome-connect-microsoft");
+  if (mBtn) mBtn.disabled = busy;
+  const iBtn = $("welcome-connect-imap");
+  if (iBtn) iBtn.disabled = busy;
+}
+
 function renderAccounts(options = null) {
   const skipVacation = !!options?.skipVacation;
   if (state.view === "templates") window.morrowMailTemplates?.refresh();
@@ -9325,6 +9389,7 @@ function renderAccounts(options = null) {
     else refreshMailVacation();
   }
   paintSidebarFolderTree(() => connectButton());
+  paintWelcomeConnect();
 }
 
 function fillAccountOptions(select, rows, selected, emptyLabel = "No mailbox") {
@@ -10637,6 +10702,7 @@ function startLocalFilterSearch() {
   state.searchAccountId = LOCAL_ACCOUNT_ID;
   state.searchFolderId = "";
   clearListFilterInput();
+  setUnifiedSearchMode("all");
   $("search-query").value = filter;
   focusMailSearch();
   return applySearch();
@@ -11652,7 +11718,7 @@ function showShortcuts() {
   showFeatures();
 }
 
-function setNavCollapsed(collapsed) {
+function setNavCollapsed(collapsed, { persist = true } = {}) {
   const on = !!collapsed;
   document.documentElement.dataset.nav = on ? "collapsed" : "expanded";
   const button = $("nav-collapse");
@@ -11670,7 +11736,9 @@ function setNavCollapsed(collapsed) {
     if (on) brand.setAttribute("title", "Morrow Mail");
     else brand.removeAttribute("title");
   }
-  try { localStorage.setItem("morrow.navCollapsed", on ? "1" : "0"); } catch { /* the choice stays for this window */ }
+  if (persist) {
+    try { localStorage.setItem("morrow.navCollapsed", on ? "1" : "0"); } catch { /* the choice stays for this window */ }
+  }
 }
 
 function readNavCollapsed() {
@@ -11678,8 +11746,61 @@ function readNavCollapsed() {
     const stored = localStorage.getItem("morrow.navCollapsed");
     if (stored === "0") return false;
     if (stored === "1") return true;
-  } catch { /* labels remain visible for a new profile */ }
-  return false;
+  } catch { /* fallback to viewport width */ }
+  return typeof window !== "undefined" && window.innerWidth > 0 && window.innerWidth < 1440;
+}
+
+function hasStoredNavCollapsed() {
+  try {
+    const stored = localStorage.getItem("morrow.navCollapsed");
+    return stored === "0" || stored === "1";
+  } catch {
+    return false;
+  }
+}
+
+function setUnifiedSearchMode(mode, { focus = false, transfer = false } = {}) {
+  const next = mode === "all" ? "all" : "folder";
+  const bar = $("unified-search-bar");
+  const prev = bar?.dataset?.searchScope || bar?.getAttribute?.("data-search-scope") || "folder";
+  if (bar?.dataset) bar.dataset.searchScope = next;
+  else bar?.setAttribute?.("data-search-scope", next);
+  const folderBtn = $("search-scope-folder");
+  const allBtn = $("search-scope-all");
+  if (folderBtn) folderBtn.setAttribute("aria-pressed", next === "folder" ? "true" : "false");
+  if (allBtn) allBtn.setAttribute("aria-pressed", next === "all" ? "true" : "false");
+  const filterInput = $("list-filter");
+  const searchInput = $("search-query");
+  if (transfer && prev !== next) {
+    if (next === "all") {
+      const value = String(filterInput?.value || "").trim();
+      if (value) {
+        clearTimeout(listFilterTimer);
+        listFilterTimer = null;
+        clearListFilterInput();
+        if (searchInput) searchInput.value = value;
+        applySearch();
+      }
+    } else {
+      const value = String(searchInput?.value || state.query || "").trim();
+      clearTimeout(listFilterTimer);
+      listFilterTimer = null;
+      listFilterEditPending = false;
+      filterBeforeComposition = null;
+      if (searchInput) searchInput.value = "";
+      if (value) endLocalFilterSearch();
+      if (filterInput) filterInput.value = value;
+      if (state.query) {
+        applySearch();
+      } else if (filterInput && value) {
+        applyListFilter();
+      }
+    }
+  }
+  if (focus) {
+    const target = next === "all" ? searchInput : filterInput;
+    if (target && typeof target.focus === "function") target.focus();
+  }
 }
 
 const ROW_ICON = {
@@ -12875,6 +12996,7 @@ function finishSavedSearchEdit() {
 function runSavedSearch() {
   const entry = savedSearches.find(item => item.id === savedSearchId);
   if (!entry) return;
+  setUnifiedSearchMode("all");
   $("search-query").value = entry.query;
   $("search-date-from").value = entry.dateFrom;
   $("search-date-through").value = entry.dateThrough;
@@ -13226,6 +13348,9 @@ function renderList(patchHint = null) {
   if (title) {
     title.textContent = state.query ? `Search: ${state.query}` : (state.outbox ? "Outbox" : (state.allInbox ? allAccountMailTitle(state.allInboxUnreadOnly, state.allInboxStarredOnly, state.allInboxFolder) : (chipLabel(folder) || "Messages")));
   }
+  const outboxBar = $("outbox-scheduled-bar");
+  if (outboxBar) outboxBar.hidden = !state.outbox;
+  paintWelcomeConnect();
   renderChips(account);
   paintToMeFilter();
   if (title) title.classList.toggle("sr", !state.query && !state.allInbox && !state.outbox && state.prefs.chips && chipFolders(account, state.folderId).some(item => item.id === state.folderId));
@@ -21109,6 +21234,9 @@ function openAccountLabelMenu(account, x, y) {
   menu.setAttribute("aria-label", "Account");
   menu.replaceChildren();
   appendSidebarFolderManagement(menu, account, null);
+  appendMenuAction(menu, "Out of Office…", () => {
+    guard(() => showMailVacationForAccount(account));
+  });
   appendMenuAction(menu, "Rename", () => {
     renameAccountLabel(account).catch((error) => showStatus(error.message, true));
   });
@@ -23484,9 +23612,11 @@ async function applySearch() {
   }
   if (wasOutbox !== state.outbox) renderAccounts();
   state.query = query;
+  if (query) setUnifiedSearchMode("all");
   syncMailListSortForCurrentView();
   const origin = query ? null : endLocalFilterSearch();
   if (origin && origin.folderId === localFilterSearchFolder()?.id) {
+    setUnifiedSearchMode("folder");
     clearListFilterInput();
     const filter = $("list-filter");
     filter.value = origin.filter;
@@ -23835,6 +23965,11 @@ function clearConnectMigration() {
 function setConnectStatus(text, isError) {
   $("connect-status").textContent = text || "";
   $("connect-status").classList.toggle("error", !!isError);
+  const welcomeStatus = $("welcome-connect-status");
+  if (welcomeStatus) {
+    welcomeStatus.textContent = text || "";
+    welcomeStatus.classList.toggle("error", !!isError);
+  }
 }
 
 function paintConnectPending() {
@@ -23849,6 +23984,7 @@ function paintConnectPending() {
   $("connect-form").setAttribute("aria-busy", busy ? "true" : "false");
   $("oauth-unavailable").textContent = google.disabled
     ? "Google sign-in is unavailable in this installation. Review Google OAuth status in Settings → Accounts. A personal Desktop client is an optional advanced choice." : "";
+  paintWelcomeConnect();
   paintGoogleOauthClientButtons();
 }
 
@@ -26007,10 +26143,14 @@ function scheduledNeedsReview(row) {
 
 function paintScheduledReviewNotice(count) {
   const reviewCount = Number(count) || 0;
+  state.scheduledReviewCount = reviewCount;
   const attention = $("scheduled-review-count");
   if (attention) { attention.textContent = reviewCount ? ` (${reviewCount} need review)` : ""; attention.hidden = !reviewCount; }
-  const open = $("scheduled-open");
-  if (open) open.title = reviewCount ? "Check Sent and review saved delivery records. These messages will not resend automatically." : "Scheduled mail";
+  const reviewTitle = reviewCount ? "Check Sent and review saved delivery records. These messages will not resend automatically." : "Scheduled mail";
+  const open = $("outbox-scheduled-open") || $("scheduled-open");
+  if (open) open.title = reviewTitle;
+  const outboxLine = $("folders")?.querySelector?.(".outbox-mail");
+  if (outboxLine) applyOutboxChrome(outboxLine);
 }
 
 function renderScheduled(rows) {
@@ -30086,7 +30226,7 @@ function resetRemovedAccountUiState(removedId) {
       inboxRuleEditId = "";
       inboxRuleBaseline = "";
     }
-    if (state.view === "brain" && typeof document.getElementById === "function" && $("brain-rules") && !$("brain-rules").hidden) {
+    if (brainIsOpen() && typeof document.getElementById === "function" && $("brain-rules") && !$("brain-rules").hidden) {
       loadInboxRules().catch((error) => {
         showInboxRuleStatus(error instanceof Error ? error.message : String(error), true);
       });
@@ -30543,6 +30683,7 @@ function openReaderCompose(kind, email = mailShortcutTarget(), selectedReplyQuot
 
 function focusMailSearch() {
   if (state.view !== "mail") showMail();
+  setUnifiedSearchMode("all");
   window.morrowCompactMail?.openSearch();
   const input = $("search-query");
   if (!input || typeof input.focus !== "function") return;
@@ -33053,8 +33194,8 @@ function wireSectionNav(id) {
 }
 
 let agentTab = "home";
-function showAgentTab(name) {
-  if (!["home", "conversation", "tools"].includes(name)) return;
+function showAgentTab(name, { skipBrainLoad = false } = {}) {
+  if (!["home", "conversation", "tools", "brain"].includes(name)) return;
   window.morrowAgentWorkspace?.closeRowMenu?.({ returnFocus: false });
   const changed = agentTab !== name;
   agentTab = name;
@@ -33074,17 +33215,29 @@ function showAgentTab(name) {
       else if (changed) motion?.reset?.(tabPanel);
     }
   }
+  const isBrain = name === "brain";
   $("agent-skill-chips").hidden = name !== "home";
   $("agent-safety-review").hidden = name !== "home";
+  const viewSwitch = $("agent-view-switch");
+  if (viewSwitch) viewSwitch.hidden = name !== "home";
   const manageSkills = $("agent-manage-skills");
-  if (manageSkills) manageSkills.hidden = name === "tools";
+  if (manageSkills) manageSkills.hidden = name === "tools" || isBrain;
   const triageBtn = $("agent-triage");
-  if (triageBtn) triageBtn.hidden = name === "tools";
+  if (triageBtn) triageBtn.hidden = name === "tools" || isBrain;
   const actionSurface = $("agent-actions-surface");
   if (actionSurface) actionSurface.hidden = name !== "home";
-  if (agentNeedsKeyMode) syncAgentNeedsKeyState(agentPaintPayload, "");
+  const agentMeta = panel.querySelector(".agent-meta");
+  if (agentMeta) agentMeta.hidden = isBrain || agentNeedsKeyMode;
+  if (agentNeedsKeyMode && !isBrain) syncAgentNeedsKeyState(agentPaintPayload, "");
+  else if (isBrain && $("agent-setup")) $("agent-setup").hidden = true;
+  else if (!isBrain && !agentNeedsKeyMode && $("agent-setup") && agentStripAiState.configured !== null) {
+    $("agent-setup").hidden = agentStripAiState.configured === true && state.accounts.length > 0;
+  }
   // Switching sections should never scroll two competing containers.
-  if (!changed) return;
+  if (!changed) {
+    if (isBrain && !skipBrainLoad) loadBrainTabData();
+    return;
+  }
   if (name === "conversation") {
     syncAgentScopePill();
     const thread = $("agent-sections");
@@ -33094,6 +33247,7 @@ function showAgentTab(name) {
   if (busyOverlay) syncPageBusyBounds(panel, busyOverlay);
   if (activePanel && motion?.fadePane) motion.fadePane(activePanel, "y");
   if (name === "tools") loadStudio().catch(error => setAgentSkillStatus(error.message, true));
+  if (isBrain && !skipBrainLoad) loadBrainTabData();
 }
 
 function wireAgentTabs() {
@@ -33132,7 +33286,13 @@ function openSettings() {
 const mailVacation = new Map();
 const mailVacationPending = new Set();
 let oooRetryAccount = null;
+let mailVacationAccountOverride = "";
 function mailVacationAccount() {
+  if (mailVacationAccountOverride) {
+    const overridden = state.accounts.find((account) => account.id === mailVacationAccountOverride);
+    if (overridden) return overridden;
+    mailVacationAccountOverride = "";
+  }
   return state.allInbox
     ? state.accounts.find((account) => account.id === $("mail-ooo-account")?.value) || null
     : selectedAccount();
@@ -33279,6 +33439,13 @@ async function refreshMailVacation(force = false) {
     paintMailVacation();
   }
 }
+async function showMailVacationForAccount(account) {
+  mailVacationAccountOverride = account?.id || "";
+  if (mailVacationAccountOverride && $("mail-ooo-account")) {
+    $("mail-ooo-account").value = mailVacationAccountOverride;
+  }
+  return showMailVacation();
+}
 async function showMailVacation() {
   if ($("compose").open && !(await requestComposeClose())) return;
   paintMailVacation();
@@ -33287,13 +33454,17 @@ async function showMailVacation() {
   await refreshMailVacation();
 }
 async function manageMailVacation() {
-  const id = state.allInbox ? $("mail-ooo-account")?.value : state.accountId;
+  const id = mailVacationAccount()?.id || (state.allInbox ? $("mail-ooo-account")?.value : state.accountId);
   if (!state.accounts.some((account) => account.id === id)) return;
   if (settingsAccount()?.id !== id && !(await changeSettingsMailbox(id))) return;
   await closeDialog("mail-ooo-dialog");
   openSettings();
   revealSettingsFold("ooo");
-  $("ooo-refresh").focus();
+  const pending = settingsFoldPending.get(settingsFoldKey("ooo"));
+  if (pending) await pending;
+  if ($("settings").open && $("settings-ooo")?.classList.contains("is-open")) {
+    $("ooo-refresh").focus();
+  }
 }
 
 let settingsVacationGen = 0;
@@ -33347,7 +33518,7 @@ async function startSetupGuide() {
   try { setupProgress = await api.invoke("morrow:configGetOnboarding"); }
   catch { return; } // Do not overwrite unknown profile state.
   if (!setupProgress) {
-    setupProgress = { status: state.accounts.length ? "existing" : "active", step: 0, accountId: "" };
+    setupProgress = { status: state.accounts.length ? "existing" : "welcome", step: 0, accountId: "" };
     await saveSetupProgress().catch(() => {});
   }
   setupPending = setupProgress.status === "active";
@@ -34461,7 +34632,7 @@ async function openInboxRules() {
   }
   if (id !== inboxRulesAccountId) return;
   closeDialog("settings");
-  if (state.view !== "brain") openBrain("rules");
+  if (!brainIsOpen()) openBrain("rules");
   else showBrainPane("rules");
 }
 
@@ -35022,13 +35193,17 @@ async function addCategoryFromPrompt(event) {
 
 function brainIsOpen() {
   const node = $("brain");
-  return !!(node && !node.hidden);
+  const agent = $("agent-panel");
+  return !!(node && !node.hidden && (!agent || !agent.hidden));
 }
 
-function openBrain(pane, options) {
-  const name = typeof pane === "string" ? pane : "profile";
-  showPrimary("brain", "brain");
-  showBrainPane(name, options);
+function loadBrainTabData(pane, options) {
+  if (typeof pane === "string") showBrainPane(pane, options);
+  else {
+    const activeTab = document.querySelector("#brain-tabs .brain-tab[aria-selected='true']");
+    const currentPane = activeTab ? activeTab.id.replace(/^brain-tab-/, "") : "profile";
+    showBrainPane(currentPane, options);
+  }
   brainCategoriesReady = false;
   brainCategories = [];
   brainCategoryDefaults = [];
@@ -35038,7 +35213,7 @@ function openBrain(pane, options) {
   paintCategories();
   const gen = brainCategoryGen += 1;
   loadBrain().then(() => {
-    if (state.view !== "brain") return null;
+    if (!brainIsOpen()) return null;
     return requestBrainJob(["emailBrain:refresh"], "refresh", { source: "open" });
   }).catch((error) => {
     brainView = { ...brainView, error: error instanceof Error ? error.message : String(error) };
@@ -35056,6 +35231,12 @@ function openBrain(pane, options) {
   loadBrainSkills().catch((error) => {
     if (brainIsOpen()) paintBrainSkills({}, error instanceof Error ? error.message : String(error));
   });
+}
+
+function openBrain(pane, options) {
+  const name = typeof pane === "string" ? pane : "profile";
+  showAgent({ tab: "brain", skipBrainLoad: true });
+  loadBrainTabData(name, options);
 }
 
 async function submitBrainRule(event) {
@@ -35926,17 +36107,20 @@ async function refreshAiSetupState() {
     }
   } catch { /* keep previous */ }
   agentStripAiState = { configured, providerLabel, backgroundAuto };
+  const isBrain = agentTab === "brain";
+  const agentMeta = $("agent-panel")?.querySelector?.(".agent-meta");
+  if (agentMeta && (isBrain || agentNeedsKeyMode)) agentMeta.hidden = true;
   for (const space of ["agent", "brain"]) {
     const box = $(space + "-setup");
     if (!box) continue;
     if (space === "agent" && agentNeedsKeyMode) {
-      box.hidden = false;
+      box.hidden = isBrain;
       $(space + "-setup-copy").textContent = "Set up AI to see suggested todos, ask about your mail, and run skills.";
       $(space + "-setup-ai").hidden = false;
       $(space + "-setup-connect").hidden = state.accounts.length > 0;
       continue;
     }
-    box.hidden = configured === true && state.accounts.length > 0;
+    box.hidden = (space === "agent" && isBrain) || (configured === true && state.accounts.length > 0);
     $(space + "-setup-copy").textContent = !state.accounts.length ? "Connect a mailbox to use mail context. Cached profile and preferences remain available." : configured === false ? "Set up AI to ask questions and run skills. Cached content and local editing remain available." : "AI connection status is unknown. Open Settings → AI to check configuration.";
     $(space + "-setup-ai").hidden = configured === true;
     $(space + "-setup-connect").hidden = state.accounts.length > 0;
@@ -35963,7 +36147,7 @@ function clearStaleConsentPromptsAfterSettings() {
     isAutomaticProcessingPrompt(agentPaintPayload, agentStatusText)
     || isAutomaticProcessingPrompt(null, $("agent-skill-status")?.textContent)
   );
-  const brainConsent = state.view === "brain" && (
+  const brainConsent = brainIsOpen() && (
     isAutomaticProcessingPrompt(brainView, brainView?.error)
     || isAutomaticProcessingPrompt(null, $("brain-status")?.textContent)
     || isAutomaticProcessingPrompt(null, $("brain-skill-status")?.textContent)
@@ -35994,7 +36178,7 @@ function clearStaleConsentPromptsAfterSettings() {
         setAgentSkillStatus("", false);
       }
     }
-    if (state.view === "brain") {
+    if (brainIsOpen()) {
       if (isAutomaticProcessingPrompt(brainView, brainView?.error) || isAutomaticProcessingPrompt(null, $("brain-status")?.textContent)) {
         brainView = {
           ...brainView,
@@ -38350,6 +38534,7 @@ function syncAgentNeedsKeyState(payload, errorText) {
     if (needsKey) panel.dataset.agentNeedsKey = "1";
     else delete panel.dataset.agentNeedsKey;
   }
+  const isBrain = agentTab === "brain";
   const actions = typeof panel.querySelector === "function" ? panel.querySelector(".space-actions") : null;
   if (actions) actions.hidden = needsKey;
   const strip = $("agent-status-strip");
@@ -38357,9 +38542,9 @@ function syncAgentNeedsKeyState(payload, errorText) {
   const drawer = $("agent-instructions-drawer");
   if (drawer && needsKey) drawer.hidden = true;
   const nav = $("agent-nav");
-  if (nav) nav.hidden = needsKey;
+  if (nav) nav.hidden = false;
   const meta = typeof panel.querySelector === "function" ? panel.querySelector(".agent-meta") : null;
-  if (meta) meta.hidden = needsKey;
+  if (meta) meta.hidden = needsKey || isBrain;
   const chips = $("agent-skill-chips");
   const safety = $("agent-safety-review");
   const surface = $("agent-actions-surface");
@@ -38373,7 +38558,7 @@ function syncAgentNeedsKeyState(payload, errorText) {
     if (conv) conv.hidden = true;
     if (tools) tools.hidden = true;
     if (setup) {
-      setup.hidden = false;
+      setup.hidden = isBrain;
       const copy = $("agent-setup-copy");
       if (copy) copy.textContent = "Set up AI to see suggested todos, ask about your mail, and run skills.";
       const aiBtn = $("agent-setup-ai");
@@ -38382,7 +38567,7 @@ function syncAgentNeedsKeyState(payload, errorText) {
       if (connectBtn) connectBtn.hidden = state.accounts.length > 0;
     }
   } else if (wasNeedsKey) {
-    if (setup && agentStripAiState.configured !== false && state.accounts.length > 0) setup.hidden = true;
+    if (setup && (isBrain || (agentStripAiState.configured !== false && state.accounts.length > 0))) setup.hidden = true;
     if (chips) chips.hidden = agentTab !== "home";
     if (safety) safety.hidden = agentTab !== "home";
     if (surface) surface.hidden = agentTab !== "home";
@@ -39826,13 +40011,13 @@ function markRail(view) {
     agent: "rail-agent",
     calendar: "rail-calendar",
     templates: "rail-templates",
-    brain: "rail-brain",
-    log: "rail-log",
+    brain: "rail-agent",
+    log: "settings-open",
     features: "rail-shortcuts",
     folders: "rail-folders",
   }[view];
   paintDraftRecipients($(current));
-  for (const id of ["rail-mail", "rail-agent", "rail-calendar", "rail-templates", "rail-brain", "rail-shortcuts", "rail-log", "rail-folders"]) {
+  for (const id of ["rail-mail", "rail-agent", "rail-calendar", "rail-templates", "rail-shortcuts", "rail-folders"]) {
     const node = $(id);
     if (node) node.setAttribute("aria-current", id === current ? "page" : "false");
   }
@@ -39878,7 +40063,7 @@ function showPrimary(view, id) {
   markRail(view);
   if (view === "mail" && (mailListDirty || snoozeDirty)) { mailListDirty = false; scheduleReload(); }
   paintBodySyncStatus();
-  for (const pane of ["shell", "calendar-panel", "agent-panel", "brain", "provider-panel", "log-panel", "features-panel", "templates-panel"]) {
+  for (const pane of ["shell", "calendar-panel", "agent-panel", "provider-panel", "log-panel", "features-panel", "templates-panel"]) {
     if (pane === id) continue;
     hidePane(pane);
   }
@@ -39912,12 +40097,17 @@ function showPrimary(view, id) {
   }
 }
 
-function showAgent() {
+function showAgent(options = null) {
   showPrimary("agent", "agent-panel");
   const greet = $("agent-greeting");
   if (greet) greet.textContent = agentGreeting();
   syncAgentScopePill();
   syncAgentStatusStrip();
+  if (options && typeof options === "object" && typeof options.tab === "string") {
+    showAgentTab(options.tab, { skipBrainLoad: !!options.skipBrainLoad });
+  } else if (agentTab === "brain") {
+    showAgentTab("home");
+  }
   startAgentPoll();
   loadAgent({ overlay: !agentLoaded }).catch(() => {});
 }
@@ -44327,10 +44517,10 @@ function wire() {
     if (row) row.focus();
     else focusMailSearch();
   });
-  $("rail-agent").addEventListener("click", showAgent);
-  $("rail-brain").addEventListener("click", () => openBrain("profile"));
+  $("rail-agent").addEventListener("click", () => showAgent());
+  $("rail-brain")?.addEventListener("click", () => openBrain("profile"));
   $("agent-manage-skills").addEventListener("click", () => { showAgentTab("tools"); });
-  $("agent-open-brain-link")?.addEventListener("click", () => { $("brain-return-agent").hidden = false; openBrain("profile"); });
+  $("agent-open-brain-link")?.addEventListener("click", () => { openBrain("profile"); });
   window.morrowAgentWorkspace?.wireInstructionsDrawer?.(document);
   $("agent-strip-ai")?.addEventListener("click", () => {
     const reason = String(agentPaintPayload?.reason || "");
@@ -44382,7 +44572,11 @@ function wire() {
   $("rail-shortcuts").addEventListener("click", showFeatures);
   window.addEventListener("hashchange", applyFeaturesHash);
   wireFeaturesTabs();
-  $("rail-log").addEventListener("click", showLog);
+  $("rail-log")?.addEventListener("click", showLog);
+  $("settings-support-log")?.addEventListener("click", () => {
+    closeDialog("settings");
+    showLog();
+  });
   $("rail-about").addEventListener("click", openAbout);
   $("log-refresh").addEventListener("click", () => {
     refreshLog().catch((error) => {
@@ -44391,7 +44585,34 @@ function wire() {
     });
   });
   $("nav-collapse").addEventListener("click", () => {
-    setNavCollapsed(document.documentElement.dataset.nav !== "collapsed");
+    setNavCollapsed(document.documentElement.dataset.nav !== "collapsed", { persist: true });
+  });
+  window.addEventListener("resize", () => {
+    if (!hasStoredNavCollapsed()) setNavCollapsed(readNavCollapsed(), { persist: false });
+  });
+  $("search-scope-folder")?.addEventListener("click", () => {
+    setUnifiedSearchMode("folder", { focus: true, transfer: true });
+  });
+  $("search-scope-all")?.addEventListener("click", () => {
+    setUnifiedSearchMode("all", { focus: true, transfer: true });
+  });
+  $("welcome-connect-google")?.addEventListener("click", () => {
+    state.reconnectAccountId = null;
+    connectOAuth("google");
+  });
+  $("welcome-connect-microsoft")?.addEventListener("click", () => {
+    state.reconnectAccountId = null;
+    connectOAuth("microsoft");
+  });
+  $("welcome-connect-imap")?.addEventListener("click", () => {
+    openConnectFor(null);
+    if ($("connect-imap")) $("connect-imap").open = true;
+    $("email")?.focus?.();
+  });
+  $("welcome-setup-guide")?.addEventListener("click", () => {
+    setupProgress ||= { status: "active", step: 0, accountId: "" };
+    setupPending = true;
+    resumeSetupGuide();
   });
   $("calendar-prev").addEventListener("click", () => shiftMonth(-1));
   $("calendar-next").addEventListener("click", () => shiftMonth(1));
@@ -44850,7 +45071,8 @@ function wire() {
   $("list-prev").addEventListener("click", () => guard(() => changeListPage(-1)));
   $("list-next").addEventListener("click", () => guard(() => changeListPage(1)));
   $("list-sync-more").addEventListener("click", () => guard(() => loadList(true)));
-  $("scheduled-open").addEventListener("click", () => showScheduled());
+  $("scheduled-open")?.addEventListener("click", () => showScheduled());
+  $("outbox-scheduled-open")?.addEventListener("click", () => showScheduled());
   $("compose-view-scheduled").addEventListener("click", () => showScheduled());
   $("scheduled-refresh").addEventListener("click", () => loadScheduled());
   $("scheduled-close").addEventListener("click", () => closeDialog("scheduled-dialog"));
@@ -44858,16 +45080,20 @@ function wire() {
     scheduledDialogGen += 1;
     setScheduledLoading(false);
   });
-  $("mail-ooo-open").addEventListener("click", () => guard(showMailVacation));
+  $("mail-ooo-open")?.addEventListener("click", () => guard(showMailVacation));
   $("mail-ooo-close").addEventListener("click", () => closeDialog("mail-ooo-dialog"));
   $("mail-ooo-dialog").addEventListener("close", () => {
+    mailVacationAccountOverride = "";
     const oooDialog = $("mail-ooo-dialog");
     const oooBusyHost = oooDialog?.querySelector(".dialog-body") || oooDialog;
     if (oooBusyHost) setPageBusy(oooBusyHost, false);
   });
   $("mail-ooo-manage").addEventListener("click", () => manageMailVacation());
   $("mail-ooo-refresh").addEventListener("click", () => refreshMailVacation(true));
-  $("mail-ooo-account").addEventListener("change", () => refreshMailVacation());
+  $("mail-ooo-account").addEventListener("change", () => {
+    mailVacationAccountOverride = "";
+    refreshMailVacation();
+  });
   $("settings-account").addEventListener("change", () => changeSettingsMailbox($("settings-account").value));
   $("settings-accounts").addEventListener("click", event => {
     const button = event.target.closest("button[data-account-id]");
@@ -45780,7 +46006,7 @@ async function boot() {
   api.on("app:dismissQuitScheduled", dismissQuitScheduled);
   wire();
   watchMailListDates();
-  setNavCollapsed(readNavCollapsed());
+  setNavCollapsed(readNavCollapsed(), { persist: false });
   watchNetwork();
   let bootLocalFoldersUpdated = false;
   let bootAccountsUpdated = false;

@@ -100,9 +100,9 @@ const root = path.resolve(__dirname, '..');
     await page.keyboard.press('Tab');
     assert.equal(await open(), false);
     await click('undo-details');
-    await click('compact-search-open');
-    await page.locator('#compact-search:popover-open').waitFor();
-    await page.locator('#search-query').click();
+    await click('compact-filters-open');
+    await page.locator('#compact-filters:popover-open').waitFor();
+    await page.locator('#search-scope > summary').click();
     assert.equal(await open(), false);
     await page.keyboard.press('Escape');
     // Bulk confirmation executes precisely its reviewed IDs, then reaches the empty state.
