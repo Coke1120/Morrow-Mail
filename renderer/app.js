@@ -1966,6 +1966,7 @@ async function openLocalTransfer(messages, mode) {
       // A native close event can arrive after this dialog has reopened.
       // It belongs to the older session and cannot retire the new review.
       if (dialog.open) return;
+      setPageBusy($("local-transfer-form") || dialog, false);
       localTransferOpenGeneration++;
       const session = localTransfer, trigger = session?.trigger;
       cancelCrossMailboxMoveIntent(session); retireCrossMailboxMoveReview(session);
@@ -2015,7 +2016,14 @@ function paintLocalTransferMode() {
     : local ? "Copy or move complete messages and attachments between local folders. No network connection is needed."
     : mode === "move" ? "Download and verify a complete local copy first, then remove only the current Gmail source label (keeping other labels and All Mail) or move IMAP originals to Trash via RFC 6851 MOVE. Maximum 64 MiB per original message (35 MiB for Gmail API)."
       : "Download the complete original message, headers and all attachments to this computer. Server messages stay in place. An internet connection and free disk space are needed. Maximum 64 MiB per original message.";
-  $("local-transfer-form").setAttribute("aria-busy", String(!!(session.loading || session.reviewing || session.running)));
+  const transferDialog = $("local-transfer");
+  const transferOverlayBusy = !!(transferDialog?.open && transferDialog.dataset.closing !== "1"
+    && (session.loading || session.moveLoading || session.reviewing));
+  const transferBusyLabel = session.reviewing ? "Reviewing transfer…"
+    : session.moveLoading ? "Checking Move support…"
+    : "Checking mailbox support…";
+  setPageBusy($("local-transfer-form") || transferDialog, transferOverlayBusy, transferBusyLabel);
+  $("local-transfer-form").setAttribute("aria-busy", String(!!(session.loading || session.moveLoading || session.reviewing || session.running)));
   const locked = !!(session.running || session.finished);
   $("local-transfer-account").disabled = locked; $("local-transfer-mode").disabled = locked;
   $("local-transfer-folder").disabled = locked || !!session.loading;
@@ -10312,7 +10320,9 @@ function ensureAttachmentKindChips() {
     button.setAttribute("aria-pressed", "false");
     button.setAttribute("aria-controls", "message-list");
     button.textContent = item.label;
-    button.addEventListener("click", () => guard(() => setAttachmentKindFilter(item.value)));
+    button.addEventListener("click", () => {
+      setAttachmentKindFilter(item.value).catch(error => showStatus(error instanceof Error ? error.message : String(error), true));
+    });
     group.appendChild(button);
   }
   if (filterBar.parentElement) {
@@ -10329,6 +10339,8 @@ async function toggleHasFilesFilter() {
   if (!state.hasFilesOnly) state.attachmentKind = "";
   state.selectedIds = [];
   state.selectionAnchor = "";
+  if (typeof paintToMeFilter === "function") paintToMeFilter();
+  if (typeof window !== "undefined") window.morrowCancelClient?.bump?.(state.query ? "search" : "list");
   await loadList(false, 0, state.query ? undefined : { cacheOnly: true });
 }
 
@@ -10341,6 +10353,8 @@ async function setAttachmentKindFilter(kind) {
   state.attachmentKind = nextKind;
   state.selectedIds = [];
   state.selectionAnchor = "";
+  if (typeof paintToMeFilter === "function") paintToMeFilter();
+  if (typeof window !== "undefined") window.morrowCancelClient?.bump?.(state.query ? "search" : "list");
   await loadList(false, 0, state.query ? undefined : { cacheOnly: true });
 }
 
@@ -10373,6 +10387,8 @@ async function toggleToMeFilter() {
   state.toMeOnly = !state.toMeOnly;
   state.selectedIds = [];
   state.selectionAnchor = "";
+  if (typeof paintToMeFilter === "function") paintToMeFilter();
+  if (typeof window !== "undefined") window.morrowCancelClient?.bump?.(state.query ? "search" : "list");
   await loadList(false, 0);
 }
 
@@ -13488,7 +13504,7 @@ function renderActions(pane, email) {
     pane.appendChild(bar);
     paintReaderDelete(pane, email);
     const note = document.createElement("p"); note.className = "hint local-reader-note";
-    note.textContent = "Stored on this computer · Available offline. Reply and AI actions are unavailable for local copies. Use Move / Copy to other mailbox to make a verified Copy in a supported connected destination. Connected Move is unavailable for Local Folders sources.";
+    note.textContent = "Local copy · Available offline";
     pane.appendChild(note); return;
   }
   const bar = document.createElement("div");
@@ -13623,6 +13639,9 @@ function paintDsnRedraft() {
   close.disabled = !!view?.saving;
   close.textContent = ready ? "Cancel" : "Close";
   $("dsn-redraft-status").textContent = view?.status || "";
+  const dialog = $("dsn-redraft");
+  const busy = !!(view && (view.loading || view.saving) && dialog?.open && dialog.dataset.closing !== "1");
+  setPageBusy($("dsn-redraft-form") || dialog, busy, view?.saving ? "Saving corrected draft…" : "Checking delivery report…");
 }
 
 function acceptDsnRedraft(view, data) {
@@ -13648,20 +13667,24 @@ function acceptDsnRedraft(view, data) {
 async function openDsnRedraft(email) {
   const dialog = $("dsn-redraft");
   if (!email.dsnRedraftAvailable || !dialog || (dialog.open && dialog.dataset.closing !== "1")) return;
-  const view = { source: { accountId: email.accountId, emailId: email.id, bodyEpoch: email.bodyEpoch }, status: "Checking the report and Sent…" };
+  const view = { source: { accountId: email.accountId, emailId: email.id, bodyEpoch: email.bodyEpoch }, status: "Checking the report and Sent…", loading: true };
   dsnRedraftView = view;
   $("dsn-redraft-to").value = "";
   $("dsn-redraft-confirm").checked = false;
   $("dsn-redraft-body").textContent = "";
-  paintDsnRedraft();
   openDialog("dsn-redraft");
+  paintDsnRedraft();
   $("dsn-redraft-title").focus();
   try {
     const data = await call("mail:dsnRedraft", { action: "review", ...view.source });
     if (dsnRedraftView !== view || !dialog.open || dialog.dataset.closing) return;
     acceptDsnRedraft(view, data);
   } catch (error) { view.status = error.message; }
-  if (dsnRedraftView === view && dialog.open) paintDsnRedraft();
+  finally {
+    view.loading = false;
+    if (dsnRedraftView === view && dialog.open) paintDsnRedraft();
+    else setPageBusy($("dsn-redraft-form") || dialog, false);
+  }
 }
 
 async function saveDsnRedraft(event) {
@@ -13714,6 +13737,7 @@ function wireDsnRedraft() {
   }));
   dialog.addEventListener("close", () => {
     if (dialog.open) return;
+    setPageBusy($("dsn-redraft-form") || dialog, false);
     dsnRedraftView = null;
     $("dsn-redraft-body").textContent = "";
     $("reader")?.querySelector('[data-action="dsn-redraft"]')?.focus();
@@ -15068,10 +15092,15 @@ function openReaderLocalTime(email, text) {
 function renderBody(pane, email, refresh) {
   const controls = (pane.id === "reader" && pane.querySelector(".reader-summary-actions")) || pane;
   if (email?.bodyLoading === true && !email?.isDraft && !email?.outbox) {
-    const loading = document.createElement("p");
+    const loading = document.createElement("div");
     loading.className = "reader-body-loading";
     loading.setAttribute("role", "status");
-    loading.textContent = "Loading full message…";
+    const spin = document.createElement("span");
+    spin.className = "page-busy-spin reader-body-loading-spin";
+    spin.setAttribute("aria-hidden", "true");
+    const text = document.createElement("span");
+    text.textContent = "Loading full message…";
+    loading.append(spin, text);
     pane.appendChild(loading);
   }
   if (email?.bodyWarning || email?.encodingWarning) {
@@ -17229,7 +17258,7 @@ function openPopoverMenu() {
   if (typeof window === "object" && window && window.morrowCompactMail?.hasOpenPanel?.() === true) return true;
   if (typeof document !== "object" || !document || typeof document.querySelector !== "function") return false;
   try {
-    return !!document.querySelector(".compact-menu:popover-open") || !!document.querySelector(":popover-open");
+    return !!document.querySelector(".compact-menu:popover-open") || !!document.querySelector(":popover-open:not(#cursor-companion)");
   } catch {
     return false;
   }
@@ -21542,8 +21571,12 @@ function wireSelection() {
     $("search-query").value = "";
     applySearch();
   });
-  $("list-to-me").addEventListener("click", () => guard(toggleToMeFilter));
-  $("list-has-files").addEventListener("click", () => guard(toggleHasFilesFilter));
+  $("list-to-me").addEventListener("click", () => {
+    toggleToMeFilter().catch(error => showStatus(error instanceof Error ? error.message : String(error), true));
+  });
+  $("list-has-files").addEventListener("click", () => {
+    toggleHasFilesFilter().catch(error => showStatus(error instanceof Error ? error.message : String(error), true));
+  });
   $("recipient-filter-form")?.addEventListener("submit", event => {
     event.preventDefault();
     guard(applyRecipientFilter);
@@ -22911,8 +22944,7 @@ async function openMessage(emailId, focus, full = false, keepUnread = false, nav
     && (state.email.htmlBody || state.email.textBody));
   const hasPreview = !!(knownView && !knownView.isDraft && hasRenderablePreview(knownView));
   const paintedPreview = !fastCacheOpen && !historyNav && !full && !showing && hasPreview;
-  const waitForBody = !historyNav && !showing && !paintedPreview && !fastCacheOpen
-    && ((knownView && knownView.bodyComplete === false) || !listedHasBody(knownView));
+  const waitForBody = !historyNav && !showing && !paintedPreview && !fastCacheOpen;
   if (state.email?.id !== emailId) {
     window.morrowReaderFind?.clear();
     window.morrowReaderLinks?.clear();
@@ -31821,9 +31853,14 @@ function loadSettingsFold(name) {
   const fold = document.querySelector('#settings .fold[data-fold="' + name + '"]');
   if (!fold) return Promise.resolve();
   const panel = fold.querySelector(".fold-panel");
+  if (panel && fold.classList.contains("is-open")) {
+    // Account navigation remains usable while read-only permission checks load.
+    panel.inert = name !== "mailbox";
+    panel.setAttribute("aria-busy", "true");
+    setSettingsFoldLoading(fold, settingsFoldLoadingLabels[name] || "Loading…");
+  }
   const pending = new Promise(resolve => afterPaint(resolve)).then(async () => {
     if (settingsFoldPending.get(key) !== pending || !$("settings").open || !fold.classList.contains("is-open") || key !== settingsFoldKey(name)) return;
-    // Account navigation remains usable while read-only permission checks load.
     panel.inert = name !== "mailbox";
     panel.setAttribute("aria-busy", "true");
     setSettingsFoldLoading(fold, settingsFoldLoadingLabels[name] || "Loading…");
@@ -32812,6 +32849,11 @@ function paintMailVacation() {
   oooRefresh.hidden = !!compact;
   oooRefresh.classList?.toggle("is-fetching", !!pending);
   oooRefresh.setAttribute?.("aria-busy", pending ? "true" : "false");
+  const oooDialog = $("mail-ooo-dialog");
+  const oooBusyHost = oooDialog?.querySelector(".dialog-body") || oooDialog;
+  if (oooBusyHost) {
+    setPageBusy(oooBusyHost, !!(pending && oooDialog?.open && oooDialog.dataset.closing !== "1"), "Checking Out of Office…");
+  }
 }
 function releaseVacationRetry(accountId) {
   if (!accountId) return;
@@ -32973,6 +33015,8 @@ async function paintSetupGuide() {
   $("setup-guide-back").disabled = step === 0;
   $("setup-guide-next").textContent = step === setupSteps.length - 1 ? "Finish guide" : "Skip for now";
   $("setup-guide-state").textContent = "Checking saved settings…";
+  const guideCard = $("setup-guide")?.querySelector(".setup-guide-card");
+  setPageBusy(guideCard, true, "Checking saved settings…");
   let summary = "", complete = false;
   try {
     if (step === 0) {
@@ -33014,6 +33058,8 @@ async function paintSetupGuide() {
       $("setup-guide-action").hidden = false;
       $("setup-guide-action").textContent = "Retry loading preferences";
     }
+  } finally {
+    if (revision === setupRevision || !$("setup-guide")?.open) setPageBusy(guideCard, false);
   }
   if (revision !== setupRevision || !$("setup-guide").open) return;
   $("setup-guide-state").textContent = summary;
@@ -33166,6 +33212,7 @@ function wireSetupGuide() {
   $("setup-guide").addEventListener("cancel", event => { event.preventDefault(); dismissSetupGuide(); });
   $("setup-guide").addEventListener("close", () => {
     ++setupRevision;
+    setPageBusy($("setup-guide")?.querySelector(".setup-guide-card"), false);
     if (!setupReturning && !setupTransition && setupProgress?.status === "active") saveSetupProgress("later").catch(() => {});
   });
   document.addEventListener("close", event => {
@@ -37046,7 +37093,7 @@ async function peekMessage(messageId, full, scopedAccountId = "") {
     $("agent-peek-body")?.removeAttribute("aria-busy");
     paintPeek(previewEmail);
     openDialog("agent-peek");
-  } else if (full && wasOpen) {
+  } else if ((full && wasOpen) || !fastCachePeek) {
     paintPeekPending(messageId);
   } else {
     peekTimer = setTimeout(() => {
@@ -37676,20 +37723,29 @@ async function dismissProposal(proposal) {
   if ($("agent-panel") && !$("agent-panel").hidden) await loadAgent();
 }
 
+let brainSkillsGen = 0;
+
 async function loadBrainSkills() {
+  const gen = ++brainSkillsGen;
+  setPageBusy("brain-skills", true, "Loading skills…");
   const lists = {};
   const errors = [];
-  for (const [id, channel] of brainSkillLists()) {
-    try {
-      lists[id] = await call(channel);
-    } catch (error) {
-      errors.push(error instanceof Error ? error.message : String(error));
+  try {
+    for (const [id, channel] of brainSkillLists()) {
+      try {
+        lists[id] = await call(channel);
+      } catch (error) {
+        errors.push(error instanceof Error ? error.message : String(error));
+      }
     }
-  }
-  if (brainIsOpen()) paintBrainSkills(lists, errors.filter(Boolean).join(" "));
-  else {
-    brainSkillCache = lists;
-    refreshBrainSkillDialog(false);
+    if (gen !== brainSkillsGen) return;
+    if (brainIsOpen()) paintBrainSkills(lists, errors.filter(Boolean).join(" "));
+    else {
+      brainSkillCache = lists;
+      refreshBrainSkillDialog(false);
+    }
+  } finally {
+    if (gen === brainSkillsGen) setPageBusy("brain-skills", false);
   }
 }
 
@@ -44311,6 +44367,11 @@ function wire() {
   });
   $("mail-ooo-open").addEventListener("click", () => guard(showMailVacation));
   $("mail-ooo-close").addEventListener("click", () => closeDialog("mail-ooo-dialog"));
+  $("mail-ooo-dialog").addEventListener("close", () => {
+    const oooDialog = $("mail-ooo-dialog");
+    const oooBusyHost = oooDialog?.querySelector(".dialog-body") || oooDialog;
+    if (oooBusyHost) setPageBusy(oooBusyHost, false);
+  });
   $("mail-ooo-manage").addEventListener("click", () => manageMailVacation());
   $("mail-ooo-refresh").addEventListener("click", () => refreshMailVacation(true));
   $("mail-ooo-account").addEventListener("change", () => refreshMailVacation());
