@@ -527,3 +527,91 @@ test("grantFromDialog and grantAccountRules require saved.api === true before re
   assert.match(blockedStatusEl.textContent, /Granted rules access/);
   assert.equal(grantsBox.hidden, true);
 });
+
+test("W2-B: spam-block and inbox-rules-apply enforce .ico/.ico-p SVGs, centre-centre spinner, CSP hygiene, and dual reduced-motion", async t => {
+  const rulesApplyJs = fs.readFileSync(require.resolve("../renderer/inbox-rules-apply.js"), "utf8");
+  const rulesApplyCss = fs.readFileSync(require.resolve("../renderer/inbox-rules-apply.css"), "utf8");
+  const spamBlockCss = fs.readFileSync(require.resolve("../renderer/spam-block.css"), "utf8");
+
+  for (const [name, src] of [["spam-block.js", spamBlockSource], ["inbox-rules-apply.js", rulesApplyJs]]) {
+    assert.equal(/\b(?:innerHTML|outerHTML|insertAdjacentHTML)\b/.test(src), false, `${name} must never use HTML injection sinks`);
+    const makeIconBlock = src.match(/function makeIcon[\s\S]*?\n  \}/);
+    assert.ok(makeIconBlock, `${name} must define makeIcon SVG helper`);
+    assert.equal(/\.classList\b/.test(makeIconBlock[0]), false, `${name} makeIcon must use setAttribute("class", ...) on SVG elements`);
+  }
+  assert.match(rulesApplyCss, /#inbox-rule-apply-matches\s*>\s*\.body-pending[\s\S]*align-items:\s*center;[\s\S]*justify-content:\s*center;/);
+  assert.match(rulesApplyCss, /@media\s*\(prefers-reduced-motion:\s*reduce\)[\s\S]*#inbox-rule-apply-matches\s*>\s*\.body-pending\s+\.page-busy-spin/);
+  assert.match(rulesApplyCss, /:root\[data-reduced-motion="1"\][\s\S]*#inbox-rule-apply-matches\s*>\s*\.body-pending\s+\.page-busy-spin/);
+  assert.match(spamBlockCss, /#blocked-senders-list\s*>\s*\.body-pending[\s\S]*align-items:\s*center;[\s\S]*justify-content:\s*center;/);
+  assert.match(spamBlockCss, /@media\s*\(prefers-reduced-motion:\s*reduce\)/);
+  assert.match(spamBlockCss, /:root\[data-reduced-motion="1"\]/);
+
+  const f = setupFixture(t);
+  vm.runInContext(rulesApplyJs, f.ui.context);
+  let resolvePreview = null;
+  f.ui.run(`
+    inboxRulesAccountId = 'gm';
+    const baseCall = call;
+    call = (channel, payload) => {
+      if (channel === 'mail:listInboxRules' && payload?.action === 'preview_apply_rule') {
+        return new Promise(resolve => { globalThis.__resolvePreview = resolve; });
+      }
+      return baseCall(channel, payload);
+    };
+    window.morrowInboxRulesApply.wire({
+      call: (...args) => call(...args), state, accountLabel, isLocalMail, isReaderWindow, bareSenderAddress,
+      getAccountGen: () => accountGen, getInboxRulesAccountId: () => inboxRulesAccountId,
+      getInboxRulesState: () => inboxRulesState, getInboxRuleSummary: (rule) => inboxRuleSummary(rule),
+      changeInboxRulesAccount, loadInboxRules, clearInboxRuleForm, showInboxRuleStatus,
+      openBrain, showBrainPane, openDialog, closeDialog,
+      loadList: (...args) => loadList(...args), renderReader: (...args) => renderReader(...args),
+    });
+  `);
+
+  // Verify spam-block dynamic .ico/.ico-p SVGs with 0 inline style
+  await f.window.morrowSpamBlock.loadBlockedSenders();
+  const gmAcct = f.ui.run("state.accounts[0]");
+  f.window.morrowSpamBlock.openBlockSenderDialog(gmAcct, "noisy@example.test");
+  const spamSvgs = [
+    ...f.document.querySelectorAll("#spam-block-dialog svg, #blocked-senders-list svg"),
+  ];
+  assert.ok(spamSvgs.length >= 2, "spam-block must render .ico SVGs on dialog and unblock buttons");
+  for (const svg of spamSvgs) {
+    assert.match(svg.getAttribute("class") || "", /\bico\b/);
+    assert.equal(svg.getAttribute("viewBox"), "0 0 24 24");
+    assert.equal(svg.getAttribute("stroke"), "currentColor");
+    assert.equal(svg.getAttribute("aria-hidden"), "true");
+    assert.equal(svg.hasAttribute("style"), false);
+    assert.ok(svg.querySelector(".ico-p"), "each .ico SVG must carry at least one .ico-p part");
+  }
+  f.document.getElementById("spam-block-dialog").close();
+
+  // Verify inbox-rules-apply immediate centre-centre spinner during dry-run scan & .ico SVGs
+  const pendingPreview = f.window.morrowInboxRulesApply.openApplyDialog({
+    account: gmAcct,
+    backend: "gmail",
+    rule: { id: "g-gen", kind: "general", name: "Receipts", match: { from: "billing@vendor.example" }, actions: { markRead: true } },
+  });
+  await tick();
+  const matchesBox = f.document.getElementById("inbox-rule-apply-matches");
+  assert.equal(matchesBox.getAttribute("aria-busy"), "true");
+  assert.ok(matchesBox.querySelector(".body-pending .page-busy-spin"), "#inbox-rule-apply-matches must show .body-pending .page-busy-spin immediately");
+  assert.equal(f.document.getElementById("inbox-rule-apply-dialog").querySelectorAll("[style]").length, 0);
+
+  const ruleSvgs = [...f.document.querySelectorAll("#inbox-rule-apply-dialog svg")];
+  assert.ok(ruleSvgs.length >= 1, "inbox-rule-apply dialog must render .ico SVGs");
+  for (const svg of ruleSvgs) {
+    assert.match(svg.getAttribute("class") || "", /\bico\b/);
+    assert.equal(svg.getAttribute("viewBox"), "0 0 24 24");
+    assert.equal(svg.getAttribute("stroke"), "currentColor");
+    assert.equal(svg.getAttribute("aria-hidden"), "true");
+    assert.equal(svg.hasAttribute("style"), false);
+    assert.ok(svg.querySelector(".ico-p"), "each .ico SVG must carry at least one .ico-p part");
+  }
+
+  f.ui.run("globalThis.__resolvePreview({ matches: [], scannedCount: 5, totalMatched: 0, returnedCount: 0, readOnly: true })");
+  await pendingPreview;
+  assert.equal(matchesBox.getAttribute("aria-busy"), "false");
+  assert.equal(matchesBox.querySelector(".body-pending"), null);
+  f.document.getElementById("inbox-rule-apply-dialog").close();
+});

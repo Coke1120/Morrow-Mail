@@ -118,6 +118,18 @@
   white-space: nowrap;
 }
 
+.inbox-rule-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+
+.inbox-rule-icon-btn svg.ico,
+.inbox-rule-chip svg.ico {
+  flex: 0 0 auto;
+}
+
 /* Review & Apply Modal Dialog */
 #inbox-rule-apply-dialog {
   width: min(600px, calc(100vw - 32px));
@@ -241,6 +253,44 @@
   background: var(--paper, #ffffff);
 }
 
+#inbox-rule-apply-matches:has(> .body-pending),
+.inbox-rule-apply-matches.is-loading {
+  display: flex;
+  flex-direction: column;
+  min-height: 180px;
+}
+
+#inbox-rule-apply-matches > .body-pending {
+  flex: 1 1 auto;
+  width: 100%;
+  min-height: 180px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 28px 16px;
+  text-align: center;
+  box-sizing: border-box;
+  animation: inbox-rules-apply-fade-in 120ms var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+}
+
+#inbox-rule-apply-matches > .body-pending .page-busy-spin {
+  width: 28px;
+  height: 28px;
+  border: 3px solid color-mix(in srgb, var(--brand, #193c34) 20%, transparent);
+  border-top-color: var(--brand, #193c34);
+  border-radius: 50%;
+  animation: inbox-rules-apply-spin 0.8s linear infinite;
+}
+
+#inbox-rule-apply-matches > .body-pending .body-pending-label {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--muted, var(--ink));
+}
+
 .inbox-rule-apply-list {
   list-style: none;
   margin: 0;
@@ -251,7 +301,7 @@
   display: flex;
   flex-direction: column;
   gap: 2px;
-  padding: 8px 10px;
+  padding: 9px 12px;
   border-bottom: 1px solid var(--line);
 }
 
@@ -277,6 +327,7 @@
 .inbox-rule-apply-date {
   flex: 0 0 auto;
   font-size: 12px;
+  font-variant-numeric: tabular-nums;
   color: var(--muted);
 }
 
@@ -365,8 +416,18 @@
 :root[data-theme="dark"] .inbox-rule-apply-date,
 :root[data-theme="dark"] .inbox-rule-apply-scope,
 :root[data-theme="dark"] .inbox-rule-apply-tag,
-:root[data-theme="dark"] .inbox-rule-apply-empty {
+:root[data-theme="dark"] .inbox-rule-apply-empty,
+:root[data-theme="dark"] #inbox-rule-apply-matches > .body-pending .body-pending-label {
   color: #c2c8c5;
+}
+
+:root[data-theme="dark"] #inbox-rule-apply-matches > .body-pending .page-busy-spin {
+  border-color: rgba(185, 213, 173, 0.24);
+  border-top-color: var(--accent-ink, #b9d5ad);
+}
+
+@keyframes inbox-rules-apply-spin {
+  to { transform: rotate(360deg); }
 }
 
 @keyframes inbox-rules-apply-fade-in {
@@ -385,6 +446,8 @@
   .inbox-rule-chip,
   #inbox-rule-apply-dialog,
   #inbox-rule-apply-dialog::backdrop,
+  #inbox-rule-apply-matches > .body-pending,
+  #inbox-rule-apply-matches > .body-pending .page-busy-spin,
   .inbox-rule-apply-progress::-webkit-progress-value {
     animation: none !important;
     transition: none !important;
@@ -396,6 +459,8 @@
 :root[data-reduced-motion="1"] .inbox-rule-chip,
 :root[data-reduced-motion="1"] #inbox-rule-apply-dialog,
 :root[data-reduced-motion="1"] #inbox-rule-apply-dialog::backdrop,
+:root[data-reduced-motion="1"] #inbox-rule-apply-matches > .body-pending,
+:root[data-reduced-motion="1"] #inbox-rule-apply-matches > .body-pending .page-busy-spin,
 :root[data-reduced-motion="1"] .inbox-rule-apply-progress::-webkit-progress-value {
   animation: none !important;
   transition: none !important;
