@@ -328,6 +328,7 @@ async function runRealChromiumChecks() {
       '  <p><a id="a-plain" href="https://example.invalid/report">Plain link</a> and <a id="a-inline" href="https://example.invalid/spec" style="color: #1a56c4">Styled blue link</a></p>',
       '  <p><span id="s-danger" style="color: #991b1b">Critical deadline</span> and <span id="s-ok" style="color: #166534">Approved status</span></p>',
       '  <p><span id="s-hl" style="background-color: #fef08a; color: #111111">Yellow highlighted callout</span></p>',
+      '  <p><span id="s-hl-plain" style="background-color: #fef08a">Yellow highlight without inline color</span> <code id="c-pill" style="background-color: #e5e7eb">git status</code> <span id="s-tint" style="background-color: rgba(254, 240, 138, 0.15)">Subtle tint</span></p>',
       '  <p><img id="img-inline" src="' + TINY_PNG_DATA_URI + '" width="48" height="24" alt="Logo"></p>',
       '  <p><img src="https://blocked.invalid/tracker.png" width="120" height="40" alt="Blocked Sig"></p>',
       '</div>',
@@ -336,7 +337,7 @@ async function runRealChromiumChecks() {
     const styledHtml = [
       '<table width="600" bgcolor="#f4f5f7" cellpadding="0" cellspacing="0">',
       '  <tr><td id="nl-hdr" bgcolor="#193c34" style="color: #ffffff; padding: 16px">Morrow Weekly Dispatch</td></tr>',
-      '  <tr><td id="nl-card" bgcolor="#ffffff" style="color: #222222; padding: 16px"><p id="nl-copy" style="color: #222222">Newsletter article copy.</p><img id="nl-img" src="' + TINY_PNG_DATA_URI + '" width="80" height="40" alt="Badge"><img src="https://blocked.invalid/hero.jpg" width="600" height="240" alt="Hero"></td></tr>',
+      '  <tr><td id="nl-card" bgcolor="#ffffff" style="color: #222222; padding: 16px"><p id="nl-copy" style="color: #222222">Newsletter article copy.</p><div id="nl-callout" style="background-color: #dbeafe; padding: 8px">Blue callout without inline color <a id="nl-callout-link" href="https://example.invalid/callout">Callout link</a><div id="nl-nested-elev" style="background-color: #e5e7eb; padding: 6px">Nested elevated card</div></div><img id="nl-img" src="' + TINY_PNG_DATA_URI + '" width="80" height="40" alt="Badge"><img src="https://blocked.invalid/hero.jpg" width="600" height="240" alt="Hero"></td></tr>',
       '</table>',
     ].join("\n");
 
@@ -376,6 +377,14 @@ async function runRealChromiumChecks() {
         sOkColor: cs(document.getElementById("mmail-s-ok"))?.color,
         sHlBg: cs(document.getElementById("mmail-s-hl"))?.backgroundColor,
         sHlColor: cs(document.getElementById("mmail-s-hl"))?.color,
+        sHlPlainBg: cs(document.getElementById("mmail-s-hl-plain"))?.backgroundColor,
+        sHlPlainColor: cs(document.getElementById("mmail-s-hl-plain"))?.color,
+        sHlPlainOrig: document.getElementById("mmail-s-hl-plain")?.dataset.morrowOrigColor ?? null,
+        cPillBg: cs(document.getElementById("mmail-c-pill"))?.backgroundColor,
+        cPillColor: cs(document.getElementById("mmail-c-pill"))?.color,
+        cPillOrig: document.getElementById("mmail-c-pill")?.dataset.morrowOrigColor ?? null,
+        sTintColor: cs(document.getElementById("mmail-s-tint"))?.color,
+        sTintOrig: document.getElementById("mmail-s-tint")?.dataset.morrowOrigColor ?? null,
         imgFilter: cs(document.getElementById("mmail-img-inline"))?.filter,
         imgCount: body?.querySelectorAll("img").length,
         hasRemoteGate: Boolean(document.querySelector("#reader .remote-gate")),
@@ -424,10 +433,33 @@ async function runRealChromiumChecks() {
     assert.ok(okRgb[1] > okRgb[0], `ok accent preserves green hue: ${plainDark.sOkColor}`);
     assert.ok(blueLinkRgb[2] > blueLinkRgb[0], `blue link preserves blue hue: ${plainDark.aInlineColor}`);
 
-    // Preserved yellow highlight keeps dark readable text
+    // Preserved yellow highlight keeps dark readable text (with or without inline color)
     const hlBgRgb = parseRgbString(plainDark.sHlBg);
     const hlFgRgb = parseRgbString(plainDark.sHlColor);
     assert.ok(contrastRatio(hlFgRgb, hlBgRgb) >= 7.0, "yellow highlight keeps dark text contrast >= 7:1");
+
+    const hlPlainBgRgb = parseRgbString(plainDark.sHlPlainBg);
+    const hlPlainFgRgb = parseRgbString(plainDark.sHlPlainColor);
+    assert.ok(
+      contrastRatio(hlPlainFgRgb, hlPlainBgRgb) >= 7.0,
+      `no-inline-color yellow highlight contrast must be >= 7:1, got ${contrastRatio(hlPlainFgRgb, hlPlainBgRgb).toFixed(2)}:1 (${plainDark.sHlPlainColor} on ${plainDark.sHlPlainBg})`,
+    );
+    assert.equal(plainDark.sHlPlainOrig, "", "no-inline-color yellow highlight records reversible orig color");
+
+    const cPillBgRgb = parseRgbString(plainDark.cPillBg);
+    const cPillFgRgb = parseRgbString(plainDark.cPillColor);
+    assert.ok(
+      contrastRatio(cPillFgRgb, cPillBgRgb) >= 7.0,
+      `no-inline-color <code> pill contrast must be >= 7:1, got ${contrastRatio(cPillFgRgb, cPillBgRgb).toFixed(2)}:1 (${plainDark.cPillColor} on ${plainDark.cPillBg})`,
+    );
+    assert.equal(plainDark.cPillOrig, "", "no-inline-color <code> pill records reversible orig color");
+
+    const sTintFgRgb = parseRgbString(plainDark.sTintColor);
+    assert.ok(
+      contrastRatio(sTintFgRgb, darkBgRgb) >= 7.0,
+      `low-alpha tint must not be treated as opaque light bg; text contrast on dark surface >= 7:1, got ${plainDark.sTintColor}`,
+    );
+    assert.equal(plainDark.sTintOrig, null, "low-alpha tint must not receive dark ink override");
 
     // --- Test B: 1-Click Light/Dark Toggle Preserves Selection & Zero Blocked Remote Requests ---
     const toggleRoundTrip = await cdp.evaluate(`(() => {
@@ -445,11 +477,17 @@ async function runRealChromiumChecks() {
       btn.click();
 
       const body = document.querySelector("#reader .body.is-html");
+      const hlPlain = document.getElementById("mmail-s-hl-plain");
+      const cPill = document.getElementById("mmail-c-pill");
       const afterLight = {
         override: body.dataset.mailPaperOverride,
         bodyBg: getComputedStyle(body).backgroundColor,
         pBlackColor: getComputedStyle(p).color,
         pBlackOrig: p.dataset.morrowOrigColor ?? null,
+        hlPlainInlineColor: hlPlain.style.getPropertyValue("color"),
+        hlPlainOrig: hlPlain.dataset.morrowOrigColor ?? null,
+        cPillInlineColor: cPill.style.getPropertyValue("color"),
+        cPillOrig: cPill.dataset.morrowOrigColor ?? null,
         btnText: btn.textContent.trim(),
         btnPressed: btn.getAttribute("aria-pressed"),
         selection: window.getSelection().toString(),
@@ -477,6 +515,10 @@ async function runRealChromiumChecks() {
     assert.equal(toggleRoundTrip.afterLight.bodyBg, "rgb(255, 255, 255)");
     assert.equal(toggleRoundTrip.afterLight.pBlackColor, "rgb(0, 0, 0)");
     assert.equal(toggleRoundTrip.afterLight.pBlackOrig, null, "data-morrow-orig-color cleaned up on restore");
+    assert.equal(toggleRoundTrip.afterLight.hlPlainInlineColor, "", "yellow highlight inline color removed on restore");
+    assert.equal(toggleRoundTrip.afterLight.hlPlainOrig, null, "yellow highlight orig marker cleaned up on restore");
+    assert.equal(toggleRoundTrip.afterLight.cPillInlineColor, "", "<code> pill inline color removed on restore");
+    assert.equal(toggleRoundTrip.afterLight.cPillOrig, null, "<code> pill orig marker cleaned up on restore");
     assert.equal(toggleRoundTrip.afterLight.btnText, "Dark email");
     assert.equal(toggleRoundTrip.afterLight.btnPressed, "true");
     assert.equal(toggleRoundTrip.afterLight.selection, toggleRoundTrip.beforeSel, "selection preserved when toggling to Light email");
@@ -509,6 +551,9 @@ async function runRealChromiumChecks() {
       const btn = document.querySelector("#reader .reader-paper-theme");
       const copy = document.getElementById("mmail-nl-copy");
       const hdr = document.getElementById("mmail-nl-hdr");
+      const callout = document.getElementById("mmail-nl-callout");
+      const calloutLink = document.getElementById("mmail-nl-callout-link");
+      const nestedElev = document.getElementById("mmail-nl-nested-elev");
       const img = document.getElementById("mmail-nl-img");
       const initial = {
         surface: body.dataset.mailSurface,
@@ -525,6 +570,11 @@ async function runRealChromiumChecks() {
         copyColor: getComputedStyle(copy).color,
         hdrBg: getComputedStyle(hdr).backgroundColor,
         hdrColor: getComputedStyle(hdr).color,
+        calloutBg: getComputedStyle(callout).backgroundColor,
+        calloutColor: getComputedStyle(callout).color,
+        calloutLinkColor: getComputedStyle(calloutLink).color,
+        nestedElevBg: getComputedStyle(nestedElev).backgroundColor,
+        nestedElevColor: getComputedStyle(nestedElev).color,
         imgFilter: getComputedStyle(img).filter,
         btnText: btn.textContent.trim(),
         btnPressed: btn.getAttribute("aria-pressed"),
@@ -535,6 +585,10 @@ async function runRealChromiumChecks() {
         override: body.dataset.mailPaperOverride,
         bodyBg: getComputedStyle(body).backgroundColor,
         copyColor: getComputedStyle(copy).color,
+        calloutInlineColor: callout.style.getPropertyValue("color"),
+        calloutOrig: callout.dataset.morrowOrigColor ?? null,
+        nestedElevInlineColor: nestedElev.style.getPropertyValue("color"),
+        nestedElevOrig: nestedElev.dataset.morrowOrigColor ?? null,
         btnText: btn.textContent.trim(),
         btnPressed: btn.getAttribute("aria-pressed"),
       };
@@ -553,6 +607,17 @@ async function runRealChromiumChecks() {
     assert.ok(contrastRatio(parseRgbString(styledCheck.darkFlipped.copyColor), parseRgbString(styledCheck.darkFlipped.bodyBg)) >= 7.0);
     assert.equal(styledCheck.darkFlipped.hdrBg, "rgb(25, 60, 52)", "brand dark-green header preserved");
     assert.equal(styledCheck.darkFlipped.hdrColor, "rgb(255, 255, 255)");
+    assert.equal(styledCheck.darkFlipped.calloutBg, "rgb(219, 234, 254)", "styled light-blue callout bg preserved");
+    assert.ok(
+      contrastRatio(parseRgbString(styledCheck.darkFlipped.calloutColor), parseRgbString(styledCheck.darkFlipped.calloutBg)) >= 7.0,
+      `styled Dark-flip light-blue callout contrast must be >= 7:1, got ${styledCheck.darkFlipped.calloutColor} on ${styledCheck.darkFlipped.calloutBg}`,
+    );
+    assert.equal(styledCheck.darkFlipped.calloutLinkColor, "rgb(26, 86, 196)", "callout link uses readable dark blue on preserved light bg");
+    assert.equal(styledCheck.darkFlipped.nestedElevBg, "rgb(40, 42, 46)", "nested neutral-light card elevated to dark card bg");
+    assert.ok(
+      contrastRatio(parseRgbString(styledCheck.darkFlipped.nestedElevColor), parseRgbString(styledCheck.darkFlipped.nestedElevBg)) >= 7.0,
+      `nested elevated dark card inside preserved light callout must have light ink >= 7:1, got ${styledCheck.darkFlipped.nestedElevColor} on ${styledCheck.darkFlipped.nestedElevBg}`,
+    );
     assert.equal(styledCheck.darkFlipped.imgFilter, "none");
     assert.equal(styledCheck.darkFlipped.btnText, "Light email");
     assert.equal(styledCheck.darkFlipped.btnPressed, "true");
@@ -561,6 +626,10 @@ async function runRealChromiumChecks() {
     assert.equal(styledCheck.restored.override, "light");
     assert.equal(styledCheck.restored.bodyBg, "rgb(255, 255, 255)");
     assert.equal(styledCheck.restored.copyColor, "rgb(34, 34, 34)");
+    assert.equal(styledCheck.restored.calloutInlineColor, "", "callout inline color removed on Light restore");
+    assert.equal(styledCheck.restored.calloutOrig, null, "callout orig marker cleaned up on Light restore");
+    assert.equal(styledCheck.restored.nestedElevInlineColor, "", "nested elevated card inline color removed on Light restore");
+    assert.equal(styledCheck.restored.nestedElevOrig, null, "nested elevated card orig marker cleaned up on Light restore");
     assert.equal(styledCheck.restored.btnText, "Dark email");
     assert.equal(styledCheck.restored.btnPressed, "false");
 
@@ -643,6 +712,79 @@ async function runRealChromiumChecks() {
     assert.ok(contrastRatio(parseRgbString(lightAndInterop.hcOffColor), darkBgRgb) >= 7.0, "turning off high contrast restores dark adaptation");
     assert.equal(lightAndInterop.afterHcLightColor, "rgb(0, 0, 0)", "original #000 preserved through high-contrast toggle");
     assert.equal(lightAndInterop.plainTextBtnHidden, true, "plain-text email hides Light/Dark email toggle");
+
+    // --- Test E: Missing data-mail-surface stays aligned with CSS (white paper + dark ink, never white-on-white) ---
+    const missingSurfaceCheck = await cdp.evaluate(`(() => {
+      document.documentElement.dataset.theme = "dark";
+      const reader = document.getElementById("reader");
+      const controls = document.createElement("div");
+      const body = document.createElement("div");
+      body.className = "body is-html";
+      const p = document.createElement("p");
+      p.style.color = "#111111";
+      p.textContent = "Fallback HTML without data-mail-surface attribute.";
+      body.appendChild(p);
+      reader.append(controls, body);
+      try {
+        const update = window.morrowReaderPresentation.mount(controls, () => "");
+        update(body);
+        const btn = controls.querySelector(".reader-paper-theme");
+        const initial = {
+          hasSurfaceAttr: body.hasAttribute("data-mail-surface"),
+          bodyBg: getComputedStyle(body).backgroundColor,
+          pColor: getComputedStyle(p).color,
+          pOrig: p.dataset.morrowOrigColor ?? null,
+          btnHidden: btn.hidden,
+          btnText: btn.textContent.trim(),
+          btnPressed: btn.getAttribute("aria-pressed"),
+        };
+        btn.click();
+        const toggledDark = {
+          override: body.dataset.mailPaperOverride ?? null,
+          bodyBg: getComputedStyle(body).backgroundColor,
+          pColor: getComputedStyle(p).color,
+          btnText: btn.textContent.trim(),
+          btnPressed: btn.getAttribute("aria-pressed"),
+        };
+        btn.click();
+        const toggledBack = {
+          override: body.dataset.mailPaperOverride ?? null,
+          bodyBg: getComputedStyle(body).backgroundColor,
+          pColor: getComputedStyle(p).color,
+          pOrig: p.dataset.morrowOrigColor ?? null,
+          btnText: btn.textContent.trim(),
+          btnPressed: btn.getAttribute("aria-pressed"),
+        };
+        return { initial, toggledDark, toggledBack };
+      } finally {
+        controls.remove();
+        body.remove();
+      }
+    })()`);
+
+    assert.equal(missingSurfaceCheck.initial.hasSurfaceAttr, false);
+    assert.equal(missingSurfaceCheck.initial.bodyBg, "rgb(255, 255, 255)", "missing data-mail-surface defaults to white paper matching CSS");
+    assert.equal(missingSurfaceCheck.initial.pColor, "rgb(17, 17, 17)", "missing data-mail-surface keeps dark ink (no white-on-white)");
+    assert.equal(missingSurfaceCheck.initial.pOrig, null, "missing data-mail-surface must not run dark adaptation by default");
+    assert.equal(missingSurfaceCheck.initial.btnHidden, false);
+    assert.equal(missingSurfaceCheck.initial.btnText, "Dark email");
+    assert.equal(missingSurfaceCheck.initial.btnPressed, "false");
+
+    assert.equal(missingSurfaceCheck.toggledDark.override, "dark");
+    assert.ok(relLum(parseRgbString(missingSurfaceCheck.toggledDark.bodyBg)) < 0.05);
+    assert.ok(
+      contrastRatio(parseRgbString(missingSurfaceCheck.toggledDark.pColor), parseRgbString(missingSurfaceCheck.toggledDark.bodyBg)) >= 7.0,
+      "clicking Dark email on untagged surface adapts text contrast >= 7:1",
+    );
+    assert.equal(missingSurfaceCheck.toggledDark.btnText, "Light email");
+    assert.equal(missingSurfaceCheck.toggledDark.btnPressed, "true");
+
+    assert.equal(missingSurfaceCheck.toggledBack.override, "light");
+    assert.equal(missingSurfaceCheck.toggledBack.bodyBg, "rgb(255, 255, 255)");
+    assert.equal(missingSurfaceCheck.toggledBack.pColor, "rgb(17, 17, 17)");
+    assert.equal(missingSurfaceCheck.toggledBack.pOrig, null);
+    assert.equal(missingSurfaceCheck.toggledBack.btnText, "Dark email");
+    assert.equal(missingSurfaceCheck.toggledBack.btnPressed, "false");
 
     assert.deepEqual(externalRequests, [], `zero external network requests allowed (blocked remote images): ${JSON.stringify(externalRequests)}`);
     assert.deepEqual(pageErrors, [], `zero page errors expected: ${JSON.stringify(pageErrors)}`);

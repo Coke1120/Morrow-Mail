@@ -320,7 +320,7 @@
             } else {
               setBg(el, "transparent");
             }
-          } else if (lum > 0.35) {
+          } else if (el !== body && lum > 0.35 && parsedBg[3] >= 0.5) {
             preservedLightBgs.add(el);
           }
         }
@@ -335,6 +335,13 @@
       return "dark";
     };
 
+    const hasPreservedLightAncestor = el => {
+      for (let cur = el.parentElement; cur && cur !== body; cur = cur.parentElement) {
+        if (preservedLightBgs.has(cur)) return true;
+      }
+      return false;
+    };
+
     for (let i = 0; i < elements.length; i += 1) {
       const el = elements[i];
       if (!el || el.tagName === "IMG" || (el.classList && el.classList.contains("mail-image-hold"))) continue;
@@ -346,10 +353,18 @@
       const rawColor = inlineColor || attrColor;
       const surface = effectiveSurfaceState(el);
       if (surface === "preserved-light") {
-        if (!rawColor && el.tagName === "A") setColor(el, "#1a56c4");
+        if (!rawColor) {
+          if (el.tagName === "A") setColor(el, "#1a56c4");
+          else if (preservedLightBgs.has(el)) setColor(el, "#1c1c1c");
+        }
         continue;
       }
-      if (!rawColor) continue;
+      if (!rawColor) {
+        if (elevatedDarkBgs.has(el) && hasPreservedLightAncestor(el) && el.tagName !== "A") {
+          setColor(el, DARK_PRIMARY_INK);
+        }
+        continue;
+      }
 
       const parsedColor = parseCssColor(rawColor);
       if (!parsedColor) continue;
@@ -569,7 +584,7 @@
     function surfaceDefaultDark(wrapper) {
       if (!wrapper || !wrapper.classList.contains("is-html")) return false;
       const surface = wrapper.dataset && wrapper.dataset.mailSurface;
-      return surface !== "styled";
+      return surface === "plain-html";
     }
 
     function syncPaperTheme() {
