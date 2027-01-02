@@ -47,7 +47,7 @@ Every native shell enforces strict origin and preload confinement rather than re
 Every Rust crate root under `rust/` declares `#![forbid(unsafe_code)]`, with only two audited single-file OS FFI boundaries:
 
 1. `rust/secrets-store/src/os_ffi.rs` — native macOS Keychain (`SecItem*`) and Windows DPAPI (`CryptProtectData` / `CryptUnprotectData`), eliminating legacy Node `argv` secret exposure while staying compatible with existing DPAPI v1/v2 profiles.
-2. `rust/desktop-windows/src/os_dialogs_ffi.rs` — a bounded (`<= 150` lines) STA background-thread wrapper for Win32 `IFileOpenDialog` / `IFileSaveDialog` and `MessageBoxW`.
+2. `rust/desktop-windows/src/os_dialogs_ffi.rs` — a bounded (`<= 280` lines; currently `278` lines, enforced by `MAX_WINDOWS_DIALOGS_FFI_LINES = 280` in `scripts/check-rust-security-invariants.cjs`) FFI boundary covering STA-thread Win32 `IFileOpenDialog` / `IFileSaveDialog` / `MessageBoxW` dialogs plus Reader PDF menu subclassing, WebView2 PDF printing, and crash-handler hooks (`install_reader_pdf_menu`, `print_webview_to_pdf_bytes`, `attach_process_failed_handler`).
 
 ---
 
@@ -83,7 +83,7 @@ Selected `100k`-scale kernel parity medians on Apple M4 (`rust@6aaaa42d`, 3 fres
 | `timeline` (`128` Unicode split requests) | `303.5 ms` / `95.69 MiB` | **`95.8 ms` / `7.66 MiB`** | Identical (`47944c2c…`) |
 | `ipc` (`283` invokes + `27` events census) | `91.1 ms` / `45.44 MiB` | **`3.8 ms` / `1.98 MiB`** | Identical (`a0e0e25d…`) |
 
-*(Note: `mbox-archive`'s parity example passes `43.8 MiB` of JSON integer byte arrays over stdio, which inflated that specific harness binary to `1,092.98 MiB` RSS — not representative of streaming production MBOX import. We kept that outlier in the published receipt rather than hiding it.)*
+*(Note: `mbox-archive`'s parity example passes `41.78 MiB` (`43,808,431` bytes) of JSON integer byte arrays over stdio, which inflated that specific harness binary to `1,092.98 MiB` RSS — not representative of streaming production MBOX import. We kept that outlier in the published receipt rather than hiding it.)*
 
 ---
 
@@ -91,13 +91,15 @@ Selected `100k`-scale kernel parity medians on Apple M4 (`rust@6aaaa42d`, 3 fres
 
 Once `desktop-runtime::live_core` and all 10 domain Spokes were wired into `desktop-macos` and `desktop-windows`, we measured the actual installed release packages across Gates A–F on both operating systems (`mac-gates-10k.json` / `mac-gate-c-100k.json` at `@86449b6d`; GitHub Actions `windows-2022` Run `47671737251` at `@59a74a9e`):
 
-### Installer Footprint (Zero Bundled Chromium or Node.js)
+### Installer Footprint (`v2.0.0` Cutover Baseline — Zero Bundled Chromium or Node.js)
 
-| Release Artifact | Measured Size | Verification Highlights |
+| Release Artifact (`v2.0.0` Cutover Gate A) | Measured Size | Verification Highlights |
 | --- | ---: | --- |
-| **macOS ARM64 ZIP** (`Morrow-Mail-arm64-mac.zip`) | **`15.83 MiB`** (`16,397,138` bytes) | `codesign --verify --deep --strict` (ad-hoc), `otool -L` system-library-only audit, `459` Crate notices, Ed25519 manifest check |
+| **macOS ARM64 ZIP** (`Morrow-Mail-arm64-mac.zip`) | **`15.64 MiB`** (`16,397,138` bytes; `v2.0.0` Release: `15.83 MiB` / `16,602,690` bytes) | `codesign --verify --deep --strict` (ad-hoc), `otool -L` system-library-only audit, `459` Crate notices, Ed25519 manifest check |
 | **Windows x64 NSIS Installer** (`Morrow-Mail-Setup.exe`) | **`14.75 MiB`** (`15,462,372` bytes) | `236` blockmap chunks, `1,342` installed entries, `515` Crate notices, `un.CheckTree` junction guard, missing-WebView2 exit code `2` |
 | **Windows x64 Portable** (`Morrow-Mail.exe`) | **`14.71 MiB`** | Native single-file portable package preserving protocol/profile isolation |
+
+*(Version progression note: The table above records the `v2.0.0` cutover baseline. As post-cutover features landed through `v2.4.6`, packaged sizes grew to `22.19 MiB` for the macOS ARM64 ZIP, `21.23 MiB` for the Windows x64 NSIS installer, and `21.19 MiB` for the Windows x64 Portable build — still with zero bundled Chromium or Node.js.)*
 
 ### Packaged Desktop Memory & Launch at 10k and 100k Messages
 
