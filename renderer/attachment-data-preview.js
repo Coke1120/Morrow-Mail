@@ -1,5 +1,7 @@
 (function () {
+  const SVG_NS = "http://www.w3.org/2000/svg";
   const panel = () => document.getElementById("attachment-preview-data");
+  let renderToken = 0;
 
   function setAttr(el, name, value) {
     if (el && typeof el.setAttribute === "function") {
@@ -7,9 +9,104 @@
     }
   }
 
-  function clear() {
+  function removeAttr(el, name) {
+    if (el && typeof el.removeAttribute === "function") {
+      el.removeAttribute(name);
+    }
+  }
+
+  function createIcon(className, parts) {
+    if (typeof document.createElementNS !== "function") return null;
+    const svg = document.createElementNS(SVG_NS, "svg");
+    setAttr(svg, "class", `ico ${className}`);
+    setAttr(svg, "viewBox", "0 0 24 24");
+    setAttr(svg, "width", "15");
+    setAttr(svg, "height", "15");
+    setAttr(svg, "fill", "none");
+    setAttr(svg, "stroke", "currentColor");
+    setAttr(svg, "stroke-width", "2");
+    setAttr(svg, "stroke-linecap", "round");
+    setAttr(svg, "stroke-linejoin", "round");
+    setAttr(svg, "aria-hidden", "true");
+    for (const [tag, attrs] of parts) {
+      const node = document.createElementNS(SVG_NS, tag);
+      for (const [key, val] of Object.entries(attrs)) {
+        setAttr(node, key, String(val));
+      }
+      svg.append(node);
+    }
+    return svg;
+  }
+
+  function tableMetaIcon() {
+    return createIcon("ico-grid", [
+      ["rect", { class: "ico-p ico-tile-1", x: 3, y: 3, width: 7, height: 7, rx: 1 }],
+      ["rect", { class: "ico-p ico-tile-2", x: 14, y: 3, width: 7, height: 7, rx: 1 }],
+      ["rect", { class: "ico-p ico-tile-3", x: 3, y: 14, width: 7, height: 7, rx: 1 }],
+      ["rect", { class: "ico-p ico-tile-4", x: 14, y: 14, width: 7, height: 7, rx: 1 }],
+    ]);
+  }
+
+  function calendarIcon() {
+    return createIcon("ico-calendar", [
+      ["rect", { class: "ico-p ico-body", x: 3, y: 4, width: 18, height: 18, rx: 2, ry: 2 }],
+      ["line", { class: "ico-p ico-body", x1: 16, y1: 2, x2: 16, y2: 6 }],
+      ["line", { class: "ico-p ico-body", x1: 8, y1: 2, x2: 8, y2: 6 }],
+      ["line", { class: "ico-p ico-body", x1: 3, y1: 10, x2: 21, y2: 10 }],
+    ]);
+  }
+
+  function showLoading(labelText) {
     const container = panel();
     if (!container) return;
+    const loader = document.createElement("div");
+    loader.className = "data-preview-loader";
+    setAttr(loader, "role", "status");
+    setAttr(loader, "aria-live", "polite");
+    setAttr(loader, "data-data-preview-loader", "1");
+
+    const spinner = document.createElement("div");
+    spinner.className = "data-preview-spinner";
+    setAttr(spinner, "aria-hidden", "true");
+
+    const label = document.createElement("p");
+    label.className = "data-preview-loader-label";
+    label.textContent = typeof labelText === "string" && labelText.trim()
+      ? labelText.trim()
+      : "Loading preview…";
+
+    loader.append(spinner, label);
+    container.className = "is-loading";
+    setAttr(container, "aria-busy", "true");
+    container.replaceChildren(loader);
+    container.hidden = false;
+    const hostStage = container.parentElement;
+    if (hostStage && hostStage.id === "attachment-preview-stage") {
+      hostStage.scrollLeft = 0;
+      hostStage.scrollTop = 0;
+    }
+  }
+
+  function setLoading(on, labelText) {
+    if (on) {
+      showLoading(labelText);
+      return;
+    }
+    const container = panel();
+    if (!container) return;
+    removeAttr(container, "aria-busy");
+    if (container.className === "is-loading") {
+      container.replaceChildren();
+      container.className = "";
+      container.hidden = true;
+    }
+  }
+
+  function clear() {
+    renderToken += 1;
+    const container = panel();
+    if (!container) return;
+    removeAttr(container, "aria-busy");
     container.replaceChildren();
     container.className = "";
     container.hidden = true;
@@ -315,7 +412,14 @@
           const button = document.createElement("button");
           button.type = "button";
           button.className = "ghost ics-prepare-btn";
-          button.textContent = "Prepare calendar event…";
+          const icon = calendarIcon();
+          if (icon) {
+            const label = document.createElement("span");
+            label.textContent = "Prepare calendar event…";
+            button.append(icon, label);
+          } else {
+            button.textContent = "Prepare calendar event…";
+          }
           button.addEventListener("click", () => {
             options.onPrepareCalendarEvent(event, index, data);
           });
@@ -327,6 +431,7 @@
       });
     }
 
+    removeAttr(container, "aria-busy");
     container.className = "";
     container.replaceChildren(wrapper);
     container.hidden = false;
@@ -336,13 +441,35 @@
     const noun = total === 1 ? "event" : "events";
     status.textContent = `Showing ${events.length} of ${total} ${noun} · 50-event preview limit. Read-only preview.`;
     if (data.shortened) {
-      status.textContent += " Some long fields or extra events were shortened for preview.";
+      status.textContent += " Extra events or long fields were shortened for preview.";
     }
   }
 
   function render(data, status, options) {
     const container = panel();
     if (!container) return;
+    if (data && typeof data.then === "function") {
+      const token = ++renderToken;
+      showLoading(options?.loadingLabel || "Loading preview…");
+      return Promise.resolve(data).then(
+        (resolved) => {
+          if (token !== renderToken) return;
+          render(resolved, status, options);
+        },
+        (error) => {
+          if (token !== renderToken) return;
+          clear();
+          if (status) {
+            status.hidden = false;
+            status.textContent = error && typeof error.message === "string" && error.message
+              ? error.message
+              : "Preview could not be loaded.";
+          }
+        },
+      );
+    }
+    renderToken += 1;
+    removeAttr(container, "aria-busy");
     if (!data || typeof data !== "object") {
       clear();
       return;
@@ -362,7 +489,10 @@
     const tabular = document.createElement("table");
     const caption = document.createElement("caption");
     caption.textContent = zip ? "ZIP directory"
-      : data.type === "tsv" ? "TSV · Delimiter: tab" : "CSV · Delimiter: comma";
+      : data.type === "tsv" ? "TSV · Delimiter: tab"
+      : data.type === "json" ? "JSON"
+      : data.type === "xlsx" ? "Spreadsheet"
+      : "CSV · Delimiter: comma";
     tabular.append(caption);
 
     const thead = document.createElement("thead");
@@ -428,7 +558,7 @@
         : "";
       status.textContent = `Showing ${values.length} of ${data.total} rows · 100-row preview limit.${headerNote}`;
       if (data.shortened) {
-        status.textContent += " The preview shows up to 32 columns and 4,096 characters per cell.";
+        status.textContent += " Truncated at 32 columns or 4,096 chars per cell.";
       }
     }
 
@@ -452,12 +582,17 @@
 
       const meta = document.createElement("span");
       meta.className = "tabular-preview-meta";
+      const metaIcon = tableMetaIcon();
+      const metaText = document.createElement("span");
+      metaText.className = "tabular-preview-meta-text";
+      if (metaIcon) meta.append(metaIcon, metaText);
+      else meta.append(metaText);
 
       function updateMeta(useFirstRowHeader) {
         const shownRows = useFirstRowHeader ? Math.max(0, values.length - 1) : values.length;
         const rowNoun = shownRows === 1 ? "row" : "rows";
         const colNoun = columnCount === 1 ? "column" : "columns";
-        meta.textContent = useFirstRowHeader
+        metaText.textContent = useFirstRowHeader
           ? `${shownRows} data ${rowNoun} × ${columnCount} ${colNoun} · Read-only`
           : `${values.length} ${values.length === 1 ? "row" : "rows"} × ${columnCount} ${colNoun} · Read-only`;
       }
@@ -492,5 +627,5 @@
     updateStatus(false);
   }
 
-  window.morrowAttachmentDataPreview = { clear, render };
+  window.morrowAttachmentDataPreview = { clear, render, showLoading, setLoading };
 })();

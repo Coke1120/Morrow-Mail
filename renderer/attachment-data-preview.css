@@ -4,6 +4,7 @@
   --tabular-header-ink: var(--ink, #102822);
   --tabular-rownum-bg: #f3f7f4;
   --tabular-stripe-bg: #f9fbfa;
+  --tabular-hover-bg: #edf4ef;
   --tabular-border: #c6d8cd;
   padding: 12px;
 }
@@ -14,7 +15,59 @@
   --tabular-header-ink: #ffffff;
   --tabular-rownum-bg: #252928;
   --tabular-stripe-bg: #232625;
+  --tabular-hover-bg: #323b37;
   --tabular-border: #3f4844;
+}
+
+#attachment-preview-data.is-loading {
+  box-sizing: border-box;
+  min-width: 100%;
+  min-height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+}
+
+#attachment-preview-stage > #attachment-preview-data.is-loading {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+}
+
+#attachment-preview-data .data-preview-loader {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  text-align: center;
+  color: var(--muted);
+}
+
+#attachment-preview-data .data-preview-spinner {
+  width: 28px;
+  height: 28px;
+  border: 3px solid var(--line, #c6d8cd);
+  border-top-color: var(--accent-ink, #193c34);
+  border-radius: 50%;
+  animation: data-preview-spin 0.8s linear infinite;
+}
+
+#attachment-preview-data .data-preview-loader-label {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--muted);
+}
+
+@keyframes data-preview-spin {
+  to { transform: rotate(360deg); }
+}
+
+#attachment-preview-stage:has(> .stage-busy) #attachment-preview-data.is-loading .data-preview-loader {
+  display: none;
 }
 
 #attachment-preview-data.is-tabular-preview {
@@ -33,43 +86,60 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px 12px;
-  font-size: 13px;
+  gap: 6px 10px;
+  font-size: 12.5px;
   color: var(--ink);
 }
 
 #attachment-preview-data .tabular-header-toggle {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 7px;
+  min-height: 28px;
   padding: 3px 10px 3px 8px;
   border-radius: 7px;
   border: 1px solid var(--tabular-border);
   background: var(--tabular-surface);
   color: var(--ink);
   font-weight: 500;
+  white-space: nowrap;
   cursor: pointer;
   user-select: none;
+  transition: background-color 140ms ease, border-color 140ms ease;
 }
 
 #attachment-preview-data .tabular-header-toggle:hover {
-  background: var(--tabular-header-bg);
+  background: var(--tabular-hover-bg);
 }
 
+#attachment-preview-data input[type="checkbox"],
 #attachment-preview-data .tabular-header-toggle-input {
+  width: auto;
+  height: auto;
+  min-width: 15px;
+  min-height: 15px;
+  flex: none;
+  padding: 0;
   margin: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
   accent-color: var(--accent-ink, #193c34);
+  cursor: pointer;
 }
 
+#attachment-preview-data input[type="checkbox"]:focus-visible,
 #attachment-preview-data .tabular-header-toggle-input:focus-visible {
-  outline: 2px solid var(--accent-ink);
+  outline: 2px solid var(--accent-ink, #193c34);
   outline-offset: 2px;
 }
 
 #attachment-preview-data .tabular-preview-meta {
   display: inline-flex;
   align-items: center;
-  padding: 2px 8px;
+  gap: 5px;
+  min-height: 26px;
+  padding: 2px 9px;
   border-radius: 999px;
   border: 1px solid var(--tabular-border);
   background: var(--tabular-rownum-bg);
@@ -77,6 +147,12 @@
   font-size: 12px;
   font-weight: 500;
   font-variant-numeric: tabular-nums;
+}
+
+#attachment-preview-data .tabular-preview-meta svg.ico {
+  width: 13px;
+  height: 13px;
+  flex: none;
 }
 
 #attachment-preview-data table {
@@ -88,9 +164,11 @@
 
 #attachment-preview-data caption {
   text-align: start;
+  font-size: 12px;
   font-weight: 600;
-  padding-bottom: 8px;
-  color: var(--ink);
+  letter-spacing: 0.01em;
+  padding-bottom: 6px;
+  color: var(--muted);
 }
 
 #attachment-preview-data :is(th, td) {
@@ -326,6 +404,9 @@
 }
 
 #attachment-preview-data .ics-prepare-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   min-height: 30px;
   padding: 5px 12px;
   border-radius: 7px;
@@ -336,6 +417,13 @@
   font-size: 13px;
   font-weight: 500;
   cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+#attachment-preview-data .ics-prepare-btn svg.ico {
+  width: 14px;
+  height: 14px;
+  flex: none;
 }
 
 #attachment-preview-data .ics-prepare-btn:hover {
@@ -345,4 +433,33 @@
 #attachment-preview-data .ics-prepare-btn:focus-visible {
   outline: 2px solid var(--accent-ink);
   outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #attachment-preview-data,
+  #attachment-preview-data .data-preview-loader,
+  #attachment-preview-data .data-preview-spinner,
+  #attachment-preview-data .tabular-header-toggle,
+  #attachment-preview-data .ics-prepare-btn {
+    animation: none !important;
+    transition: none !important;
+  }
+}
+
+:root[data-reduced-motion="1"] #attachment-preview-data,
+:root[data-reduced-motion="1"] #attachment-preview-data .data-preview-loader,
+:root[data-reduced-motion="1"] #attachment-preview-data .data-preview-spinner,
+:root[data-reduced-motion="1"] #attachment-preview-data .tabular-header-toggle,
+:root[data-reduced-motion="1"] #attachment-preview-data .ics-prepare-btn {
+  animation: none !important;
+  transition: none !important;
+}
+
+@media (forced-colors: active) {
+  #attachment-preview-data input[type="checkbox"]:focus-visible,
+  #attachment-preview-data .tabular-header-toggle-input:focus-visible,
+  #attachment-preview-data .ics-prepare-btn:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
 }
