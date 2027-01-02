@@ -6065,7 +6065,8 @@ button.attachment-name:hover { text-decoration: underline; }
   text-align: start;
 }
 
-#reader button.ghost,
+#reader > button.ghost,
+#reader > :not(#compose) button.ghost,
 .suggest-list button {
   height: 28px;
   padding: 0 8px;
@@ -6074,7 +6075,8 @@ button.attachment-name:hover { text-decoration: underline; }
   color: var(--ink);
 }
 
-#reader button.ghost:hover,
+#reader > button.ghost:hover,
+#reader > :not(#compose) button.ghost:hover,
 .suggest-list button:hover { background: var(--hover); }
 
 .reader-actions button[aria-pressed="true"] { background: var(--selected); color: var(--accent-ink); }
@@ -6085,7 +6087,7 @@ button.attachment-name:hover { text-decoration: underline; }
   background: color-mix(in srgb, var(--star) 18%, transparent);
 }
 
-#reader h2 {
+#reader > h2 {
   padding: 16px 20px 2px;
   font-size: 18px;
   font-weight: 600;
@@ -6567,7 +6569,7 @@ html[data-window="compose"] .compose-window-controls {
   display: none;
 }
 
-.compose-win-btn {
+#compose .compose-win-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -6581,13 +6583,13 @@ html[data-window="compose"] .compose-window-controls {
   flex: none;
 }
 
-.compose-win-btn:hover:not(:disabled),
-.compose-win-btn:focus-visible:not(:disabled) {
+#compose .compose-win-btn:hover:not(:disabled),
+#compose .compose-win-btn:focus-visible:not(:disabled) {
   color: var(--ink);
   background: var(--hover);
 }
 
-.compose-win-btn:focus-visible {
+#compose .compose-win-btn:focus-visible {
   outline: 2px solid var(--accent-ink);
   outline-offset: 1px;
 }
@@ -6616,7 +6618,7 @@ html:not([data-window="compose"]) #compose[open][data-compose-mode="docked"] {
   border-bottom: 0;
   border-radius: 14px 14px 0 0;
   box-shadow: var(--shadow-pop);
-  z-index: 42;
+  z-index: 25;
 }
 
 html[data-macos-titlebar="inset"]:not([data-macos-fullscreen="1"]):not([data-window="compose"]) #compose[open][data-compose-mode="docked"]:not([data-compose-minimized="true"]) {

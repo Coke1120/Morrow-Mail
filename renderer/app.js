@@ -23403,6 +23403,7 @@ function paintReaderPending(email) {
   pane.morrowReaderSignature = null;
   pane.morrowReaderContentSignature = null;
   if (typeof pane.replaceChildren !== "function") return;
+  if (typeof detachComposeFromReaderPane === "function") detachComposeFromReaderPane(pane);
   parkReaderSaveListOpener();
   pane.replaceChildren();
   if (isReaderWindow()) pane.appendChild(readerCloseBar());
@@ -28024,6 +28025,7 @@ let composeWindowClosing = false;
 let composeCloseQueued = false;
 let composeHomeParent = null;
 let composeHomeNextSibling = null;
+let composeSwitchingPresentation = false;
 
 function rememberComposeHome(dialog) {
   if (!dialog || composeHomeParent) return;
@@ -28120,14 +28122,19 @@ function syncComposeOpenPresentation(dialog, targetMode) {
   if (wantModal === isCurrentlyModal) return;
   const active = typeof document !== "undefined" ? document.activeElement : null;
   const restoreFocus = !!(active && typeof dialog.contains === "function" && dialog.contains(active) && typeof active.focus === "function");
-  if (typeof dialog.close === "function") dialog.close();
-  if (wantModal) {
-    if (typeof dialog.showModal === "function") dialog.showModal();
-    else { dialog.open = true; dialog.setAttribute?.("open", ""); }
-  } else {
-    if (typeof dialog.show === "function") dialog.show();
-    else if (typeof dialog.showModal === "function") dialog.showModal();
-    else { dialog.open = true; dialog.setAttribute?.("open", ""); }
+  composeSwitchingPresentation = true;
+  try {
+    if (typeof dialog.close === "function") dialog.close();
+    if (wantModal) {
+      if (typeof dialog.showModal === "function") dialog.showModal();
+      else { dialog.open = true; dialog.setAttribute?.("open", ""); }
+    } else {
+      if (typeof dialog.show === "function") dialog.show();
+      else if (typeof dialog.showModal === "function") dialog.showModal();
+      else { dialog.open = true; dialog.setAttribute?.("open", ""); }
+    }
+  } finally {
+    composeSwitchingPresentation = false;
   }
   if (restoreFocus) {
     try { active.focus({ preventScroll: true }); } catch {}
@@ -28250,6 +28257,13 @@ function syncInlineComposeForReaderEmail(email) {
   return floatInlineComposeToDocked();
 }
 
+function detachComposeFromReaderPane(pane) {
+  const dialog = $("compose");
+  if (!pane || !dialog || dialog.parentNode !== pane) return;
+  if (dialog.open && !isComposeWindow()) floatInlineComposeToDocked();
+  else restoreComposeHome(dialog);
+}
+
 function preserveOrFloatInlineCompose(pane, email) {
   const dialog = $("compose");
   if (!dialog || !dialog.open || isComposeWindow()) {
@@ -28290,6 +28304,7 @@ function buildComposePopOutSeed() {
   const meta = state.composeMeta || {};
   const quote = state.composeQuote;
   const htmlBody = typeof readComposeEditorHtml === "function" ? readComposeEditorHtml() : "";
+  const popOutDirty = !state.composeQueued && composeSnapshot() !== state.composeBaseline;
   const seed = {
     title: composeEffectiveTitle(),
     kind: meta.kind || "new",
@@ -28309,13 +28324,17 @@ function buildComposePopOutSeed() {
     ...(state.composeDraftPdf ? { draftPdf: { ...state.composeDraftPdf } } : {}),
     ...(state.composeAttachments?.length ? { attachments: composeAttachmentList(state.composeAttachments) } : {}),
     ...(meta.inReplyTo ? { inReplyTo: meta.inReplyTo } : {}),
+    ...(Array.isArray(meta.references) && meta.references.length ? { references: [...meta.references] } : {}),
     ...(meta.threadId ? { threadId: meta.threadId } : {}),
     ...(meta.sourceMessageId ? { sourceMessageId: meta.sourceMessageId } : {}),
     ...(quote && !quote.inEditor ? { quote: quote.text || "", ...(quote.email ? { quoteEmail: quote.email } : {}) } : {}),
     ...($("schedule-preset")?.value ? { schedulePreset: $("schedule-preset").value } : {}),
     ...($("schedule-at")?.value ? { scheduleAt: $("schedule-at").value } : {}),
+    ...($("schedule-zone")?.value ? { scheduleZone: $("schedule-zone").value } : {}),
+    ...($("schedule-offset")?.value ? { scheduleOffset: $("schedule-offset").value } : {}),
     ...(state.agentReplyTodo ? { agentTodo: state.agentReplyTodo } : {}),
     ...(state.botDraftReview ? { botDraft: { proposalId: state.botDraftReview.proposalId || "" } } : {}),
+    ...(popOutDirty ? { popOutDirty: true } : {}),
     recoveredSnapshot: true,
     preserveDraftWording: true,
     skipRecipientDefaults: true,
@@ -28661,6 +28680,7 @@ function showReaderOpenError(message, emailId, accountId = state.accountId) {
   const pane = $("reader");
   if (!pane) return;
   pane.removeAttribute("aria-busy");
+  if (typeof detachComposeFromReaderPane === "function") detachComposeFromReaderPane(pane);
   parkReaderSaveListOpener();
   pane.replaceChildren();
   const heading = document.createElement("h2");
@@ -28836,6 +28856,7 @@ async function openCompose(seed) {
     ordinaryDraftResume: fields.ordinaryDraftResume === true,
     baseTitle,
     inReplyTo: fields.inReplyTo || "",
+    ...(Array.isArray(fields.references) && fields.references.length ? { references: [...fields.references] } : {}),
     threadId: fields.threadId || "",
     attachmentReviewUnverified: !!(fields.draftId || fields.recoveredSnapshot || fields.botDraft || fields.partialReceipt || fields.htmlBody),
   };
@@ -28867,16 +28888,22 @@ async function openCompose(seed) {
   window.morrowComposeScheduleZone?.reset();
   $("schedule-preset").value = fields.schedulePreset || "1h";
   $("schedule-at").value = typeof fields.scheduleAt === "string" ? fields.scheduleAt : "";
+  if ($("schedule-zone") && typeof fields.scheduleZone === "string") $("schedule-zone").value = fields.scheduleZone;
   const fileInput = $("compose-file");
   if (fileInput) fileInput.value = "";
   resetComposeDrop();
   setComposeAttachError("");
   paintComposeAttachments();
   syncScheduleFields();
+  if ($("schedule-offset") && typeof fields.scheduleOffset === "string" && fields.scheduleOffset) {
+    $("schedule-offset").value = fields.scheduleOffset;
+    syncScheduleFields();
+  }
   syncCompose();
   paintComposeChrome();
   paintQuoteBody();
-  const seededWording = !fields.draftId && (fields.body || (fields.fromMailTemplate && (fields.subject || fields.htmlBody)));
+  const seededWording = fields.popOutDirty === true
+    || (!fields.draftId && (fields.body || (fields.fromMailTemplate && (fields.subject || fields.htmlBody))));
   state.composeBaseline = seededWording ? "" : composeSnapshot();
   const targetMode = resolveInitialComposeMode(fields);
   mountComposeForMode($("compose"), targetMode, { minimized: false, scrollIntoView: false, layout: false, fields });
@@ -46277,13 +46304,13 @@ function wire() {
   if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
     document.addEventListener("close", (event) => {
       const compose = $("compose");
-      if (compose && event?.target === compose && compose.open) {
+      if (compose && event?.target === compose && (composeSwitchingPresentation || compose.open)) {
         event.stopImmediatePropagation();
       }
     }, true);
   }
   $("compose").addEventListener("close", () => {
-    if (!$("compose").open) {
+    if (!composeSwitchingPresentation && !$("compose").open) {
       closeComposeReplyScopePreview();
       window.morrowComposeRecipientReview?.reset();
       if (composeCalendarPicker) cancelComposeCalendarSlots();

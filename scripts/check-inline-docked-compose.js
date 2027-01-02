@@ -194,6 +194,11 @@ test("HTML & CSS contracts: 4 WCAG AA controls, docked/inline/modal/minimized ru
   assert.match(css, /data-compose-mode="modal"/, "centered modal compose CSS rule exists");
   assert.match(css, /html\[data-window="compose"\]\s+\.compose-window-controls\s*\{\s*display:\s*none;\s*\}/, "detached window hides main-window compose controls");
   assert.match(css, /html\[data-macos-titlebar="inset"\]:not\(\[data-macos-fullscreen="1"\]\):not\(\[data-window="compose"\]\)\s+#compose\[open\]\[data-compose-mode="docked"\]:not\(\[data-compose-minimized="true"\]\)/, "macOS inset titlebar clearance applied to docked compose without overriding minimized 40px height");
+  assert.match(css, /#reader\s*>\s*button\.ghost,\s*#reader\s*>\s*:not\(#compose\)\s+button\.ghost,/, "#reader ghost button rule excludes inline #compose");
+  assert.match(css, /#reader\s*>\s*button\.ghost:hover,\s*#reader\s*>\s*:not\(#compose\)\s+button\.ghost:hover,/, "#reader ghost button hover rule excludes inline #compose");
+  assert.doesNotMatch(css, /#reader\s+h2\s*\{/, "#reader h2 rule must be scoped to direct child #reader > h2");
+  assert.match(css, /#reader\s*>\s*h2\s*\{/, "#reader > h2 rule exists");
+  assert.match(css, /#compose\[open\]\[data-compose-mode="docked"\]\s*\{[^}]*z-index:\s*25;/s, "docked compose z-index stays at 25 below #notice (30) and .organize-menu (40)");
 });
 
 test("New Mail defaults to non-blocking Docked Compose with Minimize, Expand/Center, and Restore", async (t) => {
@@ -376,4 +381,168 @@ test("Standalone ?role=compose window mode and botDraftReview modal preview guar
   await main.ui.run("submitComposeSend()");
   assert.equal(main.get("compose-preview").open, true, "botDraftReview MUST always force modal #compose-preview");
   assert.equal(main.ipcCalls.filter((c) => c.channel === "mail:scheduleSend" || c.channel === "mail:send").length, 0);
+});
+
+test("Pop-out preserves unsaved dirty state for edited draftId and bodyless To/Subject drafts (plus references & schedule zone)", async (t) => {
+  // Case A: Existing draftId edited after save -> popOutDirty=true -> standalone close prompts dirty review
+  const mainA = makeFixture(t);
+  await mainA.ui.run(`openReaderCompose("reply")`);
+  mainA.ui.run(`
+    state.composeMeta.references = ["<ref-1@fixture.invalid>", "<ref-2@fixture.invalid>"];
+    $("compose-body").value = "Saved draft body.";
+    paintComposeEditor("Saved draft body.");
+    syncComposePlainFromEditor();
+  `);
+  await mainA.ui.run("saveDraft()");
+  assert.equal(mainA.ui.run("state.draftId"), "draft-42");
+  // Now make unsaved edit after saveDraft() + set schedule zone/offset
+  mainA.ui.run(`
+    $("compose-body").value = "Saved draft body plus unsaved edit.";
+    paintComposeEditor("Saved draft body plus unsaved edit.");
+    syncComposePlainFromEditor();
+    $("schedule-preset").value = "custom";
+    $("schedule-at").value = "2027-01-03T10:30";
+    $("schedule-zone").value = "Asia/Hong_Kong";
+    const opt = document.createElement("option");
+    opt.value = "1798943400000";
+    opt.textContent = "HKT";
+    $("schedule-offset").appendChild(opt);
+    $("schedule-offset").value = "1798943400000";
+  `);
+  assert.equal(await mainA.ui.run("popOutComposeToWindow()"), true);
+  const seedA = mainA.poppedOut[0];
+  assert.equal(seedA.draftId, "draft-42");
+  assert.equal(seedA.popOutDirty, true, "edited saved draft must mark popOutDirty=true");
+  assert.deepEqual(seedA.references, ["<ref-1@fixture.invalid>", "<ref-2@fixture.invalid>"]);
+  assert.equal(seedA.scheduleZone, "Asia/Hong_Kong");
+  assert.equal(seedA.scheduleOffset, "1798943400000");
+
+  const winA = makeFixture(t, { composeWindow: true });
+  winA.ui.context.popOutSeedA = seedA;
+  await winA.ui.run("openCompose(popOutSeedA)");
+  assert.equal(winA.ui.run("state.composeBaseline"), "", "popOutDirty keeps empty baseline for existing draftId");
+  assert.equal(winA.ui.run("composeSnapshot() !== state.composeBaseline"), true, "popped-out edited draft is dirty");
+  assert.deepEqual(Array.from(winA.ui.run("state.composeMeta.references")), ["<ref-1@fixture.invalid>", "<ref-2@fixture.invalid>"]);
+  assert.equal(winA.get("schedule-zone").value, "Asia/Hong_Kong");
+  const closeTaskA = winA.ui.run("requestComposeClose()");
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(winA.get("compose-close-review").open, true, "closing popped-out dirty draft prompts unsaved review");
+  winA.get("draft-close-keep").click();
+  assert.equal(await closeTaskA, false);
+
+  // Case B: Unsaved new mail with empty body and only To/Subject filled -> popOutDirty=true -> dirty in standalone window
+  const mainB = makeFixture(t);
+  await mainB.ui.run("presentCompose(newMailSeed())");
+  mainB.ui.run(`
+    $("compose-to").value = "solo@fixture.invalid";
+    $("compose-subject").value = "Subject without body";
+  `);
+  assert.equal(await mainB.ui.run("popOutComposeToWindow()"), true);
+  const seedB = mainB.poppedOut[0];
+  assert.equal(seedB.draftId, undefined);
+  assert.equal(seedB.body, "");
+  assert.equal(seedB.popOutDirty, true, "bodyless To/Subject edit must mark popOutDirty=true");
+
+  const winB = makeFixture(t, { composeWindow: true });
+  winB.ui.context.popOutSeedB = seedB;
+  await winB.ui.run("openCompose(popOutSeedB)");
+  assert.equal(winB.ui.run("state.composeBaseline"), "", "popOutDirty keeps empty baseline for bodyless To/Subject draft");
+  assert.equal(winB.ui.run("composeSnapshot() !== state.composeBaseline"), true, "popped-out bodyless draft is dirty");
+  const closeTaskB = winB.ui.run("requestComposeClose()");
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(winB.get("compose-close-review").open, true, "closing popped-out bodyless dirty draft prompts unsaved review");
+  winB.get("draft-close-keep").click();
+  assert.equal(await closeTaskB, false);
+});
+
+test("Inline compose survives paintReaderPending() and showReaderOpenError() by floating to docked", async (t) => {
+  const f = makeFixture(t);
+  const compose = f.get("compose");
+  const reader = f.get("reader");
+
+  await f.ui.run(`openReaderCompose("reply")`);
+  assert.equal(compose.dataset.composeMode, "inline");
+  assert.equal(reader.contains(compose), true);
+  f.ui.run(`
+    $("compose-body").value = "Do not evaporate on pending.";
+    paintComposeEditor("Do not evaporate on pending.");
+    syncComposePlainFromEditor();
+  `);
+
+  f.ui.run(`paintReaderPending(fixtureMsg2)`);
+  assert.equal(compose.isConnected, true, "#compose remains connected after paintReaderPending()");
+  assert.equal(compose.open, true, "#compose stays open after paintReaderPending()");
+  assert.equal(compose.dataset.composeMode, "docked", "inline compose floats to docked before paintReaderPending()");
+  assert.equal(reader.contains(compose), false);
+  assert.equal(f.get("compose-body").value, "Do not evaporate on pending.");
+
+  // Re-mount inline on msg-1 and trigger showReaderOpenError()
+  f.ui.run(`state.email = fixtureMsg1; renderReader(false); setComposeMode("inline");`);
+  assert.equal(compose.dataset.composeMode, "inline");
+  assert.equal(reader.contains(compose), true);
+  f.ui.run(`
+    $("compose-body").value = "Do not evaporate on open error.";
+    paintComposeEditor("Do not evaporate on open error.");
+    syncComposePlainFromEditor();
+  `);
+
+  f.ui.run(`showReaderOpenError("Temporary read error", "msg-1", "acc-1")`);
+  assert.equal(compose.isConnected, true, "#compose remains connected after showReaderOpenError()");
+  assert.equal(compose.open, true, "#compose stays open after showReaderOpenError()");
+  assert.equal(compose.dataset.composeMode, "docked", "inline compose floats to docked before showReaderOpenError()");
+  assert.equal(reader.contains(compose), false);
+  assert.equal(f.get("compose-body").value, "Do not evaporate on open error.");
+
+  // Closed compose parked inside #reader is restored home instead of orphaned
+  compose.close();
+  reader.appendChild(compose);
+  assert.equal(reader.contains(compose), true);
+  f.ui.run(`paintReaderPending(fixtureMsg2)`);
+  assert.equal(compose.isConnected, true, "closed #compose parked in #reader is restored home before replaceChildren");
+  assert.equal(reader.contains(compose), false);
+  assert.equal(f.document.body.contains(compose), true);
+});
+
+test("Presentation mode switching suppresses synchronous close teardown side effects", async (t) => {
+  const f = makeFixture(t);
+  const compose = f.get("compose");
+
+  await f.ui.run("presentCompose(newMailSeed())");
+  assert.equal(compose.dataset.composeMode, "docked");
+
+  // Arm auxiliary compose panels/state that the real close listener tears down
+  f.ui.run(`
+    state.composeTeardownCounters = { ai: 0, scope: 0, stopDraft: 0, inbox: 0 };
+    const origCloseAi = closeComposeAi;
+    closeComposeAi = (...args) => { state.composeTeardownCounters.ai += 1; return origCloseAi(...args); };
+    const origCloseScope = closeComposeReplyScopePreview;
+    closeComposeReplyScopePreview = (...args) => { state.composeTeardownCounters.scope += 1; return origCloseScope(...args); };
+    const origStopDraft = stopDraftWrite;
+    stopDraftWrite = (...args) => { state.composeTeardownCounters.stopDraft += 1; return origStopDraft(...args); };
+    const origCloseInbox = closeComposeInboxPicker;
+    closeComposeInboxPicker = (...args) => { state.composeTeardownCounters.inbox += 1; return origCloseInbox(...args); };
+    state.composeInboxPicker = { selected: new Set(), cursors: [] };
+  `);
+
+  // Switch docked -> modal -> docked (triggers synchronous dialog.close() in JSDOM)
+  f.get("compose-expand").click();
+  assert.equal(compose.open, true);
+  assert.equal(compose.dataset.composeMode, "modal");
+  assert.deepEqual(JSON.parse(f.ui.run("JSON.stringify(state.composeTeardownCounters)")), { ai: 0, scope: 0, stopDraft: 0, inbox: 0 }, "docked -> modal must not run close teardown");
+  assert.ok(f.ui.run("state.composeInboxPicker"), "docked -> modal preserves composeInboxPicker");
+
+  f.get("compose-expand").click();
+  assert.equal(compose.open, true);
+  assert.equal(compose.dataset.composeMode, "docked");
+  assert.deepEqual(JSON.parse(f.ui.run("JSON.stringify(state.composeTeardownCounters)")), { ai: 0, scope: 0, stopDraft: 0, inbox: 0 }, "modal -> docked must not run close teardown");
+  assert.ok(f.ui.run("state.composeInboxPicker"), "modal -> docked preserves composeInboxPicker");
+
+  // Verify a genuine close still runs teardown normally
+  compose.close();
+  assert.equal(compose.open, false);
+  const afterRealClose = JSON.parse(f.ui.run("JSON.stringify(state.composeTeardownCounters)"));
+  assert.equal(afterRealClose.ai, 1, "genuine close still calls closeComposeAi");
+  assert.equal(afterRealClose.scope, 1, "genuine close still calls closeComposeReplyScopePreview");
+  assert.equal(afterRealClose.stopDraft, 1, "genuine close still calls stopDraftWrite");
+  assert.equal(afterRealClose.inbox, 1, "genuine close still calls closeComposeInboxPicker");
 });
