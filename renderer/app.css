@@ -5751,6 +5751,7 @@ button.attachment-name:hover { text-decoration: underline; }
   padding-bottom: 24px;
 }
 
+#reader[aria-busy="true"]:has(> .body-pending),
 #reader:has(> .body-pending) {
   display: flex;
   flex-direction: column;
