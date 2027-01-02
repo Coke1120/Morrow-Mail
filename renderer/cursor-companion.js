@@ -5,7 +5,7 @@
   const CUSTOM_STORAGE_KEY = "morrow.cursorCompanion.custom.v1";
   const BUILTIN_PETS = Object.freeze(["morrow", "dog", "cat", "lion", "tiger", "elephant", "panda"]);
   const VALID_PREFS = new Set(["morrow", "dog", "cat", "lion", "tiger", "elephant", "panda", "custom", "off"]);
-  const DEFAULT_PREF = "morrow";
+  const DEFAULT_PREF = "off";
   const MAX_CUSTOM_GIF_BYTES = 512 * 1024;
   const CANVAS_SIZE = 88;
   const SPRITE_SIZE = 44;
@@ -179,10 +179,7 @@
     if (pref === "custom") {
       const custom = readCustomGif();
       if (custom) return { walk: custom.walkDataUrl, rest: custom.restDataUrl };
-      return {
-        walk: "./assets/cursor-pets/morrow-walk.gif",
-        rest: "./assets/cursor-pets/morrow-rest.png",
-      };
+      return null;
     }
     if (BUILTIN_PETS.includes(pref)) {
       return {
@@ -190,10 +187,7 @@
         rest: "./assets/cursor-pets/" + pref + "-rest.png",
       };
     }
-    return {
-      walk: "./assets/cursor-pets/morrow-walk.gif",
-      rest: "./assets/cursor-pets/morrow-rest.png",
-    };
+    return null;
   }
 
   const changeListeners = new Set();
@@ -308,6 +302,10 @@
     const notice = doc.getElementById("notice");
     if (notice && !notice.classList.contains("is-dismissing")) {
       pushRect(notice);
+    }
+    const spamUndo = doc.getElementById("spam-undo-toast");
+    if (spamUndo && !spamUndo.hidden && !spamUndo.classList.contains("is-dismissing")) {
+      pushRect(spamUndo);
     }
     if (typeof doc.querySelectorAll === "function") {
       const dialogs = doc.querySelectorAll("dialog[open]");
@@ -826,7 +824,7 @@
       }
       if (doc.body) {
         obstacleObserver = new global.MutationObserver(scheduleObstacleSync);
-        obstacleObserver.observe(doc.body, { subtree: true, attributes: true, attributeFilter: ["open"] });
+        obstacleObserver.observe(doc.body, { subtree: true, attributes: true, attributeFilter: ["open", "data-spam-undo-active"] });
       }
       const notice = doc.getElementById("notice");
       if (notice) {

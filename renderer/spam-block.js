@@ -10,11 +10,16 @@
   const SELF_BLOCK_MESSAGE = "You cannot block your own email address.";
   const INVALID_EMAIL_MESSAGE = "Enter a valid email address.";
   const PROTECTED_GMAIL_LABELS = new Set(["__gmail_all__", "SENT", "DRAFT", "TRASH", "SPAM", "UNREAD", "STARRED", "IMPORTANT", "CHAT"]);
+  const SPAM_UNDO_TIMEOUT_MS = 8000;
   const SVG_NS = "http://www.w3.org/2000/svg";
 
   let host = null;
   let dialogSession = null;
   let blockedLoadGen = 0;
+  let spamUndoSession = null;
+  let spamUndoSerial = 0;
+  const markSpamInflight = new Set();
+  const wiredToasts = new WeakSet();
 
   function isDialogBusy() {
     return !!dialogSession?.busy;
@@ -447,7 +452,17 @@
     }
   }
 
-  async function applyGmailSpamChange(email, addLabelIds, removeLabelIds, statusText, undoLabel) {
+  function assertActionOutcomesOk(data, fallbackMessage) {
+    const outcomes = Array.isArray(data?.outcomes) ? data.outcomes : [];
+    const failed = outcomes.find(
+      row => row && (row.status === "failed" || row.status === "not_attempted" || row.status === "unknown")
+    );
+    if (failed) {
+      throw new Error(failed.error || fallbackMessage || "Could not complete mail action.");
+    }
+  }
+
+  async function applyGmailSpamChange(email, addLabelIds, removeLabelIds, statusText, undoLabel, options = {}) {
     const account = findAccount(email.accountId);
     const labels = host?.providerLabelTree && host?.providerPayloadFor
       ? host.providerLabelTree(host.providerPayloadFor(account)?.folders || [])
@@ -472,19 +487,24 @@
     if (Array.isArray(host?.state?.selectedIds)) {
       host.state.selectedIds = host.state.selectedIds.filter(id => String(id) !== String(email.id));
     }
-    if (host?.showGmailSpamUndo) {
-      host.showGmailSpamUndo(statusText, {
-        accountId: email.accountId,
-        emailId: email.id,
-        addLabelIds: removeLabelIds.slice(),
-        removeLabelIds: addLabelIds.slice(),
-        label: undoLabel,
-      });
-    } else {
-      host?.showStatus?.(statusText, false);
+    if (!options.suppressHostUndo) {
+      if (host?.showGmailSpamUndo) {
+        host.showGmailSpamUndo(statusText, {
+          accountId: email.accountId,
+          emailId: email.id,
+          addLabelIds: removeLabelIds.slice(),
+          removeLabelIds: addLabelIds.slice(),
+          label: undoLabel,
+        });
+      } else {
+        host?.showStatus?.(statusText, false);
+      }
     }
-    if (!isReaderWindow() && host?.loadList) await host.loadList();
-    else if (isReaderWindow() && host?.renderReader) {
+    if (!isReaderWindow() && host?.loadList) {
+      try {
+        await host.loadList();
+      } catch { /* list refresh error must not swallow a completed spam move or Undo toast */ }
+    } else if (isReaderWindow() && host?.renderReader) {
       if (host.state.email) {
         host.state.email.folderId = addLabelIds.includes("SPAM") ? "SPAM" : "INBOX";
         host.state.email.folderWellKnownName = addLabelIds.includes("SPAM") ? "junkemail" : "inbox";
@@ -494,17 +514,49 @@
     return data;
   }
 
-  async function performMarkAsSpam(email) {
+  async function performMarkAsSpam(email, options = {}) {
     const account = findAccount(email.accountId);
     if (!account) throw new Error("That mailbox is no longer connected.");
+    const originFolderId = String(email.folderId || "INBOX");
+    const originFolder = foldersOf(account).find(f => f && String(f.id) === originFolderId);
+    const originWellKnown = canonicalRole(originFolder?.wellKnownName || originFolder?.wellKnown || email.folderWellKnownName)
+      || (originFolderId.toUpperCase() === "INBOX" ? "inbox" : "");
+    const originFolderName = originFolder?.name || (originWellKnown === "inbox" ? "Inbox" : originFolderId || "Inbox");
+    const connectionProof = currentAccountProof(email.accountId);
+
     if (isGmailApi(account)) {
       const removeLabelIds = removableGmailLabelsForSpam(email, account);
-      await applyGmailSpamChange(email, ["SPAM"], removeLabelIds, "Marked as spam.", "Restore message from Spam");
-      return { moved: true, kind: "gmail_api" };
+      await applyGmailSpamChange(
+        email,
+        ["SPAM"],
+        removeLabelIds,
+        "Marked as spam.",
+        "Restore message from Spam",
+        { suppressHostUndo: !!options.useUndoToast }
+      );
+      return {
+        moved: true,
+        kind: "gmail_api",
+        undoPlan: {
+          kind: "gmail_api",
+          accountId: email.accountId,
+          emailId: email.id,
+          email,
+          addLabelIds: removeLabelIds.slice(),
+          removeLabelIds: ["SPAM"],
+          originFolderId,
+          originWellKnown,
+          originFolderName,
+          connectionProof,
+          label: "Marked as spam",
+        },
+      };
     }
     const junk = findJunkFolder(account);
     const destLabel = junk ? (junk.name || junk.id) : "Spam";
-    const epoch = host?.beginRemovalRequest ? host.beginRemovalRequest([email], "move", destLabel) : undefined;
+    const epoch = !options.useUndoToast && host?.beginRemovalRequest
+      ? host.beginRemovalRequest([email], "move", destLabel)
+      : undefined;
     const data = await host.call("mail:moveToFolder", {
       emailId: email.id,
       accountId: email.accountId,
@@ -512,7 +564,39 @@
       ...(junk ? { targetFolderId: junk.id } : {}),
       targetWellKnown: "junkemail",
     });
-    if (!isReaderWindow() && host?.finishRemoval) {
+    if (options.useUndoToast) {
+      assertActionOutcomesOk(data, "Could not mark message as spam.");
+    }
+    const actionId = data?.pending?.[0]?.actionId || data?.outcomes?.[0]?.actionId || "";
+    const opId = data?.opIds?.[0] || data?.outcomes?.[0]?.opId || "";
+    const movedEmailId = data?.newEmailId || data?.emailId || data?.outcomes?.[0]?.newId || email.id;
+    const spamFolderId = data?.targetFolderId || data?.folderId || (junk ? junk.id : "SPAM");
+    if (options.useUndoToast) {
+      const currentEmailId = host?.state?.email ? String(host.state.email.id) : "";
+      if (currentEmailId === String(email.id) && !isReaderWindow()) {
+        host.invalidateReaderOpen?.();
+        host.state.email = null;
+        host.state.thread = [];
+        host.renderReader?.(false);
+      }
+      if (Array.isArray(host?.state?.emails)) {
+        host.state.emails = host.state.emails.filter(row => row && String(row.id) !== String(email.id));
+      }
+      if (Array.isArray(host?.state?.selectedIds)) {
+        host.state.selectedIds = host.state.selectedIds.filter(id => String(id) !== String(email.id));
+      }
+      if (!isReaderWindow() && host?.loadList) {
+        try {
+          await host.loadList();
+        } catch { /* list refresh error must not swallow a completed spam move or Undo toast */ }
+      } else if (isReaderWindow() && host?.renderReader) {
+        if (host.state?.email && String(host.state.email.id) === String(email.id)) {
+          host.state.email.folderId = spamFolderId;
+          host.state.email.folderWellKnownName = "junkemail";
+        }
+        host.renderReader(false);
+      }
+    } else if (!isReaderWindow() && host?.finishRemoval) {
       await host.finishRemoval(email, "Marked as spam.", data, destLabel, epoch);
     } else {
       if (host?.state?.email && String(host.state.email.id) === String(email.id) && junk) {
@@ -522,7 +606,307 @@
       host?.renderReader?.(false);
       host?.showStatus?.("Marked as spam.", false);
     }
-    return { moved: true, kind: "move" };
+    return {
+      moved: true,
+      kind: "move",
+      undoPlan: {
+        kind: "move",
+        accountId: email.accountId,
+        emailId: email.id,
+        movedEmailId,
+        actionId,
+        opId,
+        email,
+        spamFolderId,
+        originFolderId,
+        originWellKnown,
+        originFolderName,
+        connectionProof,
+        label: "Marked as spam",
+      },
+    };
+  }
+
+  function clearSpamUndoTimers(session) {
+    if (!session) return;
+    if (session.expireTimer) {
+      clearTimeout(session.expireTimer);
+      session.expireTimer = 0;
+    }
+    if (session.tickTimer) {
+      clearTimeout(session.tickTimer);
+      session.tickTimer = 0;
+    }
+  }
+
+  function ensureSpamUndoToast() {
+    let toast = el("spam-undo-toast");
+    if (toast) {
+      wireSpamUndoToast(toast);
+      return toast;
+    }
+    if (typeof document !== "object" || !document.body) return null;
+    toast = document.createElement("div");
+    toast.id = "spam-undo-toast";
+    toast.className = "spam-undo-toast";
+    toast.setAttribute("role", "status");
+    toast.setAttribute("aria-live", "polite");
+    toast.setAttribute("aria-atomic", "true");
+    toast.hidden = true;
+
+    const text = document.createElement("span");
+    text.id = "spam-undo-text";
+    text.className = "spam-undo-text";
+    text.textContent = "Marked as spam";
+
+    const sep = document.createElement("span");
+    sep.className = "spam-undo-sep";
+    sep.setAttribute("aria-hidden", "true");
+    sep.textContent = "·";
+
+    const undoBtn = document.createElement("button");
+    undoBtn.type = "button";
+    undoBtn.id = "spam-undo-btn";
+    undoBtn.className = "ghost spam-undo-btn";
+    undoBtn.dataset.action = "undo-spam";
+    undoBtn.textContent = "Undo (8s)";
+
+    const dismissBtn = document.createElement("button");
+    dismissBtn.type = "button";
+    dismissBtn.id = "spam-undo-dismiss";
+    dismissBtn.className = "ghost spam-undo-dismiss";
+    dismissBtn.setAttribute("aria-label", "Dismiss");
+    const xIcon = closeIcon(13);
+    if (xIcon) dismissBtn.appendChild(xIcon);
+    else dismissBtn.textContent = "×";
+
+    toast.append(text, sep, undoBtn, dismissBtn);
+    document.body.appendChild(toast);
+    wireSpamUndoToast(toast);
+    return toast;
+  }
+
+  function wireSpamUndoToast(toast) {
+    if (!toast || wiredToasts.has(toast)) return;
+    wiredToasts.add(toast);
+    el("spam-undo-btn")?.addEventListener("click", () => {
+      executeSpamUndo().catch(() => {});
+    });
+    el("spam-undo-dismiss")?.addEventListener("click", () => {
+      if (!spamUndoSession?.busy) dismissSpamUndoToast();
+    });
+  }
+
+  function dismissSpamUndoToast(expectedSerial) {
+    if (expectedSerial !== undefined && (!spamUndoSession || spamUndoSession.serial !== expectedSerial)) return;
+    if (spamUndoSession) {
+      clearSpamUndoTimers(spamUndoSession);
+      spamUndoSession.expired = true;
+      spamUndoSession = null;
+    }
+    const toast = el("spam-undo-toast");
+    if (toast) {
+      toast.hidden = true;
+      delete toast.dataset.spamUndoActive;
+    }
+  }
+
+  function paintSpamUndoToast() {
+    const toast = ensureSpamUndoToast();
+    if (!toast) return;
+    if (!spamUndoSession || spamUndoSession.expired) {
+      toast.hidden = true;
+      delete toast.dataset.spamUndoActive;
+      return;
+    }
+    const textEl = el("spam-undo-text");
+    const undoBtn = el("spam-undo-btn");
+    const dismissBtn = el("spam-undo-dismiss");
+    if (textEl) textEl.textContent = spamUndoSession.label || "Marked as spam";
+    if (undoBtn) {
+      if (spamUndoSession.busy) {
+        undoBtn.disabled = true;
+        undoBtn.setAttribute("aria-busy", "true");
+        undoBtn.textContent = "Undoing…";
+      } else {
+        const remainingMs = Math.max(0, spamUndoSession.expiresAt - Date.now());
+        const secs = Math.max(1, Math.ceil(remainingMs / 1000));
+        undoBtn.disabled = false;
+        undoBtn.setAttribute("aria-busy", "false");
+        undoBtn.textContent = `Undo (${secs}s)`;
+      }
+    }
+    if (dismissBtn) dismissBtn.disabled = !!spamUndoSession.busy;
+    toast.hidden = false;
+    toast.dataset.spamUndoActive = "1";
+  }
+
+  function showSpamUndoToast(plan, options = {}) {
+    if (!plan) return;
+    dismissSpamUndoToast();
+    const timeoutMs = Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+      ? options.timeoutMs
+      : SPAM_UNDO_TIMEOUT_MS;
+    const serial = ++spamUndoSerial;
+    const session = {
+      serial,
+      ...plan,
+      timeoutMs,
+      expiresAt: Date.now() + timeoutMs,
+      busy: false,
+      expired: false,
+      expireTimer: 0,
+      tickTimer: 0,
+    };
+    spamUndoSession = session;
+    paintSpamUndoToast();
+
+    const scheduleTick = () => {
+      if (!spamUndoSession || spamUndoSession.serial !== serial || spamUndoSession.busy || spamUndoSession.expired) return;
+      const remaining = spamUndoSession.expiresAt - Date.now();
+      if (remaining <= 0) {
+        dismissSpamUndoToast(serial);
+        return;
+      }
+      paintSpamUndoToast();
+      spamUndoSession.tickTimer = setTimeout(scheduleTick, Math.min(1000, remaining));
+    };
+
+    session.expireTimer = setTimeout(() => {
+      if (!spamUndoSession || spamUndoSession.serial !== serial || spamUndoSession.busy) return;
+      dismissSpamUndoToast(serial);
+    }, timeoutMs);
+    if (timeoutMs > 1000) {
+      session.tickTimer = setTimeout(scheduleTick, 1000);
+    }
+  }
+
+  async function executeSpamUndo() {
+    if (!spamUndoSession || spamUndoSession.busy || spamUndoSession.expired) return false;
+    const s = spamUndoSession;
+    s.busy = true;
+    clearSpamUndoTimers(s);
+    paintSpamUndoToast();
+    try {
+      if (s.connectionProof && currentAccountProof(s.accountId) !== s.connectionProof) {
+        throw new Error("The mailbox changed. Undo is no longer available.");
+      }
+      const account = findAccount(s.accountId);
+      if (!account) throw new Error("That mailbox is no longer connected.");
+
+      if (s.kind === "gmail_api") {
+        const labels = host?.providerLabelTree && host?.providerPayloadFor
+          ? host.providerLabelTree(host.providerPayloadFor(account)?.folders || [])
+          : [];
+        const data = await host.call("mail:modifyMessageLabels", {
+          accountId: s.accountId,
+          emailId: s.emailId,
+          addLabelIds: s.addLabelIds.slice(),
+          removeLabelIds: s.removeLabelIds.slice(),
+        });
+        if (host?.stampLabelIds && s.email) {
+          host.stampLabelIds(s.email, labels, s.addLabelIds, s.removeLabelIds, data?.labelIds);
+        }
+        if (!isReaderWindow() && host?.loadList) {
+          try {
+            await host.loadList();
+          } catch { /* list refresh error must not mask a completed undo */ }
+        } else if (isReaderWindow() && host?.renderReader) {
+          if (host.state?.email && String(host.state.email.id) === String(s.emailId)) {
+            host.state.email.folderId = s.originFolderId || "INBOX";
+            host.state.email.folderWellKnownName = s.originWellKnown || "inbox";
+          }
+          host.renderReader(false);
+        }
+      } else {
+        let undoData;
+        if (!isReaderWindow() && (s.actionId || s.opId)) {
+          undoData = await host.call(
+            "mail:undoRemoval",
+            s.actionId ? { actionIds: [s.actionId] } : { opIds: [s.opId] }
+          );
+        } else {
+          undoData = await host.call("mail:moveToFolder", {
+            emailId: s.movedEmailId || s.emailId,
+            accountId: s.accountId,
+            folderId: s.spamFolderId,
+            targetFolderId: s.originFolderId,
+            ...(s.originWellKnown ? { targetWellKnown: s.originWellKnown } : {}),
+          });
+        }
+        assertActionOutcomesOk(undoData, "Could not undo Mark as spam.");
+        if (!isReaderWindow() && host?.loadList) {
+          try {
+            await host.loadList();
+          } catch { /* list refresh error must not mask a completed undo */ }
+        } else if (isReaderWindow() && host?.renderReader) {
+          if (host.state?.email && String(host.state.email.id) === String(s.emailId)) {
+            host.state.email.folderId = s.originFolderId;
+            host.state.email.folderWellKnownName = s.originWellKnown || "";
+          }
+          host.renderReader(false);
+        }
+      }
+      dismissSpamUndoToast(s.serial);
+      host?.showStatus?.(`Moved back to ${s.originFolderName || "Inbox"}.`, false);
+      return true;
+    } catch (error) {
+      dismissSpamUndoToast(s.serial);
+      host?.showStatus?.(error?.message || String(error), true);
+      return false;
+    }
+  }
+
+  async function markAsSpamImmediate(email, options = {}) {
+    if (!email) return { moved: false };
+    if (typeof options.current === "function" && !options.current()) {
+      host?.showStatus?.("The mailbox changed. Review the message again.", true);
+      return { moved: false };
+    }
+    const account = findAccount(email.accountId);
+    if (!account) {
+      host?.showStatus?.("That mailbox is no longer connected.", true);
+      return { moved: false };
+    }
+    const elig = spamEligibility(email, account);
+    if (!elig.allowed) {
+      host?.showStatus?.(elig.reason, true);
+      return { moved: false };
+    }
+    if (elig.inSpam) return { moved: false };
+    const busyKey = `${email.accountId}:${email.id}`;
+    if (markSpamInflight.has(busyKey)) return { moved: false };
+    markSpamInflight.add(busyKey);
+    try {
+      const res = await performMarkAsSpam(email, { useUndoToast: true });
+      if (res?.moved && res.undoPlan) {
+        showSpamUndoToast(res.undoPlan, { timeoutMs: options.undoTimeoutMs });
+      }
+      return res;
+    } catch (error) {
+      host?.showStatus?.(error?.message || String(error), true);
+      return { moved: false, error };
+    } finally {
+      markSpamInflight.delete(busyKey);
+    }
+  }
+
+  function getSpamUndoState() {
+    if (!spamUndoSession || spamUndoSession.expired) {
+      return { active: false, busy: false };
+    }
+    return {
+      active: true,
+      busy: !!spamUndoSession.busy,
+      kind: spamUndoSession.kind,
+      accountId: spamUndoSession.accountId,
+      emailId: spamUndoSession.emailId,
+      actionId: spamUndoSession.actionId || "",
+      opId: spamUndoSession.opId || "",
+      originFolderId: spamUndoSession.originFolderId,
+      expiresAt: spamUndoSession.expiresAt,
+      timeoutMs: spamUndoSession.timeoutMs,
+    };
   }
 
   async function performNotSpam(email) {
@@ -1366,10 +1750,9 @@
       bar.appendChild(btn);
       return;
     }
-    const btn = helpers.readerButton("mark-spam", "Mark as spam", () => openMarkAsSpamDialog(email), helpers.strokeIcon?.(spamIconShapes, undefined, spamIconMeta));
-    btn.title = "Mark as spam…";
+    const btn = helpers.readerButton("mark-spam", "Mark as spam", () => markAsSpamImmediate(email), helpers.strokeIcon?.(spamIconShapes, undefined, spamIconMeta));
+    btn.title = "Mark as spam";
     btn.setAttribute("aria-label", "Mark as spam");
-    btn.setAttribute("aria-haspopup", "dialog");
     bar.appendChild(btn);
   }
 
@@ -1385,13 +1768,12 @@
         elig.allowed ? "" : elig.reason
       );
     } else {
-      const item = helpers.appendMenuAction(
+      helpers.appendMenuAction(
         menu,
-        "Mark as spam…",
-        context.run((rows, current) => openMarkAsSpamDialog(rows[0], { current })),
+        "Mark as spam",
+        context.run((rows, current) => markAsSpamImmediate(rows[0], { current })),
         elig.allowed ? "" : elig.reason
       );
-      if (elig.allowed) item?.setAttribute("aria-haspopup", "dialog");
     }
 
     if (!isReaderWindow()) {
@@ -1498,6 +1880,7 @@
     NO_JUNK_OR_TRASH_MESSAGE,
     SELF_BLOCK_MESSAGE,
     INVALID_EMAIL_MESSAGE,
+    SPAM_UNDO_TIMEOUT_MS,
     normalizeBareEmail,
     extractSenderAddress,
     collectSelfEmails,
@@ -1508,6 +1891,10 @@
     blockScopeDescription,
     removableGmailLabelsForSpam,
     performMarkAsSpam,
+    markAsSpamImmediate,
+    executeSpamUndo,
+    dismissSpamUndoToast,
+    getSpamUndoState,
     performNotSpam,
     undoGmailSpam,
     saveBlockSenderRule,

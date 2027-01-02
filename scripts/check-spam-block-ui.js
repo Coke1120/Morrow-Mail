@@ -162,11 +162,287 @@ test("Independent reader window hides Block sender menu item and checkbox while 
   `);
   await tick();
   const labels = [...f.document.querySelectorAll('#organize-menu [role="menuitem"]')].map(n => n.textContent);
-  assert.equal(labels.includes("Mark as spam…"), true);
+  assert.equal(labels.includes("Mark as spam"), true);
   assert.equal(labels.includes("Block sender…"), false, "Window::Reader must hide Block sender");
+  const markSpamItem = [...f.document.querySelectorAll('#organize-menu [role="menuitem"]')].find(n => n.textContent === "Mark as spam");
+  assert.equal(markSpamItem?.getAttribute("aria-haspopup"), null, "1-click Mark as spam menu item must not claim aria-haspopup=dialog");
   f.window.morrowSpamBlock.openMarkAsSpamDialog(f.ui.run("state.email"));
   assert.equal(f.document.getElementById("spam-block-check-wrap").hidden, true);
   assert.equal(f.document.getElementById("spam-block-reader-note").hidden, false);
+});
+
+test("V25-W1-B #9b: 1-click Mark as spam runs without modal, supports 8s Undo restore (Gmail & IMAP), handles timeout and no-Junk errors", async t => {
+  const f = setupFixture(t);
+  const api = f.window.morrowSpamBlock;
+  assert.equal(api.SPAM_UNDO_TIMEOUT_MS, 8000, "Default spam Undo timeout must be 8000ms");
+
+  // Add an IMAP account with a real Junk folder
+  f.ui.run(`
+    state.accounts.push({
+      id: 'im-junk', email: 'me@imap-junk.test', imapUsername: 'me@imap-junk.test', platform: 'imap', imapSmtpProfile: 'custom', authKind: 'password', mailTransport: 'imap',
+      bodyEpoch: 1, imapSmtpCustom: { imap: { host: 'imap.fixture.invalid', port: 993, tls: true }, smtp: { host: 'smtp.fixture.invalid', port: 465, tls: true } },
+      folders: { primary: [
+        { id: 'INBOX', name: 'Inbox', wellKnownName: 'inbox' },
+        { id: 'Junk', name: 'Junk', wellKnownName: 'junkemail' },
+      ], more: [] }
+    });
+  `);
+
+  const dialog = f.document.getElementById("spam-block-dialog");
+
+  // 1. Reader Mark as spam button triggers 1-click Gmail spam move (no modal) + 8s Undo toast -> Undo restores INBOX & Label_News
+  const gmMsg = { id: "m-1click-gm", accountId: "gm", folderId: "Label_News", fromAddress: "promo@cold.example" };
+  const bar = f.document.createElement("div");
+  api.appendReaderButtons(bar, gmMsg, {
+    readerButton: (action, label, onClick) => {
+      const btn = f.document.createElement("button");
+      btn.dataset.action = action;
+      btn.textContent = label;
+      btn.addEventListener("click", onClick);
+      return btn;
+    },
+  });
+  const markBtn = bar.querySelector('button[data-action="mark-spam"]');
+  assert.ok(markBtn, "Reader bar must render Mark as spam button");
+  assert.equal(markBtn.getAttribute("aria-haspopup"), null, "1-click Mark as spam button must not set aria-haspopup=dialog");
+
+  f.calls.length = 0;
+  markBtn.click();
+  await tick();
+  assert.equal(dialog.hasAttribute("open"), false, "1-click Mark as spam must not open confirmation modal");
+  const moveCall = f.calls.find(c => c.channel === "mail:modifyMessageLabels");
+  assert.ok(moveCall, "1-click Mark as spam must call mail:modifyMessageLabels");
+  assert.deepEqual(Array.from(moveCall.payload.addLabelIds), ["SPAM"]);
+  assert.deepEqual(Array.from(moveCall.payload.removeLabelIds), ["INBOX", "Label_News"]);
+
+  const toast = f.document.getElementById("spam-undo-toast");
+  const undoBtn = f.document.getElementById("spam-undo-btn");
+  assert.ok(toast && !toast.hidden, "8s Undo toast must be visible after 1-click Mark as spam");
+  assert.equal(toast.querySelectorAll("[style]").length, 0, "Undo toast must contain zero inline style attributes");
+  assert.match(f.document.getElementById("spam-undo-text").textContent, /Marked as spam/);
+  assert.match(undoBtn.textContent, /^Undo \([78]s\)$/);
+  const undoState = api.getSpamUndoState();
+  assert.equal(undoState.active, true);
+  assert.equal(undoState.timeoutMs, 8000);
+
+  // Click Undo within 8s -> restores INBOX + Label_News and removes SPAM with 0 confirmation modal
+  undoBtn.click();
+  await tick();
+  assert.equal(toast.hidden, true, "Toast must hide after Undo completes");
+  assert.equal(api.getSpamUndoState().active, false);
+  const labelCalls = f.calls.filter(c => c.channel === "mail:modifyMessageLabels");
+  assert.equal(labelCalls.length, 2);
+  assert.deepEqual(Array.from(labelCalls[1].payload.addLabelIds), ["INBOX", "Label_News"]);
+  assert.deepEqual(Array.from(labelCalls[1].payload.removeLabelIds), ["SPAM"]);
+
+  // 2. Organize menu 1-click Mark as spam on IMAP (with Junk) -> mail:moveToFolder -> Undo moves back to INBOX
+  f.calls.length = 0;
+  f.ui.run(`
+    state.emails = [{ id: 'm-1click-im', accountId: 'im-junk', folderId: 'INBOX', fromAddress: 'spam@bulk.example', subject: 'Bulk' }];
+    state.email = state.emails[0];
+    openOrganizeMenu(state.email, 20, 20);
+  `);
+  await tick();
+  const menuItems = [...f.document.querySelectorAll('#organize-menu [role="menuitem"]')];
+  const spamMenuBtn = menuItems.find(n => n.textContent === "Mark as spam");
+  const blockMenuBtn = menuItems.find(n => n.textContent === "Block sender…");
+  assert.ok(spamMenuBtn, "Organize menu must include 1-click Mark as spam");
+  assert.ok(blockMenuBtn, "Organize menu must retain Block sender…");
+  assert.equal(blockMenuBtn.getAttribute("aria-haspopup"), "dialog", "Block sender… must keep aria-haspopup=dialog");
+
+  spamMenuBtn.click();
+  await tick();
+  assert.equal(dialog.hasAttribute("open"), false, "Organize menu Mark as spam must not open modal");
+  const imapMove = f.calls.find(c => c.channel === "mail:moveToFolder");
+  assert.ok(imapMove);
+  assert.equal(imapMove.payload.targetFolderId, "Junk");
+  assert.equal(imapMove.payload.targetWellKnown, "junkemail");
+  assert.equal(toast.hidden, false);
+
+  undoBtn.click();
+  await tick();
+  const imapMoves = f.calls.filter(c => c.channel === "mail:moveToFolder");
+  assert.equal(imapMoves.length, 2);
+  assert.equal(imapMoves[1].payload.folderId, "Junk");
+  assert.equal(imapMoves[1].payload.targetFolderId, "INBOX");
+  assert.equal(imapMoves[1].payload.targetWellKnown, "inbox");
+  assert.equal(toast.hidden, true);
+
+  // 3. IMAP without Junk folder -> non-destructive error notice, no modal, no delete, no Undo toast
+  f.calls.length = 0;
+  const noJunkMsg = { id: "m-nojunk-1click", accountId: "im-nojunk", folderId: "INBOX", fromAddress: "promo@cold.example" };
+  const noJunkRes = await api.markAsSpamImmediate(noJunkMsg);
+  assert.equal(noJunkRes.moved, false);
+  assert.equal(dialog.hasAttribute("open"), false);
+  assert.equal(toast.hidden, true, "Failed Mark as spam must not show Undo toast");
+  assert.equal(f.calls.some(c => c.channel === "mail:delete"), false);
+  const lastStatus = f.ui.run("globalThis.__statuses.at(-1)");
+  assert.equal(lastStatus.err, true);
+  assert.match(lastStatus.text, /no Spam or Junk folder/);
+
+  // 4. Undo timeout expiry auto-hides toast and makes late Undo click a no-op
+  f.calls.length = 0;
+  await api.markAsSpamImmediate({ id: "m-expire", accountId: "gm", folderId: "INBOX", fromAddress: "promo@cold.example" }, { undoTimeoutMs: 50 });
+  assert.equal(toast.hidden, false);
+  assert.equal(api.getSpamUndoState().active, true);
+  await new Promise(resolve => setTimeout(resolve, 90));
+  assert.equal(toast.hidden, true, "Undo toast must auto-hide after timeout");
+  assert.equal(api.getSpamUndoState().active, false);
+  undoBtn.click();
+  await tick();
+  assert.equal(f.calls.filter(c => c.channel === "mail:modifyMessageLabels").length, 1, "Expired toast must not trigger restore IPC");
+
+  // 5. Block sender… retains explicit dialog and self-address guard
+  f.ui.run(`
+    state.accounts[0].bodyEpoch = 1;
+    state.emails = [{ id: 'm-blk', accountId: 'gm', folderId: 'INBOX', fromAddress: 'promo@cold.example', subject: 'Promo' }];
+    state.email = state.emails[0];
+    openOrganizeMenu(state.email, 20, 20);
+  `);
+  await tick();
+  [...f.document.querySelectorAll('#organize-menu [role="menuitem"]')].find(n => n.textContent === "Block sender…").click();
+  await tick();
+  assert.equal(dialog.hasAttribute("open"), true, "Block sender… must still open confirmation dialog");
+  dialog.close();
+});
+
+test("V25-W1-B #9b Rust mailbox-state contract: outcomes check, mail:undoRemoval fast-path, reader fallback, and Undo failure reporting", async t => {
+  const f = setupFixture(t);
+  const api = f.window.morrowSpamBlock;
+  const spamBlockCss = fs.readFileSync(require.resolve("../renderer/spam-block.css"), "utf8");
+  assert.match(spamBlockCss, /body:has\([\s\S]*#notice:not\(\.is-dismissing\)[\s\S]*\.spam-undo-toast\s*\{\s*bottom:\s*72px;/, "CSS must lift .spam-undo-toast above visible #notice");
+
+  f.ui.run(`
+    state.accounts.push({
+      id: 'im-rust', email: 'me@imap-rust.test', imapUsername: 'me@imap-rust.test', platform: 'imap', imapSmtpProfile: 'custom', authKind: 'password', mailTransport: 'imap',
+      folders: { primary: [
+        { id: 'INBOX', name: 'Inbox', wellKnownName: 'inbox' },
+        { id: 'Junk', name: 'Junk', wellKnownName: 'junkemail' },
+      ], more: [] }
+    });
+    const origCall = call;
+    globalThis.__moveRes = null;
+    globalThis.__undoRes = null;
+    call = async (channel, payload) => {
+      globalThis.__calls.push({ channel, payload });
+      if (channel === 'mail:moveToFolder' && globalThis.__moveRes) {
+        const res = globalThis.__moveRes;
+        globalThis.__moveRes = null;
+        return res;
+      }
+      if (channel === 'mail:undoRemoval') {
+        const res = globalThis.__undoRes || { outcomes: [{ id: payload.actionIds?.[0] || payload.opIds?.[0], kind: 'undo', status: 'completed' }] };
+        globalThis.__undoRes = null;
+        return res;
+      }
+      return origCall(channel, payload);
+    };
+  `);
+
+  // (i) mail:moveToFolder resolves with outcomes:[{status:"failed", error}] -> preserves state.email/emails, no Undo toast, err=true
+  f.calls.length = 0;
+  f.ui.run(`
+    state.emails = [{ id: 'm-rust-fail', accountId: 'im-rust', folderId: 'INBOX', fromAddress: 'x@bad.example' }];
+    state.email = state.emails[0];
+    globalThis.__moveRes = { pending: [], outcomes: [{ id: 'm-rust-fail', status: 'failed', error: 'Mailbox read-only' }], opIds: [] };
+  `);
+  const failRes = await api.markAsSpamImmediate(f.ui.run("state.email"));
+  assert.equal(failRes.moved, false);
+  const toastBeforeSuccess = f.document.getElementById("spam-undo-toast");
+  assert.ok(!toastBeforeSuccess || toastBeforeSuccess.hidden, "Failed outcomes must not show Undo toast");
+  assert.equal(f.ui.run("state.email?.id"), "m-rust-fail");
+  assert.equal(f.ui.run("state.emails.length"), 1);
+  assert.equal(f.ui.run("globalThis.__statuses.at(-1).err"), true);
+  assert.match(f.ui.run("globalThis.__statuses.at(-1).text"), /Mailbox read-only/);
+
+  // (ii-a) Main window pending[0].actionId -> Undo calls mail:undoRemoval({ actionIds: [actionId] })
+  f.calls.length = 0;
+  f.ui.run(`
+    state.emails = [{ id: 'm-rust-act', accountId: 'im-rust', folderId: 'INBOX', fromAddress: 'x@bad.example' }];
+    state.email = state.emails[0];
+    globalThis.__moveRes = { pending: [{ actionId: 'act-9001' }], outcomes: [{ id: 'm-rust-act', status: 'accepted' }], opIds: [] };
+  `);
+  const actRes = await api.markAsSpamImmediate(f.ui.run("state.email"));
+  assert.equal(actRes.moved, true);
+  const toast = f.document.getElementById("spam-undo-toast");
+  const undoBtn = f.document.getElementById("spam-undo-btn");
+  assert.ok(toast && !toast.hidden, "Undo toast must be visible");
+  assert.equal(f.ui.run("state.email"), null);
+  assert.equal(f.ui.run("state.emails.length"), 0);
+  undoBtn.click();
+  await tick();
+  const undoActCall = f.calls.find(c => c.channel === "mail:undoRemoval");
+  assert.ok(undoActCall, "Main window with pending[0].actionId must call mail:undoRemoval");
+  assert.deepEqual(Array.from(undoActCall.payload.actionIds), ["act-9001"]);
+  assert.equal(f.calls.filter(c => c.channel === "mail:moveToFolder").length, 1, "Must not fall back to mail:moveToFolder when mail:undoRemoval runs");
+  assert.equal(f.ui.run("globalThis.__statuses.at(-1).err"), false);
+  assert.match(f.ui.run("globalThis.__statuses.at(-1).text"), /Moved back to Inbox/);
+
+  // (ii-b) Main window opIds[0] (no actionId) -> Undo calls mail:undoRemoval({ opIds: [opId] })
+  f.calls.length = 0;
+  f.ui.run(`
+    state.emails = [{ id: 'm-rust-op', accountId: 'im-rust', folderId: 'INBOX', fromAddress: 'x@bad.example' }];
+    state.email = state.emails[0];
+    globalThis.__moveRes = { pending: [], outcomes: [{ id: 'm-rust-op', status: 'completed', opId: 'op-777' }], opIds: ['op-777'] };
+  `);
+  await api.markAsSpamImmediate(f.ui.run("state.email"));
+  undoBtn.click();
+  await tick();
+  const undoOpCall = f.calls.find(c => c.channel === "mail:undoRemoval");
+  assert.ok(undoOpCall, "Main window with opIds[0] must call mail:undoRemoval");
+  assert.deepEqual(Array.from(undoOpCall.payload.opIds), ["op-777"]);
+
+  // (iii) Undo returns outcomes:[{status:"failed", error}] -> reports err=true and never claims Moved back to …
+  f.calls.length = 0;
+  f.ui.run(`
+    state.emails = [{ id: 'm-rust-undofail', accountId: 'im-rust', folderId: 'INBOX', fromAddress: 'x@bad.example' }];
+    state.email = state.emails[0];
+    globalThis.__moveRes = { pending: [{ actionId: 'act-fail-1' }], outcomes: [{ id: 'm-rust-undofail', status: 'accepted' }], opIds: [] };
+    globalThis.__undoRes = { pending: [], outcomes: [{ id: 'm-rust-undofail', actionId: 'act-fail-1', status: 'failed', error: 'This Undo is no longer available.' }] };
+  `);
+  await api.markAsSpamImmediate(f.ui.run("state.email"));
+  undoBtn.click();
+  await tick();
+  assert.equal(toast.hidden, true);
+  const undoFailStatus = f.ui.run("globalThis.__statuses.at(-1)");
+  assert.equal(undoFailStatus.err, true);
+  assert.match(undoFailStatus.text, /This Undo is no longer available/);
+  assert.equal(/Moved back to/i.test(undoFailStatus.text), false, "Failed Undo must never show Moved back to …");
+
+  // (iv) Window::Reader does not call mail:undoRemoval (not allowlisted) and falls back to mail:moveToFolder while checking outcomes
+  const r = setupFixture(t, { readerWindow: true });
+  r.ui.run(`
+    state.accounts.push({
+      id: 'im-rdr', email: 'me@imap-rdr.test', imapUsername: 'me@imap-rdr.test', platform: 'imap', imapSmtpProfile: 'custom', authKind: 'password', mailTransport: 'imap',
+      folders: { primary: [
+        { id: 'INBOX', name: 'Inbox', wellKnownName: 'inbox' },
+        { id: 'Junk', name: 'Junk', wellKnownName: 'junkemail' },
+      ], more: [] }
+    });
+    const origCall = call;
+    globalThis.__rdrMoveCount = 0;
+    call = async (channel, payload) => {
+      globalThis.__calls.push({ channel, payload });
+      if (channel === 'mail:moveToFolder') {
+        globalThis.__rdrMoveCount += 1;
+        if (globalThis.__rdrMoveCount === 1) {
+          return { pending: [{ actionId: 'act-rdr-1' }], outcomes: [{ id: payload.emailId, status: 'accepted' }], opIds: ['op-rdr-1'] };
+        }
+        return { outcomes: [{ id: payload.emailId, status: 'failed', error: 'Reader undo rejected' }] };
+      }
+      return origCall(channel, payload);
+    };
+  `);
+  const rdrMsg = { id: "m-rdr-1", accountId: "im-rdr", folderId: "INBOX", fromAddress: "x@bad.example" };
+  await r.window.morrowSpamBlock.markAsSpamImmediate(rdrMsg);
+  r.document.getElementById("spam-undo-btn").click();
+  await tick();
+  assert.equal(r.calls.some(c => c.channel === "mail:undoRemoval"), false, "Window::Reader must never invoke mail:undoRemoval");
+  assert.equal(r.calls.filter(c => c.channel === "mail:moveToFolder").length, 2, "Window::Reader must fall back to mail:moveToFolder");
+  const rdrFailStatus = r.ui.run("globalThis.__statuses.at(-1)");
+  assert.equal(rdrFailStatus.err, true);
+  assert.match(rdrFailStatus.text, /Reader undo rejected/);
+  assert.equal(/Moved back to/i.test(rdrFailStatus.text), false);
 });
 
 test("submitSpamBlockDialog restricts no-Junk notice to isImapNoJunk && !moveError and never masks moveError", async t => {

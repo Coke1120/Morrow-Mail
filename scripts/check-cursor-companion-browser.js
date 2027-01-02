@@ -224,22 +224,63 @@ async function run() {
       state.prefs.accent = "#193c34";
     `);
 
-    // 1. Default "morrow" active on load, resting with 0 rAF and loaded PNG.
-    const defaultState = await waitFor(async () => {
+    // 1. Fresh boot defaults to "off": 0 #cursor-companion DOM nodes, 0 rAF, 0 listeners, even after pointermove.
+    const freshBoot = await evalPage(`(() => {
+      syncCursorCompanionSettingsUi();
+      return {
+        debug: window.morrowCursorCompanion.getDebugState(),
+        domExists: !!document.getElementById("cursor-companion"),
+        selectValue: document.getElementById("pref-cursor-companion")?.value || "",
+      };
+    })()`);
+    assert.equal(freshBoot.debug.pref, "off", "Fresh boot default companion pref must be off");
+    assert.equal(freshBoot.debug.active, false, "Fresh boot companion must be inactive");
+    assert.equal(freshBoot.debug.state, "off", "Fresh boot companion state must be off");
+    assert.equal(freshBoot.debug.rafId, 0, "Fresh boot companion must have rafId === 0");
+    assert.equal(freshBoot.debug.frameCount, 0, "Fresh boot companion must have 0 frames");
+    assert.equal(freshBoot.debug.listenersBound, false, "Fresh boot companion must bind 0 runtime listeners");
+    assert.equal(freshBoot.domExists, false, "Fresh boot must mount 0 #cursor-companion DOM nodes");
+    assert.equal(freshBoot.selectValue, "off", "Settings select must reflect default off preference");
+
+    // Moving pointer while default off must keep 0 DOM nodes and 0 rAF timers.
+    await cdp("Input.dispatchMouseEvent", { type: "mouseMoved", x: 320, y: 260 });
+    await sleep(80);
+    const afterOffMove = await evalPage(`(() => ({
+      debug: window.morrowCursorCompanion.getDebugState(),
+      domExists: !!document.getElementById("cursor-companion"),
+    }))()`);
+    assert.equal(afterOffMove.debug.active, false);
+    assert.equal(afterOffMove.debug.rafId, 0);
+    assert.equal(afterOffMove.debug.frameCount, 0);
+    assert.equal(afterOffMove.domExists, false, "Pointer movement while off must not mount #cursor-companion");
+    pass("fresh-boot-default-off");
+
+    // 1b. Opting into "morrow" via #pref-cursor-companion mounts companion cleanly in resting state with 0 rAF.
+    await evalPage(`(() => {
+      const sel = document.getElementById("pref-cursor-companion");
+      sel.value = "morrow";
+      sel.dispatchEvent(new Event("change", { bubbles: true }));
+    })()`);
+    const morrowState = await waitFor(async () => {
       const info = await evalPage(`(() => {
         const s = window.morrowCursorCompanion.getDebugState();
         const img = document.querySelector("#cursor-companion .cursor-companion-img");
-        return img && img.complete && img.naturalWidth > 0 ? { ...s, naturalWidth: img.naturalWidth } : null;
+        return img && img.complete && img.naturalWidth > 0 ? {
+          ...s,
+          naturalWidth: img.naturalWidth,
+          status: document.getElementById("pref-save-status-pref-cursor-companion")?.textContent || "",
+        } : null;
       })()`);
       return info;
-    }, { label: "default morrow rest image loaded" });
-    assert.equal(defaultState.pref, "morrow", "Default companion must be morrow");
-    assert.equal(defaultState.active, true, "Default companion must be active");
-    assert.equal(defaultState.state, "resting", "Default companion must start in resting state");
-    assert.equal(defaultState.rafId, 0, "Default resting companion must have rafId === 0");
-    assert.equal(defaultState.isWalkSrc, false, "Default resting companion must use static PNG");
-    assert.ok(defaultState.src.endsWith("morrow-rest.png"), `Expected morrow-rest.png, got ${defaultState.src}`);
-    pass("default-morrow-loaded");
+    }, { label: "opt-in morrow rest image loaded" });
+    assert.equal(morrowState.pref, "morrow", "Opt-in companion must be morrow");
+    assert.equal(morrowState.active, true, "Opt-in companion must be active");
+    assert.equal(morrowState.state, "resting", "Opt-in companion must start in resting state");
+    assert.equal(morrowState.rafId, 0, "Opt-in resting companion must have rafId === 0");
+    assert.equal(morrowState.isWalkSrc, false, "Opt-in resting companion must use static PNG");
+    assert.ok(morrowState.src.endsWith("morrow-rest.png"), `Expected morrow-rest.png, got ${morrowState.src}`);
+    assert.equal(morrowState.status, "Saved.", "Selecting morrow must report Saved.");
+    pass("opt-in-morrow-loaded");
 
     // 2. All 7 built-in pets load cleanly via Settings select & show Saved.
     for (const pet of BUILTIN_PETS) {
@@ -465,17 +506,19 @@ async function run() {
     assert.ok(customRest.src.startsWith("data:image/png;base64,"), "Custom GIF must return to extracted PNG on leave");
     assert.equal(customRest.rafId, 0);
 
-    // Remove custom GIF while active pref is "custom" -> reverts to morrow and clears custom storage key.
+    // Remove custom GIF while active pref is "custom" -> reverts to default "off" and clears custom storage key.
     const afterRemove = await evalPage(`(() => {
       document.getElementById("pref-cursor-companion-remove").click();
       return {
         pref: window.morrowCursorCompanion.getPreference(),
+        domExists: !!document.getElementById("cursor-companion"),
         customKey: localStorage.getItem(window.morrowCursorCompanion.CUSTOM_STORAGE_KEY),
         customDisabled: document.querySelector('#pref-cursor-companion option[value="custom"]').disabled,
         removeHidden: document.getElementById("pref-cursor-companion-remove").hidden,
       };
     })()`);
-    assert.equal(afterRemove.pref, "morrow");
+    assert.equal(afterRemove.pref, "off");
+    assert.equal(afterRemove.domExists, false);
     assert.equal(afterRemove.customKey, null);
     assert.equal(afterRemove.customDisabled, true);
     assert.equal(afterRemove.removeHidden, true);
