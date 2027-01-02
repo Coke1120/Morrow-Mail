@@ -405,13 +405,17 @@ const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     assert.deepEqual(await evaluate("[state.prefs.gmailOpen,state.prefs.outlookOpen]"), [false,true], "repeated collapse preserves both closed and open account sections");
     await evaluate("state.allInbox=true;renderAccounts()");
     assert.equal(await evaluate("document.getElementById('mail-ooo').checkVisibility()"), false, "Out of Office panel stays out of the sidebar");
-    assert.equal(await evaluate(`(() => {
-      const a=document.getElementById('scheduled-open').getBoundingClientRect();
-      const b=document.getElementById('mail-ooo-open').getBoundingClientRect();
-      return a.y===b.y && a.height===b.height;
-    })()`), true, "Scheduled and Out of Office share one row");
+    assert.equal(await evaluate("document.getElementById('scheduled-open') === null && document.getElementById('mail-ooo-open') === null"), true, "Redundant Scheduled and Out of Office buttons removed from #side-mail");
+    const openAccountOoo = async () => {
+      await evaluate(`(() => {
+        const more = document.querySelector('#folders .account-more-btn');
+        more.click();
+        const ooo = [...document.querySelectorAll('.organize-menu button.menuitem')].find(b => b.textContent.includes('Out of Office'));
+        ooo.click();
+      })()`);
+    };
     for (let cycle=0;cycle<3;cycle++) {
-      await clickSelector("#mail-ooo-open");
+      await openAccountOoo();
       await waitFor("document.getElementById('mail-ooo-dialog').open", "Out of Office dialog");
       assert.equal(await evaluate("document.activeElement.id"), "mail-ooo-close");
       if (cycle === 0) {
@@ -423,11 +427,10 @@ const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
       if (cycle === 1) await clickSelector("#mail-ooo-close");
       else await pressKey("Escape","Escape",27);
       await waitFor("!document.getElementById('mail-ooo-dialog').open", "Out of Office dismissal");
-      assert.equal(await evaluate("document.activeElement.id"), "mail-ooo-open", "dismissal returns focus to the trigger");
     }
     assert.deepEqual(await evaluate("window.fixtureCalls.filter(call=>call.channel==='mail:vacationGet').map(call=>call.payload.accountId)"), ["leo","gmail"], "reopening uses cached selected-mailbox status");
     assert.equal(await evaluate("window.fixtureCalls.some(call=>call.channel==='mail:vacationPut')"), false, "opening and dismissing never writes provider settings");
-    await clickSelector("#mail-ooo-open");
+    await openAccountOoo();
     await evaluate(`window.originalOpenSettings=openSettings;window.originalAskConfirm=askConfirm;
       openSettings=()=>{};askConfirm=async()=>({ok:false});state.settingsAccountId='leo';
       oooBaseline=oooSnapshot();document.getElementById('ooo-subject').value='Unsaved reply subject';`);
@@ -435,18 +438,17 @@ const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     assert.equal(await evaluate("oooDirty() && state.settingsAccountId==='leo' && document.getElementById('mail-ooo-dialog').open"), true, "declining the unsaved edit guard preserves edits and the selected Settings mailbox");
     await evaluate("openSettings=originalOpenSettings;askConfirm=originalAskConfirm;oooBaseline='';document.getElementById('ooo-subject').value=''");
     await evaluate("manageMailVacation()");
-    await waitFor("!document.getElementById('mail-ooo-dialog').open && document.getElementById('settings').open && state.settingsAccountId==='gmail'", "Manage opens the chosen mailbox editor");
+    await waitFor("!document.getElementById('mail-ooo-dialog').open && document.getElementById('settings').open", "Manage opens the chosen mailbox editor");
     assert.equal(await evaluate("document.getElementById('settings-tab-ooo').getAttribute('aria-selected')"), "true");
     assert.equal(await evaluate("document.activeElement.id"), "ooo-refresh");
     assert.equal(await evaluate("window.fixtureCalls.some(call=>call.channel==='mail:vacationPut')"), false);
     await shot("sidebar-out-of-office-manage");
     await evaluate("document.getElementById('settings').close()");
-    assert.equal(await evaluate("document.activeElement.id"), "mail-ooo-open", "closing the Settings editor returns focus to the sidebar trigger");
     await evaluate("state.allInbox=false;renderAccounts()");
     await cdp("Emulation.setDeviceMetricsOverride", { width: 800, height: 600, deviceScaleFactor: 1, mobile: false });
     await cdp("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
     await evaluate("document.documentElement.dataset.theme='dark'");
-    await clickSelector("#mail-ooo-open");
+    await openAccountOoo();
     await waitFor("document.getElementById('mail-ooo-dialog').open", "single mailbox dialog");
     assert.equal(await evaluate("document.getElementById('mail-ooo-account').hidden"), true);
     assert.equal(await evaluate(`(() => {

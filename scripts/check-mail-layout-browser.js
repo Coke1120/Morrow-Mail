@@ -542,7 +542,7 @@ async function verifyCompactShellHeader(page, initialize) {
    const headerEl = document.querySelector('.workspace > header');
    const headerHidden = getComputedStyle(headerEl).display === 'none';
    const compose = document.getElementById('compose-open');
-   const scheduled = document.getElementById('scheduled-open');
+   const folderTools = document.querySelector('#side-mail .folder-tools');
    const sideMail = document.getElementById('side-mail');
    const listHead = document.getElementById('list-head');
    const messages = document.getElementById('messages');
@@ -551,7 +551,7 @@ async function verifyCompactShellHeader(page, initialize) {
    const back = readerActions.querySelector('[data-action="reader-back"]');
    const forward = readerActions.querySelector('[data-action="reader-forward"]');
    const reply = readerActions.querySelector('[data-action="reply"]');
-   const controls = ['#list-title', '#refresh', '#select-visible', '#list-filter', '#compact-filters-open', '#compact-search-open', '#mail-view-open']
+   const controls = ['#list-title', '#refresh', '#select-visible', '#unified-search-bar', '#compact-filters-open', '#mail-view-open']
     .map(sel => {
      const el = document.querySelector(sel);
      const r = el.getBoundingClientRect();
@@ -574,7 +574,7 @@ async function verifyCompactShellHeader(page, initialize) {
    const readerInsideBar = readerButtons.every(b => b.left >= readerRect.left - 0.5 && b.right <= readerRect.right + 0.5);
    return {
     headerHidden,
-    composeInSidebar: sideMail.contains(compose) && compose.getBoundingClientRect().bottom <= scheduled.getBoundingClientRect().top + 1,
+    composeInSidebar: sideMail.contains(compose) && compose.getBoundingClientRect().bottom <= folderTools.getBoundingClientRect().top + 1,
     topAligned: Math.abs(compose.getBoundingClientRect().top - messages.getBoundingClientRect().top) <= 2 && Math.abs(messages.getBoundingClientRect().top - reader.getBoundingClientRect().top) <= 2,
     sameRow,
     expectSingleRow: singleRow,

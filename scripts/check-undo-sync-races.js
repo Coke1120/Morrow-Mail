@@ -1122,13 +1122,13 @@ test('non-Outbox undo keeps remaining pending Outbox Undo send banner visible an
 test('Scheduled reviewCount includes failed status in renderScheduled and readScheduled', async context => {
   const ui = detailsFixture(context);
   ui.run(`
-    const open = $('scheduled-open');
+    const open = $('outbox-scheduled-open');
     const attention = $('scheduled-review-count');
     renderScheduled([{ id: 's-fail', accountId: 'alpha', status: 'failed', subject: 'Failed send', to: 'bob@example.test', sendAt: '2026-12-18T10:00:00Z' }]);
   `);
   assert.equal(ui.document.getElementById('scheduled-review-count').hidden, false);
   assert.equal(ui.document.getElementById('scheduled-review-count').textContent, ' (1 need review)');
-  assert.match(ui.document.getElementById('scheduled-open').title, /Check Sent and review/);
+  assert.match(ui.document.getElementById('outbox-scheduled-open').title, /Check Sent and review/);
 
   ui.run(`
     call = async (channel) => {
@@ -1149,5 +1149,5 @@ test('Scheduled reviewCount includes failed status in renderScheduled and readSc
   await ui.run('readScheduled({ outbox: false, includeRows: false, offset: 0, selectedId: "" })');
   assert.equal(ui.document.getElementById('scheduled-review-count').hidden, false);
   assert.equal(ui.document.getElementById('scheduled-review-count').textContent, ' (2 need review)');
-  assert.match(ui.document.getElementById('scheduled-open').title, /Check Sent and review/);
+  assert.match(ui.document.getElementById('outbox-scheduled-open').title, /Check Sent and review/);
 });

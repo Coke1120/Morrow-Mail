@@ -538,8 +538,8 @@ function runChecks() {
 
     // 6b. P2-2: inClosedDetails must exclude nested <details><summary> inside a closed outer <details>
     const searchScope = f.document.getElementById("search-scope");
-    const searchPopup = f.document.getElementById("compact-search");
-    const searchTrigger = f.document.getElementById("compact-search-open");
+    const scopeFiltersPopup = f.document.getElementById("compact-filters");
+    const scopeFiltersTrigger = f.document.getElementById("compact-filters-open");
     const nestedDetails = f.document.createElement("details");
     const nestedSummary = f.document.createElement("summary");
     nestedSummary.textContent = "Nested scope options";
@@ -550,16 +550,16 @@ function runChecks() {
     nestedDetails.append(nestedSummary, nestedBtn);
     searchScope.appendChild(nestedDetails);
     searchScope.open = false;
-    searchPopup.showPopover();
+    scopeFiltersPopup.showPopover();
     const datesSummary = f.document.querySelector("#search-dates > summary");
-    const searchQueryInput = f.document.getElementById("search-query");
+    const firstFilterFocus = f.document.querySelector("#compact-filters button:not([hidden]), #compact-filters summary");
     datesSummary.focus();
-    const searchTabWrap = new f.window.KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true });
-    datesSummary.dispatchEvent(searchTabWrap);
-    assert.equal(searchTabWrap.defaultPrevented, true, "Tab from last visible search popover control wraps");
-    assert.equal(f.document.activeElement, searchQueryInput, "nested <summary> inside closed #search-scope is excluded from focus cycle");
-    searchPopup.hidePopover();
-    searchTrigger.blur();
+    const filterTabWrap = new f.window.KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true });
+    datesSummary.dispatchEvent(filterTabWrap);
+    assert.equal(filterTabWrap.defaultPrevented, true, "Tab from last visible filters popover control wraps");
+    assert.equal(f.document.activeElement, firstFilterFocus, "nested <summary> inside closed #search-scope is excluded from focus cycle");
+    scopeFiltersPopup.hidePopover();
+    scopeFiltersTrigger.blur();
 
     // 6c. P1-2: syncViewBadge() 0 -> 1 -> 0 must call layout(true) at narrow width (395px) without ResizeObserver
     const narrow = createReaderPane(f.document, 395, {

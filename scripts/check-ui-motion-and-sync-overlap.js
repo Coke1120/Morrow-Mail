@@ -825,11 +825,8 @@ async function checkHoverHoldoverCdp() {
     await checkPartMotion("#settings-open", ".ico-teeth");
     await checkC1Target('button.folder[data-folder-id="PROJECTS"]', ".folder-icon", "1.05", "1px");
     await checkPartMotion("#side-mail #compose-open", ".ico-nib", { expectAnimation: "ico-pen-write" });
-    await checkPartMotion("#scheduled-open", ".ico-hand-min");
+    await checkPartMotion("#rail-folders", ".ico-tab");
     await checkPartMotion("#mail-view-open", ".ico-divider");
-    if (await page.locator("#compact-search-open").count() > 0) {
-      await checkPartMotion("#compact-search-open", ".ico-lens", { expectAnimation: "ico-search-scan" });
-    }
     async function checkReaderPart(action, partSel, opts) {
       const sel = `.reader-actions button[data-action="${action}"]`;
       const menuId = await page.locator(sel).first().evaluate((el) => el.closest(".compact-menu")?.id || null);
@@ -958,7 +955,7 @@ async function checkHoverHoldoverCdp() {
     // C3: Zero Layout Shift & getBoundingClientRect invariance across before-hover, hover, pointerdown, and settled pointerup.
     await page.evaluate(() => { window.__clsTotal = 0; });
     for (const [sel, siblingSel] of [
-      ["#rail-calendar", "#rail-brain"],
+      ["#rail-mail", "#rail-agent"],
       ['button.folder[data-folder-id="PROJECTS"]', 'button.folder[data-folder-id="ARCHIVE"]'],
       ["#mail-view-open", "#refresh"],
       ['.reader-actions button[data-action="reply"]', '.reader-actions button[data-action="forward"]'],

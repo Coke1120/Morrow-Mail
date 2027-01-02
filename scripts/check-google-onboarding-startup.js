@@ -34,40 +34,47 @@ function fixture(t, options = {}) {
   };
 }
 for (const action of ['changelog-ok', 'changelog-close', 'Escape']) {
-  test(`full fresh boot: ${action} releases one guide; Later persists across restart`, async t => {
+  test(`full fresh boot: ${action} shows 1-step Welcome Connect without auto-popping guide; Settings opens guide`, async t => {
     const f = fixture(t); await f.boot(); assert.deepEqual(f.opened, ['changelog']);
     if (action === 'Escape') f.cancel('changelog'); else f.get(action).click();
-    await settle(); assert.deepEqual(f.opened, ['changelog', 'setup-guide']);
-    assert.equal(f.document.querySelectorAll('dialog[open]').length, 1);
-    if (action === 'Escape') f.cancel('setup-guide'); else f.get('setup-guide-later').click();
-    await settle(); assert.equal(f.saved().status, 'later');
+    await settle(); assert.deepEqual(f.opened, ['changelog']);
+    assert.equal(f.document.querySelectorAll('dialog[open]').length, 0);
+    assert.equal(f.saved().status, 'welcome');
+    assert.equal(f.get('welcome-connect').hidden, false);
+    assert.ok(f.get('welcome-connect-google') && f.get('welcome-connect-microsoft') && f.get('welcome-connect-imap'));
     const reload = fixture(t, { seen: version, onboarding: f.saved() }); await reload.boot();
     assert.deepEqual(reload.opened, []);
+    assert.equal(reload.get('welcome-connect').hidden, false);
     reload.get('settings').showModal(); reload.get('setup-guide-open').click(); await settle();
     assert.equal(reload.get('setup-guide').open, true);
     assert.equal(reload.document.querySelectorAll('dialog[open]').length, 1);
+    if (action === 'Escape') reload.cancel('setup-guide'); else reload.get('setup-guide-later').click();
+    await settle(); assert.equal(reload.saved().status, 'later');
     assert.equal(f.host.calls.some(c => /importGoogleOauth|addAccount|aiConsentGrant|aiTest/.test(c)), false);
   });
 }
-test('new user with bundled Google configuration still receives the six-step guide', async t => {
+test('new user with bundled Google configuration sees Welcome Connect and can open the six-step guide manually', async t => {
   const f = fixture(t, { seen: version, status: { ready: true, source: 'bundled' } }); await f.boot();
-  assert.deepEqual(f.opened, ['setup-guide']); assert.equal(f.get('setup-guide-import').hidden, true);
+  assert.deepEqual(f.opened, []); assert.equal(f.get('welcome-connect').hidden, false);
+  f.get('welcome-setup-guide').click(); await settle();
+  assert.equal(f.get('setup-guide').open, true); assert.equal(f.get('setup-guide-import').hidden, true);
   assert.equal(f.get('setup-guide-steps').children.length, 6);
 });
-test('existing mailboxes are preserved without automatic onboarding', async t => {
+test('existing mailboxes are preserved without automatic onboarding or Welcome Connect', async t => {
   const f = fixture(t, { seen: version, accounts: [{ id: 'a', email: 'a@example.invalid', folders: [] }] }); await f.boot();
   assert.deepEqual(f.opened, []); assert.equal(f.saved().status, 'existing');
+  assert.equal(f.get('welcome-connect').hidden, true);
 });
-test('late and dynamic dialogs defer onboarding, and close resumes exactly once', async t => {
-  const f = fixture(t); await f.boot();
+test('late and dynamic dialogs defer active guide resume, and close resumes exactly once', async t => {
+  const f = fixture(t, { onboarding: { status: 'active', step: 0, accountId: '' } }); await f.boot();
   const other = f.dialog(f.document.createElement('dialog')); other.id = 'other'; f.document.body.append(other);
   f.get('changelog').addEventListener('close', () => other.showModal(), { once: true });
   f.get('changelog-ok').click(); await settle(); assert.equal(f.get('setup-guide').open, false);
   other.close(); await settle(); assert.deepEqual(f.opened, ['changelog', 'other', 'setup-guide']);
 });
-test('slow changelog readiness releases the guide on seen, unseen and failed reads', async t => {
+test('slow changelog readiness releases an active guide on seen, unseen and failed reads', async t => {
   for (const outcome of ['unseen', 'seen', 'failed']) {
-    const f = fixture(t); let finish, fail;
+    const f = fixture(t, { onboarding: { status: 'active', step: 0, accountId: '' } }); let finish, fail;
     f.host.readSeen = () => new Promise((resolve, reject) => { finish = resolve; fail = reject; });
     await f.boot(); assert.deepEqual(f.opened, []);
     if (outcome === 'failed') fail(new Error('Synthetic read failure')); else finish(outcome === 'seen' ? version : '');
@@ -78,7 +85,7 @@ test('slow changelog readiness releases the guide on seen, unseen and failed rea
   }
 });
 test('skip and finish work without mailbox, calendar or AI, with restart at saved step', async t => {
-  const f = fixture(t, { seen: version }); await f.boot();
+  const f = fixture(t, { seen: version, onboarding: { status: 'active', step: 0, accountId: '' } }); await f.boot();
   f.get('setup-guide-next').click(); await settle();
   assert.equal(f.saved().step, 1); assert.equal(f.get('setup-guide-action').disabled, true);
   const reload = fixture(t, { seen: version, onboarding: f.saved() }); await reload.boot();
@@ -88,7 +95,7 @@ test('skip and finish work without mailbox, calendar or AI, with restart at save
   assert.equal(reload.host.calls.includes('host:aiConsentGrant'), false);
 });
 test('connect handoff returns after cancel and delayed OAuth account updates', async t => {
-  const f = fixture(t, { seen: version }); await f.boot();
+  const f = fixture(t, { seen: version, onboarding: { status: 'active', step: 0, accountId: '' } }); await f.boot();
   f.get('setup-guide-action').click(); await settle();
   assert.equal(f.get('connect').open, true); assert.equal(f.get('setup-guide').open, false);
   f.cancel('connect'); await settle(); assert.equal(f.get('setup-guide').open, true);
@@ -97,7 +104,7 @@ test('connect handoff returns after cancel and delayed OAuth account updates', a
   assert.equal(f.document.querySelectorAll('dialog[open]').length, 1);
 });
 test('account-specific completion and editors never inherit another mailbox status', async t => {
-  const f = fixture(t, { seen: version }); await f.boot();
+  const f = fixture(t, { seen: version, onboarding: { status: 'active', step: 0, accountId: '' } }); await f.boot();
   f.ui.run(`state.accounts = [{ id:'a',email:'a@example.invalid',platform:'imap',authKind:'oauth2',imapSmtpProfile:'gmail' },{ id:'b',email:'b@example.invalid',authKind:'password',imapSmtpProfile:'custom' }];
     call = async (channel, body) => {
       if (channel === 'calendar:status') return { accounts:[{id:'a',calendar:true}] };
@@ -116,7 +123,7 @@ test('account-specific completion and editors never inherit another mailbox stat
   assert.equal(f.ui.run('signatureTarget'), 'b'); assert.equal(f.get('setup-guide').open, false);
 });
 test('stale calendar read cannot repaint another step or a closed guide', async t => {
-  const f = fixture(t, { seen: version }); await f.boot();
+  const f = fixture(t, { seen: version, onboarding: { status: 'active', step: 0, accountId: '' } }); await f.boot();
   f.ui.run("state.accounts=[{id:'a',email:'a@example.invalid',platform:'imap',authKind:'oauth2',imapSmtpProfile:'gmail'}]; setupProgress.accountId='a'; setupProgress.step=1; globalThis.finish=null; call=()=>new Promise(resolve=>{finish=resolve})");
   const pending = f.ui.run('paintSetupGuide()');
   f.ui.run('setupProgress.step=4'); await f.ui.run('paintSetupGuide()');
@@ -124,7 +131,7 @@ test('stale calendar read cannot repaint another step or a closed guide', async 
   assert.match(f.get('setup-guide-state').textContent, /AI is optional/);
 });
 test('calendar action is pinned, deduplicated and cancellable; late completion does not reopen a dismissed guide', async t => {
-  const f = fixture(t, {seen:version}); await f.boot();
+  const f = fixture(t, {seen:version, onboarding: { status: 'active', step: 0, accountId: '' }}); await f.boot();
   f.ui.run(`state.accounts=[{id:'a',email:'a@example.invalid',platform:'imap',imapSmtpProfile:'gmail'}];
     setupProgress.accountId='a';setupProgress.step=1;globalThis.finish=null;globalThis.requests=[];
     call=async(channel,body)=>{requests.push({channel,body});if(channel==='calendar:connect')return new Promise(resolve=>{finish=resolve});if(channel==='calendar:status')return {google:true,accounts:[]};return {}};`);
@@ -138,7 +145,7 @@ test('calendar action is pinned, deduplicated and cancellable; late completion d
   assert.equal(f.get('setup-guide').open,false); assert.equal(f.saved().status,'later');
 });
 test('failed completion reads never claim connection or a saved signature', async t => {
-  const f=fixture(t,{seen:version});await f.boot();
+  const f=fixture(t,{seen:version, onboarding: { status: 'active', step: 0, accountId: '' }});await f.boot();
   f.ui.run("state.accounts=[{id:'a',email:'a@example.invalid'}];setupProgress.accountId='a';setupProgress.step=3;call=async()=>{throw new Error('unavailable')}");
   await f.ui.run('paintSetupGuide()'); assert.match(f.get('setup-guide-state').textContent,/Could not check/);
   assert.equal(f.get('setup-guide-next').textContent,'Skip for now');
@@ -146,7 +153,7 @@ test('failed completion reads never claim connection or a saved signature', asyn
 
 test('mail preferences use saved values; navigation never writes; explicit saves survive restart', async t => {
   const preferences = {UndoSendDelaySeconds:12,DefaultScheduleDelayMinutes:125,AutoLoadRemoteImages:false};
-  const f = fixture(t,{seen:version,preferences}); await f.boot();
+  const f = fixture(t,{seen:version,preferences, onboarding: { status: 'active', step: 0, accountId: '' }}); await f.boot();
   f.ui.run('moveSetupGuide(5)'); await settle();
   assert.equal(f.get('setup-undo').value,'12');
   assert.equal(f.get('setup-delay-hours').value,'2'); assert.equal(f.get('setup-delay-minutes').value,'5');
@@ -171,7 +178,7 @@ test('mail preferences use saved values; navigation never writes; explicit saves
   saved.get('setup-guide-next').click();await settle();assert.equal(saved.saved().status,'done');assert.equal(saved.host.preferenceWrites.length,0);
 });
 test('mail preference validation, failed reads, failed saves and pending save dismissal', async t => {
-  const f=fixture(t,{seen:version});await f.boot();
+  const f=fixture(t,{seen:version, onboarding: { status: 'active', step: 0, accountId: '' }});await f.boot();
   const invoke=f.window.morrow.invoke;
   let failRead=true,finish;
   f.window.morrow.invoke=async(channel,...args)=>{

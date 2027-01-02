@@ -503,18 +503,17 @@ async function runW23Checks() {
     });
     try {
       mainFixture.run('morrowCompactMail.mountInbox()');
-      const searchPopup = mainFixture.document.getElementById('compact-search');
-      const searchOpen = mainFixture.document.getElementById('compact-search-open');
-      assert.equal(searchPopup.getAttribute('popover'), 'manual');
-      const summary = searchPopup.querySelector('summary');
+      const filtersPopup = mainFixture.document.getElementById('compact-filters');
+      assert.equal(filtersPopup.getAttribute('popover'), 'manual');
+      const summary = filtersPopup.querySelector('summary');
       assert.equal(summary.tabIndex, 0);
-      searchPopup.showPopover();
-      assert.equal(searchPopup.matches(':popover-open'), true);
+      filtersPopup.showPopover();
+      assert.equal(filtersPopup.matches(':popover-open'), true);
       summary.dispatchEvent(new mainFixture.window.MouseEvent('pointerdown', { bubbles: true, composed: true }));
-      assert.equal(searchPopup.matches(':popover-open'), true, 'pointerdown inside <summary> stays open');
+      assert.equal(filtersPopup.matches(':popover-open'), true, 'pointerdown inside <summary> stays open');
       const readerPane = mainFixture.document.getElementById('reader');
       readerPane.dispatchEvent(new mainFixture.window.MouseEvent('pointerdown', { bubbles: true, composed: true }));
-      assert.equal(searchPopup.matches(':popover-open'), false, 'outside pointerdown closes search popover');
+      assert.equal(filtersPopup.matches(':popover-open'), false, 'outside pointerdown closes filters popover');
 
       // Popover open must close before sent-followup modal dialog.showModal() & openOriginal fallback
       mainFixture.run(`
