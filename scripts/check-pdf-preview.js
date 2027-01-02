@@ -961,12 +961,110 @@ async function receiptEscapeHandling() {
   }
 }
 
+async function loaderResizeCacheAndIcons() {
+  // 1. Standalone immediate centre-centre loader before first page paint + cleanup on paint/abort + no double spinner.
+  const hold = gate();
+  const f = fixture();
+  f.controls.total = 3;
+  let styleReads = 0;
+  f.globals.getComputedStyle = () => { styleReads += 1; return { paddingLeft: "12px", paddingRight: "12px" }; };
+  f.controls.render = () => ({ promise: hold.promise, cancel() {} });
+  const pending = f.render();
+  const busy = descendants(f.stage, "stage-busy pdf-preview-busy")[0];
+  assert.ok(busy, "pdf-preview mounts immediate .stage-busy loader before first page paints");
+  assert.equal(busy.getAttribute("role"), "status");
+  assert.equal(f.pages.getAttribute("aria-busy"), "true");
+  assert.ok(descendants(busy, "page-busy-spin stage-busy-spin").length === 1);
+  hold.resolve();
+  await pending;
+  assert.equal(descendants(f.stage, "stage-busy pdf-preview-busy").length, 0, "loader removes itself once first page paints");
+  assert.equal(f.pages.getAttribute("aria-busy"), null);
+
+  // 2. ResizeObserver layout-read cache avoids repeated getComputedStyle calls on page 2..N paints and record-driven resizes.
+  await until(() => f.pages.childNodes.length === 3);
+  const readsAfterFirst = styleReads;
+  assert.equal(readsAfterFirst, 1, "initial paint reads computed padding once");
+  f.observers[0].emit(f.pages.childNodes[1], true);
+  f.observers[0].emit(f.pages.childNodes[2], true);
+  await until(() => f.paints.length === 3);
+  assert.equal(styleReads, readsAfterFirst, "subsequent page paints reuse cached content width without extra getComputedStyle");
+  f.resizes[0].callback([{ target: f.pages, contentBoxSize: [{ inlineSize: 720 }], contentRect: { width: 720 } }]);
+  await until(() => f.paints.length === 6);
+  assert.equal(styleReads, readsAfterFirst, "ResizeObserver contentBoxSize updates width cache with zero forced style reads");
+  f.controller.abort();
+  assert.equal(f.resizes[0].disconnected, true, "ResizeObserver disconnects on abort/close");
+
+  // 3. When host already displays a visible .stage-busy overlay, pdf-preview avoids stacking a duplicate spinner.
+  const fHost = fixture();
+  const hostBusy = fHost.document.createElement("div");
+  hostBusy.className = "stage-busy";
+  hostBusy.hidden = false;
+  fHost.stage.appendChild(hostBusy);
+  fHost.stage.querySelector = sel => (sel === ".stage-busy" ? hostBusy : null);
+  const hostHold = gate();
+  fHost.controls.render = () => ({ promise: hostHold.promise, cancel() {} });
+  const hostPending = fHost.render();
+  assert.equal(descendants(fHost.stage, "stage-busy pdf-preview-busy").length, 0, "host visible .stage-busy suppresses duplicate pdf-preview loader");
+  hostHold.resolve();
+  await hostPending;
+  fHost.controller.abort();
+
+  // 4. JSDOM toolbar SVG buttons use .ico / .ico-p with setAttribute("class", ...) and zero inline style=.
+  const { JSDOM } = require("jsdom");
+  const { pathToFileURL } = require("node:url");
+  const dom = new JSDOM("<!doctype html><div id='wrap'><div id='stage'><div id='pages'></div></div></div>", {
+    url: pathToFileURL(path.join(root, "renderer/index.html")).href,
+    runScripts: "outside-only",
+  });
+  try {
+    const { window } = dom;
+    const { document } = window;
+    window.requestAnimationFrame = fn => setTimeout(fn, 0);
+    window.cancelAnimationFrame = id => clearTimeout(id);
+    window.getComputedStyle = () => ({ paddingLeft: "0", paddingRight: "0" });
+    window.IntersectionObserver = class { observe() {} disconnect() {} };
+    window.ResizeObserver = class { observe() {} disconnect() {} };
+    const stage = document.getElementById("stage");
+    const pages = document.getElementById("pages");
+    Object.defineProperty(pages, "clientWidth", { value: 640, configurable: true });
+    window.HTMLCanvasElement.prototype.getContext = () => new Proxy(
+      { save() {}, restore() {}, scale() {}, getTransform: () => ({ a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 }), measureText: () => ({ width: 10 }) },
+      { get: (t, k) => (k in t ? t[k] : () => {}) },
+    );
+    const ctx = dom.getInternalVMContext();
+    Object.assign(ctx, { TextDecoder, TextEncoder, ReadableStream, structuredClone, Path2D: class { addPath() {} } });
+    vm.runInContext(`
+      if (typeof Promise.withResolvers !== "function") {
+        Object.defineProperty(Promise, "withResolvers", { configurable: true, writable: true, value: function () {
+          let resolve, reject;
+          const promise = new this((res, rej) => { resolve = res; reject = rej; });
+          return { promise, resolve, reject };
+        } });
+      }
+    `, ctx);
+    vm.runInContext(bundle, ctx, { filename: "pdf-preview.bundle.js" });
+    const ac = new AbortController();
+    await window.morrowPdf.render({ data: syntheticPdf(1), pages, stage, signal: ac.signal });
+    const svgs = [...document.querySelectorAll(".pdf-preview-controls svg.ico")];
+    assert.equal(svgs.length, 4, "PDF preview controls render 4 .ico SVG buttons");
+    for (const svg of svgs) {
+      assert.equal(svg.getAttribute("viewBox"), "0 0 24 24");
+      assert.equal(svg.getAttribute("aria-hidden"), "true");
+      assert.equal(svg.getAttribute("style"), null, "PDF toolbar SVGs must not set inline style");
+      assert.ok(svg.querySelector(".ico-p"), "PDF toolbar SVGs must contain .ico-p parts");
+    }
+    ac.abort();
+  } finally {
+    dom.window.close();
+  }
+}
+
 async function run() {
   const crlfSource = previewSource(rawSource.replace(/\r?\n/g, "\r\n"));
   assert.equal(crlfSource, source, "Windows CRLF checkouts strip module imports identically");
   new vm.Script(crlfSource, { filename: "pdf-preview-crlf.js" });
   const hostWithResolvers = Promise.withResolvers;
-  await semanticsAndRetry(); await longDocument(); await limitsAndFailures(); await cancellationAndIntegration(); await composeReplacementPreview(); await resumedDraftPdfPreview(); await receivingDraftInboxPicker(); await shippedBundle(); contractAndHelp(); await receiptEscapeHandling();
+  await semanticsAndRetry(); await longDocument(); await limitsAndFailures(); await cancellationAndIntegration(); await composeReplacementPreview(); await resumedDraftPdfPreview(); await receivingDraftInboxPicker(); await shippedBundle(); contractAndHelp(); await receiptEscapeHandling(); await loaderResizeCacheAndIcons();
   assert.equal(Promise.withResolvers, hostWithResolvers, "renderer compatibility never patches the host Promise");
   console.log("pdf-preview-ok: source and shipped PDF.js bundle, accessible/inert text, progressive admission/abort, resize failure/Retry, canvas caps, lifecycle/app integration, CSP/assets/rendered Features");
 }
